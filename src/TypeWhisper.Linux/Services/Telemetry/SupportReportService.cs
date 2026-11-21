@@ -411,6 +411,8 @@ public sealed class SupportReportService
             settings.AutoPaste,
             settings.LockPasteToFocusedField,
             settings.PreserveClipboard,
+            settings.FitDictationToCursorContext,
+            settings.StripFinalPeriodFromStandaloneValues,
             settings.CleanupLevel.ToString(),
             settings.SpokenFormattingStrategy.ToString(),
             settings.TranscriptionNumberNormalizationEnabled,
