@@ -20,6 +20,17 @@ public class AppSettingsTests
     public void DefaultPreserveClipboard_IsTrue() => Assert.True(AppSettings.Default.PreserveClipboard);
 
     [Fact]
+    public void CursorContextFormatting_DefaultsOn_IncludingForSettingsSavedBeforeIt()
+    {
+        var legacy = JsonSerializer.Deserialize<AppSettings>("{}", s_jsonOptions)!;
+        foreach (var settings in new[] { AppSettings.Default, legacy })
+        {
+            Assert.True(settings.FitDictationToCursorContext);
+            Assert.True(settings.StripFinalPeriodFromStandaloneValues);
+        }
+    }
+
+    [Fact]
     public void GetLanguageHints_AutoLanguage_IsEmpty() => Assert.Empty(AppSettings.Default.GetLanguageHints());
 
     [Fact]
