@@ -214,6 +214,21 @@ public sealed class TelemetryScrubberTests
     }
 
     [Fact]
+    public void Same_type_inner_failure_reports_its_hresult_but_not_its_type_or_message()
+    {
+        var inner = new IOException("sharing violation on /home/someone/model.bin", unchecked((int)0x80070020));
+        var original = new IOException("could not load /home/someone/model.bin", inner);
+        var e = new SentryEvent(original);
+
+        TelemetryScrubber.Scrub(e, Scrub);
+
+        Assert.Equal(2, e.Tags.Count);
+        Assert.Equal("0x80070020", e.Tags["error.inner_hresult"]);
+        Assert.Equal($"0x{original.HResult:X8}", e.Tags["error.hresult"]);
+        Assert.DoesNotContain(e.Tags.Values, value => value.Contains("/home/someone"));
+    }
+
+    [Fact]
     public void Socket_failure_reports_error_code_and_outer_hresult()
     {
         var original = new SocketException((int)SocketError.ConnectionRefused);

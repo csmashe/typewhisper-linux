@@ -175,6 +175,24 @@ public sealed class LocalDiagnosticLogServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Same_type_inner_failure_keeps_its_hresult_without_repeating_the_type()
+    {
+        var (log, _) = Start();
+        var inner = new IOException("sharing violation on /home/someone/model.bin", unchecked((int)0x80070020));
+        using (log)
+        {
+            log.CaptureException(new IOException("could not load /home/someone/model.bin", inner), "model.load");
+            await log.FlushAsync();
+        }
+
+        var error = Assert.Single(Lines(), line => Event(line) == "error.captured");
+        Assert.Equal($"0x{new IOException().HResult:X8}", error.GetProperty("hresult").GetString());
+        Assert.Equal("0x80070020", Data(error, "inner.hresult"));
+        Assert.Null(Data(error, "inner"));
+        Assert.DoesNotContain("/home/someone", File.ReadAllText(LogPath));
+    }
+
+    [Fact]
     public async Task Turning_the_log_off_deletes_it_and_stops_open_operations_from_writing()
     {
         var (log, settings) = Start();

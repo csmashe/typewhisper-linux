@@ -36,13 +36,16 @@ internal static class TelemetryErrorFacts
             e.SetTag("error.native_code", nativeError);
         }
 
-        if (innermost is null || innermost.GetType() == outermost.GetType()
-            || innermost.GetType().FullName is not { } innerType)
+        if (innermost is null || ReferenceEquals(innermost, outermost))
         {
             return;
         }
 
-        e.SetTag("error.inner_type", innerType);
+        if (innermost.GetType() != outermost.GetType() && innermost.GetType().FullName is { } innerType)
+        {
+            e.SetTag("error.inner_type", innerType);
+        }
+
         e.SetTag("error.inner_hresult", $"0x{innermost.HResult:X8}");
         return;
 

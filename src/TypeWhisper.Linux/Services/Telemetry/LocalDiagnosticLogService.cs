@@ -333,13 +333,16 @@ public sealed class LocalDiagnosticLogService : IDiagnosticsReporter, IDisposabl
         Exception? innermost = null;
         var innermostDepth = -1;
         Walk(exception, 0);
-        if (innermost is null || innermost.GetType() == exception.GetType()
-            || innermost.GetType().FullName is not { } innerType)
+        if (innermost is null || ReferenceEquals(innermost, exception))
         {
             return;
         }
 
-        data["inner"] = innerType;
+        if (innermost.GetType() != exception.GetType() && innermost.GetType().FullName is { } innerType)
+        {
+            data["inner"] = innerType;
+        }
+
         data["inner.hresult"] = $"0x{innermost.HResult:X8}";
         return;
 
