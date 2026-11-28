@@ -389,6 +389,29 @@ public class ElevenLabsPluginTests
     }
 
     [Fact]
+    public void ParseRestResponse_KeepsAnOversizedWordInItsOwnSegment()
+    {
+        var result = ElevenLabsPlugin.ParseRestResponse(
+            """
+            {
+              "text": "long short",
+              "words": [
+                { "text": "long", "start": 0, "end": 35, "type": "word" },
+                { "text": " ", "type": "spacing" },
+                { "text": "short", "start": 1, "end": 2, "type": "word" }
+              ]
+            }
+            """,
+            fallbackLanguage: null
+        );
+
+        Assert.Equal(
+            [("long", 0.0, 35.0), ("short", 1.0, 2.0)],
+            result.Segments.Select(s => (s.Text, s.Start, s.End)).ToArray()
+        );
+    }
+
+    [Fact]
     public async Task MedicalModel_IsBatchOnlyAndNotifiesWhenStreamingChanges()
     {
         var bodies = new List<string>();

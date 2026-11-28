@@ -40,7 +40,7 @@ internal static class ElevenLabsSegmentBuilder
             if (start is { } segmentStart && end is { } segmentEnd)
             {
                 var pause = entry.Start - segmentEnd;
-                var tooLong = entry.End - segmentStart > MaximumSegmentSeconds;
+                var tooLong = Math.Max(segmentEnd, entry.End) - segmentStart > MaximumSegmentSeconds;
                 var sentenceDone = lastWordEndsSentence && wordCount >= MinimumSentenceWordCount;
                 if (pause > PauseThresholdSeconds || sentenceDone || tooLong)
                     Close();
