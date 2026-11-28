@@ -9,7 +9,7 @@ internal enum ElevenLabsEntryKind { Word, Spacing, AudioEvent }
 internal sealed record ElevenLabsTranscriptEntry(ElevenLabsEntryKind Kind, string Text, double Start, double End);
 
 // Groups Scribe's per-word entries into subtitle-sized segments: a segment ends at a sentence end
-// once it has a few words, at a pause longer than a second, or after 30 seconds.
+// once it has a few words, at a pause longer than a second, or before it passes 30 seconds.
 internal static class ElevenLabsSegmentBuilder
 {
     private const double PauseThresholdSeconds = 1.0;
@@ -40,7 +40,7 @@ internal static class ElevenLabsSegmentBuilder
             if (start is { } segmentStart && end is { } segmentEnd)
             {
                 var pause = entry.Start - segmentEnd;
-                var tooLong = entry.Start - segmentStart >= MaximumSegmentSeconds;
+                var tooLong = entry.End - segmentStart > MaximumSegmentSeconds;
                 var sentenceDone = lastWordEndsSentence && wordCount >= MinimumSentenceWordCount;
                 if (pause > PauseThresholdSeconds || sentenceDone || tooLong)
                     Close();

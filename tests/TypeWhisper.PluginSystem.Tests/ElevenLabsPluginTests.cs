@@ -375,6 +375,20 @@ public class ElevenLabsPluginTests
     }
 
     [Fact]
+    public void ParseRestResponse_ClosesSegmentBeforeAWordWouldRunItPastThirtySeconds()
+    {
+        (double Start, double End)[] times =
+            [.. Enumerable.Range(0, 29).Select(i => ((double)i, i + 1.0)), (29, 31), (31, 66), (66, 67)];
+        var words = times.Select((t, i) => $$"""{ "text": "w{{i}}", "start": {{t.Start}}, "end": {{t.End}}, "type": "word" }""");
+        var result = ElevenLabsPlugin.ParseRestResponse(
+            $$"""{ "text": "", "words": [{{string.Join(",", words)}}] }""", fallbackLanguage: null);
+
+        Assert.Equal(
+            [(0.0, 29.0), (29.0, 31.0), (31.0, 66.0), (66.0, 67.0)],
+            result.Segments.Select(s => (s.Start, s.End)).ToArray());
+    }
+
+    [Fact]
     public async Task MedicalModel_IsBatchOnlyAndNotifiesWhenStreamingChanges()
     {
         var bodies = new List<string>();
