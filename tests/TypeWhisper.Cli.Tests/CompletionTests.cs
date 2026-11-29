@@ -168,6 +168,56 @@ public sealed class CompletionTests : IDisposable
             CompleteWithBash(directory, $"typewhisper-cli transcribe {current}", ["typewhisper-cli", "transcribe", current]));
     }
 
+    // Bash expands only a ~ prefix that is neither quoted nor escaped. A literal one gets ./ in front, or
+    // readline would turn it back into the home directory.
+    [Theory]
+    [InlineData("~/re", "~/recording.wav")]
+    [InlineData("~/\"re", "recording.wav")]
+    [InlineData("'~/re", "./~/rehearsal.wav")]
+    [InlineData("\\~/re", "./~/rehearsal.wav")]
+    [InlineData("\"~\"/re", "./~/rehearsal.wav")]
+    [InlineData("~\\/re", "./~/rehearsal.wav")]
+    public void Bash_glue_expands_only_an_unquoted_tilde(string current, string expected)
+    {
+        var home = Path.Join(_configHome, "home");
+        var directory = Path.Join(_configHome, "cwd");
+        Directory.CreateDirectory(home);
+        Directory.CreateDirectory(Path.Join(directory, "~"));
+        File.WriteAllText(Path.Join(home, "recording.wav"), "");
+        File.WriteAllText(Path.Join(directory, "~", "rehearsal.wav"), "");
+
+        Assert.Equal(
+            expected + "\n",
+            CompleteWithBash(
+                directory,
+                $"typewhisper-cli transcribe {current}",
+                ["typewhisper-cli", "transcribe", current],
+                home: home));
+    }
+
+    [Theory]
+    [InlineData("whisper-cpp")]
+    [InlineData("whis\"per-cpp\"")]
+    [InlineData("whis'per'-cpp")]
+    [InlineData("\"whisper\"-cpp")]
+    [InlineData("'whisper-cpp'")]
+    [InlineData("whisper\\-cpp")]
+    [SupportedOSPlatform("linux")]
+    public void Bash_glue_passes_earlier_words_to_the_helper_unquoted(string engine)
+    {
+        var helper = Path.Join(_configHome, "fake-cli");
+        Directory.CreateDirectory(_configHome);
+        File.WriteAllText(helper, "#!/bin/sh\n[ \"$*\" = '__complete models --engine whisper-cpp' ] && printf 'tiny\\n'\n");
+        File.SetUnixFileMode(helper, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+        Assert.Equal(
+            "tiny\n",
+            CompleteWithBash(
+                _configHome,
+                $"{helper} models load --engine {engine} --model ",
+                [helper, "models", "load", "--engine", engine, "--model", ""]));
+    }
+
     [Theory]
     [InlineData("\"ti")]
     [InlineData("'ti")]
@@ -353,10 +403,10 @@ public sealed class CompletionTests : IDisposable
 
     // Runs the bash glue as readline would call it and returns COMPREPLY, one line per entry.
     private static string CompleteWithBash(
-        string directory, string line, string[] words, string wordBreaks = " \t\n\"'><=;|&(:")
+        string directory, string line, string[] words, string wordBreaks = " \t\n\"'><=;|&(:", string? home = null)
     {
         var result = RunBash(
-            $"cd {Quote(directory)} && HOME={Quote(directory)} && source /dev/stdin <<'TW_SCRIPT'\n{CliCompletions.Script("bash")}TW_SCRIPT\n"
+            $"cd {Quote(directory)} && HOME={Quote(home ?? directory)} && source /dev/stdin <<'TW_SCRIPT'\n{CliCompletions.Script("bash")}TW_SCRIPT\n"
             + "compopt() { :; }\n"
             + $"COMP_WORDBREAKS={Quote(wordBreaks)}\n"
             + $"COMP_LINE={Quote(line)}; COMP_POINT=${{#COMP_LINE}}\n"

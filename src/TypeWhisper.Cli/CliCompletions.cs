@@ -271,6 +271,30 @@ internal static class CliCompletions
 
     private const string BashGlue =
         """
+        # Removes quotes and escapes from $1 without evaluating it. Sets cur to the result, quote to a
+        # quote left open and opened to where it opened, keep to the length of cur at raw offset $2,
+        # and bare to the length of cur before the first quote or escape (-1 for none).
+        __typewhisper_cli_dequote() {
+            local word="$1" c="" i=0
+            cur="" quote="" keep=0 opened=0 bare=-1
+            for ((i = 0; i < ${#word}; i++)); do
+                if [ "$i" -le "$2" ]; then keep=${#cur}; fi
+                c="${word:i:1}"
+                if [ "$bare" -lt 0 ] && [[ "$c" == [\\\"\'] ]]; then bare=${#cur}; fi
+                if [ "$quote" = "'" ]; then
+                    if [ "$c" = "'" ]; then quote=""; else cur+="$c"; fi
+                elif [ "$c" = "\\" ] && { [ -z "$quote" ] || [[ "${word:i+1:1}" == [\$\`\"\\] ]]; }; then
+                    i=$((i + 1))
+                    cur+="${word:i:1}"
+                elif [ "$c" = "\"" ] || { [ -z "$quote" ] && [ "$c" = "'" ]; }; then
+                    if [ "$quote" = "$c" ]; then quote=""; else quote="$c"; opened=${#cur}; fi
+                else
+                    cur+="$c"
+                fi
+            done
+            if [ "$i" -le "$2" ]; then keep=${#cur}; fi
+        }
+
         _typewhisper_cli() {
             local kind="" line="" word="" rest="" trimmed="" prefix="" breaks="" i=0 offset=0 glued=0 split=0
             local -a words=() candidates=()
@@ -299,33 +323,14 @@ internal static class CliCompletions
                 if [ "$split" -eq 1 ]; then prefix="${words[${#words[@]}-1]}"; fi
             done
             # COMP_WORDS keeps the user's quoting, so --engine "my engine" must reach the helper unquoted.
-            # Remove quotes and escapes without evaluating the words. Readline knows an opened quote
-            # and quotes inserted words itself.
-            local cur="" quote="" c="" keep=0 opened=0
-            word="${words[${#words[@]}-1]}"
-            for ((i = 0; i < ${#word}; i++)); do
-                if [ "$i" -le "${#prefix}" ]; then keep=${#cur}; fi
-                c="${word:i:1}"
-                if [ "$quote" = "'" ]; then
-                    if [ "$c" = "'" ]; then quote=""; else cur+="$c"; fi
-                elif [ "$c" = "\\" ] && { [ -z "$quote" ] || [[ "${word:i+1:1}" == [\$\`\"\\] ]]; }; then
-                    i=$((i + 1))
-                    cur+="${word:i:1}"
-                elif [ "$c" = "\"" ] || { [ -z "$quote" ] && [ "$c" = "'" ]; }; then
-                    if [ "$quote" = "$c" ]; then quote=""; else quote="$c"; opened=${#cur}; fi
-                else
-                    cur+="$c"
-                fi
-            done
-            if [ "$i" -le "${#prefix}" ]; then keep=${#cur}; fi
+            # Readline knows an opened quote and quotes inserted words itself.
+            local cur="" quote="" keep=0 opened=0 bare=-1
             local -a plain=()
             for word in "${words[@]:1:${#words[@]}-2}"; do
-                case "$word" in
-                    \"*\"|\'*\') word="${word:1:${#word}-2}" ;;
-                    *) word="${word//\\/}" ;;
-                esac
-                plain+=("$word")
+                __typewhisper_cli_dequote "$word" 0
+                plain+=("$cur")
             done
+            __typewhisper_cli_dequote "${words[${#words[@]}-1]}" "${#prefix}"
             while IFS= read -r line; do
                 if [ -z "$kind" ]; then kind="$line"; else candidates+=("$line"); fi
             done < <(__typewhisper_cli_candidates "${words[0]}" "$cur" ${plain[@]+"${plain[@]}"})
@@ -340,8 +345,10 @@ internal static class CliCompletions
                     # A quoted glob matches cur literally; compgen -f would dequote it again.
                     type compopt >/dev/null 2>&1 && compopt -o filenames
                     local tilde="" home=""
-                    # Only a ~ or ~user prefix of name characters is expanded, so eval runs no other text.
-                    if [[ "$cur" == "~"*/* && "${cur%%/*}" =~ ^~[[:alnum:]._-]*$ ]]; then
+                    # Only an unquoted ~ or ~user prefix of name characters is expanded (bash keeps a
+                    # quoted ~ literal), so eval runs no other text.
+                    if [[ "$cur" == "~"*/* && "${cur%%/*}" =~ ^~[[:alnum:]._-]*$ ]] \
+                        && { [ "$bare" -lt 0 ] || [ "$bare" -gt "${#BASH_REMATCH[0]}" ]; }; then
                         tilde="${cur%%/*}"
                         eval "home=$tilde"
                     fi
@@ -355,6 +362,9 @@ internal static class CliCompletions
             if [ -n "$quote" ]; then keep=$opened; fi
             if [ "$keep" -gt 0 ]; then
                 for ((i = 0; i < ${#COMPREPLY[@]}; i++)); do COMPREPLY[i]="${COMPREPLY[i]:keep}"; done
+            elif [ "$kind" = files ] && [ -z "$tilde" ] && [ "$bare" -ge 0 ] && [[ "$cur" == "~"* ]]; then
+                # Readline turns a leading ~ back into the home directory when it quotes a reply.
+                for ((i = 0; i < ${#COMPREPLY[@]}; i++)); do COMPREPLY[i]="./${COMPREPLY[i]}"; done
             fi
         }
 
