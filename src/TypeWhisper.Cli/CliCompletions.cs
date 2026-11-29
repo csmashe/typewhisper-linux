@@ -299,14 +299,25 @@ internal static class CliCompletions
                 if [ "$split" -eq 1 ]; then prefix="${words[${#words[@]}-1]}"; fi
             done
             # COMP_WORDS keeps the user's quoting, so --engine "my engine" must reach the helper unquoted.
-            # Remove simple quotes and escapes without evaluating the words. Readline knows an opened quote
+            # Remove quotes and escapes without evaluating the words. Readline knows an opened quote
             # and quotes inserted words itself.
-            local cur="${words[${#words[@]}-1]}"
-            case "$cur" in
-                \"*) cur="${cur#\"}" ;;
-                \'*) cur="${cur#\'}" ;;
-                *) cur="${cur//\\/}" ;;
-            esac
+            local cur="" quote="" c="" keep=0 opened=0
+            word="${words[${#words[@]}-1]}"
+            for ((i = 0; i < ${#word}; i++)); do
+                if [ "$i" -le "${#prefix}" ]; then keep=${#cur}; fi
+                c="${word:i:1}"
+                if [ "$quote" = "'" ]; then
+                    if [ "$c" = "'" ]; then quote=""; else cur+="$c"; fi
+                elif [ "$c" = "\\" ] && { [ -z "$quote" ] || [[ "${word:i+1:1}" == [\$\`\"\\] ]]; }; then
+                    i=$((i + 1))
+                    cur+="${word:i:1}"
+                elif [ "$c" = "\"" ] || { [ -z "$quote" ] && [ "$c" = "'" ]; }; then
+                    if [ "$quote" = "$c" ]; then quote=""; else quote="$c"; opened=${#cur}; fi
+                else
+                    cur+="$c"
+                fi
+            done
+            if [ "$i" -le "${#prefix}" ]; then keep=${#cur}; fi
             local -a plain=()
             for word in "${words[@]:1:${#words[@]}-2}"; do
                 case "$word" in
@@ -326,16 +337,24 @@ internal static class CliCompletions
                     done
                     ;;
                 files)
+                    # A quoted glob matches cur literally; compgen -f would dequote it again.
                     type compopt >/dev/null 2>&1 && compopt -o filenames
-                    while IFS= read -r line; do
-                        COMPREPLY+=("$line")
-                    done < <(compgen -f -- "$cur")
+                    local tilde="" home=""
+                    # Only a ~ or ~user prefix of name characters is expanded, so eval runs no other text.
+                    if [[ "$cur" == "~"*/* && "${cur%%/*}" =~ ^~[[:alnum:]._-]*$ ]]; then
+                        tilde="${cur%%/*}"
+                        eval "home=$tilde"
+                    fi
+                    while IFS= read -r -d '' line; do
+                        COMPREPLY+=("$tilde${line#"$home"}")
+                    done < <(set +f; shopt -s nullglob dotglob; shopt -u failglob; for line in "$home${cur#"$tilde"}"*; do printf '%s\0' "$line"; done)
                     ;;
             esac
-            # Candidates are unquoted, so compare them with the unquoted text before the split.
-            if [ -n "$prefix" ]; then
-                prefix="${prefix//[\\\"\']/}"
-                for ((i = 0; i < ${#COMPREPLY[@]}; i++)); do COMPREPLY[i]="${COMPREPLY[i]#"$prefix"}"; done
+            # Candidates are unquoted, so drop the unquoted text before the split. Bash never splits inside
+            # quotes, and readline replaces only what follows an opened quote.
+            if [ -n "$quote" ]; then keep=$opened; fi
+            if [ "$keep" -gt 0 ]; then
+                for ((i = 0; i < ${#COMPREPLY[@]}; i++)); do COMPREPLY[i]="${COMPREPLY[i]:keep}"; done
             fi
         }
 

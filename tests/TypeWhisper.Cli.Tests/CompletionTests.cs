@@ -112,9 +112,13 @@ public sealed class CompletionTests : IDisposable
     [InlineData("typewhisper-cli transcribe \"has space=t", "typewhisper-cli|transcribe|\"has space=t", "has space=take.wav")]
     [InlineData("typewhisper-cli transcribe --prompt key=value ex", "typewhisper-cli|transcribe|--prompt|key|=|value|ex", "example.wav")]
     [InlineData("typewhisper-cli transcribe --prompt a:b ex", "typewhisper-cli|transcribe|--prompt|a|:|b|ex", "example.wav")]
+    [InlineData("typewhisper-cli transcribe a\\'b:t", "typewhisper-cli|transcribe|a\\'b|:|t", "take.wav")]
+    [InlineData("typewhisper-cli transcribe \"a'b\":t", "typewhisper-cli|transcribe|\"a'b\"|:|t", "take.wav")]
     [InlineData("typewhisper-cli m", "typewhisper-cli|m", "models")]
     // An escape is not part of the prefix that words are matched against.
     [InlineData("typewhisper-cli transcribe --task tran\\sc", "typewhisper-cli|transcribe|--task|tran\\sc", "transcribe")]
+    // Readline replaces only what follows a quote opened mid-word.
+    [InlineData("typewhisper-cli transcribe --task tran\"sl", "typewhisper-cli|transcribe|--task|tran\"sl", "slate")]
     // Without ':' in COMP_WORDBREAKS a leading ':' is part of the word and is not stripped.
     [InlineData("typewhisper-cli transcribe :", "typewhisper-cli|transcribe|:", ":take.wav", " \t\n\"'><=;|&(")]
     [InlineData("typewhisper-cli transcribe :", "typewhisper-cli|transcribe|:", "take.wav")]
@@ -127,8 +131,41 @@ public sealed class CompletionTests : IDisposable
         File.WriteAllText(Path.Join(directory, "has space=take.wav"), "");
         File.WriteAllText(Path.Join(directory, "example.wav"), "");
         File.WriteAllText(Path.Join(directory, ":take.wav"), "");
+        File.WriteAllText(Path.Join(directory, "a'b:take.wav"), "");
 
         Assert.Equal(expected + "\n", CompleteWithBash(directory, line, words.Split('|'), wordBreaks));
+    }
+
+    // The word as COMP_WORDS holds it, with the user's quoting. A quote opened mid-word drops the
+    // text before it, which readline keeps.
+    [Theory]
+    [InlineData("\"a'b/re", "a'b/recording.wav")]
+    [InlineData("a\\'b/re", "a'b/recording.wav")]
+    [InlineData("'a'\\''b/re", "b/recording.wav")]
+    [InlineData("'a b/re", "a b/recording.wav")]
+    [InlineData("a\\ b/re", "a b/recording.wav")]
+    [InlineData(@"a\\b/re", "a\\b/recording.wav")]
+    [InlineData("\"a\\\\b/re", "a\\b/recording.wav")]
+    [InlineData("'a\\b/re", "a\\b/recording.wav")]
+    [InlineData("a\\$b/re", "a$b/recording.wav")]
+    [InlineData("'a$b/re", "a$b/recording.wav")]
+    [InlineData("a\\\"b/re", "a\"b/recording.wav")]
+    [InlineData("\"a\\\"b/re", "a\"b/recording.wav")]
+    [InlineData("a*/re", "")]
+    [InlineData("~/a\\'b/re", "~/a'b/recording.wav")]
+    [InlineData("~/\"a b/re", "a b/recording.wav")]
+    public void Bash_glue_completes_file_names_literally(string current, string expected)
+    {
+        var directory = Path.Join(_configHome, "files");
+        foreach (var name in new[] { "a'b", "a b", "a\\b", "a$b", "a\"b" })
+        {
+            Directory.CreateDirectory(Path.Join(directory, name));
+            File.WriteAllText(Path.Join(directory, name, "recording.wav"), "");
+        }
+
+        Assert.Equal(
+            expected + "\n",
+            CompleteWithBash(directory, $"typewhisper-cli transcribe {current}", ["typewhisper-cli", "transcribe", current]));
     }
 
     [Theory]
@@ -319,7 +356,7 @@ public sealed class CompletionTests : IDisposable
         string directory, string line, string[] words, string wordBreaks = " \t\n\"'><=;|&(:")
     {
         var result = RunBash(
-            $"cd {Quote(directory)} && source /dev/stdin <<'TW_SCRIPT'\n{CliCompletions.Script("bash")}TW_SCRIPT\n"
+            $"cd {Quote(directory)} && HOME={Quote(directory)} && source /dev/stdin <<'TW_SCRIPT'\n{CliCompletions.Script("bash")}TW_SCRIPT\n"
             + "compopt() { :; }\n"
             + $"COMP_WORDBREAKS={Quote(wordBreaks)}\n"
             + $"COMP_LINE={Quote(line)}; COMP_POINT=${{#COMP_LINE}}\n"
