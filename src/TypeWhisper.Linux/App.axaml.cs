@@ -1724,14 +1724,7 @@ public class App : Application
             var updateCheck = services.GetRequiredService<UpdateCheckService>();
             var notifier = services.GetRequiredService<UpdateNotificationService>();
             var dictation = services.GetRequiredService<DictationOrchestrator>();
-            updateCheck.UpdateNoticeDue += result =>
-            {
-                if (result.LatestVersion is { } version)
-                {
-                    _ = notifier.NotifyAsync(version);
-                }
-            };
-            await updateCheck.RunBackgroundChecksAsync(() => dictation.IsRecording);
+            await updateCheck.RunBackgroundChecksAsync(() => dictation.IsRecording, notifier.NotifyAsync);
         }
         catch (Exception ex)
         {

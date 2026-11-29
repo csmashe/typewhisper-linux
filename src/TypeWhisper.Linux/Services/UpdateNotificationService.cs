@@ -11,11 +11,12 @@ public sealed class UpdateNotificationService(IProcessRunner runner)
 {
     private static readonly TimeSpan s_callTimeout = TimeSpan.FromSeconds(3);
 
-    public async Task NotifyAsync(string version)
+    /// <summary>Returns whether the notification daemon accepted the notice.</summary>
+    public async Task<bool> NotifyAsync(string version)
     {
         try
         {
-            await runner
+            var result = await runner
                 .RunAsync(
                     "gdbus",
                     [
@@ -32,10 +33,18 @@ public sealed class UpdateNotificationService(IProcessRunner runner)
                     timeout: s_callTimeout
                 )
                 .ConfigureAwait(false);
+            if (result.Succeeded)
+            {
+                return true;
+            }
+
+            Trace.WriteLine($"[UpdateNotification] Could not show the update notification: {result.StandardError}");
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"[UpdateNotification] Could not show the update notification: {ex.Message}");
         }
+
+        return false;
     }
 }

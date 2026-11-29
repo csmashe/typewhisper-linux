@@ -135,7 +135,7 @@ public sealed class UpdateBannerTests(UiSession ui)
     private static void RepublishCachedResult(UpdateCheckService updateCheck)
     {
         using var cts = new CancellationTokenSource();
-        var loop = updateCheck.RunBackgroundChecksAsync(() => false, cts.Token);
+        var loop = updateCheck.RunBackgroundChecksAsync(() => false, _ => Task.FromResult(true), cts.Token);
         cts.Cancel();
         Assert.ThrowsAny<OperationCanceledException>(() => loop.GetAwaiter().GetResult());
     }

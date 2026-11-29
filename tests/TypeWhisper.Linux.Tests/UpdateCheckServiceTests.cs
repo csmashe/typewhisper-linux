@@ -15,6 +15,8 @@ public sealed class UpdateCheckServiceTests : IDisposable
     private readonly ReleasesHandler _handler = new();
     private readonly LinuxPreferencesService _prefs;
     private readonly List<TimeSpan> _delays = [];
+    private readonly List<string> _announced = [];
+    private Func<int, bool> _announceWorks = _ => true;
     private DateTime _now = new(2026, 11, 21, 12, 0, 0, DateTimeKind.Utc);
     private int _maxDelays = 2;
     private Action<int>? _afterDelay;
@@ -76,7 +78,7 @@ public sealed class UpdateCheckServiceTests : IDisposable
         _prefs.Update(p => p with { CheckForUpdatesOnStartup = false });
         var sut = CreateService();
 
-        await sut.RunBackgroundChecksAsync(() => false);
+        await sut.RunBackgroundChecksAsync(() => false, Announce);
 
         Assert.Equal(0, _handler.Requests);
         Assert.Empty(_delays);
@@ -164,6 +166,19 @@ public sealed class UpdateCheckServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Loop_RetriesAFailedCheckWhenTheClockWentBackwards()
+    {
+        _handler.Fail = true;
+        _afterDelay = _ => _now -= TimeSpan.FromDays(30);
+        var sut = CreateService();
+
+        await RunLoopAsync(sut);
+
+        Assert.Equal(2, _handler.Requests);
+        Assert.Equal(TimeSpan.FromHours(1), _delays[1]);
+    }
+
+    [Fact]
     public void Skip_HidesOnlyThatVersion()
     {
         var sut = CreateService();
@@ -179,23 +194,40 @@ public sealed class UpdateCheckServiceTests : IDisposable
     {
         _maxDelays = 3;
         var sut = CreateService();
-        var notices = new List<string?>();
-        sut.UpdateNoticeDue += result => notices.Add(result.LatestVersion);
 
         await RunLoopAsync(sut);
 
         Assert.Equal(3, _handler.Requests);
-        Assert.Equal([NewVersion], notices);
+        Assert.Equal([NewVersion], _announced);
         Assert.Equal(NewVersion, _prefs.Current.LastNotifiedUpdateVersion);
 
         // A restart must not announce the same version again.
         _delays.Clear();
         _maxDelays = 1;
-        var restarted = CreateService();
-        restarted.UpdateNoticeDue += result => notices.Add(result.LatestVersion);
         _now += TimeSpan.FromDays(1);
-        await RunLoopAsync(restarted);
-        Assert.Single(notices);
+        await RunLoopAsync(CreateService());
+        Assert.Single(_announced);
+    }
+
+    [Fact]
+    public async Task Loop_RetriesAnAnnouncementThatFailedToShow()
+    {
+        _maxDelays = 3;
+        _announceWorks = attempt => attempt > 1;
+        var notifiedAfterFailure = "unset";
+        _afterDelay = count =>
+        {
+            if (count == 1)
+            {
+                notifiedAfterFailure = _prefs.Current.LastNotifiedUpdateVersion;
+            }
+        };
+
+        await RunLoopAsync(CreateService());
+
+        Assert.Null(notifiedAfterFailure);
+        Assert.Equal([NewVersion, NewVersion], _announced);
+        Assert.Equal(NewVersion, _prefs.Current.LastNotifiedUpdateVersion);
     }
 
     [Fact]
@@ -204,18 +236,14 @@ public sealed class UpdateCheckServiceTests : IDisposable
         _maxDelays = 1;
         var skipped = CreateService();
         skipped.DismissUpdate(NewVersion);
-        var notices = 0;
-        skipped.UpdateNoticeDue += _ => notices++;
         await RunLoopAsync(skipped);
 
         _prefs.Update(p => p with { DismissedUpdateVersion = null, UpdateSnoozedUntilUtc = _now + TimeSpan.FromDays(2) });
         _delays.Clear();
         _now += TimeSpan.FromDays(1);
-        var snoozed = CreateService();
-        snoozed.UpdateNoticeDue += _ => notices++;
-        await RunLoopAsync(snoozed);
+        await RunLoopAsync(CreateService());
 
-        Assert.Equal(0, notices);
+        Assert.Empty(_announced);
         Assert.Null(_prefs.Current.LastNotifiedUpdateVersion);
     }
 
@@ -224,11 +252,17 @@ public sealed class UpdateCheckServiceTests : IDisposable
         return new UpdateCheckService(_prefs, new HttpClient(_handler, disposeHandler: false), () => _now, Delay);
     }
 
-    private static async Task RunLoopAsync(UpdateCheckService sut, Func<bool>? isRecording = null)
+    private async Task RunLoopAsync(UpdateCheckService sut, Func<bool>? isRecording = null)
     {
         await Assert.ThrowsAsync<OperationCanceledException>(
-            () => sut.RunBackgroundChecksAsync(isRecording ?? (() => false))
+            () => sut.RunBackgroundChecksAsync(isRecording ?? (() => false), Announce)
         );
+    }
+
+    private Task<bool> Announce(string version)
+    {
+        _announced.Add(version);
+        return Task.FromResult(_announceWorks(_announced.Count));
     }
 
     // Moves the clock instead of sleeping; the last allowed delay ends the loop.
@@ -287,5 +321,15 @@ public sealed class UpdateNotificationServiceTests
         Assert.Contains("org.freedesktop.Notifications.Notify", call.Args);
         Assert.Contains(Loc.Instance.GetString("Update.NotificationSummary", "1.2.3"), call.Args);
         Assert.Contains(Loc.Instance["Update.NotificationBody"], call.Args);
+    }
+
+    [Fact]
+    public async Task Notify_ReportsWhetherTheNoticeWasShown()
+    {
+        Assert.True(await new UpdateNotificationService(new FakeProcessRunner()).NotifyAsync("1.2.3"));
+        Assert.False(
+            await new UpdateNotificationService(new FakeProcessRunner { Default = new ProcessRunResult(true, false, 1, "", "no daemon") })
+                .NotifyAsync("1.2.3")
+        );
     }
 }

@@ -90,9 +90,11 @@ public sealed class UpdateCheckService
     /// <summary>
     ///     Checks at startup, then daily for the app's lifetime. Waits out recordings, retries a
     ///     failed check after an hour, wakes when Later ends, and stops once the opt-out is set.
+    ///     <paramref name="announce" /> returns whether the notice was shown; a failed one is retried on the next wake.
     /// </summary>
     public async Task RunBackgroundChecksAsync(
         Func<bool> isRecording,
+        Func<string, Task<bool>> announce,
         CancellationToken cancellationToken = default
     )
     {
@@ -105,7 +107,7 @@ public sealed class UpdateCheckService
             }
 
             await CheckIfDueAsync(cancellationToken).ConfigureAwait(false);
-            RaiseNoticeIfDue();
+            await AnnounceIfDueAsync(announce).ConfigureAwait(false);
             await _delay(TimeUntilNextWake(), cancellationToken).ConfigureAwait(false);
         }
     }
@@ -143,13 +145,14 @@ public sealed class UpdateCheckService
 
     private DateTime NextCheckDueUtc()
     {
-        // A stamp from a clock that later went backwards counts as due.
-        var next = _prefs.Current.LastUpdateCheckUtc is { } last && last <= _utcNow()
+        // Stamps from a clock that later went backwards count as due.
+        var now = _utcNow();
+        var next = _prefs.Current.LastUpdateCheckUtc is { } last && last <= now
             ? last + s_checkInterval
             : DateTime.MinValue;
 
         // A failed check doesn't move LastUpdateCheckUtc, so back off from the attempt instead.
-        if (_lastAttemptUtc is { } attempt && attempt + s_failedCheckRetry > next)
+        if (_lastAttemptUtc is { } attempt && attempt <= now && attempt + s_failedCheckRetry > next)
         {
             next = attempt + s_failedCheckRetry;
         }
@@ -171,11 +174,16 @@ public sealed class UpdateCheckService
     }
 
     // Announces each new version once, unless the user already skipped it or said Later.
-    private void RaiseNoticeIfDue()
+    private async Task AnnounceIfDueAsync(Func<string, Task<bool>> announce)
     {
         if (LastResult is not { Checked: true, Faulted: false, UpdateAvailable: true, LatestVersion: { } version }
             || IsSuppressed(version)
             || string.Equals(_notifiedVersion ?? _prefs.Current.LastNotifiedUpdateVersion, version, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (!await announce(version).ConfigureAwait(false))
         {
             return;
         }
@@ -190,8 +198,6 @@ public sealed class UpdateCheckService
         {
             Trace.WriteLine($"[UpdateCheck] Could not persist the notified version: {ex.Message}");
         }
-
-        UpdateNoticeDue?.Invoke(LastResult);
     }
 
     /// <summary>Live GitHub check. Used by the manual button and the background loop. Serialized against races.</summary>
@@ -348,9 +354,6 @@ public sealed class UpdateCheckService
 
     /// <summary>Raised (possibly off the UI thread) whenever <see cref="LastResult" /> changes.</summary>
     public event Action<UpdateCheckResult>? ResultChanged;
-
-    /// <summary>Raised (off the UI thread) the first time the background check finds a version the user hasn't been told about.</summary>
-    public event Action<UpdateCheckResult>? UpdateNoticeDue;
 
     private void Publish(UpdateCheckResult result)
     {
