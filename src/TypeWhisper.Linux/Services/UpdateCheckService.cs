@@ -57,6 +57,9 @@ public sealed class UpdateCheckService
     private readonly Func<DateTime> _utcNow;
 
     private DateTime? _lastAttemptUtc;
+
+    // Kept in memory so a failed refresh can fall back to it even when persisting it failed.
+    private UpdateCheckResult? _lastGoodResult;
     private string? _notifiedVersion;
 
     public UpdateCheckService(LinuxPreferencesService prefs, HttpClient? httpClient = null)
@@ -114,10 +117,16 @@ public sealed class UpdateCheckService
 
     private async Task CheckIfDueAsync(CancellationToken cancellationToken)
     {
-        // A failed refresh falls back to the cached release, so a known update keeps its banner.
+        // A failed refresh falls back to the newest known release, so a known update keeps its banner.
         if (_utcNow() >= NextCheckDueUtc()
             && !(await CheckAsync(cancellationToken).ConfigureAwait(false)).Faulted)
         {
+            return;
+        }
+
+        if (_lastGoodResult is { } lastGood)
+        {
+            Publish(lastGood);
             return;
         }
 
@@ -269,6 +278,7 @@ public sealed class UpdateCheckService
             // the rate-limit clock or wipe the cached latest version.
             if (!result.Faulted)
             {
+                _lastGoodResult = result;
                 try
                 {
                     _prefs.Update(

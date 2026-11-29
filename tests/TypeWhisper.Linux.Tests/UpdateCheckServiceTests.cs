@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Tests;
@@ -20,10 +21,22 @@ public sealed class UpdateCheckServiceTests : IDisposable
     private DateTime _now = new(2026, 11, 21, 12, 0, 0, DateTimeKind.Utc);
     private int _maxDelays = 2;
     private Action<int>? _afterDelay;
+    private bool _writeFails;
 
     public UpdateCheckServiceTests()
     {
-        _prefs = new LinuxPreferencesService(Path.Join(_directory, "linux-preferences.json"));
+        _prefs = new LinuxPreferencesService(
+            Path.Join(_directory, "linux-preferences.json"),
+            (path, contents) =>
+            {
+                if (_writeFails)
+                {
+                    throw new IOException("disk full");
+                }
+
+                AtomicFileWrite.WriteAllText(path, contents);
+            }
+        );
     }
 
     public void Dispose()
@@ -151,6 +164,23 @@ public sealed class UpdateCheckServiceTests : IDisposable
         var last = published[^1];
         Assert.True(last is { Faulted: false, UpdateAvailable: true });
         Assert.False(sut.IsSuppressed(last.LatestVersion));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("9998.0.0")]
+    public async Task Loop_KeepsTheNewestReleaseWhenItsWriteFailedAndALaterRefreshFails(string? persisted)
+    {
+        _prefs.Update(p => p with { LastKnownLatestVersion = persisted });
+        _writeFails = true;
+        _afterDelay = _ => _handler.Fail = true;
+        var sut = CreateService();
+
+        await RunLoopAsync(sut);
+
+        Assert.Equal(2, _handler.Requests);
+        Assert.Equal(persisted, _prefs.Current.LastKnownLatestVersion);
+        Assert.True(sut.LastResult is { Faulted: false, UpdateAvailable: true, LatestVersion: NewVersion });
     }
 
     [Fact]
