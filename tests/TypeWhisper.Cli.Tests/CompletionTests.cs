@@ -113,6 +113,8 @@ public sealed class CompletionTests : IDisposable
     [InlineData("typewhisper-cli transcribe --prompt key=value ex", "typewhisper-cli|transcribe|--prompt|key|=|value|ex", "example.wav")]
     [InlineData("typewhisper-cli transcribe --prompt a:b ex", "typewhisper-cli|transcribe|--prompt|a|:|b|ex", "example.wav")]
     [InlineData("typewhisper-cli m", "typewhisper-cli|m", "models")]
+    // An escape is not part of the prefix that words are matched against.
+    [InlineData("typewhisper-cli transcribe --task tran\\sc", "typewhisper-cli|transcribe|--task|tran\\sc", "transcribe")]
     // Without ':' in COMP_WORDBREAKS a leading ':' is part of the word and is not stripped.
     [InlineData("typewhisper-cli transcribe :", "typewhisper-cli|transcribe|:", ":take.wav", " \t\n\"'><=;|&(")]
     [InlineData("typewhisper-cli transcribe :", "typewhisper-cli|transcribe|:", "take.wav")]
@@ -126,18 +128,27 @@ public sealed class CompletionTests : IDisposable
         File.WriteAllText(Path.Join(directory, "example.wav"), "");
         File.WriteAllText(Path.Join(directory, ":take.wav"), "");
 
-        var result = RunBash(
-            $"cd {Quote(directory)} && source /dev/stdin <<'TW_SCRIPT'\n{CliCompletions.Script("bash")}TW_SCRIPT\n"
-            + "compopt() { :; }\n"
-            + $"COMP_WORDBREAKS={Quote(wordBreaks)}\n"
-            + $"COMP_LINE={Quote(line)}; COMP_POINT=${{#COMP_LINE}}\n"
-            + $"COMP_WORDS=({string.Join(' ', words.Split('|').Select(Quote))})\n"
-            + "COMP_CWORD=$((${#COMP_WORDS[@]} - 1))\n"
-            + "_typewhisper_cli; printf '%s\\n' \"${COMPREPLY[@]}\"",
-            "");
+        Assert.Equal(expected + "\n", CompleteWithBash(directory, line, words.Split('|'), wordBreaks));
+    }
 
-        Assert.Equal(0, result.ExitCode);
-        Assert.Equal(expected + "\n", result.Output);
+    [Theory]
+    [InlineData("\"ti")]
+    [InlineData("'ti")]
+    [InlineData("ti")]
+    [SupportedOSPlatform("linux")]
+    public void Bash_glue_completes_a_quoted_model_prefix(string current)
+    {
+        var helper = Path.Join(_configHome, "fake-cli");
+        Directory.CreateDirectory(_configHome);
+        File.WriteAllText(helper, "#!/bin/sh\nprintf 'tiny\\nbase\\n'\n");
+        File.SetUnixFileMode(helper, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+        Assert.Equal(
+            "tiny\n",
+            CompleteWithBash(
+                _configHome,
+                $"{helper} models load --model {current}",
+                [helper, "models", "load", "--model", current]));
     }
 
     [Fact]
@@ -301,6 +312,24 @@ public sealed class CompletionTests : IDisposable
                 or "--engine" or "--model" or "--query" => ["x"],
             _ => [],
         };
+    }
+
+    // Runs the bash glue as readline would call it and returns COMPREPLY, one line per entry.
+    private static string CompleteWithBash(
+        string directory, string line, string[] words, string wordBreaks = " \t\n\"'><=;|&(:")
+    {
+        var result = RunBash(
+            $"cd {Quote(directory)} && source /dev/stdin <<'TW_SCRIPT'\n{CliCompletions.Script("bash")}TW_SCRIPT\n"
+            + "compopt() { :; }\n"
+            + $"COMP_WORDBREAKS={Quote(wordBreaks)}\n"
+            + $"COMP_LINE={Quote(line)}; COMP_POINT=${{#COMP_LINE}}\n"
+            + $"COMP_WORDS=({string.Join(' ', words.Select(Quote))})\n"
+            + "COMP_CWORD=$((${#COMP_WORDS[@]} - 1))\n"
+            + "_typewhisper_cli; printf '%s\\n' \"${COMPREPLY[@]}\"",
+            "");
+
+        Assert.Equal(0, result.ExitCode);
+        return result.Output;
     }
 
     // Calls the shared bash/zsh candidates function: kind first, then the candidate words.

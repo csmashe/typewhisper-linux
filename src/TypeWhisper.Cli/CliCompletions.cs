@@ -298,9 +298,15 @@ internal static class CliCompletions
                 fi
                 if [ "$split" -eq 1 ]; then prefix="${words[${#words[@]}-1]}"; fi
             done
-            local cur="${words[${#words[@]}-1]}"
             # COMP_WORDS keeps the user's quoting, so --engine "my engine" must reach the helper unquoted.
-            # Remove simple quotes and escapes without evaluating the words.
+            # Remove simple quotes and escapes without evaluating the words. Readline knows an opened quote
+            # and quotes inserted words itself.
+            local cur="${words[${#words[@]}-1]}"
+            case "$cur" in
+                \"*) cur="${cur#\"}" ;;
+                \'*) cur="${cur#\'}" ;;
+                *) cur="${cur//\\/}" ;;
+            esac
             local -a plain=()
             for word in "${words[@]:1:${#words[@]}-2}"; do
                 case "$word" in
@@ -320,17 +326,10 @@ internal static class CliCompletions
                     done
                     ;;
                 files)
-                    # COMP_WORDS keeps the user's quoting; look up the plain path without evaluating it.
-                    # Readline knows an opened quote and quotes inserted file names itself.
-                    case "$cur" in
-                        \"*) word="${cur#\"}" ;;
-                        \'*) word="${cur#\'}" ;;
-                        *) word="${cur//\\/}" ;;
-                    esac
                     type compopt >/dev/null 2>&1 && compopt -o filenames
                     while IFS= read -r line; do
                         COMPREPLY+=("$line")
-                    done < <(compgen -f -- "$word")
+                    done < <(compgen -f -- "$cur")
                     ;;
             esac
             # Candidates are unquoted, so compare them with the unquoted text before the split.

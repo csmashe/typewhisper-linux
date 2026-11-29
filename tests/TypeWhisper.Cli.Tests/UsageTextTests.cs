@@ -36,6 +36,10 @@ public sealed partial class UsageTextTests
         Assert.Contains("--no-corrections", output);
         Assert.Contains("history", output);
         Assert.Contains("dictation result", output);
+        Assert.Contains(
+            "mkdir -p ~/.local/share/bash-completion/completions" + Environment.NewLine
+                + "  typewhisper-cli completions bash > ~/.local/share/bash-completion/completions/typewhisper-cli",
+            output);
         Assert.NotEmpty(exampleLines);
         Assert.All(
             exampleLines,

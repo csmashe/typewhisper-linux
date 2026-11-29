@@ -71,6 +71,7 @@ internal static class UsageText
               typewhisper-cli dictation start
               typewhisper-cli dictation result 7
               typewhisper-cli models load --engine whisper --model tiny
+              mkdir -p ~/.local/share/bash-completion/completions
               typewhisper-cli completions bash > ~/.local/share/bash-completion/completions/typewhisper-cli
             """
         );
