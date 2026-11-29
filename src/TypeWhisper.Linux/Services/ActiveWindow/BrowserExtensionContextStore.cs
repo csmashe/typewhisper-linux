@@ -36,6 +36,8 @@ public sealed class BrowserExtensionContextStore(TimeProvider? timeProvider = nu
     // Sequence of each client's latest clear, so a focused report still waiting for its foreground lookup
     // can't bring back a report its own extension has since cleared.
     private readonly Dictionary<string, long> _clearedAt = new(StringComparer.Ordinal);
+    // The newest clear dropped from _clearedAt; any focused report older than it is rejected.
+    private long _evictedClearedAt;
     private long _nextSequence;
     private BrowserExtensionReport? _report;
     private long _reportSequence;
@@ -81,6 +83,7 @@ public sealed class BrowserExtensionContextStore(TimeProvider? timeProvider = nu
             {
                 if (_clearedAt.Count >= 64 && !_clearedAt.ContainsKey(clientId))
                 {
+                    _evictedClearedAt = Math.Max(_evictedClearedAt, _clearedAt.Values.Max());
                     _clearedAt.Clear();
                 }
 
@@ -113,7 +116,11 @@ public sealed class BrowserExtensionContextStore(TimeProvider? timeProvider = nu
         );
         lock (_lock)
         {
-            if (sequence < _reportSequence || _clearedAt.GetValueOrDefault(clientId) > sequence)
+            if (
+                sequence < _reportSequence
+                || sequence < _evictedClearedAt
+                || _clearedAt.GetValueOrDefault(clientId) > sequence
+            )
             {
                 return null;
             }

@@ -177,6 +177,11 @@ internal static class HttpApiRequestParser
         {
             throw new HttpApiRequestException(400, "Invalid JSON body");
         }
+        catch (InvalidOperationException)
+        {
+            // GetString throws on an unpaired surrogate escape such as "\ud800".
+            throw new HttpApiRequestException(400, "Invalid JSON string value");
+        }
     }
 
     private static bool TryReadOptionalString(JsonElement root, string name, out string? value)

@@ -1291,7 +1291,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                             // Verification snapshot is best-effort; fall through to the initial snapshot.
                         }
 
-                        if (!IsSameWindowAndTab(initialSnap, verifySnap))
+                        if (!IsSameWindowAndTab(initialSnap, verifySnap, allowUntitled: extensionReport is not null))
                         {
                             Trace.WriteLine(
                                 "[Dictation] Deferred URL discarded — focused window or tab changed mid-capture."
@@ -5189,16 +5189,26 @@ public sealed partial class DictationOrchestrator : IDisposable
     }
 
     // A tab switch keeps the window ID, so the title is the only tab signal the snapshot has;
-    // a missing title can't prove the tab stayed the same.
-    internal static bool IsSameWindowAndTab(ActiveWindowSnapshot? a, ActiveWindowSnapshot? b)
+    // a missing title can't prove the tab stayed the same. allowUntitled accepts a window that has no
+    // title on either side (xdotool can't always read one), for a URL the extension reported.
+    internal static bool IsSameWindowAndTab(
+        ActiveWindowSnapshot? a,
+        ActiveWindowSnapshot? b,
+        bool allowUntitled = false
+    )
+    {
+        var sameTab = string.IsNullOrWhiteSpace(a?.Title)
+            ? allowUntitled && string.IsNullOrWhiteSpace(b?.Title)
+            : string.Equals(a.Title, b?.Title, StringComparison.Ordinal);
+        return sameTab && IsSameWindow(a, b);
+    }
+
+    private static bool IsSameWindow(ActiveWindowSnapshot? a, ActiveWindowSnapshot? b)
     {
         if (
             a is null
             || b is null
-            || string.IsNullOrWhiteSpace(a.Title)
-            || string.IsNullOrWhiteSpace(b.Title)
-            || !string.Equals(a.Title, b.Title, StringComparison.Ordinal)
-            // Same window ID and title can't vouch for a window whose owner changed.
+            // Same window ID can't vouch for a window whose owner changed.
             || (a.ProcessId is > 0 && b.ProcessId is > 0 && a.ProcessId != b.ProcessId)
         )
         {

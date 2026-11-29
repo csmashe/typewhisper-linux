@@ -44,6 +44,29 @@ public sealed class DictationBrowserExtensionContextTests
 
     [Fact]
     [Trait("Category", "Integration")]
+    public Task ReportedTabSelectsTheWebsiteProfileWhenTheWindowHasNoTitle()
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture(focusedApp: (BrowserProcess, null));
+            SeedWebsiteProfile(fixture);
+            var store = fixture.Provider.GetRequiredService<BrowserExtensionContextStore>();
+            Assert.NotNull(store.Report(
+                "extension-1",
+                true,
+                "https://docs.example.com/page",
+                "Docs",
+                new ActiveWindowSnapshot(BrowserProcess, null, null, null, "integration-scripted")
+            ));
+
+            var result = await DictateAsync(fixture, "Sig.");
+
+            Assert.Equal("Best regards", result.Text);
+        });
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public Task WithoutAReportTheWebsiteProfileIsNotSelected()
     {
         return BoundedTest.RunAsync(async () =>

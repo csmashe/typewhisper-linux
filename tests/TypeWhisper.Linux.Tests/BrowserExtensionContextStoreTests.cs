@@ -89,6 +89,22 @@ public sealed class BrowserExtensionContextStoreTests
     }
 
     [Fact]
+    public void PendingReportStaysDroppedAfterItsClearIsEvicted()
+    {
+        var store = new BrowserExtensionContextStore(new ManualTimeProvider());
+        var stale = store.BeginReport();
+        store.Report("client-a", false, null, null, null);
+        for (var i = 0; i < 64; i++)
+        {
+            store.Report($"client-{i}", false, null, null, null);
+        }
+
+        Assert.Null(store.Report(stale, "client-a", true, "https://a.example/", null, s_firefox));
+        Assert.Null(store.Current(s_firefox));
+        Assert.NotNull(store.Report("client-a", true, "https://a.example/", null, s_firefox));
+    }
+
+    [Fact]
     public void ReportIsIgnoredWhileTypeWhisperOrAnUnknownOwnerIsInFront()
     {
         var store = new BrowserExtensionContextStore(new ManualTimeProvider());
