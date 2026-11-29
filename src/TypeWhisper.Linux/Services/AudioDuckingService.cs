@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
@@ -30,6 +31,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     private const ulong RawVolumeTolerance = 64;
     private static readonly TimeSpan s_pactlTimeout = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan s_newStreamDebounce = TimeSpan.FromMilliseconds(100);
+    // Steady stream churn would otherwise keep pushing the pass past the end of a short recording.
+    private static readonly TimeSpan s_newStreamMaxDelay = TimeSpan.FromMilliseconds(500);
     private static readonly IReadOnlyDictionary<string, string> s_pactlEnvironment =
         new Dictionary<string, string>(StringComparer.Ordinal) { ["LC_ALL"] = "C" };
     // pactl 16+ looks the sink input up before setting its volume, so a vanished
@@ -112,7 +115,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 commands,
                 processRunner,
                 IsNewSinkInputEvent,
-                s_newStreamDebounce
+                s_newStreamDebounce,
+                s_newStreamMaxDelay
             )
         )
     {
@@ -201,11 +205,20 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     public void RestoreAudioForShutdown(TimeSpan settleTimeout)
     {
         InFlightDuck? inFlightDuck;
+        bool plansDropped;
         lock (_volumesGate)
         {
             _shutDown = true;
             _sessionActive = false;
             inFlightDuck = _inFlightDuck;
+            // None of these launches now; the in-flight set's stream is already in _savedVolumes.
+            plansDropped = _plannedDucks.Count > 0;
+            _plannedDucks.Clear();
+        }
+
+        if (plansDropped)
+        {
+            WriteJournal();
         }
 
         if (inFlightDuck is not null)
@@ -402,11 +415,18 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             .ToHashSet(StringComparer.Ordinal);
         // A repaired stream is never repaired again by another entry: its restored volume can
         // equal that entry's ducked level, and the server now remembers the restored one.
-        var repairedIds = new HashSet<string>(StringComparer.Ordinal);
+        // That includes a repair an interrupted run journaled but never finished.
+        var repairedIds = pending
+            .SelectMany(entry => entry.Repairs ?? [])
+            .Where(repair => repair.ServerCookie == serverCookie)
+            .Select(repair => repair.InputId)
+            .ToHashSet(StringComparer.Ordinal);
 
-        var journalChanged = false;
-        foreach (var entry in pending)
+        // Removed together at the end, so a mid-pass claim write never journals one entry's removal (and its claims) early.
+        List<JournalEntry> handled = [];
+        foreach (var pendingEntry in pending)
         {
+            var entry = pendingEntry;
             var allRepaired = true;
             var anyMatched = false;
             var streamAlive = entry.ServerCookie == serverCookie
@@ -414,16 +434,19 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             for (var index = 0; index < sinkInputs.Count; index++)
             {
                 var input = sinkInputs[index];
+                var ownStream = streamAlive && input.Id == entry.InputId;
+                var repairing = entry.IsRepairing(input.Id, serverCookie);
                 // The stream itself, or another stream of the same app that has no entry of its
                 // own (a sibling that inherited the ducked level is covered by this entry).
-                var candidate = (streamAlive && input.Id == entry.InputId)
+                var candidate = ownStream
+                    || repairing
                     || (!ownedIds.Contains(input.Id) && entry.Matches(input, serverCookie));
                 if (!candidate)
                 {
                     continue;
                 }
 
-                if (repairedIds.Contains(input.Id))
+                if (repairedIds.Contains(input.Id) && !repairing)
                 {
                     anyMatched = true;
                     continue;
@@ -447,6 +470,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     // At any other level the volume was set after the duck, so it is not ours to change.
                     if (!VolumesMatch(input.Volumes, entry.Ducked))
                     {
+                        // Another channel layout can't be compared, so a later stream may still need the entry.
+                        allRepaired &= input.Volumes.Length == entry.Ducked.Length;
                         continue;
                     }
 
@@ -464,6 +489,18 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 if (track)
                 {
                     continue;
+                }
+
+                // Claimed in the journal first, so after a crash the next run finishes this repair
+                // instead of another entry raising the stream again.
+                if (!ownStream)
+                {
+                    repairedIds.Add(input.Id);
+                    if (!ClaimRepair(ref entry, input.Id, serverCookie))
+                    {
+                        allRepaired = false;
+                        continue;
+                    }
                 }
 
                 var result = SetSinkInputVolume(input.Id, entry.Original);
@@ -488,18 +525,54 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 continue;
             }
 
-            lock (_volumesGate)
+            handled.Add(entry);
+        }
+
+        if (handled.Count == 0)
+        {
+            return;
+        }
+
+        lock (_volumesGate)
+        {
+            foreach (var entry in handled)
             {
                 _pendingRestores.Remove(entry);
             }
 
-            journalChanged = true;
+            // A stream a dropped entry repaired is still never another entry's replacement.
+            StreamRef[] repaired = [.. handled.SelectMany(entry => entry.Repairs ?? [])];
+            if (repaired.Length > 0)
+            {
+                for (var index = 0; index < _pendingRestores.Count; index++)
+                {
+                    var remaining = _pendingRestores[index];
+                    _pendingRestores[index] = remaining with { Unrelated = [.. remaining.Unrelated ?? [], .. repaired] };
+                }
+            }
         }
 
-        if (journalChanged)
+        WriteJournal();
+    }
+
+    // Returns false when the repair can't be journaled first.
+    private bool ClaimRepair(ref JournalEntry entry, string inputId, string serverCookie)
+    {
+        lock (_volumesGate)
         {
-            WriteJournal();
+            var index = _pendingRestores.IndexOf(entry);
+            if (_shutDown || index < 0)
+            {
+                return false;
+            }
+
+            entry = entry.IsRepairing(inputId, serverCookie)
+                ? entry
+                : entry with { Repairs = [.. entry.Repairs ?? [], new StreamRef(inputId, serverCookie)] };
+            _pendingRestores[index] = entry;
         }
+
+        return WriteJournal();
     }
 
     private void DuckUntrackedStreams(List<SinkInput> sinkInputs, string serverCookie)
@@ -734,6 +807,13 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         var current = currentCookie is null
             ? null
             : ListSinkInputs()?.ToDictionary(input => input.Id, StringComparer.Ordinal);
+        // Streams tracked on this server were already playing, so none is an ended stream's replacement.
+        StreamRef[] tracked =
+        [
+            .. entries
+                .Where(saved => saved.Value.ServerCookie == currentCookie)
+                .Select(saved => new StreamRef(saved.Key, saved.Value.ServerCookie)),
+        ];
         var retired = false;
 
         foreach (var (inputId, state) in entries)
@@ -751,7 +831,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     WriteDiagnostic(
                         $"[AudioDuckingService] Audio server restarted since sink input {inputId} was ducked; not restoring onto a possibly reused id."
                     );
-                    retired |= RetireUntilStreamReturns(inputId, state);
+                    retired |= RetireUntilStreamReturns(inputId, state, tracked);
                     continue;
                 }
 
@@ -759,7 +839,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 {
                     if (!current.TryGetValue(inputId, out var input))
                     {
-                        retired |= RetireUntilStreamReturns(inputId, state);
+                        retired |= RetireUntilStreamReturns(inputId, state, tracked);
                         continue;
                     }
 
@@ -784,7 +864,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 // trim before the exact match or the classifier never fires in production.
                 if (s_vanishedSinkInputErrors.Contains(result.StandardError.Trim()))
                 {
-                    retired |= RetireUntilStreamReturns(inputId, state);
+                    retired |= RetireUntilStreamReturns(inputId, state, tracked);
                     continue;
                 }
 
@@ -820,7 +900,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
     // The stream is gone, but the server hands its ducked volume to the app's next stream.
     // Returns true when an entry now waits for that stream.
-    private bool RetireUntilStreamReturns(string inputId, SavedVolumeState state)
+    private bool RetireUntilStreamReturns(string inputId, SavedVolumeState state, StreamRef[] unrelated)
     {
         WriteDiagnostic(
             $"[AudioDuckingService] Sink input {inputId} vanished; restoring its app's next stream instead."
@@ -833,7 +913,14 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             }
 
             AddPendingRestoreLocked(
-                new JournalEntry(state.Identity, inputId, state.ServerCookie, state.Volumes, state.Ducked)
+                new JournalEntry(
+                    state.Identity,
+                    inputId,
+                    state.ServerCookie,
+                    state.Volumes,
+                    state.Ducked,
+                    Unrelated: unrelated.Length > 0 ? unrelated : null
+                )
             );
         }
 
@@ -1224,19 +1311,31 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         int FailedRestoreAttempts
     );
 
+    private sealed record StreamRef(string InputId, string ServerCookie);
+
     // Identity is the server's stream-restore key, which outlives the sink input id and the server run.
+    // Repairs: other streams this entry sets back to Original. Unrelated: streams that are never its replacement.
     private sealed record JournalEntry(
         string? Identity,
         string InputId,
         string ServerCookie,
         string[] Original,
-        string[] Ducked
+        string[] Ducked,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StreamRef[]? Repairs = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StreamRef[]? Unrelated = null
     )
     {
         public bool Matches(SinkInput input, string serverCookie)
         {
             return (ServerCookie == serverCookie && InputId == input.Id)
-                || (Identity is not null && Identity == input.Identity);
+                || (Identity is not null
+                    && Identity == input.Identity
+                    && Unrelated?.Contains(new StreamRef(input.Id, serverCookie)) != true);
+        }
+
+        public bool IsRepairing(string inputId, string serverCookie)
+        {
+            return Repairs?.Contains(new StreamRef(inputId, serverCookie)) == true;
         }
     }
 

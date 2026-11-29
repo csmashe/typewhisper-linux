@@ -306,16 +306,198 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
-    public void Every_duck_restarts_a_stream_watcher_that_stopped()
+    public async Task A_replacement_repair_interrupted_by_a_crash_is_finished_once_by_the_next_run()
     {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(
+            CreateRunner(Stream(10, 64000, Firefox) + Stream(11, 80000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
+        );
+        crashed.DuckAudio(0.8f);
+
+        // The next run dies while it sets the replacement back, before it can drop the entries.
+        var interruptedRunner = CreateRunnerOnServer("296a:0996", Stream(20, 51200, Firefox));
+        var repair = interruptedRunner.Hold(["set-sink-input-volume", "20", "64000"]);
+        var interrupted = new AudioDuckingService(interruptedRunner, Mock.Of<IErrorLogService>(), journal);
+        Assert.True(repair.Launched.Wait(TimeSpan.FromSeconds(10)));
+        var crashJournal = Path.Join(directory.Path, "crash.json");
+        File.Copy(journal, crashJournal);
+        repair.ExitWith();
+        await interrupted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        foreach (var (volume, expectedRepairs) in new[] { (64000, 0), (51200, 1) })
+        {
+            var nextJournal = Path.Join(directory.Path, $"next-{volume}.json");
+            File.Copy(crashJournal, nextJournal);
+            var runner = CreateRunnerOnServer("296a:0996", Stream(20, volume, Firefox));
+            var next = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), nextJournal);
+            await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(expectedRepairs, CountSets(runner, "20", "64000"));
+            Assert.Equal(0, CountSets(runner, "20", "80000"));
+            Assert.False(File.Exists(nextJournal));
+        }
+    }
+
+    [Fact]
+    public async Task A_repaired_replacement_is_not_raised_again_while_a_failed_one_retries()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(
+            CreateRunner(Stream(10, 64000, Firefox) + Stream(11, 80000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
+        );
+        crashed.DuckAudio(0.8f);
+
         var watcher = new FakeStreamWatcher();
-        var service = new AudioDuckingService(CreateRunner(Stream(10, 40000)), Mock.Of<IErrorLogService>(), newStreamWatcher: watcher);
+        var runner = CreateRunnerOnServer(
+            "296a:0996",
+            Stream(20, 51200, Firefox) + Stream(21, 64000, Firefox),
+            Stream(20, 64000, Firefox) + Stream(21, 64000, Firefox)
+        );
+        runner.FailWhen((_, args) => args.SequenceEqual(["set-sink-input-volume", "21", "80000"]), "denied");
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal, watcher);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        watcher.RaiseNewStream();
+
+        Assert.Equal(1, CountSets(runner, "20", "64000"));
+        Assert.Equal(2, CountSets(runner, "21", "80000"));
+        Assert.Equal(0, CountSets(runner, "20", "80000"));
+
+        var nextRunner = CreateRunnerOnServer("296a:0996", Stream(20, 64000, Firefox) + Stream(21, 64000, Firefox));
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
+        await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, CountSets(nextRunner, "21", "80000"));
+        Assert.Equal(0, CountSets(nextRunner, "20", "80000"));
+    }
+
+    [Fact]
+    public async Task A_finished_repair_stays_journaled_until_the_pass_ends()
+    {
+        const string chrome = "sink-input-by-application-name:Chrome";
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(
+            CreateRunner(Stream(10, 64000, Firefox) + Stream(11, 40000, chrome) + Stream(12, 80000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
+        );
+        crashed.DuckAudio(0.8f);
+
+        // The next run repairs Firefox's replacement, then dies while it repairs Chrome's.
+        var interruptedRunner = CreateRunnerOnServer("296a:0996", Stream(20, 51200, Firefox) + Stream(21, 32000, chrome));
+        var repair = interruptedRunner.Hold(["set-sink-input-volume", "21", "40000"]);
+        var interrupted = new AudioDuckingService(interruptedRunner, Mock.Of<IErrorLogService>(), journal);
+        Assert.True(repair.Launched.Wait(TimeSpan.FromSeconds(10)));
+        var crashJournal = Path.Join(directory.Path, "crash.json");
+        File.Copy(journal, crashJournal);
+        repair.ExitWith();
+        await interrupted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var runner = CreateRunnerOnServer("296a:0996", Stream(20, 64000, Firefox) + Stream(21, 40000, chrome));
+        var next = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), crashJournal);
+        await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.DoesNotContain(runner.InvocationsSnapshot(), invocation => invocation.Args[0] == "set-sink-input-volume");
+        Assert.False(File.Exists(crashJournal));
+    }
+
+    [Fact]
+    public void A_sibling_restored_with_its_own_volume_is_not_taken_for_an_ended_streams_replacement()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunner(
+            Stream(10, 80000, Firefox) + Stream(11, 40000, Firefox),
+            Stream(11, 20000, Firefox),
+            Stream(11, 40000, Firefox),
+            Stream(11, 40000, Firefox) + Stream(12, 40000, Firefox)
+        );
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal, watcher);
 
         service.DuckAudio(0.5f);
         service.RestoreAudio();
+
+        Assert.Equal(1, CountSets(runner, "11", "40000"));
+        Assert.Equal(0, CountSets(runner, "11", "80000"));
+        Assert.Contains(Firefox, File.ReadAllText(journal), StringComparison.Ordinal);
+
+        // Stream 10's real replacement still gets its volume back.
+        watcher.RaiseNewStream();
+
+        Assert.Equal(1, CountSets(runner, "12", "80000"));
+        Assert.Equal(0, CountSets(runner, "11", "80000"));
+        Assert.False(File.Exists(journal));
+    }
+
+    [Fact]
+    public async Task A_replacement_with_another_channel_layout_leaves_the_entry_pending()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(
+            CreateRunner(StereoStream(10, 40000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
+        );
+        crashed.DuckAudio(0.5f);
+
+        var runner = CreateRunnerOnServer("296a:0996", Stream(20, 20000, Firefox));
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.DoesNotContain(runner.InvocationsSnapshot(), invocation => invocation.Args[0] == "set-sink-input-volume");
+        Assert.Contains(Firefox, await File.ReadAllTextAsync(journal), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Shutdown_drops_planned_ducks_that_never_launched_from_the_journal()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var runner = CreateRunner(Stream(10, 40000) + Stream(11, 30000));
+        var duck10 = runner.Hold(["set-sink-input-volume", "10", "20000"]);
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+
+        var duck = Task.Run(() => service.DuckAudio(0.5f));
+        Assert.True(duck10.Launched.Wait(TimeSpan.FromSeconds(10)));
+        await Task.Run(() => service.RestoreAudioForShutdown(TimeSpan.Zero)).WaitAsync(TimeSpan.FromSeconds(10));
+
+        var entries = await File.ReadAllTextAsync(journal);
+        Assert.Contains("\"10\"", entries, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"11\"", entries, StringComparison.Ordinal);
+
+        duck10.ExitWith();
+        await duck.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, CountSets(runner, "11", "15000"));
+    }
+
+    [Fact]
+    public void Every_duck_restarts_a_stream_watcher_that_stopped()
+    {
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunner(
+            Stream(10, 40000),
+            Stream(10, 20000),
+            Stream(10, 40000),
+            Stream(10, 20000) + Stream(11, 30000)
+        );
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), newStreamWatcher: watcher);
+
         service.DuckAudio(0.5f);
+        service.RestoreAudio();
+        watcher.Stop();
+        service.DuckAudio(0.5f);
+        watcher.RaiseNewStream();
 
         Assert.Equal(2, watcher.StartCount);
+        Assert.Equal(1, CountSets(runner, "11", "15000"));
     }
 
     [Fact]
@@ -418,6 +600,12 @@ public sealed class AudioDuckingRecoveryTests
         return $"Sink Input #{id}\n    Volume: mono: {volume} / 61% / -12.00 dB\n    Properties:\n{properties}";
     }
 
+    private static string StereoStream(int id, int volume, string identity)
+    {
+        return $"Sink Input #{id}\n    Volume: front-left: {volume} / 61% / -12.00 dB,   front-right: {volume} / 61% / -12.00 dB\n"
+            + $"    Properties:\n        module-stream-restore.id = \"{identity}\"\n";
+    }
+
     private static FakeProcessRunner CreateRunner(params string[] listings)
     {
         return CreateRunnerOnServer(ServerCookie, listings);
@@ -465,6 +653,11 @@ public sealed class AudioDuckingRecoveryTests
 
         public void Start(Action onDefaultDeviceChanged)
         {
+            if (_onNewStream is not null)
+            {
+                return;
+            }
+
             StartCount++;
             _onNewStream = onDefaultDeviceChanged;
         }
