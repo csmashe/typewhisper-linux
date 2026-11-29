@@ -160,6 +160,9 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     // Test seam: runs after a set-volume exits, before the duck settles it.
     internal Action? DuckCommandExited { get; init; }
 
+    // Test seam: runs after the pass journals its planned ducks, before any of them launches.
+    internal Action? DuckPlansJournaled { get; init; }
+
     internal static bool IsNewSinkInputEvent(string? line)
     {
         return line?.StartsWith("Event 'new' on sink-input #", StringComparison.Ordinal) == true;
@@ -347,22 +350,35 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 Debug.WriteLine($"[AudioDuckingService] Duck failed: {ex.Message}");
             }
 
-            bool restoreDeferred;
+            bool plansDropped;
+            bool runAgain;
+            var restoreDeferred = false;
             lock (_volumesGate)
             {
+                // Plans still here never launched.
+                plansDropped = _plannedDucks.Count > 0;
                 _plannedDucks.Clear();
                 _isDucked = _savedVolumes.Count > 0;
-                if (!_shutDown && _passRequested)
-                {
-                    _passRequested = false;
-                    continue;
-                }
-
+                runAgain = !_shutDown && _passRequested;
                 _passRequested = false;
-                _duckInProgress = false;
-                // Shutdown restores everything itself and never defers to the duck.
-                restoreDeferred = !_shutDown && _restorePending && _isDucked;
-                _restorePending = false;
+                if (!runAgain)
+                {
+                    _duckInProgress = false;
+                    // Shutdown restores everything itself and never defers to the duck.
+                    restoreDeferred = !_shutDown && _restorePending && _isDucked;
+                    _restorePending = false;
+                }
+            }
+
+            // A later run would otherwise raise these untouched streams if they sit at the planned level.
+            if (plansDropped)
+            {
+                WriteJournal();
+            }
+
+            if (runAgain)
+            {
+                continue;
             }
 
             // Outside the gate: the restore retakes it and runs pactl round trips.
@@ -424,6 +440,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
         // Removed together at the end, so a mid-pass claim write never journals one entry's removal (and its claims) early.
         List<JournalEntry> handled = [];
+        List<StreamRef> handledLiveStreams = [];
         foreach (var pendingEntry in pending)
         {
             var entry = pendingEntry;
@@ -526,6 +543,10 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             }
 
             handled.Add(entry);
+            if (streamAlive)
+            {
+                handledLiveStreams.Add(new StreamRef(entry.InputId, serverCookie));
+            }
         }
 
         if (handled.Count == 0)
@@ -540,14 +561,14 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 _pendingRestores.Remove(entry);
             }
 
-            // A stream a dropped entry repaired is still never another entry's replacement.
-            StreamRef[] repaired = [.. handled.SelectMany(entry => entry.Repairs ?? [])];
-            if (repaired.Length > 0)
+            // A stream a dropped entry repaired, or that entry's own stream, is still never another entry's replacement.
+            StreamRef[] resolved = [.. handled.SelectMany(entry => entry.Repairs ?? []), .. handledLiveStreams];
+            if (resolved.Length > 0)
             {
                 for (var index = 0; index < _pendingRestores.Count; index++)
                 {
                     var remaining = _pendingRestores[index];
-                    _pendingRestores[index] = remaining with { Unrelated = [.. remaining.Unrelated ?? [], .. repaired] };
+                    _pendingRestores[index] = remaining with { Unrelated = [.. remaining.Unrelated ?? [], .. resolved] };
                 }
             }
         }
@@ -640,8 +661,16 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         // Nothing is lowered unless the journal holds its original volume first.
         if (!WriteJournal())
         {
+            // Never journaled, so there is nothing to drop from the journal.
+            lock (_volumesGate)
+            {
+                _plannedDucks.Clear();
+            }
+
             return;
         }
+
+        DuckPlansJournaled?.Invoke();
 
         foreach (var plan in planned)
         {
@@ -803,10 +832,6 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         // pactl has no atomic check-and-set: a restart between this read and the set-volume
         // below is not covered.
         var currentCookie = ReadServerCookie();
-        // Null when the listing fails; the restore then runs without the volume check.
-        var current = currentCookie is null
-            ? null
-            : ListSinkInputs()?.ToDictionary(input => input.Id, StringComparer.Ordinal);
         // Streams tracked on this server were already playing, so none is an ended stream's replacement.
         StreamRef[] tracked =
         [
@@ -835,22 +860,28 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     continue;
                 }
 
-                if (current is not null)
+                // Listed again for each stream, so a change made during an earlier set is seen.
+                var current = ListSinkInputs();
+                if (current is null)
                 {
-                    if (!current.TryGetValue(inputId, out var input))
-                    {
-                        retired |= RetireUntilStreamReturns(inputId, state, tracked);
-                        continue;
-                    }
+                    RecordRestoreFailure(inputId, "could not list the sink inputs");
+                    continue;
+                }
 
-                    if (!VolumesMatch(input.Volumes, state.Ducked) && !VolumesMatch(input.Volumes, state.Volumes))
-                    {
-                        WriteDiagnostic(
-                            $"[AudioDuckingService] Sink input {inputId} volume changed while ducked; leaving it."
-                        );
-                        RemoveSavedVolume(inputId);
-                        continue;
-                    }
+                var input = current.Find(candidate => candidate.Id == inputId);
+                if (input is null)
+                {
+                    retired |= RetireUntilStreamReturns(inputId, state, tracked);
+                    continue;
+                }
+
+                if (!VolumesMatch(input.Volumes, state.Ducked) && !VolumesMatch(input.Volumes, state.Volumes))
+                {
+                    WriteDiagnostic(
+                        $"[AudioDuckingService] Sink input {inputId} volume changed while ducked; leaving it."
+                    );
+                    RemoveSavedVolume(inputId);
+                    continue;
                 }
 
                 var result = SetSinkInputVolume(inputId, state.Volumes);
@@ -1058,7 +1089,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             }
             catch (Exception ex)
             {
-                ReportRestoreFailure($"Could not write the audio ducking journal, so nothing was lowered: {ex.Message}");
+                ReportRestoreFailure($"Could not write the audio ducking journal: {ex.Message}");
                 return false;
             }
         }

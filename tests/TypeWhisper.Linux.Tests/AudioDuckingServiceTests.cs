@@ -38,7 +38,7 @@ public sealed class AudioDuckingServiceTests
         service.DuckAudio(0.5f);
         service.RestoreAudio();
 
-        Assert.Equal(9, runner.Invocations.Count);
+        Assert.Equal(10, runner.Invocations.Count);
         Assert.All(runner.Invocations, invocation => Assert.Equal("pactl", invocation.FileName));
         Assert.All(
             runner.Invocations,
@@ -61,9 +61,10 @@ public sealed class AudioDuckingServiceTests
             ["set-sink-input-volume", "593", "45875", "26214"],
             runner.Invocations[7].Args
         );
+        Assert.Equal(["list", "sink-inputs"], runner.Invocations[8].Args);
         Assert.Equal(
             ["set-sink-input-volume", "42", "32769"],
-            runner.Invocations[8].Args
+            runner.Invocations[9].Args
         );
 
         var stereoInvocations = runner.Invocations
@@ -114,8 +115,8 @@ public sealed class AudioDuckingServiceTests
         service.Dispose();
         service.RestoreAudio();
 
-        Assert.Equal(12, runner.Invocations.Count);
-        Assert.Equal(3, CountInvocations(runner, list));
+        Assert.Equal(13, runner.Invocations.Count);
+        Assert.Equal(4, CountInvocations(runner, list));
         Assert.Equal(1, CountInvocations(runner, firstDuck));
         Assert.Equal(1, CountInvocations(runner, secondDuck));
         Assert.Equal(1, CountInvocations(runner, successfulRestore));
