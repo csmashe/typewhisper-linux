@@ -63,7 +63,7 @@ internal static partial class DictionaryPromptEcho
             if (Rune.IsLetterOrDigit(rune)
                 || Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark)
             {
-                word.Append(rune.ToString());
+                word.Append(rune);
                 continue;
             }
 
