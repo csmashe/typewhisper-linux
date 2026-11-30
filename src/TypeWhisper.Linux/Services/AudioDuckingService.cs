@@ -520,6 +520,21 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     }
                 }
 
+                // Listed again just before the set, so a change made during an earlier repair is seen.
+                var current = ListSinkInputs()?.Find(listed => listed.Id == input.Id);
+                if (current is null || current.Identity != input.Identity)
+                {
+                    allRepaired = false;
+                    continue;
+                }
+
+                if (!VolumesMatch(current.Volumes, entry.Ducked))
+                {
+                    sinkInputs[index] = current;
+                    allRepaired &= current.Volumes.Length == entry.Ducked.Length;
+                    continue;
+                }
+
                 var result = SetSinkInputVolume(input.Id, entry.Original);
                 if (result.Succeeded)
                 {
