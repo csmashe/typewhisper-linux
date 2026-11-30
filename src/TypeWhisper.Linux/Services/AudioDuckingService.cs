@@ -426,13 +426,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         List<JournalEntry> pending;
         lock (_volumesGate)
         {
-            // Taken-over entries go last. Oldest duck first, so the server ends up remembering a later duck's original.
-            pending =
-            [
-                .. _pendingRestores
-                    .OrderBy(entry => entry.OwnStreamTakenOver)
-                    .ThenBy(entry => entry.DuckSequence),
-            ];
+            // Oldest duck first, so the server ends up remembering a later duck's original.
+            pending = [.. _pendingRestores.OrderBy(entry => entry.DuckSequence)];
         }
 
         // A live stream with its own entry is never claimed by another stream's entry.
@@ -476,7 +471,16 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
                 if (repairedIds.Contains(input.Id) && !repairing && !ownStream)
                 {
-                    anyMatched = true;
+                    // Another layout says nothing about this entry's replacement, so a later stream may still need it.
+                    if (input.Volumes.Length == entry.Ducked.Length)
+                    {
+                        anyMatched = true;
+                    }
+                    else
+                    {
+                        allRepaired = false;
+                    }
+
                     continue;
                 }
 
@@ -510,7 +514,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
                     // A later duck's entry that also matches restores it instead: the user set its original last.
                     if (!ownStream && !repairing && pending.Exists(other =>
-                            ClaimsFirst(other, entry)
+                            other.DuckSequence > entry.DuckSequence
                             && other.Matches(input, serverCookie)
                             && VolumesMatch(input.Volumes, other.Ducked)
                         ))
@@ -636,14 +640,6 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         WriteJournal();
     }
 
-    // Taken-over entries claim after the others; within each group the later duck claims first.
-    private static bool ClaimsFirst(JournalEntry other, JournalEntry entry)
-    {
-        return other.OwnStreamTakenOver == entry.OwnStreamTakenOver
-            ? other.DuckSequence > entry.DuckSequence
-            : entry.OwnStreamTakenOver;
-    }
-
     // Returns false when the repair can't be journaled first.
     private bool ClaimRepair(ref JournalEntry entry, string inputId, string serverCookie)
     {
@@ -713,8 +709,6 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             }
 
             var factor = _sessionFactor;
-            // Streams lowered together share a number, so they keep their listing order.
-            var duckSequence = _nextDuckSequence++;
             // ReSharper disable once ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator -- the body adds to _savedVolumes, which the filter reads.
             foreach (var input in sinkInputs)
             {
@@ -752,7 +746,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                         serverCookie,
                         input.Volumes,
                         [.. input.Volumes.Select(volume => ScaleVolume(volume, factor))],
-                        DuckSequence: duckSequence
+                        // In launch order: the server remembers the last set.
+                        DuckSequence: _nextDuckSequence++
                     )
                 );
             }

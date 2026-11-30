@@ -889,6 +889,157 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
+    public async Task An_entry_of_another_layout_stays_pending_when_a_later_ducks_repair_was_interrupted_by_a_crash()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+
+        // Mono 10 ends while ducked; a later recording ducks stereo 11, which ends too.
+        var runner = CreateRunner(
+            Stream(10, 64000, Firefox) + StereoStream(11, 80000, Firefox),
+            // The restore lists once for each stream.
+            StereoStream(11, 40000, Firefox),
+            StereoStream(11, 40000, Firefox),
+            StereoStream(11, 80000, Firefox),
+            StereoStream(11, 80000, Firefox),
+            string.Empty
+        );
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+
+        // The next run claims a stereo replacement for 11 and dies while it sets it back.
+        var interruptedRunner = CreateRunner(StereoStream(40, 40000, Firefox));
+        var repair = interruptedRunner.Hold(["set-sink-input-volume", "40", "80000", "80000"]);
+        var interrupted = new AudioDuckingService(interruptedRunner, Mock.Of<IErrorLogService>(), journal);
+        var crashJournal = Path.Join(directory.Path, "crash.json");
+        try
+        {
+            Assert.True(repair.Launched.Wait(TimeSpan.FromSeconds(10)));
+            File.Copy(journal, crashJournal);
+        }
+        finally
+        {
+            repair.ExitWith();
+            await interrupted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        var watcher = new FakeStreamWatcher();
+        var nextRunner = CreateRunner(
+            StereoStream(40, 40000, Firefox),
+            StereoStream(40, 40000, Firefox),
+            Stream(50, 32000, Firefox) + StereoStream(40, 80000, Firefox)
+        );
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), crashJournal, watcher);
+        await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Single(nextRunner.InvocationsSnapshot(), invocation => invocation.Args.SequenceEqual(["set-sink-input-volume", "40", "80000", "80000"]));
+
+        watcher.RaiseNewStream();
+
+        Assert.Equal(1, CountSets(nextRunner, "50", "64000"));
+    }
+
+    [Fact]
+    public void A_later_ducks_taken_over_entry_claims_a_shared_replacement_before_an_older_entry()
+    {
+        // Stream 10 ends while ducked. A later recording ducks stream 11, whose restore keeps failing until it
+        // leaves an entry; the user raises 11 and the next recording takes it over. A replacement sits close to both levels.
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunner(
+            Stream(10, 64000, Firefox),
+            StereoStream(30, 40000, Firefox),
+            StereoStream(30, 40000, Firefox),
+            Stream(11, 80100, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(11, 32040, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(11, 32040, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(11, 32040, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(11, 50000, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(11, 25000, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(40, 32020, Firefox) + StereoStream(30, 40000, Firefox)
+        );
+        runner.FailWhen((_, args) => args.SequenceEqual(["set-sink-input-volume", "11", "80100"]), "denied");
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), newStreamWatcher: watcher);
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+        service.DuckAudio(0.4f);
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            service.RestoreAudio();
+        }
+
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+        Assert.Equal(1, CountSets(runner, "11", "25000"));
+        Assert.Equal(1, CountSets(runner, "11", "50000"));
+
+        watcher.RaiseNewStream();
+
+        Assert.Equal(1, CountSets(runner, "40", "80100"));
+        Assert.Equal(0, CountSets(runner, "40", "64000"));
+    }
+
+    [Fact]
+    public void Two_streams_of_an_app_ducked_in_one_pass_give_a_shared_replacement_the_later_ones_volume()
+    {
+        // Both streams end while ducked; the server remembers the level set last.
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunner(
+            Stream(10, 80000, Firefox) + Stream(11, 80100, Firefox),
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            Stream(40, 32040, Firefox)
+        );
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), newStreamWatcher: watcher);
+        service.DuckAudio(0.4f);
+        service.RestoreAudio();
+        Assert.Equal(1, CountSets(runner, "11", "32040"));
+
+        watcher.RaiseNewStream();
+
+        Assert.Equal(1, CountSets(runner, "40", "80100"));
+        Assert.Equal(0, CountSets(runner, "40", "80000"));
+    }
+
+    [Fact]
+    public async Task An_older_taken_over_entrys_repair_is_set_before_a_later_ducks_repair()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(CreateRunner(Stream(10, 64000, Firefox)), Mock.Of<IErrorLogService>(), journal);
+        crashed.DuckAudio(0.5f);
+
+        // Stream 10 is repaired, but the stereo sibling keeps its entry pending. The next recording takes 10 over and
+        // ducks stream 11, which ends before the restore. Each entry then gets its own replacement.
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunner(
+            Stream(10, 32000, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 32000, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 64000, Firefox) + Stream(11, 80000, Firefox) + StereoStream(30, 40000, Firefox),
+            // The restore lists once for each stream.
+            Stream(10, 32000, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 64000, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 64000, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(40, 32000, Firefox) + Stream(41, 40000, Firefox) + StereoStream(30, 40000, Firefox)
+        );
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal, watcher);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        restarted.DuckAudio(0.5f);
+        restarted.RestoreAudio();
+        Assert.Equal(1, CountSets(runner, "11", "40000"));
+
+        watcher.RaiseNewStream();
+
+        // The server remembers the app's last set volume, so the later duck's original must be set last.
+        var invocations = runner.InvocationsSnapshot();
+        var earlier = Array.FindIndex(invocations, invocation => invocation.Args.SequenceEqual(["set-sink-input-volume", "40", "64000"]));
+        var later = Array.FindIndex(invocations, invocation => invocation.Args.SequenceEqual(["set-sink-input-volume", "41", "80000"]));
+        Assert.True(earlier >= 0 && later > earlier);
+    }
+
+    [Fact]
     public async Task Repairs_of_an_apps_streams_set_the_later_ducks_volume_last()
     {
         using var directory = new TempDirectory();
