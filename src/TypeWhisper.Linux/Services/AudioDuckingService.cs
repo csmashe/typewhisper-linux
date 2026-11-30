@@ -412,7 +412,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             return;
         }
 
-        // Left at an earlier duck's level when its adoption could not be journaled; ducking it again would save that level.
+        // Left at an earlier duck's level when its repair claim could not be journaled; ducking it again would save that level.
         HashSet<string> unadopted = new(StringComparer.Ordinal);
         RepairRememberedVolumes(sinkInputs, serverCookie, unadopted);
         DuckUntrackedStreams(sinkInputs, serverCookie, unadopted);
@@ -528,6 +528,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     repairedIds.Add(input.Id);
                     if (!ClaimRepair(ref entry, input.Id, serverCookie))
                     {
+                        unadopted.Add(input.Id);
                         allRepaired = false;
                         continue;
                     }

@@ -487,6 +487,51 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
+    public async Task A_replacement_whose_repair_claim_cannot_be_journaled_is_not_lowered_by_a_recording_that_starts_mid_pass()
+    {
+        using var directory = new TempDirectory();
+        var state = Path.Join(directory.Path, "state");
+        var journal = Path.Join(state, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(
+            CreateRunner(Stream(10, 64000, Firefox) + Stream(11, 80000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
+        );
+        crashed.DuckAudio(0.8f);
+
+        // The claim's write fails; the recording starts while that pass still runs.
+        AudioDuckingService? restarted = null;
+        var errorLog = new Mock<IErrorLogService>();
+        errorLog
+            .Setup(log => log.AddEntry(It.IsAny<string>(), It.IsAny<string>()))
+            .Callback(() =>
+            {
+                if (!File.Exists(state))
+                {
+                    return;
+                }
+
+                File.Delete(state);
+                Directory.CreateDirectory(state);
+                // ReSharper disable once AccessToModifiedClosure -- writes only fail after startup, so restarted is assigned by then.
+                restarted!.DuckAudio(0.8f);
+            });
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunnerOnServer("296a:0996", string.Empty, Stream(20, 51200, Firefox));
+        restarted = new AudioDuckingService(runner, errorLog.Object, journal, watcher);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        Directory.Delete(state, recursive: true);
+        await File.WriteAllTextAsync(state, string.Empty);
+        watcher.RaiseNewStream();
+        Assert.Equal(0, CountSets(runner, "20", "64000"));
+        restarted.RestoreAudio();
+
+        Assert.Equal(0, CountSets(runner, "20", "40960"));
+        Assert.Equal(1, CountSets(runner, "20", "64000"));
+        Assert.Equal(0, CountSets(runner, "20", "80000"));
+    }
+
+    [Fact]
     public async Task A_sibling_that_inherited_the_ducked_level_before_a_crash_is_repaired_with_its_app()
     {
         using var directory = new TempDirectory();
