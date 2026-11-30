@@ -176,7 +176,14 @@ internal static class TranscriptionUploadSplitter
                 }
                 else if (id.SequenceEqual("data"u8))
                 {
-                    if (channels is not > 0 || sampleRate is not > 0)
+                    // Encode writes the block align as 16 bits and the byte rate as 32, so larger values are
+                    // rejected; this also keeps the frame and sample-rate arithmetic below within int range.
+                    if (
+                        channels is not > 0
+                        || sampleRate is not > 0
+                        || channels.Value * 2 > ushort.MaxValue
+                        || (long)sampleRate.Value * channels.Value * 2 > int.MaxValue
+                    )
                     {
                         return false;
                     }
@@ -253,7 +260,7 @@ internal static class TranscriptionUploadSplitter
                     energy += sample * sample;
                 }
 
-                energy /= window * Channels;
+                energy /= (double)window * Channels;
                 if (energy >= bestEnergy)
                 {
                     continue;

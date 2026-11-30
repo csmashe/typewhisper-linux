@@ -137,6 +137,26 @@ public sealed class TranscriptionUploadSplitterTests
         Task<PluginTranscriptionResult> Reject(byte[] upload, CancellationToken _) => throw failure;
     }
 
+    [Theory]
+    [InlineData(1, 1_500_000_000)]
+    [InlineData(40_000, 1)]
+    public async Task TooLarge_HeaderTooBigForAWavFormat_RethrowsWithoutSplitting(int channels, int sampleRate)
+    {
+        var wav = WavEncoder.Encode(Tone(SampleRate * 8));
+        BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(22), (ushort)channels);
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(24), sampleRate);
+        var failure = new PluginRequestException("too large", PluginRequestFailureKind.RequestTooLarge);
+        var calls = 0;
+
+        Assert.Same(failure, await Assert.ThrowsAsync<PluginRequestException>(() =>
+            TranscriptionUploadSplitter.TranscribeAsync(wav, (_, _) =>
+            {
+                calls++;
+                throw failure;
+            }, CancellationToken.None)));
+        Assert.Equal(1, calls);
+    }
+
     [Fact]
     public async Task TooLarge_StopsSplittingBelowTwoSeconds()
     {
