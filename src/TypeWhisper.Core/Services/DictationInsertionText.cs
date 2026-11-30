@@ -58,9 +58,12 @@ public static partial class DictationInsertionText
         result.AddRange(trailing);
         if (result.Count == 0) return "";
         var formatted = string.Concat(result);
-        if (previous is not null && ShouldInsertSpace(before.Count > 1 ? before[^2] : null, previous, result[0]))
+        if (previous is not null &&
+            ShouldInsertSpace(before.Count > 1 ? before[^2] : null, previous, result[0], result.Count > 1 ? result[1] : next))
             formatted = " " + formatted;
-        if (next is not null && ShouldInsertSpace(result.Count > 1 ? result[^2] : previous, result[^1], next)) formatted += " ";
+        if (next is not null &&
+            ShouldInsertSpace(result.Count > 1 ? result[^2] : previous, result[^1], next, after.Count > 1 ? after[1] : null))
+            formatted += " ";
         return formatted;
     }
 
@@ -78,14 +81,22 @@ public static partial class DictationInsertionText
     ];
     private static readonly HashSet<string> s_punctuationThatTakesFollowingSpace = s_closingPunctuation;
 
-    private static bool ShouldInsertSpace(string? beforeLeft, string left, string right)
+    private static bool ShouldInsertSpace(string? beforeLeft, string left, string right, string? afterRight)
     {
         if (IsWhitespace(left) || IsWhitespace(right)) return false;
-        if (s_closingPunctuation.Contains(right) || (s_openingPunctuation.Contains(left) && !ClosesQuote(beforeLeft, left))) return false;
+        var opensQuote = OpensQuote(right, afterRight);
+        if ((s_closingPunctuation.Contains(right) && !opensQuote) ||
+            (s_openingPunctuation.Contains(left) && !ClosesQuote(beforeLeft, left))) return false;
         if (IsCjk(left) && IsCjk(right)) return false;
-        if (IsWordLike(left) && IsWordLike(right)) return true;
-        return IsWordLike(right) && (s_punctuationThatTakesFollowingSpace.Contains(left) || ClosesQuote(beforeLeft, left));
+        var startsWord = IsWordLike(right) || opensQuote;
+        if (IsWordLike(left) && startsWord) return true;
+        return startsWord && (s_punctuationThatTakesFollowingSpace.Contains(left) || ClosesQuote(beforeLeft, left));
     }
+
+    // A straight double quote before a word opens a quotation, as in `"world"`. Apostrophes stay closing because of
+    // elisions such as "'s".
+    private static bool OpensQuote(string quote, string? afterQuote) =>
+        quote == "\"" && afterQuote is not null && IsWordLike(afterQuote);
 
     // A straight double quote right after a word or the end of a phrase closes a quotation, as in `He said "hello."`,
     // and takes a space before the next word. So do guillemets and the German closing quotes, as in `Er sagte „Hallo“`.

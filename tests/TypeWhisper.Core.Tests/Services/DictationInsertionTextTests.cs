@@ -71,6 +71,12 @@ public sealed class DictationInsertionTextTests
     [InlineData("He answered \"$\"", 15, 0, "Next.", " Next.")]
     [InlineData("Er sagte \u201eHallo\u201c", 16, 0, "N\u00e4chster Satz.", " N\u00e4chster Satz.")]
     [InlineData("Er sagte \u201e", 10, 0, "Hallo", "Hallo")]
+    // A straight double quote before a word opens a quotation; a closing quote or an apostrophe still gets no space.
+    [InlineData("\"world\"", 0, 0, "Hello", "Hello ")]
+    [InlineData("Hello", 5, 0, "\"world\"", " \"world\"")]
+    [InlineData("He said \"\"", 9, 0, "hello", "hello")]
+    [InlineData("He said \"\" and left", 9, 0, "hello", "hello")]
+    [InlineData("'s book", 0, 0, "John", "John")]
     // A line break next to the caret ends the sentence on that side.
     [InlineData("I think \nNext paragraph", 8, 0, "This is right.", "this is right.")]
     [InlineData("Hello world\n", 12, 0, "Next one", "Next one")]
