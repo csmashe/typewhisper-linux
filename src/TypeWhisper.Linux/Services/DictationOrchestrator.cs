@@ -61,11 +61,19 @@ internal sealed record RecordingContext(
     public string? StreamingDetectedLanguage { get; init; }
 
     /// <summary>
-    ///     Per-run sink for LLM prompt provenance. Null when capture is disabled
-    ///     for this run (history saving or the provenance setting is off), so the
-    ///     pipeline records nothing and pays no cost.
+    ///     Per-run sink for the LLM calls, which History summarizes into the provider, model and
+    ///     LLM time. Null when history saving is off, so the pipeline records nothing.
     /// </summary>
     public LlmCallCapture? Capture { get; init; }
+
+    /// <summary>Whether the prompts and replies in <see cref="Capture" /> are saved with the entry (the provenance setting).</summary>
+    public bool PersistLlmCalls { get; init; }
+
+    /// <summary>The <see cref="Stopwatch" /> timestamp of the recording's end, which the transcription time counts from.</summary>
+    public long RecordingEndedTimestamp { get; init; }
+
+    /// <summary>How long speech-to-text took after the recording stopped, set once transcription succeeds.</summary>
+    public double? TranscriptionSeconds { get; init; }
     public LiveCleanupDraft? LiveCleanup { get; init; }
 
     /// <summary>Keeps a run that is not a live dictation (text API) out of the Dictation status.</summary>
@@ -1658,6 +1666,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 Interlocked.CompareExchange(ref _audioCaptureSession, null, captureSession);
             }
 
+            var recordingEnded = Stopwatch.GetTimestamp();
+
             // Capture ends with the microphone; streaming finalization below is measured on its own.
             if (telemetrySessionId is { } capturedSessionId)
             {
@@ -1764,6 +1774,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     TargetWindow = _recordingTargetWindow,
                     IsWaylandSession = _commands.IsWaylandSession,
                     TargetField = learningConsent ? _recordingTargetField : null,
+                    RecordingEndedTimestamp = recordingEnded,
                 };
 
                 _recordingAppProcess = null;
@@ -2375,12 +2386,15 @@ public sealed partial class DictationOrchestrator : IDisposable
         string? finalText = null;
         string? failurePrompt = null;
 
-        // Attach an LLM-provenance sink only when it will actually be persisted:
-        // capture piggybacks history storage, so both toggles must be on. Left
-        // null otherwise, so the prompt chokepoint records (and costs) nothing.
-        if (_settings.Current is { SaveToHistoryEnabled: true, CaptureLlmProvenance: true })
+        // The calls feed the History entry's LLM details, so they are only recorded when
+        // history is saved; their prompts and replies are kept only with the provenance setting.
+        if (_settings.Current.SaveToHistoryEnabled)
         {
-            context = context with { Capture = new LlmCallCapture() };
+            context = context with
+            {
+                Capture = new LlmCallCapture(),
+                PersistLlmCalls = _settings.Current.CaptureLlmProvenance,
+            };
         }
 
         var effectiveModelId =
@@ -2609,6 +2623,12 @@ public sealed partial class DictationOrchestrator : IDisposable
                 // ReSharper disable once DisposeOnUsingVariable -- intentional early dispose to release the lock; the using re-dispose at scope end is idempotent.
                 await leaseScope.DisposeAsync();
             }
+
+            // From the recording's end, so every wait before the transcript counts.
+            context = context with
+            {
+                TranscriptionSeconds = Stopwatch.GetElapsedTime(context.RecordingEndedTimestamp).TotalSeconds,
+            };
 
             // ReSharper disable once ConditionalAccessQualifierIsNonNullableAccordingToAPIContract -- result comes from a plugin transcription call whose non-null annotation may not hold.
             _telemetry.Tag(context.SessionId, "language", result?.DetectedLanguage
@@ -3124,7 +3144,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             if (_settings.Current.MemoryEnabled && !insertionThrew
                 && _promptProcessing.TryResolveDefaultProvider() is var (memoryLlm, memoryModel))
             {
-                if (context.Capture is not null)
+                if (context is { Capture: not null, PersistLlmCalls: true })
                 {
                     try
                     {
@@ -4682,6 +4702,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             ?? LanguageSelectionResolver
                 .ResolveOrAutomatic(context.Profile?.InputLanguage, _settings.Current.Language)
                 .LanguageTag;
+        var llm = LlmUsageSummary.From(context.Capture?.Calls ?? []);
 
         return new TranscriptionRecord
         {
@@ -4700,8 +4721,15 @@ public sealed partial class DictationOrchestrator : IDisposable
             ModelUsed = modelUsed,
             AudioFileName = Path.GetFileName(wavPath),
             TranscriptionTaskUsed = ResolveTranscriptionTask(context),
+            TranscriptionSeconds = context.TranscriptionSeconds,
+            LlmProvider = llm.Provider,
+            LlmModel = llm.Model,
+            LlmSeconds = llm.Seconds,
         };
     }
+
+    private static IReadOnlyList<LlmCallProvenance> PersistedLlmCalls(RecordingContext context) =>
+        context.PersistLlmCalls ? context.Capture?.Calls ?? [] : [];
 
     // Records statistics for a completed spoken command and saves its history entry
     // when history saving is enabled. RawText is the source text the command acted on
@@ -4745,7 +4773,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     CleanupLevelUsed = CleanupLevel.None,
                     PromptActionApplied = true,
                     IsSpokenCommand = true,
-                    LlmCalls = context.Capture?.Calls ?? [],
+                    LlmCalls = PersistedLlmCalls(context),
                 };
             // Statistics before history: RecordTranscription may still be catching up from history, and a
             // record persisted first would be imported by that backfill and then counted a second time.
@@ -4833,7 +4861,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                         && !string.IsNullOrWhiteSpace(context.ScreenContext),
                     ClipboardContextApplied = referenceContextSent
                         && !string.IsNullOrWhiteSpace(context.ClipboardContext),
-                    LlmCalls = context.Capture?.Calls ?? [],
+                    LlmCalls = PersistedLlmCalls(context),
                 };
             // Statistics before history: RecordTranscription may still be catching up from history, and a
             // record persisted first would be imported by that backfill and then counted a second time.
