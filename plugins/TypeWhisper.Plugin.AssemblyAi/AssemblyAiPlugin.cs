@@ -88,6 +88,11 @@ public sealed class AssemblyAiPlugin
     public string? SelectedModelId { get; private set; } = AssemblyAiModels.DefaultId;
 
     public bool SupportsTranslation => false;
+    // An async call uploads, creates a remote job and polls it (Sync can fall back to it), so a host replay would bill a second job.
+    public bool SupportsHostRetry => false;
+    // Speaker numbers restart in every request, so joined chunks would mix up the speakers.
+    public bool SupportsHostSplitting => !SpeakerLabels;
+
     // Only Live streams, so Sync and Async never bill a live connection on top of the recording.
     public bool SupportsStreaming => Mode == AssemblyAiModes.Live && !SpeakerLabels;
 
