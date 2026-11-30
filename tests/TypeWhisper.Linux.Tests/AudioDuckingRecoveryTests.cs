@@ -532,6 +532,165 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
+    public async Task A_replacement_whose_repair_fails_is_not_lowered_by_a_recording_that_starts_mid_pass()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(CreateRunner(Stream(10, 64000, Firefox)), Mock.Of<IErrorLogService>(), journal);
+        crashed.DuckAudio(0.8f);
+
+        // The recording starts while the repair's set runs, and that set fails.
+        var runner = CreateRunnerOnServer("296a:0996", Stream(20, 51200, Firefox));
+        var repair = runner.Hold(["set-sink-input-volume", "20", "64000"]);
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+        try
+        {
+            Assert.True(repair.Launched.Wait(TimeSpan.FromSeconds(10)));
+            restarted.DuckAudio(0.8f);
+        }
+        finally
+        {
+            repair.ExitWith(1);
+            await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        restarted.RestoreAudio();
+
+        Assert.Equal(0, CountSets(runner, "20", "40960"));
+        Assert.Equal(0, CountSets(runner, "20", "51200"));
+        Assert.Equal(2, CountSets(runner, "20", "64000"));
+    }
+
+    [Fact]
+    public async Task A_replacement_whose_listing_before_its_repair_fails_is_not_lowered_by_a_recording_that_starts_mid_pass()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(CreateRunner(Stream(10, 64000, Firefox)), Mock.Of<IErrorLogService>(), journal);
+        crashed.DuckAudio(0.8f);
+
+        // The recording starts while the repair lists again before its set, and that listing fails.
+        var runner = CreateRunnerOnServer("296a:0996", Stream(20, 51200, Firefox));
+        var listing = runner.Hold(s_list);
+        var relisting = runner.Hold(s_list);
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+        Assert.True(listing.Launched.Wait(TimeSpan.FromSeconds(10)));
+        listing.ExitWith(stdout: Stream(20, 51200, Firefox));
+        try
+        {
+            Assert.True(relisting.Launched.Wait(TimeSpan.FromSeconds(10)));
+            restarted.DuckAudio(0.8f);
+        }
+        finally
+        {
+            relisting.ExitWith(1);
+            await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        restarted.RestoreAudio();
+
+        Assert.Equal(0, CountSets(runner, "20", "40960"));
+        Assert.Equal(0, CountSets(runner, "20", "51200"));
+        Assert.Equal(1, CountSets(runner, "20", "64000"));
+    }
+
+    [Fact]
+    public async Task A_stream_ducked_again_while_its_old_entry_stays_pending_is_restored_from_the_later_duck_after_a_crash()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(CreateRunner(Stream(10, 64000, Firefox)), Mock.Of<IErrorLogService>(), journal);
+        crashed.DuckAudio(0.8f);
+
+        // Stream 10 is repaired, but the stereo sibling keeps its entry pending; the next recording ducks 10 and crashes.
+        var runner = CreateRunner(
+            Stream(10, 51200, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 51200, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 64000, Firefox) + StereoStream(30, 40000, Firefox)
+        );
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        restarted.DuckAudio(0.5f);
+        Assert.Equal(1, CountSets(runner, "10", "64000"));
+        Assert.Equal(1, CountSets(runner, "10", "32000"));
+
+        var nextRunner = CreateRunner(Stream(10, 32000, Firefox) + StereoStream(30, 20000, Firefox));
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
+        await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, CountSets(nextRunner, "10", "64000"));
+    }
+
+    [Fact]
+    public async Task An_old_entry_still_repairs_its_apps_next_stream_after_a_later_duck_of_its_own_stream_ends()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(CreateRunner(Stream(10, 64000, Firefox)), Mock.Of<IErrorLogService>(), journal);
+        crashed.DuckAudio(0.8f);
+
+        // As above, but stream 10 ends before the recording's restore, which leaves an entry for its later duck.
+        var runner = CreateRunner(
+            Stream(10, 51200, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 51200, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 64000, Firefox) + StereoStream(30, 40000, Firefox),
+            // The restore lists once for each stream.
+            StereoStream(30, 20000, Firefox),
+            StereoStream(30, 20000, Firefox),
+            StereoStream(30, 40000, Firefox)
+        );
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        restarted.DuckAudio(0.5f);
+        restarted.RestoreAudio();
+        Assert.Equal(1, CountSets(runner, "10", "32000"));
+
+        // The app's next stream can come back at either duck's level.
+        foreach (var volume in new[] { 32000, 51200 })
+        {
+            var nextJournal = Path.Join(directory.Path, $"next-{volume}.json");
+            File.Copy(journal, nextJournal);
+            var nextRunner = CreateRunner(Stream(40, volume, Firefox));
+            var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), nextJournal);
+            await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(1, CountSets(nextRunner, "40", "64000"));
+        }
+    }
+
+    [Fact]
+    public async Task A_replacement_close_to_both_ducks_levels_gets_the_later_ducks_volume_back()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(CreateRunner(Stream(10, 64000, Firefox)), Mock.Of<IErrorLogService>(), journal);
+        crashed.DuckAudio(0.5f);
+
+        // Stream 10 is repaired, the user raises it, and a later recording ducks it to within tolerance of the old level; it ends before the restore.
+        var runner = CreateRunner(
+            Stream(10, 32000, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 32000, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 80100, Firefox) + StereoStream(30, 40000, Firefox),
+            // The restore lists once for each stream.
+            StereoStream(30, 16000, Firefox),
+            StereoStream(30, 16000, Firefox),
+            StereoStream(30, 40000, Firefox)
+        );
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        restarted.DuckAudio(0.4f);
+        restarted.RestoreAudio();
+        Assert.Equal(1, CountSets(runner, "10", "32040"));
+
+        var nextRunner = CreateRunner(Stream(40, 32040, Firefox));
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
+        await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, CountSets(nextRunner, "40", "80100"));
+        Assert.Equal(0, CountSets(nextRunner, "40", "64000"));
+    }
+
+    [Fact]
     public async Task A_sibling_that_inherited_the_ducked_level_before_a_crash_is_repaired_with_its_app()
     {
         using var directory = new TempDirectory();

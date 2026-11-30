@@ -412,23 +412,24 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             return;
         }
 
-        // Left at an earlier duck's level when its repair claim could not be journaled; ducking it again would save that level.
-        HashSet<string> unadopted = new(StringComparer.Ordinal);
-        RepairRememberedVolumes(sinkInputs, serverCookie, unadopted);
-        DuckUntrackedStreams(sinkInputs, serverCookie, unadopted);
+        // Left at an earlier duck's level by a repair that could not finish; ducking it again would save that level.
+        HashSet<string> unrepaired = new(StringComparer.Ordinal);
+        RepairRememberedVolumes(sinkInputs, serverCookie, unrepaired);
+        DuckUntrackedStreams(sinkInputs, serverCookie, unrepaired);
     }
 
-    private void RepairRememberedVolumes(List<SinkInput> sinkInputs, string serverCookie, HashSet<string> unadopted)
+    private void RepairRememberedVolumes(List<SinkInput> sinkInputs, string serverCookie, HashSet<string> unrepaired)
     {
         List<JournalEntry> pending;
         lock (_volumesGate)
         {
-            pending = [.. _pendingRestores];
+            // Taken-over entries go last, so a later duck's entry claims a replacement first.
+            pending = [.. _pendingRestores.OrderBy(entry => entry.OwnStreamTakenOver)];
         }
 
         // A live stream with its own entry is never claimed by another stream's entry.
         var ownedIds = pending
-            .Where(entry => entry.ServerCookie == serverCookie)
+            .Where(entry => entry.ServerCookie == serverCookie && !entry.OwnStreamTakenOver)
             .Select(entry => entry.InputId)
             .ToHashSet(StringComparer.Ordinal);
         // A repaired stream is never repaired again by another entry: its restored volume can
@@ -448,7 +449,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             var entry = pendingEntry;
             var allRepaired = true;
             var anyMatched = false;
-            var streamAlive = entry.ServerCookie == serverCookie
+            var streamAlive = entry.IsOwnStream(entry.InputId, serverCookie)
                 && sinkInputs.Exists(input => input.Id == entry.InputId);
             for (var index = 0; index < sinkInputs.Count; index++)
             {
@@ -513,7 +514,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                         repairedIds.Add(input.Id);
                         if (!AdoptRepair(ref entry, input, serverCookie))
                         {
-                            unadopted.Add(input.Id);
+                            unrepaired.Add(input.Id);
                             allRepaired = false;
                         }
                     }
@@ -528,7 +529,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     repairedIds.Add(input.Id);
                     if (!ClaimRepair(ref entry, input.Id, serverCookie))
                     {
-                        unadopted.Add(input.Id);
+                        unrepaired.Add(input.Id);
                         allRepaired = false;
                         continue;
                     }
@@ -538,6 +539,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 var current = ListSinkInputs()?.Find(listed => listed.Id == input.Id);
                 if (current is null || current.Identity != input.Identity)
                 {
+                    unrepaired.Add(input.Id);
                     allRepaired = false;
                     continue;
                 }
@@ -560,6 +562,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 }
                 else
                 {
+                    unrepaired.Add(input.Id);
                     allRepaired = false;
                 }
             }
@@ -662,7 +665,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         return true;
     }
 
-    private void DuckUntrackedStreams(List<SinkInput> sinkInputs, string serverCookie, HashSet<string> unadopted)
+    private void DuckUntrackedStreams(List<SinkInput> sinkInputs, string serverCookie, HashSet<string> unrepaired)
     {
         List<JournalEntry> planned = [];
         var inherited = false;
@@ -677,7 +680,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             // ReSharper disable once ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator -- the body adds to _savedVolumes, which the filter reads.
             foreach (var input in sinkInputs)
             {
-                if (_savedVolumes.ContainsKey(input.Id) || unadopted.Contains(input.Id))
+                if (_savedVolumes.ContainsKey(input.Id) || unrepaired.Contains(input.Id))
                 {
                     continue;
                 }
@@ -797,10 +800,12 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         }
     }
 
-    // Caller holds _volumesGate. Drops every pending entry's repair of the stream and keeps the stream out of their matches.
+    // Caller holds _volumesGate. Drops every pending entry's repair or ownership of the stream and keeps the stream out of their matches.
     private void ReleaseClaimsLocked(string inputId, string serverCookie)
     {
-        if (!_pendingRestores.Exists(pending => pending.IsRepairing(inputId, serverCookie)))
+        if (!_pendingRestores.Exists(pending =>
+                pending.IsRepairing(inputId, serverCookie) || pending.IsOwnStream(inputId, serverCookie)
+            ))
         {
             return;
         }
@@ -814,6 +819,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             {
                 Repairs = repairs.Length > 0 ? repairs : null,
                 Unrelated = pending.Unrelated?.Contains(stream) == true ? pending.Unrelated : [.. pending.Unrelated ?? [], stream],
+                OwnStreamTakenOver = pending.OwnStreamTakenOver || pending.IsOwnStream(inputId, serverCookie),
             };
         }
     }
@@ -1050,11 +1056,11 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         return true;
     }
 
-    // Caller holds _volumesGate.
+    // Caller holds _volumesGate. An entry whose stream a later duck took over is kept for its app's other streams.
     private void AddPendingRestoreLocked(JournalEntry entry)
     {
         _pendingRestores.RemoveAll(pending =>
-            pending.ServerCookie == entry.ServerCookie && pending.InputId == entry.InputId
+            pending.IsOwnStream(entry.InputId, entry.ServerCookie) && !entry.OwnStreamTakenOver
         );
         _pendingRestores.Add(entry);
     }
@@ -1437,6 +1443,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
     // Identity is the server's stream-restore key, which outlives the sink input id and the server run.
     // Repairs: other streams this entry sets back to Original. Unrelated: streams that are never its replacement.
+    // OwnStreamTakenOver: a later duck owns InputId's stream, so the entry only covers its app's other streams.
     private sealed record JournalEntry(
         string? Identity,
         string InputId,
@@ -1444,15 +1451,21 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         string[] Original,
         string[] Ducked,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StreamRef[]? Repairs = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StreamRef[]? Unrelated = null
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StreamRef[]? Unrelated = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OwnStreamTakenOver = false
     )
     {
         public bool Matches(SinkInput input, string serverCookie)
         {
-            return (ServerCookie == serverCookie && InputId == input.Id)
+            return IsOwnStream(input.Id, serverCookie)
                 || (Identity is not null
                     && Identity == input.Identity
                     && Unrelated?.Contains(new StreamRef(input.Id, serverCookie)) != true);
+        }
+
+        public bool IsOwnStream(string inputId, string serverCookie)
+        {
+            return !OwnStreamTakenOver && ServerCookie == serverCookie && InputId == inputId;
         }
 
         public bool IsRepairing(string inputId, string serverCookie)
