@@ -1227,7 +1227,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                 //     opt-out, not just dropping the data afterward).
                 // Either way the task is awaited before the snapshot task returns, so the stop
                 // ceiling covers it. Zero cost when both toggles are off (the common case).
-                var isBrowserWindow = ActiveWindowService.IsSupportedBrowserWindow(initialSnap);
+                // Read once: a report arriving later must not turn a window already captured as a
+                // non-browser into one whose URL rematch could have disabled that capture.
+                var extensionReport = _activeWindow.GetBrowserExtensionReport(initialSnap);
+                var isBrowserWindow = ActiveWindowService.IsSupportedBrowserWindow(initialSnap)
+                    || extensionReport is not null;
                 Task? contextCaptureTask = null;
                 if (!isBrowserWindow)
                 {
@@ -1259,11 +1263,13 @@ public sealed partial class DictationOrchestrator : IDisposable
                     // come from a window focused later.
                     var deferredUrl = initialSnap is null
                         ? null
-                        : await Task.Run(
-                                () => _activeWindow.GetBrowserUrlForSnapshot(initialSnap),
-                                deferredCts.Token
-                            )
-                            .ConfigureAwait(false);
+                        : extensionReport is not null
+                            ? extensionReport.Url
+                            : await Task.Run(
+                                    () => _activeWindow.ReadAddressBarUrl(initialSnap),
+                                    deferredCts.Token
+                                )
+                                .ConfigureAwait(false);
 
                     if (initialSnap is not null && !string.IsNullOrWhiteSpace(deferredUrl))
                     {
@@ -1285,7 +1291,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                             // Verification snapshot is best-effort; fall through to the initial snapshot.
                         }
 
-                        if (!IsSameWindowAndTab(initialSnap, verifySnap))
+                        if (!IsSameWindowAndTab(initialSnap, verifySnap, allowUntitled: extensionReport is not null))
                         {
                             Trace.WriteLine(
                                 "[Dictation] Deferred URL discarded — focused window or tab changed mid-capture."
@@ -5183,16 +5189,26 @@ public sealed partial class DictationOrchestrator : IDisposable
     }
 
     // A tab switch keeps the window ID, so the title is the only tab signal the snapshot has;
-    // a missing title can't prove the tab stayed the same.
-    internal static bool IsSameWindowAndTab(ActiveWindowSnapshot? a, ActiveWindowSnapshot? b)
+    // a missing title can't prove the tab stayed the same. allowUntitled accepts a window that has no
+    // title on either side (xdotool can't always read one), for a URL the extension reported.
+    internal static bool IsSameWindowAndTab(
+        ActiveWindowSnapshot? a,
+        ActiveWindowSnapshot? b,
+        bool allowUntitled = false
+    )
+    {
+        var sameTab = string.IsNullOrWhiteSpace(a?.Title)
+            ? allowUntitled && string.IsNullOrWhiteSpace(b?.Title)
+            : string.Equals(a.Title, b?.Title, StringComparison.Ordinal);
+        return sameTab && IsSameWindow(a, b);
+    }
+
+    private static bool IsSameWindow(ActiveWindowSnapshot? a, ActiveWindowSnapshot? b)
     {
         if (
             a is null
             || b is null
-            || string.IsNullOrWhiteSpace(a.Title)
-            || string.IsNullOrWhiteSpace(b.Title)
-            || !string.Equals(a.Title, b.Title, StringComparison.Ordinal)
-            // Same window ID and title can't vouch for a window whose owner changed.
+            // Same window ID can't vouch for a window whose owner changed.
             || (a.ProcessId is > 0 && b.ProcessId is > 0 && a.ProcessId != b.ProcessId)
         )
         {

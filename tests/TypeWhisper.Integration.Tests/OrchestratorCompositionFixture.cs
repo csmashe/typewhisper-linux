@@ -37,7 +37,7 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
     // null (no snapshot, as on a headless box) unless the test depends on the resolved target.
     internal OrchestratorCompositionFixture(
         bool soundFeedbackEnabled = false,
-        (string Process, string Title)? focusedApp = null,
+        (string Process, string? Title)? focusedApp = null,
         IPostProcessingPipeline? pipeline = null,
         string? focusedWindowId = null
     )
