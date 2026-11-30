@@ -64,11 +64,19 @@ internal sealed record RecordingContext(
     public string? StreamingDetectedLanguage { get; init; }
 
     /// <summary>
-    ///     Per-run sink for LLM prompt provenance. Null when capture is disabled
-    ///     for this run (history saving or the provenance setting is off), so the
-    ///     pipeline records nothing and pays no cost.
+    ///     Per-run sink for the LLM calls, which History summarizes into the provider, model and
+    ///     LLM time. Null when history saving is off, so the pipeline records nothing.
     /// </summary>
     public LlmCallCapture? Capture { get; init; }
+
+    /// <summary>Whether the prompts and replies in <see cref="Capture" /> are saved with the entry (the provenance setting).</summary>
+    public bool PersistLlmCalls { get; init; }
+
+    /// <summary>The <see cref="Stopwatch" /> timestamp of the recording's end, which the transcription time counts from.</summary>
+    public long RecordingEndedTimestamp { get; init; }
+
+    /// <summary>How long speech-to-text took after the recording stopped, set once transcription succeeds.</summary>
+    public double? TranscriptionSeconds { get; init; }
     public LiveCleanupDraft? LiveCleanup { get; init; }
 
     /// <summary>Keeps a run that is not a live dictation (text API) out of the Dictation status.</summary>
@@ -105,6 +113,9 @@ public sealed partial class DictationOrchestrator : IDisposable
     // Budget for the clipboard read so a slow/hung clipboard owner can't stall the capture
     // (the read is killed on timeout). Mirrors the screen harvest's ~1 s wall-clock budget.
     private static readonly TimeSpan s_clipboardContextBudget = TimeSpan.FromMilliseconds(1000);
+
+    // A slow accessibility provider must not hold up the paste; past this the plain trailing space is used.
+    private static readonly TimeSpan s_insertionContextReadLimit = TimeSpan.FromMilliseconds(500);
 
     private readonly ActiveWindowService _activeWindow;
     private readonly ActionPluginExecutionHost _actionPluginExecutionHost;
@@ -1011,8 +1022,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                 }
                 _streamingLanguageSelection = startupLanguageSelection;
                 _streamingLanguageHints = languageHints;
+                var startupPrompt = startupPlugin is null
+                    ? null
+                    : TranscriptionPromptComposer.ForDictation(startupPlugin, _dictionary.GetEnabledTerms());
                 var startupMode = LinuxLiveTranscriptionStartupPolicy.Select(
-                    startupSettings, startupPlugin);
+                    startupSettings, startupPlugin, startupPrompt);
                 // Streaming doesn't support translation; skip the WebSocket when
                 // `translate` is selected to avoid burning provider bandwidth on
                 // a session we'd discard.
@@ -1025,18 +1039,21 @@ public sealed partial class DictationOrchestrator : IDisposable
                 // The stop-time load replaces a changed engine selection, so a stream on it
                 // would be dropped and the audio sent again.
                 if (
-                    startupMode == LiveTranscriptionMode.Streaming
+                    startupMode is LiveTranscriptionMode.Streaming or LiveTranscriptionMode.StreamingPreview
                     && startupPlugin is not null
                     && !startupIsTranslate
                     && _models.ActiveEngineSelectionIsCurrent
                 )
                 {
+                    var isPreviewOnly = startupMode == LiveTranscriptionMode.StreamingPreview;
                     StartStreamingTranscriptionSession(
                         startupPlugin,
                         startupLanguageSelection,
                         languageHints,
                         sessionVersion,
-                        captureSession
+                        captureSession,
+                        isPreviewOnly ? null : startupPrompt,
+                        isPreviewOnly
                     );
                 }
 
@@ -1213,7 +1230,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                 //     opt-out, not just dropping the data afterward).
                 // Either way the task is awaited before the snapshot task returns, so the stop
                 // ceiling covers it. Zero cost when both toggles are off (the common case).
-                var isBrowserWindow = ActiveWindowService.IsSupportedBrowserWindow(initialSnap);
+                // Read once: a report arriving later must not turn a window already captured as a
+                // non-browser into one whose URL rematch could have disabled that capture.
+                var extensionReport = _activeWindow.GetBrowserExtensionReport(initialSnap);
+                var isBrowserWindow = ActiveWindowService.IsSupportedBrowserWindow(initialSnap)
+                    || extensionReport is not null;
                 Task? contextCaptureTask = null;
                 if (!isBrowserWindow)
                 {
@@ -1245,11 +1266,13 @@ public sealed partial class DictationOrchestrator : IDisposable
                     // come from a window focused later.
                     var deferredUrl = initialSnap is null
                         ? null
-                        : await Task.Run(
-                                () => _activeWindow.GetBrowserUrlForSnapshot(initialSnap),
-                                deferredCts.Token
-                            )
-                            .ConfigureAwait(false);
+                        : extensionReport is not null
+                            ? extensionReport.Url
+                            : await Task.Run(
+                                    () => _activeWindow.ReadAddressBarUrl(initialSnap),
+                                    deferredCts.Token
+                                )
+                                .ConfigureAwait(false);
 
                     if (initialSnap is not null && !string.IsNullOrWhiteSpace(deferredUrl))
                     {
@@ -1271,7 +1294,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                             // Verification snapshot is best-effort; fall through to the initial snapshot.
                         }
 
-                        if (!IsSameWindowAndTab(initialSnap, verifySnap))
+                        if (!IsSameWindowAndTab(initialSnap, verifySnap, allowUntitled: extensionReport is not null))
                         {
                             Trace.WriteLine(
                                 "[Dictation] Deferred URL discarded — focused window or tab changed mid-capture."
@@ -1655,6 +1678,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 Interlocked.CompareExchange(ref _audioCaptureSession, null, captureSession);
             }
 
+            var recordingEnded = Stopwatch.GetTimestamp();
+
             // Capture ends with the microphone; streaming finalization below is measured on its own.
             if (telemetrySessionId is { } capturedSessionId)
             {
@@ -1761,6 +1786,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     TargetWindow = _recordingTargetWindow,
                     IsWaylandSession = _commands.IsWaylandSession,
                     TargetField = learningConsent ? _recordingTargetField : null,
+                    RecordingEndedTimestamp = recordingEnded,
                 };
 
                 _recordingAppProcess = null;
@@ -1775,6 +1801,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                 _recordingProfile = null;
                 _recordingStart = default;
             }
+
+            recordingContext = recordingContext with
+            {
+                LockedFocusField = ResolveLockedFocusForDelivery(recordingContext),
+            };
 
             _telemetry.Tag(recordingContext.SessionId, "profile.used",
                 recordingContext.Profile is not null ? "true" : "false");
@@ -1931,7 +1962,18 @@ public sealed partial class DictationOrchestrator : IDisposable
                     // flush captures any trailing partials. Read fault state from the
                     // just-torn-down coordinator, never from a shared field a racing
                     // StartAsync could have reset.
-                    if (stoppedStreamingCoordinator is not null)
+                    if (stoppedStreamingCoordinator is { IsPreviewOnly: true })
+                    {
+                        // The preview ran without the dictionary; the recording is transcribed with it below.
+                        _telemetry.Tag(recordingContext.SessionId, "streaming.preview_only", "true");
+                        _ = await TeardownStreamingSessionAsync(
+                            stoppedStreamingCoordinator,
+                            stoppedStreamingStartupCts,
+                            false,
+                            CancellationToken.None
+                        );
+                    }
+                    else if (stoppedStreamingCoordinator is not null)
                     {
                         var streamingCancelToken = snapshotCts?.Token ?? CancellationToken.None;
                         var streamingFinalizeOperation =
@@ -2356,12 +2398,15 @@ public sealed partial class DictationOrchestrator : IDisposable
         string? finalText = null;
         string? failurePrompt = null;
 
-        // Attach an LLM-provenance sink only when it will actually be persisted:
-        // capture piggybacks history storage, so both toggles must be on. Left
-        // null otherwise, so the prompt chokepoint records (and costs) nothing.
-        if (_settings.Current is { SaveToHistoryEnabled: true, CaptureLlmProvenance: true })
+        // The calls feed the History entry's LLM details, so they are only recorded when
+        // history is saved; their prompts and replies are kept only with the provenance setting.
+        if (_settings.Current.SaveToHistoryEnabled)
         {
-            context = context with { Capture = new LlmCallCapture() };
+            context = context with
+            {
+                Capture = new LlmCallCapture(),
+                PersistLlmCalls = _settings.Current.CaptureLlmProvenance,
+            };
         }
 
         var effectiveModelId =
@@ -2590,6 +2635,12 @@ public sealed partial class DictationOrchestrator : IDisposable
                 // ReSharper disable once DisposeOnUsingVariable -- intentional early dispose to release the lock; the using re-dispose at scope end is idempotent.
                 await leaseScope.DisposeAsync();
             }
+
+            // From the recording's end, so every wait before the transcript counts.
+            context = context with
+            {
+                TranscriptionSeconds = Stopwatch.GetElapsedTime(context.RecordingEndedTimestamp).TotalSeconds,
+            };
 
             // ReSharper disable once ConditionalAccessQualifierIsNonNullableAccordingToAPIContract -- result comes from a plugin transcription call whose non-null annotation may not hold.
             _telemetry.Tag(context.SessionId, "language", result?.DetectedLanguage
@@ -2832,6 +2883,14 @@ public sealed partial class DictationOrchestrator : IDisposable
                     false
                 )
             );
+            var pasteLanguage = LinuxDictationReadbackLanguagePolicy.Resolve(
+                postProcessingLanguage,
+                configuredLanguage,
+                translate && engineSupportsTranslation,
+                translationTarget,
+                pipelineResult.Steps,
+                rewritesKeepLanguage: true
+            );
             _models.PluginManager.EventBus.Publish(
                 new TranscriptionCompletedEvent
                 {
@@ -2903,10 +2962,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                 await YieldFocusForInsertionAsync().ConfigureAwait(false);
             }
 
-            // Pad with a trailing space so back-to-back dictations don't run
-            // together. Only the insertion and TextInsertedEvent use this;
-            // history, recent transcriptions, and completion events keep the
-            // unpadded finalText.
+            // Pad with a trailing space so back-to-back dictations don't run together (an auto
+            // paste below may fit the text to the cursor instead). Only the insertion and
+            // TextInsertedEvent use this; history and completion events keep finalText.
             var insertionText = DictationInsertionTextFormatter.TextForInsertion(finalText);
 
             var insertionOperation = _telemetry.Child(context.SessionId, "insert");
@@ -2966,6 +3024,37 @@ public sealed partial class DictationOrchestrator : IDisposable
                         enterSuppressed = autoEnter;
                         autoPaste = false;
                         autoEnter = false;
+                    }
+
+                    // A locked field is refocused (which can change its selection) only inside the
+                    // insertion, and Copy Only never pastes, so both keep the plain trailing space.
+                    if (autoPaste
+                        && insertionText.Length > 0
+                        && context.LockedFocusField is null
+                        && insertionStrategy is not TextInsertionStrategy.CopyOnly
+                        && CanReadInsertionContext(context, out var field))
+                    {
+                        var insertionContext = await ReadInsertionContextAsync(field, cancelToken)
+                            .ConfigureAwait(false);
+                        // After a focus move or client stop during the read, the keystrokes could land elsewhere.
+                        if (!await IsDeliveryTargetStillFocusedAsync(context)
+                            || _atSpiClient?.IsRunning != true
+                            || _atSpiClient.CurrentFocusedElement != field)
+                        {
+                            enterSuppressed = autoEnter;
+                            autoPaste = false;
+                            autoEnter = false;
+                        }
+                        else
+                        {
+                            // Consent withdrawn since the read: the field's text must not be used.
+                            insertionText = DictationInsertionTextFormatter.TextForInsertion(
+                                finalText,
+                                IsInsertionContextAllowed() ? insertionContext : null,
+                                _settings.Current.StripFinalPeriodFromStandaloneValues,
+                                pasteLanguage
+                            );
+                        }
                     }
 
                     insertion = await _textInsertion.InsertTextAsync(
@@ -3111,7 +3200,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             if (_settings.Current.MemoryEnabled && !insertionThrew
                 && _promptProcessing.TryResolveDefaultProvider() is var (memoryLlm, memoryModel))
             {
-                if (context.Capture is not null)
+                if (context is { Capture: not null, PersistLlmCalls: true })
                 {
                     try
                     {
@@ -4406,25 +4495,57 @@ public sealed partial class DictationOrchestrator : IDisposable
 
         try
         {
-            if (initialElement is null)
+            if (initialElement is not { } element)
             {
-                Trace.WriteLine("[Dictation] Focus lock capture unavailable: no focused element.");
-                return new LockedFocusTarget(null);
+                Trace.WriteLine("[Dictation] Focus lock fell back to the window: no focused element.");
+                return LockedFocusTarget.Window;
             }
 
-            if (await _atSpiClient.IsLockableFieldAsync(initialElement.Value, cancellationToken))
+            // An unreadable password status is treated as a password field.
+            if (await _atSpiClient.IsPasswordFieldAsync(element).WaitAsync(cancellationToken) != false)
             {
-                return new LockedFocusTarget(initialElement);
+                Trace.WriteLine("[Dictation] Focus lock rejected: field is a password field or its role is unreadable.");
+                return LockedFocusTarget.Refused;
             }
 
-            Trace.WriteLine("[Dictation] Focus lock rejected: field is password, read-only, or unreadable.");
-            return new LockedFocusTarget(null);
+            switch (await _atSpiClient.IsElementEditableAsync(element).WaitAsync(cancellationToken))
+            {
+                case true:
+                    return new LockedFocusTarget(element);
+                case false:
+                    Trace.WriteLine("[Dictation] Focus lock fell back to the window: focused element is not an editable field.");
+                    return LockedFocusTarget.Window;
+                default:
+                    Trace.WriteLine("[Dictation] Focus lock rejected: the focused element's state is unreadable.");
+                    return LockedFocusTarget.Refused;
+            }
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"[Dictation] Focus lock capture failed: {ex.Message}");
-            return new LockedFocusTarget(null);
+            return LockedFocusTarget.Refused;
         }
+    }
+
+    // A window-only lock needs a verifiable window; TextInsertionService re-checks it right before input.
+    internal LockedFocusTarget? ResolveLockedFocusForDelivery(RecordingContext context)
+    {
+        if (context.LockedFocusField is not { WindowOnly: true } lockedFocus)
+        {
+            return context.LockedFocusField;
+        }
+
+        return CanVerifyTargetWindow(context)
+            ? lockedFocus with { IsWindowStillFocused = () => IsLockedWindowStillFocusedAsync(context) }
+            : LockedFocusTarget.Refused;
+    }
+
+    // X11 compares the xdotool id itself, so an unreadable id fails closed; otherwise the compositor snapshot decides.
+    private Task<bool> IsLockedWindowStillFocusedAsync(RecordingContext context)
+    {
+        return !context.IsWaylandSession && !string.IsNullOrEmpty(context.WindowId)
+            ? Task.FromResult(_activeWindow.GetActiveWindowId() == context.WindowId)
+            : IsCapturedWindowFocusedAsync(context);
     }
 
     /// <summary>
@@ -4640,6 +4761,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             ?? LanguageSelectionResolver
                 .ResolveOrAutomatic(context.Profile?.InputLanguage, _settings.Current.Language)
                 .LanguageTag;
+        var llm = LlmUsageSummary.From(context.Capture?.Calls ?? []);
 
         return new TranscriptionRecord
         {
@@ -4658,8 +4780,15 @@ public sealed partial class DictationOrchestrator : IDisposable
             ModelUsed = modelUsed,
             AudioFileName = Path.GetFileName(wavPath),
             TranscriptionTaskUsed = ResolveTranscriptionTask(context),
+            TranscriptionSeconds = context.TranscriptionSeconds,
+            LlmProvider = llm.Provider,
+            LlmModel = llm.Model,
+            LlmSeconds = llm.Seconds,
         };
     }
+
+    private static IReadOnlyList<LlmCallProvenance> PersistedLlmCalls(RecordingContext context) =>
+        context.PersistLlmCalls ? context.Capture?.Calls ?? [] : [];
 
     // Records statistics for a completed spoken command and saves its history entry
     // when history saving is enabled. RawText is the source text the command acted on
@@ -4703,7 +4832,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     CleanupLevelUsed = CleanupLevel.None,
                     PromptActionApplied = true,
                     IsSpokenCommand = true,
-                    LlmCalls = context.Capture?.Calls ?? [],
+                    LlmCalls = PersistedLlmCalls(context),
                 };
             // Statistics before history: RecordTranscription may still be catching up from history, and a
             // record persisted first would be imported by that backfill and then counted a second time.
@@ -4791,7 +4920,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                         && !string.IsNullOrWhiteSpace(context.ScreenContext),
                     ClipboardContextApplied = referenceContextSent
                         && !string.IsNullOrWhiteSpace(context.ClipboardContext),
-                    LlmCalls = context.Capture?.Calls ?? [],
+                    LlmCalls = PersistedLlmCalls(context),
                 };
             // Statistics before history: RecordTranscription may still be catching up from history, and a
             // record persisted first would be imported by that backfill and then counted a second time.
@@ -4927,9 +5056,10 @@ public sealed partial class DictationOrchestrator : IDisposable
     {
         // A locked field is restored through AT-SPI by TextInsertionService, which falls back to
         // the clipboard itself (with its own reason) when it can't be or none was captured.
-        if (context.LockedFocusField is not null)
+        // A window-only lock has no field to compare, so only the window check applies.
+        if (context.LockedFocusField is { } lockedFocus)
         {
-            return true;
+            return !lockedFocus.WindowOnly || await IsCapturedWindowFocusedAsync(context).ConfigureAwait(false);
         }
 
         return await IsCapturedWindowFocusedAsync(context).ConfigureAwait(false)
@@ -4955,6 +5085,84 @@ public sealed partial class DictationOrchestrator : IDisposable
 
         Trace.WriteLine("[Dictation] Auto paste fell back to clipboard: focus moved off the dictation's field.");
         return false;
+    }
+
+    // Reads around the cursor of the recording's field only with the correction-learning opt-in, a running
+    // client (never started here) and that field still focused.
+    private bool CanReadInsertionContext(RecordingContext context, out AtSpiElementRef field)
+    {
+        field = context.TargetField.GetValueOrDefault();
+        return IsInsertionContextAllowed()
+               && context.TargetField is not null
+               && _atSpiClient!.CurrentFocusedElement == field;
+    }
+
+    private async Task<DictationInsertionContext?> ReadInsertionContextAsync(
+        AtSpiElementRef field,
+        CancellationToken cancelToken
+    )
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancelToken);
+        limit.CancelAfter(s_insertionContextReadLimit);
+
+        // An opt-out mid-read must stop the next AT-SPI request, not only discard the result.
+        void OnSettingsChanged(AppSettings settings)
+        {
+            if (settings is { TargetAppCorrectionLearningEnabled: true, FitDictationToCursorContext: true })
+            {
+                return;
+            }
+
+            try
+            {
+                // ReSharper disable once AccessToDisposedClosure -- unsubscribed in the finally below before the dispose; a notification already in flight is caught.
+                limit.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The read already finished.
+            }
+        }
+
+        _settings.SettingsChanged += OnSettingsChanged;
+        try
+        {
+            // A withdrawal just before subscribing raised no event. The tracked focus can outlive a switch to an
+            // app without an accessibility tree, so the field must confirm it too.
+            if (!IsInsertionContextAllowed()
+                || await _atSpiClient!.IsElementFocusedAsync(field).WaitAsync(limit.Token).ConfigureAwait(false) != true)
+            {
+                return null;
+            }
+
+            var read = await _atSpiClient
+                .TryReadTextAroundCaretAsync(field, DictationInsertionText.ContextLength, limit.Token)
+                .WaitAsync(limit.Token)
+                .ConfigureAwait(false);
+            Trace.WriteLine($"[Dictation] Cursor context available={read is not null}.");
+            return read;
+        }
+        catch (OperationCanceledException) when (!cancelToken.IsCancellationRequested)
+        {
+            Trace.WriteLine("[Dictation] Cursor context read timed out or was opted out of.");
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Trace.WriteLine($"[Dictation] Cursor context read failed: {ex.GetType().Name}");
+            return null;
+        }
+        finally
+        {
+            _settings.SettingsChanged -= OnSettingsChanged;
+        }
+    }
+
+    private bool IsInsertionContextAllowed()
+    {
+        var settings = _settings.Current;
+        return settings is { FitDictationToCursorContext: true, TargetAppCorrectionLearningEnabled: true }
+               && _atSpiClient?.IsRunning == true;
     }
 
     // Re-activates the recording's window where xdotool can, then confirms it holds focus.
@@ -4993,16 +5201,26 @@ public sealed partial class DictationOrchestrator : IDisposable
     }
 
     // A tab switch keeps the window ID, so the title is the only tab signal the snapshot has;
-    // a missing title can't prove the tab stayed the same.
-    internal static bool IsSameWindowAndTab(ActiveWindowSnapshot? a, ActiveWindowSnapshot? b)
+    // a missing title can't prove the tab stayed the same. allowUntitled accepts a window that has no
+    // title on either side (xdotool can't always read one), for a URL the extension reported.
+    internal static bool IsSameWindowAndTab(
+        ActiveWindowSnapshot? a,
+        ActiveWindowSnapshot? b,
+        bool allowUntitled = false
+    )
+    {
+        var sameTab = string.IsNullOrWhiteSpace(a?.Title)
+            ? allowUntitled && string.IsNullOrWhiteSpace(b?.Title)
+            : string.Equals(a.Title, b?.Title, StringComparison.Ordinal);
+        return sameTab && IsSameWindow(a, b);
+    }
+
+    private static bool IsSameWindow(ActiveWindowSnapshot? a, ActiveWindowSnapshot? b)
     {
         if (
             a is null
             || b is null
-            || string.IsNullOrWhiteSpace(a.Title)
-            || string.IsNullOrWhiteSpace(b.Title)
-            || !string.Equals(a.Title, b.Title, StringComparison.Ordinal)
-            // Same window ID and title can't vouch for a window whose owner changed.
+            // Same window ID can't vouch for a window whose owner changed.
             || (a.ProcessId is > 0 && b.ProcessId is > 0 && a.ProcessId != b.ProcessId)
         )
         {
@@ -5476,7 +5694,9 @@ public sealed partial class DictationOrchestrator : IDisposable
         LanguageSelection languageSelection,
         IReadOnlyList<string> languageHints,
         int sessionVersion,
-        AudioRecordingService.AudioCaptureSession captureSession
+        AudioRecordingService.AudioCaptureSession captureSession,
+        string? prompt,
+        bool isPreviewOnly
     )
     {
         var coordinator = new StreamingTranscriptionCoordinator(
@@ -5495,7 +5715,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                     $"[Dictation] Streaming fault: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}"
                 );
             },
-            prompt: TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms())
+            prompt: prompt,
+            isPreviewOnly: isPreviewOnly
         );
 
         // Wire the audio tap BEFORE StartAsync resolves so frames captured
@@ -5782,7 +6003,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                             lease is not null
                             && LinuxLiveTranscriptionStartupPolicy.Select(
                                 _settings.Current,
-                                lease.Plugin
+                                lease.Plugin,
+                                TranscriptionPromptComposer.ForDictation(lease.Plugin, _dictionary.GetEnabledTerms())
                             ) == LiveTranscriptionMode.Polling
                         )
                         {
