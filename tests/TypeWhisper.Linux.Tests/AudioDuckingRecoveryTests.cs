@@ -361,6 +361,79 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
+    public async Task A_replacement_adopted_while_another_entry_stays_pending_is_never_claimed_by_that_entry()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(
+            CreateRunner(Stream(10, 64000, Firefox) + Stream(11, 80000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
+        );
+        crashed.DuckAudio(0.8f);
+
+        // The stereo sibling can't be compared with either entry, so both stay pending after the recording.
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunnerOnServer(
+            "296a:0996",
+            string.Empty,
+            Stream(20, 51200, Firefox) + StereoStream(30, 40000, Firefox),
+            // The restore lists once for each stream.
+            Stream(20, 51200, Firefox) + StereoStream(30, 32000, Firefox),
+            Stream(20, 51200, Firefox) + StereoStream(30, 32000, Firefox),
+            // Stream 20 is back at 64000, the other entry's ducked level; 21 is a new stream of the app.
+            Stream(20, 64000, Firefox) + Stream(21, 64000, Firefox) + StereoStream(30, 40000, Firefox)
+        );
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal, watcher);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        restarted.DuckAudio(0.8f);
+        restarted.RestoreAudio();
+        watcher.RaiseNewStream();
+
+        Assert.Equal(1, CountSets(runner, "20", "64000"));
+        Assert.Equal(0, CountSets(runner, "20", "80000"));
+        Assert.Equal(1, CountSets(runner, "21", "80000"));
+    }
+
+    [Fact]
+    public async Task A_stream_ducked_again_after_its_adoption_is_restored_by_its_own_entry_after_a_crash()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(
+            CreateRunner(Stream(10, 64000, Firefox) + Stream(11, 80000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
+        );
+        crashed.DuckAudio(0.8f);
+
+        // Adopted by one recording and restored, then ducked by the next one, which crashes.
+        var runner = CreateRunnerOnServer(
+            "296a:0996",
+            string.Empty,
+            Stream(20, 51200, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(20, 51200, Firefox) + StereoStream(30, 32000, Firefox),
+            Stream(20, 51200, Firefox) + StereoStream(30, 32000, Firefox),
+            Stream(20, 64000, Firefox) + StereoStream(30, 40000, Firefox)
+        );
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        restarted.DuckAudio(0.8f);
+        restarted.RestoreAudio();
+        restarted.DuckAudio(0.5f);
+        Assert.Equal(1, CountSets(runner, "20", "32000"));
+
+        var nextRunner = CreateRunnerOnServer(
+            "296a:0996",
+            Stream(20, 32000, Firefox) + StereoStream(30, 20000, Firefox)
+        );
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
+        await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, CountSets(nextRunner, "20", "64000"));
+    }
+
+    [Fact]
     public async Task A_sibling_that_inherited_the_ducked_level_before_a_crash_is_repaired_with_its_app()
     {
         using var directory = new TempDirectory();

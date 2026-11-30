@@ -441,6 +441,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         // Removed together at the end, so a mid-pass claim write never journals one entry's removal (and its claims) early.
         List<JournalEntry> handled = [];
         List<StreamRef> handledLiveStreams = [];
+        var adopted = false;
         foreach (var pendingEntry in pending)
         {
             var entry = pendingEntry;
@@ -463,7 +464,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     continue;
                 }
 
-                if (repairedIds.Contains(input.Id) && !repairing)
+                if (repairedIds.Contains(input.Id) && !repairing && !ownStream)
                 {
                     anyMatched = true;
                     continue;
@@ -496,6 +497,14 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     track = _sessionActive;
                     if (track)
                     {
+                        // Kept as this entry's repair, so once restored the stream is never another entry's replacement.
+                        if (!ownStream)
+                        {
+                            AddRepairLocked(ref entry, input.Id, serverCookie);
+                            repairedIds.Add(input.Id);
+                            adopted = true;
+                        }
+
                         _savedVolumes.Add(
                             input.Id,
                             new SavedVolumeState(entry.Original, input.Volumes, input.Identity, serverCookie, 0)
@@ -566,6 +575,11 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
         if (handled.Count == 0)
         {
+            if (adopted)
+            {
+                WriteJournal();
+            }
+
             return;
         }
 
@@ -596,19 +610,32 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     {
         lock (_volumesGate)
         {
-            var index = _pendingRestores.IndexOf(entry);
-            if (_shutDown || index < 0)
+            if (_shutDown || !AddRepairLocked(ref entry, inputId, serverCookie))
             {
                 return false;
             }
-
-            entry = entry.IsRepairing(inputId, serverCookie)
-                ? entry
-                : entry with { Repairs = [.. entry.Repairs ?? [], new StreamRef(inputId, serverCookie)] };
-            _pendingRestores[index] = entry;
         }
 
         return WriteJournal();
+    }
+
+    // Caller holds _volumesGate. Returns false when the entry is no longer pending.
+    private bool AddRepairLocked(ref JournalEntry entry, string inputId, string serverCookie)
+    {
+        var index = _pendingRestores.IndexOf(entry);
+        if (index < 0)
+        {
+            return false;
+        }
+
+        if (entry.IsRepairing(inputId, serverCookie))
+        {
+            return true;
+        }
+
+        entry = entry with { Repairs = [.. entry.Repairs ?? [], new StreamRef(inputId, serverCookie)] };
+        _pendingRestores[index] = entry;
+        return true;
     }
 
     private void DuckUntrackedStreams(List<SinkInput> sinkInputs, string serverCookie)
