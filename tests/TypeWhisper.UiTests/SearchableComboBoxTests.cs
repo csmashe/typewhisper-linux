@@ -133,13 +133,14 @@ public sealed class SearchableComboBoxTests(UiSession ui)
         });
 
     [Fact]
-    public async Task ListRefilledWhileSearching_KeepsTheSearchFocused() =>
-        await WithCombo(LongList(), (window, combo) =>
+    public async Task ListRefilledWhileSearching_KeepsTheSearchFocused()
+    {
+        var items = LongList();
+        await WithCombo(items, (window, combo) =>
         {
             Open(combo);
             window.KeyTextInput("fr");
             Settle();
-            var items = (ObservableCollection<SpokenLanguageOption>)combo.ItemsSource!;
             var snapshot = items.ToList();
             items.Clear();
             foreach (var item in snapshot)
@@ -150,20 +151,24 @@ public sealed class SearchableComboBoxTests(UiSession ui)
             Assert.True(combo.SearchBox.IsFocused);
             Assert.Equal("fr", Code(combo.VisibleChoices[0]));
         });
+    }
 
     [Fact]
-    public async Task ListEmptiedWhileSearching_ClosesAndRefocusesThePicker() =>
-        await WithCombo(LongList(), (window, combo) =>
+    public async Task ListEmptiedWhileSearching_ClosesAndRefocusesThePicker()
+    {
+        var items = LongList();
+        await WithCombo(items, (window, combo) =>
         {
             Open(combo);
             window.KeyTextInput("fr");
             Settle();
-            ((ObservableCollection<SpokenLanguageOption>)combo.ItemsSource!).Clear();
+            items.Clear();
             Settle();
 
             Assert.False(combo.IsDropDownOpen);
             Assert.True(combo.IsFocused);
         });
+    }
 
     [Fact]
     public async Task ClickingAFilteredChoice_PicksIt() =>
@@ -187,18 +192,21 @@ public sealed class SearchableComboBoxTests(UiSession ui)
         });
 
     [Fact]
-    public async Task ItemsChangingWhileOpen_RefreshTheFilteredList() =>
-        await WithCombo(LongList(), (window, combo) =>
+    public async Task ItemsChangingWhileOpen_RefreshTheFilteredList()
+    {
+        var items = LongList();
+        await WithCombo(items, (window, combo) =>
         {
             Open(combo);
             window.KeyTextInput("ital");
             Settle();
             Assert.Empty(combo.VisibleChoices);
 
-            ((ObservableCollection<SpokenLanguageOption>)combo.ItemsSource!).Add(new SpokenLanguageOption("it", "Italiano"));
+            items.Add(new SpokenLanguageOption("it", "Italiano"));
             Settle();
             Assert.Equal("it", Code(Assert.Single(combo.VisibleChoices)));
         });
+    }
 
     private static ObservableCollection<SpokenLanguageOption> LongList() =>
         [.. DictationSectionViewModel.CreateLanguageChoices(s_codes)];
