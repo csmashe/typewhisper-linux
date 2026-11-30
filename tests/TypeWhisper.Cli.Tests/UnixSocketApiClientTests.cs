@@ -100,11 +100,9 @@ public sealed class UnixSocketApiClientTests
 
         try
         {
+            using var audio = new ByteArrayContent("private-audio"u8.ToArray());
             await Assert.ThrowsAsync<HttpRequestException>(() =>
-                api.TranscribeHttp.PostAsync(
-                    $"{api.BaseUrl}/v1/transcribe",
-                    new ByteArrayContent("private-audio"u8.ToArray())
-                )
+                api.TranscribeHttp.PostAsync($"{api.BaseUrl}/v1/transcribe", audio)
             );
 
             var bytes = await stub.FirstConnectionBytes.Task.WaitAsync(
