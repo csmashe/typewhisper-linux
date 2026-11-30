@@ -1615,15 +1615,16 @@ public class SonioxPluginTests
     public async Task ValidateAsync_CachesProbedModelListAndTranscriptionUsesNewestModel()
     {
         string? createdModel = null;
-        var flow = new SonioxFlowHandler(body =>
+        using var flow = new HttpMessageInvoker(new SonioxFlowHandler(body =>
         {
             using var doc = JsonDocument.Parse(body);
             createdModel = doc.RootElement.GetProperty("model").GetString();
-        });
+        }));
         var handler = new AsyncCapturingHandler(async (request, _, ct) =>
             request.RequestUri?.AbsolutePath == "/v1/models"
                 ? JsonResponse(CatalogJson)
-                : await new HttpMessageInvoker(flow).SendAsync(request, ct));
+                // ReSharper disable once AccessToDisposedClosure -- the handler only runs inside the awaited calls below, before flow is disposed.
+                : await flow.SendAsync(request, ct));
         using var httpClient = new HttpClient(handler);
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "soniox-key" } };
         var sut = new SonioxPlugin(httpClient, pollDelay: TimeSpan.Zero, maxPollAttempts: 2);
@@ -1840,11 +1841,12 @@ public class SonioxPluginTests
     public async Task BackgroundRefresh_LoadsMissingListOnceAndRefreshesAfterADay()
     {
         var modelRequests = 0;
-        var flow = new SonioxFlowHandler(static _ => { });
+        using var flow = new HttpMessageInvoker(new SonioxFlowHandler(static _ => { }));
         var handler = new AsyncCapturingHandler(async (request, _, ct) =>
         {
             if (request.RequestUri?.AbsolutePath != "/v1/models")
-                return await new HttpMessageInvoker(flow).SendAsync(request, ct);
+                // ReSharper disable once AccessToDisposedClosure -- the handler only runs inside the awaited calls below, before flow is disposed.
+                return await flow.SendAsync(request, ct);
 
             Interlocked.Increment(ref modelRequests);
             return JsonResponse(CatalogJson);
@@ -1877,11 +1879,12 @@ public class SonioxPluginTests
     public async Task BackgroundRefresh_WaitsBeforeRetryingAFailure()
     {
         var modelRequests = 0;
-        var flow = new SonioxFlowHandler(static _ => { });
+        using var flow = new HttpMessageInvoker(new SonioxFlowHandler(static _ => { }));
         var handler = new AsyncCapturingHandler(async (request, _, ct) =>
         {
             if (request.RequestUri?.AbsolutePath != "/v1/models")
-                return await new HttpMessageInvoker(flow).SendAsync(request, ct);
+                // ReSharper disable once AccessToDisposedClosure -- the handler only runs inside the awaited calls below, before flow is disposed.
+                return await flow.SendAsync(request, ct);
 
             Interlocked.Increment(ref modelRequests);
             return JsonResponse("{}", HttpStatusCode.InternalServerError);
@@ -1915,11 +1918,12 @@ public class SonioxPluginTests
     public async Task BackgroundRefresh_RetriesAtOnceWhenSettingsChangeAfterAFailure(string settingKey, string value)
     {
         var modelRequests = 0;
-        var flow = new SonioxFlowHandler(static _ => { });
+        using var flow = new HttpMessageInvoker(new SonioxFlowHandler(static _ => { }));
         var handler = new AsyncCapturingHandler(async (request, _, ct) =>
         {
             if (request.RequestUri?.AbsolutePath != "/v1/models")
-                return await new HttpMessageInvoker(flow).SendAsync(request, ct);
+                // ReSharper disable once AccessToDisposedClosure -- the handler only runs inside the awaited calls below, before flow is disposed.
+                return await flow.SendAsync(request, ct);
 
             // The first list request fails; the one made with the changed setting succeeds.
             return Interlocked.Increment(ref modelRequests) == 1
@@ -1951,11 +1955,12 @@ public class SonioxPluginTests
     {
         SonioxPlugin? sut = null;
         var modelRequests = 0;
-        var flow = new SonioxFlowHandler(static _ => { });
+        using var flow = new HttpMessageInvoker(new SonioxFlowHandler(static _ => { }));
         var handler = new AsyncCapturingHandler(async (request, _, ct) =>
         {
             if (request.RequestUri?.AbsolutePath != "/v1/models")
-                return await new HttpMessageInvoker(flow).SendAsync(request, ct);
+                // ReSharper disable once AccessToDisposedClosure -- the handler only runs inside the awaited calls below, before flow is disposed.
+                return await flow.SendAsync(request, ct);
 
             if (Interlocked.Increment(ref modelRequests) > 1)
                 return JsonResponse(CatalogJson);
