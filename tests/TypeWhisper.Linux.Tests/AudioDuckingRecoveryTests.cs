@@ -423,14 +423,67 @@ public sealed class AudioDuckingRecoveryTests
         restarted.DuckAudio(0.5f);
         Assert.Equal(1, CountSets(runner, "20", "32000"));
 
-        var nextRunner = CreateRunnerOnServer(
-            "296a:0996",
-            Stream(20, 32000, Firefox) + StereoStream(30, 20000, Firefox)
+        // 51200 is a level the user set after the duck; it equals the adopting entry's ducked level.
+        foreach (var (volume, expectedRepairs) in new[] { (32000, 1), (51200, 0) })
+        {
+            var nextJournal = Path.Join(directory.Path, $"next-{volume}.json");
+            File.Copy(journal, nextJournal);
+            var nextRunner = CreateRunnerOnServer(
+                "296a:0996",
+                Stream(20, volume, Firefox) + StereoStream(30, 20000, Firefox)
+            );
+            var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), nextJournal);
+            await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(expectedRepairs, CountSets(nextRunner, "20", "64000"));
+            Assert.Equal(0, CountSets(nextRunner, "20", "80000"));
+        }
+    }
+
+    [Fact]
+    public async Task A_replacement_whose_adoption_cannot_be_journaled_is_left_for_the_next_run_to_repair()
+    {
+        using var directory = new TempDirectory();
+        var state = Path.Join(directory.Path, "state");
+        var journal = Path.Join(state, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(
+            CreateRunner(Stream(10, 64000, Firefox) + Stream(11, 80000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
         );
+        crashed.DuckAudio(0.8f);
+
+        // Only the adoption's write fails: the reported failure clears the blocker for every later write.
+        var errorLog = new Mock<IErrorLogService>();
+        errorLog
+            .Setup(log => log.AddEntry(It.IsAny<string>(), It.IsAny<string>()))
+            .Callback(() =>
+            {
+                if (!File.Exists(state))
+                {
+                    return;
+                }
+
+                File.Delete(state);
+                Directory.CreateDirectory(state);
+            });
+        var runner = CreateRunnerOnServer("296a:0996", string.Empty, Stream(20, 51200, Firefox));
+        var restarted = new AudioDuckingService(runner, errorLog.Object, journal);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        Directory.Delete(state, recursive: true);
+        await File.WriteAllTextAsync(state, string.Empty);
+        restarted.DuckAudio(0.8f);
+        restarted.RestoreAudioForShutdown(TimeSpan.Zero);
+
+        // Stream 20 sits at an earlier duck's level: raising it at shutdown or ducking it again would both lose that.
+        Assert.DoesNotContain(runner.InvocationsSnapshot(), invocation => invocation.Args[0] == "set-sink-input-volume");
+
+        var nextRunner = CreateRunnerOnServer("296a:0996", Stream(20, 51200, Firefox));
         var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
         await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal(1, CountSets(nextRunner, "20", "64000"));
+        Assert.Equal(0, CountSets(nextRunner, "20", "80000"));
     }
 
     [Fact]
