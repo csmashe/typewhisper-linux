@@ -120,6 +120,8 @@ public sealed record SupportReport(
         bool AutoPaste,
         bool LockPasteToFocusedField,
         bool PreserveClipboard,
+        bool FitDictationToCursorContext,
+        bool StripFinalPeriodFromStandaloneValues,
         string CleanupLevel,
         string SpokenFormattingStrategy,
         bool NumberNormalizationEnabled,
