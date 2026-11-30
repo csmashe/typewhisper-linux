@@ -23,6 +23,9 @@ public sealed class GeneralSectionExamplesTests(UiSession ui)
         await ui.Session.Dispatch(async () =>
         {
             var vm = ui.Services.GetRequiredService<GeneralSectionViewModel>();
+            // The view model is shared across the collection, so clear any status an earlier copy left.
+            vm.CliCopyStatusText = "";
+            vm.CurlCopyStatusText = "";
             var window = new Window { Width = 960, Height = 2600, Content = new GeneralSection { DataContext = vm } };
             window.Show();
             try
