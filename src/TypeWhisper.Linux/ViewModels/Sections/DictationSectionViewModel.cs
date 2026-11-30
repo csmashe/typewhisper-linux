@@ -9,6 +9,7 @@ using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Core.Services.SpokenFormatting;
+using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Localization;
@@ -109,9 +110,21 @@ public partial class DictationSectionViewModel : ObservableObject
     [ObservableProperty]
     private bool _lockPasteToFocusedField;
 
+    [ObservableProperty]
+    private bool _preserveClipboard;
+
     private readonly IAtSpiEventClient? _atSpiClient;
 
     public bool IsLockPasteToFocusedFieldAvailable => TargetAppCorrectionLearningEnabled && _atSpiClient?.IsRunning == true;
+
+    [ObservableProperty]
+    private bool _fitDictationToCursorContext = true;
+
+    [ObservableProperty]
+    private bool _stripFinalPeriodFromStandaloneValues = true;
+
+    /// <summary>Cursor-context formatting reads the field through the same AT-SPI listener as the paste lock.</summary>
+    public bool IsCursorContextFormattingAvailable => IsLockPasteToFocusedFieldAvailable;
 
     [ObservableProperty]
     private CleanupLevel _cleanupLevel = CleanupLevel.None;
@@ -187,6 +200,10 @@ public partial class DictationSectionViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _languageSelectionRequired;
+
+    // The active model detects the language itself, so the choice only drives text processing.
+    [ObservableProperty]
+    private bool _languageIsTextOnly;
 
     [ObservableProperty]
     private string? _lastCapturePath;
@@ -330,9 +347,7 @@ public partial class DictationSectionViewModel : ObservableObject
         _atSpiClient = atSpiClient;
         if (_atSpiClient is not null)
         {
-            _atSpiClient.RunningChanged += () => dispatchNotification(
-                () => OnPropertyChanged(nameof(IsLockPasteToFocusedFieldAvailable))
-            );
+            _atSpiClient.RunningChanged += () => dispatchNotification(NotifyFocusedFieldFeaturesAvailability);
         }
 
         _dictation = dictation;
@@ -1040,6 +1055,10 @@ public partial class DictationSectionViewModel : ObservableObject
         {
             Language = languageHints.Count > 0 ? languageHints[0] : "auto";
             ReplaceCollection(AdditionalLanguages, languageHints.Skip(1).Select(ResolveLanguageOption));
+            LockPasteToFocusedField = settings.LockPasteToFocusedField;
+            PreserveClipboard = settings.PreserveClipboard;
+            FitDictationToCursorContext = settings.FitDictationToCursorContext;
+            StripFinalPeriodFromStandaloneValues = settings.StripFinalPeriodFromStandaloneValues;
         }
         finally
         {
@@ -1069,8 +1088,7 @@ public partial class DictationSectionViewModel : ObservableObject
         IsUsingCustomModelStorage =
             AppSettings.NormalizeLocalModelStoragePath(settings.LocalModelStoragePath) is not null;
         AutoPaste = settings.AutoPaste;
-        LockPasteToFocusedField = settings.LockPasteToFocusedField;
-        OnPropertyChanged(nameof(IsLockPasteToFocusedFieldAvailable));
+        NotifyFocusedFieldFeaturesAvailability();
         DictationRecoveryRetentionDays = settings.DictationRecoveryRetentionDays.ToString(CultureInfo.InvariantCulture);
         AutoAddDictionaryCorrections = settings.AutoAddDictionaryCorrections;
         TargetAppCorrectionLearningEnabled = settings.TargetAppCorrectionLearningEnabled;
@@ -1225,6 +1243,13 @@ public partial class DictationSectionViewModel : ObservableObject
     private static readonly string[] s_defaultLanguageCodes =
         ["de", "en", "fr", "es", "it", "pt", "nl", "pl", "cs", "sv", "da", "fi", "el", "ar", "ja", "ko", "zh", "vi"];
 
+    // Offered when the choice only drives text processing (see LanguageIsTextOnly).
+    private static readonly string[] s_allLanguageCodes = CultureInfo.GetCultures(CultureTypes.NeutralCultures)
+        .Select(culture => culture.TwoLetterISOLanguageName)
+        .Where(code => code != "iv" && code.Length is 2 or 3 && code.All(c => c is >= 'a' and <= 'z'))
+        .Distinct()
+        .ToArray();
+
     // Tags engines use that .NET has no culture for, on every ICU or only on older ones
     // (ba before ICU 78, oc before 74).
     private static readonly Dictionary<string, string> s_uncataloguedLanguageNames =
@@ -1298,8 +1323,9 @@ public partial class DictationSectionViewModel : ObservableObject
             );
         if (!selectedModelIsActive || _models.ActiveTranscriptionPlugin is not { } engine)
         {
-            ReplaceCollection(LanguageChoices, CreateUnrestrictedLanguageChoices());
+            ReplaceCollection(LanguageChoices, CreateUnrestrictedLanguageChoices(s_defaultLanguageCodes));
             LanguageSelectionRequired = false;
+            LanguageIsTextOnly = false;
             OnPropertyChanged(nameof(SelectedLanguageOption));
             RefreshAvailableAdditionalLanguages();
             return;
@@ -1308,11 +1334,13 @@ public partial class DictationSectionViewModel : ObservableObject
         var capabilities = engine as ITranscriptionLanguageSelectionCapabilities;
         var automaticSupported =
             capabilities?.AutomaticDetectionSupport != LanguageSelectionSupport.Unsupported;
+        LanguageIsTextOnly = TranscriptionLanguageSelectionInvoker.KeepsTextLanguage(engine);
         var explicitSupported =
-            capabilities?.ExplicitSelectionSupport != LanguageSelectionSupport.Unsupported;
+            LanguageIsTextOnly
+            || capabilities?.ExplicitSelectionSupport != LanguageSelectionSupport.Unsupported;
         var supportedLanguages = engine.SupportedLanguages;
         var choices = supportedLanguages.Count == 0
-            ? CreateUnrestrictedLanguageChoices()
+            ? CreateUnrestrictedLanguageChoices(LanguageIsTextOnly ? s_allLanguageCodes : s_defaultLanguageCodes)
             : CreateLanguageChoices(supportedLanguages);
 
         ReplaceCollection(
@@ -1320,9 +1348,8 @@ public partial class DictationSectionViewModel : ObservableObject
             choices.Where(option => option.Code == "auto" ? automaticSupported : explicitSupported)
         );
         OnPropertyChanged(nameof(SelectedLanguageOption));
-        // Parakeet-style engines reject every explicit language: telling the user to
-        // "choose a language explicitly" would contradict the only selectable option,
-        // so the warning switches to a switch-to-Auto instruction.
+        // An engine that lists languages but rejects every explicit one offers only Auto,
+        // so the warning says to switch to Auto rather than pick a language.
         _autoIsOnlyLanguageChoice = LanguageChoices is [{ Code: "auto" }];
         LanguageSelectionRequired = SelectedLanguageOption is null;
         OnPropertyChanged(nameof(LanguageSelectionWarning));
@@ -1331,9 +1358,9 @@ public partial class DictationSectionViewModel : ObservableObject
 
     // With no engine, or one accepting any language, the saved choice stays selectable, by its
     // code when it has no name.
-    private IReadOnlyList<SpokenLanguageOption> CreateUnrestrictedLanguageChoices()
+    private IReadOnlyList<SpokenLanguageOption> CreateUnrestrictedLanguageChoices(IEnumerable<string> codes)
     {
-        var choices = CreateLanguageChoices([.. s_defaultLanguageCodes, Language]);
+        var choices = CreateLanguageChoices([.. codes, Language]);
         return string.IsNullOrWhiteSpace(Language)
             || choices.Any(option => string.Equals(option.Code, Language, StringComparison.OrdinalIgnoreCase))
                 ? choices
@@ -1611,7 +1638,7 @@ public partial class DictationSectionViewModel : ObservableObject
             ModelStatusType.Loading => Loc.Instance["Dictation.StatusLoading"],
             ModelStatusType.Downloading => Loc.Instance.GetString(
                 "Dictation.StatusDownloading",
-                status.Progress.ToString("P0")
+                status.Progress.ToString("P0", CultureInfo.CurrentCulture)
             ),
             ModelStatusType.Error => FormatModelStatusError(status.ErrorMessage),
             _ => Loc.Instance["Dictation.StatusNotReady"],
@@ -1932,7 +1959,7 @@ public partial class DictationSectionViewModel : ObservableObject
         var progress = new Progress<double>(p =>
             CudaSetupStatus = Loc.Instance.GetString(
                 "Dictation.CudaDownloading",
-                Math.Clamp(p, 0, 1).ToString("P0")
+                Math.Clamp(p, 0, 1).ToString("P0", CultureInfo.CurrentCulture)
             )
         );
 
@@ -2235,7 +2262,48 @@ public partial class DictationSectionViewModel : ObservableObject
 
     partial void OnLockPasteToFocusedFieldChanged(bool value)
     {
+        if (_isLocalizedOptionRefresh)
+        {
+            return;
+        }
+
         _settings.Update(current => current with { LockPasteToFocusedField = value });
+    }
+
+    partial void OnPreserveClipboardChanged(bool value)
+    {
+        if (_isLocalizedOptionRefresh)
+        {
+            return;
+        }
+
+        _settings.Update(current => current with { PreserveClipboard = value });
+    }
+
+    partial void OnFitDictationToCursorContextChanged(bool value)
+    {
+        if (_isLocalizedOptionRefresh)
+        {
+            return;
+        }
+
+        _settings.Update(current => current with { FitDictationToCursorContext = value });
+    }
+
+    partial void OnStripFinalPeriodFromStandaloneValuesChanged(bool value)
+    {
+        if (_isLocalizedOptionRefresh)
+        {
+            return;
+        }
+
+        _settings.Update(current => current with { StripFinalPeriodFromStandaloneValues = value });
+    }
+
+    private void NotifyFocusedFieldFeaturesAvailability()
+    {
+        OnPropertyChanged(nameof(IsLockPasteToFocusedFieldAvailable));
+        OnPropertyChanged(nameof(IsCursorContextFormattingAvailable));
     }
 
     [ObservableProperty]
@@ -2265,7 +2333,7 @@ public partial class DictationSectionViewModel : ObservableObject
     partial void OnTargetAppCorrectionLearningEnabledChanged(bool value)
     {
         _settings.Update(current => current with { TargetAppCorrectionLearningEnabled = value });
-        OnPropertyChanged(nameof(IsLockPasteToFocusedFieldAvailable));
+        NotifyFocusedFieldFeaturesAvailability();
         OnPropertyChanged(nameof(ShowAccessibilityBridgeSetup));
         // Re-read the live flag when the feature is switched on so the enable button appears
         // if the bridge isn't active yet.
@@ -2277,7 +2345,7 @@ public partial class DictationSectionViewModel : ObservableObject
 
     partial void OnAccessibilityBridgeActivatedChanged(bool value)
     {
-        OnPropertyChanged(nameof(IsLockPasteToFocusedFieldAvailable));
+        NotifyFocusedFieldFeaturesAvailability();
         OnPropertyChanged(nameof(ShowAccessibilityBridgeSetup));
         OnPropertyChanged(nameof(ShowAccessibilityBridgeRemove));
     }
@@ -2607,9 +2675,13 @@ public sealed record AccelerationOption(string Value, string DisplayName)
     public override string ToString() => DisplayName;
 }
 
-public sealed record SpokenLanguageOption(string Code, string DisplayName)
+public sealed record SpokenLanguageOption(string Code, string DisplayName) : ISearchableChoice
 {
     public override string ToString() => DisplayName;
+
+    string ISearchableChoice.SearchLabel => DisplayName;
+    string? ISearchableChoice.SearchCode => Code == "auto" ? null : Code;
+    IEnumerable<string> ISearchableChoice.SearchAliases => ChoiceSearch.LanguageAliases(Code == "auto" ? null : Code);
 }
 
 public sealed record CleanupLevelOption(CleanupLevel Value, string DisplayName)

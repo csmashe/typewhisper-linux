@@ -125,6 +125,51 @@ public sealed class DictationSectionViewModelTests
     }
 
     [Fact]
+    public void PreserveClipboard_LoadsFromSettings()
+    {
+        using var context = new ViewModelTestContext(
+            AppSettings.Default with { PreserveClipboard = false },
+            new FakeAudioDeviceEnumerator()
+        );
+        Assert.False(context.Sut.PreserveClipboard);
+    }
+
+    [Fact]
+    public void PreserveClipboard_Change_PersistsToSettings()
+    {
+        using var context = new ViewModelTestContext(
+            AppSettings.Default, new FakeAudioDeviceEnumerator()
+        );
+        context.Sut.PreserveClipboard = false;
+        context.Settings.Verify(
+            service => service.Update(It.Is<Func<AppSettings, AppSettings>>(
+                mutation => !mutation(AppSettings.Default).PreserveClipboard)),
+            Times.Once
+        );
+    }
+
+    [Fact]
+    public void PasteSwitches_StaleSettingsReplay_DoesNotOverwriteLatestValues()
+    {
+        using var context = new ViewModelTestContext(
+            AppSettings.Default, new FakeAudioDeviceEnumerator()
+        );
+        context.Sut.PreserveClipboard = false;
+        context.Sut.LockPasteToFocusedField = true;
+        var staleSnapshot = context.Settings.Object.Current;
+        context.Sut.PreserveClipboard = true;
+        context.Sut.LockPasteToFocusedField = false;
+
+        typeof(DictationSectionViewModel).GetMethod("RefreshFromSettings", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(context.Sut, [staleSnapshot]);
+
+        Assert.False(context.Sut.PreserveClipboard);
+        Assert.True(context.Sut.LockPasteToFocusedField);
+        Assert.True(context.Settings.Object.Current.PreserveClipboard);
+        Assert.False(context.Settings.Object.Current.LockPasteToFocusedField);
+    }
+
+    [Fact]
     public void LockPasteToFocusedField_Change_PersistsToSettings()
     {
         using var context = new ViewModelTestContext(
@@ -162,6 +207,55 @@ public sealed class DictationSectionViewModelTests
             Assert.Contains(nameof(context.Sut.IsLockPasteToFocusedFieldAvailable), notifications);
             Assert.Equal(running, context.Sut.IsLockPasteToFocusedFieldAvailable);
         }
+    }
+
+    [Fact]
+    public void CursorContextSettings_LoadAndPersist()
+    {
+        var disabled = AppSettings.Default with
+        {
+            FitDictationToCursorContext = false, StripFinalPeriodFromStandaloneValues = false,
+        };
+        using var context = new ViewModelTestContext(disabled, new FakeAudioDeviceEnumerator());
+        Assert.False(context.Sut.FitDictationToCursorContext);
+        Assert.False(context.Sut.StripFinalPeriodFromStandaloneValues);
+
+        context.Sut.FitDictationToCursorContext = true;
+        context.Sut.StripFinalPeriodFromStandaloneValues = true;
+        context.Settings.Verify(
+            service => service.Update(It.Is<Func<AppSettings, AppSettings>>(mutation =>
+                mutation(disabled).FitDictationToCursorContext)),
+            Times.Once
+        );
+        context.Settings.Verify(
+            service => service.Update(It.Is<Func<AppSettings, AppSettings>>(mutation =>
+                mutation(disabled).StripFinalPeriodFromStandaloneValues)),
+            Times.Once
+        );
+    }
+
+    [Fact]
+    public void CursorContextAvailability_FollowsConsentAndRunningClient()
+    {
+        var client = new Mock<IAtSpiEventClient>();
+        var pendingNotifications = new Queue<Action>();
+        using var context = new ViewModelTestContext(
+            AppSettings.Default, new FakeAudioDeviceEnumerator(), atSpiClient: client.Object,
+            dispatchNotification: pendingNotifications.Enqueue
+        );
+        var notifications = new List<string?>();
+        context.Sut.PropertyChanged += (_, args) => notifications.Add(args.PropertyName);
+
+        client.SetupGet(value => value.IsRunning).Returns(true);
+        client.Raise(value => value.RunningChanged += null);
+        pendingNotifications.Dequeue()();
+        Assert.Contains(nameof(context.Sut.IsCursorContextFormattingAvailable), notifications);
+        Assert.False(context.Sut.IsCursorContextFormattingAvailable);
+
+        notifications.Clear();
+        context.Sut.TargetAppCorrectionLearningEnabled = true;
+        Assert.Contains(nameof(context.Sut.IsCursorContextFormattingAvailable), notifications);
+        Assert.True(context.Sut.IsCursorContextFormattingAvailable);
     }
 
     [Fact]
@@ -745,6 +839,42 @@ public sealed class DictationSectionViewModelTests
     }
 
     [Fact]
+    public async Task EngineDetectingAnyLanguage_OffersEveryLanguageForTextProcessing()
+    {
+        var plugin = new ModelDependentLanguagePlugin();
+        var devices = new FakeAudioDeviceEnumerator(
+            new FakeDevice(0, "Default Mic", 1, isDefault: true)
+        );
+        using var context = new ViewModelTestContext(
+            AppSettings.Default with { Language = "de", SelectedModelId = null },
+            devices,
+            [plugin]
+        );
+
+        context.Sut.SelectedModel = Assert.Single(
+            context.Sut.ModelOptions,
+            option => option.ModelId == plugin.SeventhFullModelId
+        );
+        await WaitUntilAsync(() => context.Sut.LanguageIsTextOnly);
+
+        Assert.Contains(context.Sut.LanguageChoices, option => option.Code == "auto");
+        Assert.Contains(context.Sut.LanguageChoices, option => option.Code == "fr");
+        // Outside the default list, yet it has spoken-formatting rules.
+        Assert.Contains(context.Sut.LanguageChoices, option => option.Code == "ru");
+        Assert.Equal("de", context.Sut.SelectedLanguageOption?.Code);
+        Assert.False(context.Sut.LanguageSelectionRequired);
+        Assert.Contains(context.Sut.AvailableAdditionalLanguages, option => option.Code == "fr");
+
+        context.Sut.SelectedModel = Assert.Single(
+            context.Sut.ModelOptions,
+            option => option.ModelId == plugin.ThirdFullModelId
+        );
+        await WaitUntilAsync(() => !context.Sut.LanguageIsTextOnly);
+
+        Assert.True(context.Sut.LanguageSelectionRequired);
+    }
+
+    [Fact]
     public void RefreshDevices_WhenPinnedIdentityDisappears_ClearsRuntimeSelectionAndPreservesPreference()
     {
         const int pinnedIndex = 4;
@@ -1144,6 +1274,7 @@ public sealed class DictationSectionViewModelTests
         private const string FourthModelId = "explicit-only";
         private const string FifthModelId = "wide";
         private const string SixthModelId = "any-language";
+        private const string SeventhModelId = "detects-any-language";
 
         // Cohere Transcribe's languages.
         internal static string[] ExplicitOnlyLanguages { get; } =
@@ -1165,6 +1296,8 @@ public sealed class DictationSectionViewModelTests
             ModelManagerService.GetPluginModelId(PluginId, FifthModelId);
         public string SixthFullModelId =>
             ModelManagerService.GetPluginModelId(PluginId, SixthModelId);
+        public string SeventhFullModelId =>
+            ModelManagerService.GetPluginModelId(PluginId, SeventhModelId);
         public string PluginId => "com.test.language-picker";
         public string PluginName => "Language picker fake";
         public string PluginVersion => "1.0.0";
@@ -1179,6 +1312,7 @@ public sealed class DictationSectionViewModelTests
             new(FourthModelId, "Explicit only"),
             new(FifthModelId, "Wide"),
             new(SixthModelId, "Any language"),
+            new(SeventhModelId, "Detects any language"),
         ];
         public string? SelectedModelId { get; private set; }
         public bool SupportsTranslation { get; init; }
@@ -1187,7 +1321,7 @@ public sealed class DictationSectionViewModelTests
                 ? LanguageSelectionSupport.Unsupported
                 : LanguageSelectionSupport.Supported;
         public LanguageSelectionSupport ExplicitSelectionSupport =>
-            SelectedModelId == ThirdModelId
+            SelectedModelId is ThirdModelId or SeventhModelId
                 ? LanguageSelectionSupport.Unsupported
                 : LanguageSelectionSupport.Supported;
         public IReadOnlyList<string> SupportedLanguages =>
@@ -1196,7 +1330,7 @@ public sealed class DictationSectionViewModelTests
                 SecondModelId => ["en"],
                 FourthModelId => ExplicitOnlyLanguages,
                 FifthModelId => WideLanguages,
-                SixthModelId => [],
+                SixthModelId or SeventhModelId => [],
                 _ => ["de", "fr"],
             };
 

@@ -151,6 +151,7 @@ internal static class ServiceRegistrations
         // off by default. Surfaced as a button in the Dictation settings when target-app
         // correction learning is enabled and the flag reads as off.
         services.AddSingleton<IAccessibilityBusActivation, AccessibilityBusActivationService>();
+        services.AddSingleton<BrowserExtensionContextStore>();
         services.AddSingleton<ActiveWindowService>();
         services.AddSingleton<IActiveWindowService>(sp =>
             sp.GetRequiredService<ActiveWindowService>()
@@ -207,7 +208,8 @@ internal static class ServiceRegistrations
                 isAnotherSessionRecording: () => audioRecording.IsRecording,
                 atSpiClient: sp.GetRequiredService<IAtSpiEventClient>(),
                 learningConsent: () => settings.Current.TargetAppCorrectionLearningEnabled,
-                inputAllowed: () => sessionActivity.IsInputAllowed
+                inputAllowed: () => sessionActivity.IsInputAllowed,
+                preserveClipboard: () => settings.Current.PreserveClipboard
             );
         });
         services.AddSingleton<YdotoolSetupHelper>();
@@ -246,6 +248,7 @@ internal static class ServiceRegistrations
         services.AddSingleton<HistoryRetentionCoordinator>();
         services.AddSingleton<LinuxPreferencesService>();
         services.AddSingleton<UpdateCheckService>();
+        services.AddSingleton<UpdateNotificationService>();
         services.AddSingleton<SecretProtectionMigrationService>();
         services.AddSingleton(sp =>
             new SettingsBackupService(

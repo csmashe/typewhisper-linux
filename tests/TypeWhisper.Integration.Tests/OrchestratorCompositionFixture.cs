@@ -37,8 +37,9 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
     // null (no snapshot, as on a headless box) unless the test depends on the resolved target.
     internal OrchestratorCompositionFixture(
         bool soundFeedbackEnabled = false,
-        (string Process, string Title)? focusedApp = null,
-        IPostProcessingPipeline? pipeline = null
+        (string Process, string? Title)? focusedApp = null,
+        IPostProcessingPipeline? pipeline = null,
+        string? focusedWindowId = null
     )
     {
         IntegrationEnvironment.ResetApplicationState();
@@ -114,7 +115,7 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
             services.Insert(
                 0,
                 ServiceDescriptor.Singleton<IActiveWindowProvider>(
-                    new ScriptedActiveWindowProvider(focused.Process, focused.Title)
+                    new ScriptedActiveWindowProvider(focused.Process, focused.Title, focusedWindowId)
                 )
             );
         }

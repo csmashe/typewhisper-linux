@@ -59,4 +59,16 @@ public sealed class DictationOrchestratorDeferredUrlTests
         Assert.False(DictationOrchestrator.IsSameWindowAndTab(s_tabA, untitled));
         Assert.False(DictationOrchestrator.IsSameWindowAndTab(untitled, s_tabA));
     }
+
+    [Fact]
+    public void Reported_url_accepts_an_untitled_window_but_not_a_tab_switch()
+    {
+        var untitled = s_tabA with { Title = null };
+        var tabB = s_tabA with { Title = "Beta — Mozilla Firefox" };
+
+        Assert.True(DictationOrchestrator.IsSameWindowAndTab(untitled, untitled with { }, allowUntitled: true));
+        Assert.False(DictationOrchestrator.IsSameWindowAndTab(untitled, untitled with { WindowId = "43" }, allowUntitled: true));
+        Assert.False(DictationOrchestrator.IsSameWindowAndTab(s_tabA, tabB, allowUntitled: true));
+        Assert.False(DictationOrchestrator.IsSameWindowAndTab(s_tabA, untitled, allowUntitled: true));
+    }
 }
