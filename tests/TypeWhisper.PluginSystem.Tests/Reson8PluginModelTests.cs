@@ -566,7 +566,7 @@ public partial class Reson8PluginTests
 
     private static int FreeTcpPort()
     {
-        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        using var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
         probe.Start();
         var port = ((IPEndPoint)probe.LocalEndpoint).Port;
         probe.Stop();
