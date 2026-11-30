@@ -16,6 +16,7 @@ public static partial class VoiceCommandParser
     private static readonly Regex s_newLineSuffix = BuildSuffixRegex("new line");
     private static readonly Regex s_cancelSuffix = BuildSuffixRegex("cancel");
 
+    /// <summary>Strips trailing spoken commands from <paramref name="text" /> and returns the resulting text and insertion flags.</summary>
     /// <param name="text">The transcribed text.</param>
     /// <param name="recognizePressEnter">False keeps a trailing "press enter" as words.</param>
     public static VoiceCommandParseResult Parse(string text, bool recognizePressEnter = true)
