@@ -306,6 +306,12 @@ internal sealed class FakeProcessRunner : IProcessRunner
         {
             Exit.SetResult(new ProcessRunResult(true, false, exitCode, stdout, string.Empty));
         }
+
+        /// <summary>Lets a test's cleanup release the command whether or not the test already did.</summary>
+        public void TryExitWith(int exitCode = 0)
+        {
+            Exit.TrySetResult(new ProcessRunResult(true, false, exitCode, string.Empty, string.Empty));
+        }
     }
 
     public sealed record Invocation(
