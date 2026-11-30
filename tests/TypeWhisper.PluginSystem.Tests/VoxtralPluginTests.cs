@@ -428,9 +428,9 @@ public class VoxtralPluginTests
         var content = new UnreadableContent();
         using var invoker = new HttpMessageInvoker(new MistralErrorHandler(new StubHttpMessageHandler((_, _) =>
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = content }))));
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.mistral.ai/v1/models");
 
-        await Assert.ThrowsAsync<HttpRequestException>(() => invoker.SendAsync(
-            new HttpRequestMessage(HttpMethod.Get, "https://api.mistral.ai/v1/models"), CancellationToken.None));
+        await Assert.ThrowsAsync<HttpRequestException>(() => invoker.SendAsync(request, CancellationToken.None));
 
         Assert.True(content.Disposed);
     }
