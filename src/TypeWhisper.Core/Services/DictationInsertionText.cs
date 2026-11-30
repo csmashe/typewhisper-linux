@@ -58,11 +58,13 @@ public static partial class DictationInsertionText
         result.AddRange(trailing);
         if (result.Count == 0) return "";
         var formatted = string.Concat(result);
-        if (previous is not null &&
-            ShouldInsertSpace(before.Count > 1 ? before[^2] : null, previous, result[0], result.Count > 1 ? result[1] : next))
-            formatted = " " + formatted;
+        var spaceBefore = previous is not null &&
+            ShouldInsertSpace(before.Count > 1 ? before[^2] : null, previous, result[0], result.Count > 1 ? result[1] : next);
+        if (spaceBefore) formatted = " " + formatted;
+        // A lone quote that got a space before it opens a quotation, so it takes none after it.
         if (next is not null &&
-            ShouldInsertSpace(result.Count > 1 ? result[^2] : previous, result[^1], next, after.Count > 1 ? after[1] : null))
+            ShouldInsertSpace(result.Count > 1 ? result[^2] : spaceBefore ? " " : previous, result[^1], next,
+                after.Count > 1 ? after[1] : null))
             formatted += " ";
         return formatted;
     }

@@ -74,6 +74,7 @@ public sealed class DictationInsertionTextTests
     // A straight double quote before a word opens a quotation; a closing quote or an apostrophe still gets no space.
     [InlineData("\"world\"", 0, 0, "Hello", "Hello ")]
     [InlineData("Hello", 5, 0, "\"world\"", " \"world\"")]
+    [InlineData("Helloworld", 5, 0, "\"", " \"")]
     [InlineData("He said \"\"", 9, 0, "hello", "hello")]
     [InlineData("He said \"\" and left", 9, 0, "hello", "hello")]
     [InlineData("'s book", 0, 0, "John", "John")]
