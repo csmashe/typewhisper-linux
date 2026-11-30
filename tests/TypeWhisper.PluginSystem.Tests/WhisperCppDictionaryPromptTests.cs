@@ -105,6 +105,21 @@ public partial class WhisperCppPluginTests
     public void SupplementaryLettersCountAsOneLetterEach(string text, string prompt, bool suspected) =>
         Assert.Equal(suspected, DictionaryPromptEcho.IsSuspected(text, prompt));
 
+    [Theory]
+    [InlineData("e\u0301", "\u00e9")]
+    [InlineData("\u00e9", "e\u0301")]
+    [InlineData("\u00e9cole", "e\u0301clair")]
+    public void PrecomposedAndDecomposedLettersMatch(string text, string prompt) =>
+        Assert.True(DictionaryPromptEcho.IsSuspected(text, prompt));
+
+    [Theory]
+    [InlineData("OpenAI", true)]
+    [InlineData("(music) OpenAI", true)]
+    [InlineData("[BLANK_AUDIO]", true)]
+    [InlineData("music", false)]
+    public void ParenthesizedTermsStayInThePrompt(string text, bool suspected) =>
+        Assert.Equal(suspected, DictionaryPromptEcho.IsSuspected(text, "Kwyjibo, (OpenAI), Hillger"));
+
     [Fact]
     public async Task EchoedTermsOverSilenceAreDiscarded()
     {
