@@ -853,13 +853,14 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal("PUT", Assert.Single(get.Content.Headers.Allow));
     }
 
-    private static Task<HttpResponseMessage> PutBrowserContextAsync(
+    private static async Task<HttpResponseMessage> PutBrowserContextAsync(
         HttpClient client,
         string json,
         string path = "/v1/browser/context"
     )
     {
-        return client.PutAsync(path, new StringContent(json, Encoding.UTF8, "application/json"));
+        using var content = new StringContent(json, Encoding.UTF8, "application/json");
+        return await client.PutAsync(path, content);
     }
 
     [Fact]
