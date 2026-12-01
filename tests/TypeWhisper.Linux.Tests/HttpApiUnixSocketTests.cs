@@ -231,6 +231,81 @@ public sealed class HttpApiUnixSocketTests
         }
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("?await_download=1")]
+    public async Task ModelLoadReportsUnconfiguredCloudEngine(string query)
+    {
+        var engine = new UnconfiguredCloudTranscriptionEngine();
+        using var fixture = new ApiFixture(transcriptionEngine: engine);
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var content = new StringContent("""{"engine":"test-cloud"}""", Encoding.UTF8, "application/json");
+
+        using var response = await client.PostAsync("/v1/models/load" + query, content);
+
+        await AssertProviderNotConfiguredAsync(response);
+        Assert.Null(fixture.Models.ActiveModelId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LocalFileEndpointReportsUnconfiguredCloudEngine(bool awaitDownload)
+    {
+        var engine = new UnconfiguredCloudTranscriptionEngine();
+        using var fixture = new ApiFixture(
+            transcriptionEngine: engine,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new
+            {
+                path = fixture.CreateSupportedAudioFile(),
+                engine = engine.ProviderId,
+                await_download = awaitDownload,
+            }),
+            Encoding.UTF8,
+            "application/json");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        await AssertProviderNotConfiguredAsync(response);
+        Assert.Equal(0, engine.Calls);
+    }
+
+    private static async Task AssertProviderNotConfiguredAsync(HttpResponseMessage response)
+    {
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("provider_not_configured", json.RootElement.GetProperty("reason").GetString());
+        Assert.Equal(
+            "Test cloud is not configured. Add its credentials in the plugin settings.",
+            json.RootElement.GetProperty("error").GetString());
+    }
+
+    private sealed class UnconfiguredCloudTranscriptionEngine : ITranscriptionEngineRole
+    {
+        public int Calls { get; private set; }
+        public string PluginId => "test-cloud";
+        public string ProviderId => "test-cloud";
+        public string ProviderDisplayName => "Test cloud";
+        public bool IsConfigured => false;
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new(SelectedModelId, "Test")];
+        public string SelectedModelId => "test";
+        public bool SupportsTranslation => false;
+
+        public void SelectModel(string modelId) { }
+        public Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult(new PluginTranscriptionResult("transcribed", "en", 1));
+        }
+    }
+
     [Fact]
     public async Task ModelUnloadThenDeleteRemovesOnlyUnloadedFiles()
     {
