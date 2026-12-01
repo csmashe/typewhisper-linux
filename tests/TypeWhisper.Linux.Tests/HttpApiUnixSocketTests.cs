@@ -2270,6 +2270,47 @@ public sealed class HttpApiUnixSocketTests
         );
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UndecodableAudioReturnsBadRequestAndServerKeepsAnswering(bool upload)
+    {
+        using var fixture = new ApiFixture(
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited,
+                1,
+                [],
+                "Error opening input files: Invalid data found when processing input"u8.ToArray(),
+                ProcessOutputStatus.Complete,
+                null
+            )
+        );
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using HttpContent content = upload
+            ? new ByteArrayContent("fixture deliberately invalid"u8.ToArray())
+            : new StringContent(
+                $$"""{"path":{{JsonSerializer.Serialize(fixture.CreateSupportedAudioFile())}}}""",
+                Encoding.UTF8,
+                "application/json"
+            );
+        if (upload)
+        {
+            content.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
+        }
+
+        using var response = await client.PostAsync(upload ? "/v1/transcribe" : "/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        using var json = JsonDocument.Parse(body);
+        Assert.Equal("Audio could not be decoded", json.RootElement.GetProperty("error").GetString());
+        Assert.Equal("audio_decode_failed", json.RootElement.GetProperty("reason").GetString());
+        Assert.DoesNotContain("Invalid data", body);
+        using var status = await client.GetAsync("/v1/status");
+        Assert.Equal(HttpStatusCode.OK, status.StatusCode);
+    }
+
     [Fact]
     public async Task LocalFileEndpointSuccessfulFallbackProbePassesFormatGate()
     {

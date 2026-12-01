@@ -95,6 +95,46 @@ public sealed class AudioFileServiceTests
         }
     }
 
+    [Theory]
+    [InlineData(ProcessRunStatus.Exited, 1, typeof(AudioDecodeException))]
+    [InlineData(ProcessRunStatus.OutputLimitExceeded, null, typeof(InvalidOperationException))]
+    public async Task LoadAudioAsWavAsync_failure_kind_selects_exception(
+        ProcessRunStatus status,
+        int? exitCode,
+        Type expected
+    )
+    {
+        var directory = TestPaths.CreateTempDirectory("audio-file-service");
+        var filePath = Path.Join(directory, "clip.wav");
+        try
+        {
+            await File.WriteAllBytesAsync(filePath, [1]);
+            var runner = new FakeProcessRunner
+            {
+                SupervisorDefault = new ProcessRunOutcome(
+                    status,
+                    exitCode,
+                    [],
+                    "Invalid data found when processing input\n"u8.ToArray(),
+                    ProcessOutputStatus.Complete,
+                    null
+                ),
+            };
+            var service = CreateService(runner);
+
+            var error = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
+                service.LoadAudioAsWavAsync(filePath)
+            );
+
+            Assert.Equal(expected, error.GetType());
+            Assert.Equal("Invalid data found when processing input", error.Message);
+        }
+        finally
+        {
+            TestPaths.DeleteDirectory(directory);
+        }
+    }
+
     [Fact]
     public async Task IsSupportedAsync_known_extension_does_not_probe()
     {

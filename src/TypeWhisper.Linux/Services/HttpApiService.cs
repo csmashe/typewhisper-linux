@@ -2134,6 +2134,21 @@ public sealed partial class HttpApiService : IDisposable
                 )
             );
         }
+        catch (AudioDecodeException ex)
+        {
+            // ffmpeg's message names the server-side temp file, so it stays in the log.
+            Trace.WriteLine($"[HttpApiService] Audio could not be decoded: {ex.Message}");
+            return (
+                400,
+                Serialize(
+                    new
+                    {
+                        error = "Audio could not be decoded",
+                        reason = "audio_decode_failed",
+                    }
+                )
+            );
+        }
 
         // Hold the lease only around TranscribeAsync so no concurrent caller
         // can swap the shared plugin's model mid-run.

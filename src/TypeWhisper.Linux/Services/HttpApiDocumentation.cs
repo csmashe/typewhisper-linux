@@ -88,7 +88,7 @@ internal static class HttpApiDocumentation
         it is restricted to the current user and removed when the API stops.</p>
         <h2>Status codes</h2>
         <table><thead><tr><th>Code</th><th>Meaning</th></tr></thead><tbody>
-        <tr><td>400</td><td>Invalid request, options, or JSON.</td></tr>
+        <tr><td>400</td><td>Invalid request, options, or JSON, or audio that cannot be decoded.</td></tr>
         <tr><td>401</td><td>Missing or invalid bearer token.</td></tr>
         <tr><td>403</td><td>Forbidden origin or host. Web page origins are blocked; browser extension origins are allowed.</td></tr>
         <tr><td>404</td><td>Unknown route or requested resource.</td></tr>

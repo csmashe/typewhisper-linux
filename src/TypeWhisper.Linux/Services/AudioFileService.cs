@@ -174,13 +174,17 @@ public sealed class AudioFileService
         if (!result.Succeeded)
         {
             var stderr = result.StandardErrorText;
-            throw new InvalidOperationException(
-                string.IsNullOrWhiteSpace(stderr)
-                    ? "ffmpeg failed to load the file."
-                    : stderr.Trim()
-            );
+            var message = string.IsNullOrWhiteSpace(stderr)
+                ? "ffmpeg failed to load the file."
+                : stderr.Trim();
+            // A non-zero exit is ffmpeg rejecting the input itself.
+            throw result is { Status: ProcessRunStatus.Exited, ExitCode: not null }
+                ? new AudioDecodeException(message)
+                : new InvalidOperationException(message);
         }
 
         return result.StandardOutput;
     }
 }
+
+public sealed class AudioDecodeException(string message) : InvalidOperationException(message);
