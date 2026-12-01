@@ -1,6 +1,7 @@
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Security.Cryptography;
+using System.Text.Json;
 using TypeWhisper.Plugins.Shared.Net;
 
 namespace TypeWhisper.Plugin.SherpaOnnx;
@@ -54,7 +55,26 @@ internal class TranscribeCppRuntimeInstaller
     /// <summary>Directory containing the extracted runtime.</summary>
     public string RuntimeDirectory => Path.Join(_runtimeRoot, "native");
 
-    private bool IsInstalled => s_coreRuntimeFiles.All(file => File.Exists(Path.Join(RuntimeDirectory, file)));
+    // A cache whose contract.json no longer validates is reinstalled, or every load would fall back to CPU.
+    private bool IsInstalled
+    {
+        get
+        {
+            if (!s_coreRuntimeFiles.All(file => File.Exists(Path.Join(RuntimeDirectory, file))))
+                return false;
+            try
+            {
+                TranscribeCppRuntime.ValidateContract(RuntimeDirectory);
+                return true;
+            }
+            catch (Exception ex)
+                when (ex is IOException or UnauthorizedAccessException or InvalidDataException
+                          or JsonException or InvalidOperationException)
+            {
+                return false;
+            }
+        }
+    }
 
     /// <summary>Downloads and unpacks the runtime if needed. Concurrency-safe and idempotent.</summary>
     public virtual async Task EnsureInstalledAsync(IProgress<double>? progress, CancellationToken ct)
@@ -101,7 +121,7 @@ internal class TranscribeCppRuntimeInstaller
 
             if (!IsInstalled)
                 throw new InvalidOperationException(
-                    "The transcribe.cpp runtime is incomplete after extraction; missing: "
+                    "The transcribe.cpp runtime is incomplete or invalid after extraction; missing: "
                         + string.Join(", ", s_coreRuntimeFiles.Where(f => !File.Exists(Path.Join(RuntimeDirectory, f))))
                 );
             progress?.Report(1.0);

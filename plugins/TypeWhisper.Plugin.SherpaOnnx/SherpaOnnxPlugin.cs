@@ -751,6 +751,7 @@ public sealed partial class SherpaOnnxPlugin
         // Parakeet's GGUF and the transcribe.cpp runtime download on the first Vulkan load, outside the
         // lock like the CUDA runtime. Models without a GGUF run on sherpa-onnx's CPU path instead.
         string? vulkanUnavailableDetail = null;
+        var vulkanNeedsRestart = false;
         if (string.Equals(desiredProvider, "vulkan", StringComparison.Ordinal) && model.GpuFile is { } gpuFile)
         {
             try
@@ -811,6 +812,7 @@ public sealed partial class SherpaOnnxPlugin
                                         $"sherpa-onnx Vulkan load failed ({ex.Message}); falling back to CPU."
                                     );
                                     vulkanUnavailableDetail = ex.Message;
+                                    vulkanNeedsRestart = ex is TranscribeCppNoVulkanDeviceException;
                                 }
                             }
 
@@ -859,7 +861,7 @@ public sealed partial class SherpaOnnxPlugin
                         // to CPU pins "cuda" above, so CUDA is reachable again by a reload — no
                         // restart (matches CreateLoadedAccelerationStatus / the swap logic).
                         AccelerationStatus = vulkanUnavailableDetail is not null
-                            ? CreateVulkanUnavailableStatus(vulkanUnavailableDetail)
+                            ? CreateVulkanUnavailableStatus(vulkanUnavailableDetail, vulkanNeedsRestart)
                             : cudaUnavailableDetail is null
                             ? CreateLoadedStatusForModel(model, activeProvider, AccelerationPreference)
                             : CreateCudaUnavailableStatus(
@@ -1139,7 +1141,7 @@ public sealed partial class SherpaOnnxPlugin
         {
             return (_vulkanSessionFactory ?? CreateVulkanSession)(runtime, path);
         }
-        catch (Exception ex) when (!TranscribeCppRuntime.HasFailed)
+        catch (Exception ex) when (!TranscribeCppRuntime.HasFailed && ex is not TranscribeCppNoVulkanDeviceException)
         {
             // A cached file can keep its size and header yet be damaged inside. Hashing every load would
             // cost seconds, so the pin is checked only after a failed open; a matching file is kept.
@@ -1170,7 +1172,7 @@ public sealed partial class SherpaOnnxPlugin
         );
         var device =
             TranscribeCppRuntime.PreferredVulkanDevice(TranscribeCppRuntime.Devices())
-            ?? throw new InvalidOperationException("transcribe.cpp found no Vulkan graphics card.");
+            ?? throw new TranscribeCppNoVulkanDeviceException();
         return TranscribeCppSession.Open(modelPath, device, Math.Max(1, Environment.ProcessorCount / 2));
     }
 
@@ -1229,34 +1231,17 @@ public sealed partial class SherpaOnnxPlugin
                     if (model.SupportsTranslation)
                         EnsureCanaryLanguage(language, translate);
 
-                    var recognizer = _recognizer;
-                    var gpu = _gpuSession;
-                    var coordinator = new SherpaDecodeCoordinator(
-                        chunk =>
-                        {
-                            if (gpu is not null)
-                                return ToDecodeChunk(gpu.Transcribe(chunk, ct));
-                            using var stream = recognizer!.CreateStream();
-                            stream.AcceptWaveform(SherpaDecodeCoordinator.SampleRate, chunk);
-                            ct.ThrowIfCancellationRequested();
-                            recognizer.Decode(stream);
-                            ct.ThrowIfCancellationRequested();
-                            var result = stream.Result;
-                            // result.Durations is garbage in this binding; see SherpaNativeDurations.
-                            return new SherpaDecodeChunk(
-                                result.Text,
-                                result.Tokens,
-                                result.Timestamps,
-                                SherpaNativeDurations.Read(stream, result.Timestamps)
-                            );
-                        },
-                        message => _host?.Log(PluginLogLevel.Warning, message)
-                    );
-                    var decoded = coordinator.Decode(
-                        audioSamples,
-                        model.SupportsTranslation,
-                        ct
-                    );
+                    SherpaDecodeResult decoded;
+                    try
+                    {
+                        decoded = DecodeLoaded(audioSamples, model.SupportsTranslation, ct);
+                    }
+                    catch (TranscribeCppBackendException ex) when (_gpuSession is not null && !ct.IsCancellationRequested)
+                    {
+                        // transcribe.h: a run's backend error is recoverable; redo the whole recording on the CPU.
+                        SwitchGpuSessionToCpu(model, ex.Message);
+                        decoded = DecodeLoaded(audioSamples, model.SupportsTranslation, ct);
+                    }
 
                     ct.ThrowIfCancellationRequested();
                     return new PluginTranscriptionResult(
@@ -1272,6 +1257,58 @@ public sealed partial class SherpaOnnxPlugin
             },
             ct
         );
+    }
+
+    // Called under _sync with the loaded recognizer or GPU session.
+    private SherpaDecodeResult DecodeLoaded(float[] audioSamples, bool parseCanaryPayload, CancellationToken ct)
+    {
+        var recognizer = _recognizer;
+        var gpu = _gpuSession;
+        return new SherpaDecodeCoordinator(
+            chunk =>
+            {
+                if (gpu is not null)
+                    return ToDecodeChunk(gpu.Transcribe(chunk, ct));
+                using var stream = recognizer!.CreateStream();
+                stream.AcceptWaveform(SherpaDecodeCoordinator.SampleRate, chunk);
+                ct.ThrowIfCancellationRequested();
+                recognizer.Decode(stream);
+                ct.ThrowIfCancellationRequested();
+                var result = stream.Result;
+                // result.Durations is garbage in this binding; see SherpaNativeDurations.
+                return new SherpaDecodeChunk(
+                    result.Text,
+                    result.Tokens,
+                    result.Timestamps,
+                    SherpaNativeDurations.Read(stream, result.Timestamps)
+                );
+            },
+            message => _host?.Log(PluginLogLevel.Warning, message)
+        ).Decode(audioSamples, parseCanaryPayload, ct);
+    }
+
+    // Called under _sync. Replaces the failed GPU session with the sherpa CPU recognizer for this load;
+    // the next load tries the graphics card again.
+    private void SwitchGpuSessionToCpu(ModelDefinition model, string detail)
+    {
+        _host?.Log(
+            PluginLogLevel.Warning,
+            $"sherpa-onnx Vulkan decode failed ({detail}); decoding the recording again on the CPU."
+        );
+        _gpuSession?.Dispose();
+        _gpuSession = null;
+        try
+        {
+            _recognizer = CreateRecognizer(model, _loadedModelDir!, "cpu");
+        }
+        catch
+        {
+            UnloadRecognizerUnsafe();
+            throw;
+        }
+
+        _loadedNativeProvider ??= _cudaOrtRuntimeWired ? "cuda" : "cpu";
+        AccelerationStatus = CreateVulkanUnavailableStatus(detail);
     }
 
     // Called under _sync with the loaded Qwen recognizer.
@@ -2004,13 +2041,14 @@ public sealed partial class SherpaOnnxPlugin
             RequiresRestart: requiresRestart
         );
 
-    // A failed transcribe.cpp start stays failed in this process; only a new worker retries it.
-    private static TranscriptionAccelerationStatus CreateVulkanUnavailableStatus(string detail) =>
+    // A failed transcribe.cpp start, or one that registered no Vulkan device, stays that way in this
+    // process; only a new worker retries it.
+    private static TranscriptionAccelerationStatus CreateVulkanUnavailableStatus(string detail, bool noVulkanDevice = false) =>
         new(
             TranscriptionAccelerationBackend.Cpu,
             "Using CPU",
             $"Vulkan unavailable: {detail}",
-            RequiresRestart: TranscribeCppRuntime.HasFailed
+            RequiresRestart: TranscribeCppRuntime.HasFailed || noVulkanDevice
         );
 
     private void EnsureCanaryLanguage(string? language, bool translate)

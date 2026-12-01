@@ -3,10 +3,12 @@ extern alias SherpaOnnx;
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Moq;
+using OfflineRecognizer = SherpaOnnx.OfflineRecognizer;
 using SherpaOnnx::TypeWhisper.Plugin.SherpaOnnx;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
@@ -309,6 +311,99 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         Assert.True(File.Exists(gguf));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task VulkanLoad_NeedsARestartOnlyWhenTheRuntimeStartedWithoutAVulkanDevice(bool noVulkanDevice)
+    {
+        // Not disposed: that frees the stub recognizer through the native library.
+        var plugin = CreatePlugin(new FakeRepository());
+        plugin.SetVulkanDependenciesForTests(
+            new FakeVulkanInstaller(_root),
+            (_, _) => throw (noVulkanDevice
+                ? new TranscribeCppNoVulkanDeviceException()
+                : new InvalidOperationException("transcribe.cpp could not load the model: out of memory"))
+        );
+        plugin.SetParakeetRecognizerFactoryForTests((_, _) => CreateStubRecognizer());
+        WriteOnnxFiles();
+        await File.WriteAllBytesAsync(Path.Join(_root, "Models", ModelId, "model.gguf"), s_gguf);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+
+        Assert.Equal(TranscriptionAccelerationBackend.Cpu, plugin.AccelerationStatus.ActiveBackend);
+        Assert.Equal(noVulkanDevice, plugin.AccelerationStatus.RequiresRestart);
+    }
+
+    [Fact]
+    public async Task Transcribe_DecodesTheRecordingAgainOnTheCpuWhenTheGraphicsCardFails()
+    {
+        var plugin = CreatePlugin(new FakeRepository());
+        var session = new FakeGpuSession
+        {
+            OnTranscribe = _ => throw new TranscribeCppBackendException("transcribe.cpp failed: backend error"),
+        };
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) => session);
+        var providers = new List<string>();
+        plugin.SetParakeetRecognizerFactoryForTests((_, requested) =>
+        {
+            providers.Add(requested);
+            return CreateStubRecognizer();
+        });
+        WriteOnnxFiles();
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        Assert.Empty(providers);
+
+        // The stub recognizer cannot decode, so reaching it is the retry on the CPU.
+        var error = await Assert.ThrowsAnyAsync<Exception>(() =>
+            plugin.TranscribeAsync(Wav(seconds: 2), null, false, null, CancellationToken.None));
+
+        Assert.IsNotType<TranscribeCppBackendException>(error);
+        Assert.Equal(["cpu"], providers);
+        Assert.Equal(1, session.Calls);
+        Assert.True(session.Disposed);
+        Assert.Equal(ModelId, plugin.LoadedModelIdForTests);
+        Assert.Equal(TranscriptionAccelerationBackend.Cpu, plugin.AccelerationStatus.ActiveBackend);
+        Assert.Equal("Vulkan unavailable: transcribe.cpp failed: backend error", plugin.AccelerationStatus.Detail);
+        Assert.False(plugin.AccelerationStatus.RequiresRestart);
+        Assert.Equal("vulkan", plugin.ComputeBackendForTests);
+    }
+
+    [Fact]
+    public async Task Transcribe_DoesNotRetryACancelledRecordingOnTheCpu()
+    {
+        using var plugin = CreatePlugin(new FakeRepository());
+        using var cancel = new CancellationTokenSource();
+        var session = new FakeGpuSession
+        {
+            // A backend error that lands after the cancel must not start a CPU decode either.
+            OnTranscribe = _ =>
+            {
+                // ReSharper disable once AccessToDisposedClosure -- runs inside the awaited TranscribeAsync, before cancel is disposed.
+                cancel.Cancel();
+                throw new TranscribeCppBackendException("transcribe.cpp failed: backend error");
+            },
+        };
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) => session);
+        string? provider = null;
+        plugin.SetParakeetRecognizerFactoryForTests((_, requested) =>
+        {
+            provider = requested;
+            throw new InvalidOperationException("must not fall back");
+        });
+        WriteOnnxFiles();
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+
+        await Assert.ThrowsAsync<TranscribeCppBackendException>(() =>
+            plugin.TranscribeAsync(Wav(seconds: 2), null, false, null, cancel.Token));
+
+        Assert.Null(provider);
+        Assert.False(session.Disposed);
+        Assert.Equal(TranscriptionAccelerationBackend.Vulkan, plugin.AccelerationStatus.ActiveBackend);
+    }
+
     [Fact]
     public async Task VulkanChoice_RunsQwenOnTheCpu()
     {
@@ -401,8 +496,38 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         Assert.Throws<InvalidDataException>(() => TranscribeCppRuntimeInstaller.VerifyArchive(path));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RuntimeCache_IsReinstalledOnlyWhenItsContractIsInvalid(bool truncated)
+    {
+        var server = new FakeRepository();
+        var installer = new TranscribeCppRuntimeInstaller(_root, new HttpClient(server));
+        Directory.CreateDirectory(installer.RuntimeDirectory);
+        foreach (var name in new[] { "libtranscribe.so", "libggml.so", "libggml-base.so", "libggml-vulkan.so", "libggml-cpu-x64.so" })
+            await File.WriteAllTextAsync(Path.Join(installer.RuntimeDirectory, name), "elf");
+        const string contract = $$"""{"version":"{{TranscribeCppNative.Version}}","header_hash":"{{TranscribeCppNative.HeaderHash}}"}""";
+        await File.WriteAllTextAsync(
+            Path.Join(installer.RuntimeDirectory, "contract.json"),
+            truncated ? contract[..12] : contract
+        );
+
+        if (truncated)
+        {
+            // The fake serves the wrong bytes, so the pinned archive check rejects the replacement.
+            await Assert.ThrowsAsync<InvalidDataException>(() => installer.EnsureInstalledAsync(null, CancellationToken.None));
+            Assert.Equal(["/handy-computer/transcribe.cpp/releases/download/v0.3.1/" + TranscribeCppRuntimeInstaller.AssetFileName], server.RequestedPaths);
+        }
+        else
+        {
+            await installer.EnsureInstalledAsync(null, CancellationToken.None);
+            Assert.Empty(server.RequestedPaths);
+        }
+    }
+
     // Runs the real runtime and GGUF on this machine's graphics card when both are given:
-    // TW_TRANSCRIBE_CPP_RUNTIME (the extracted archive), TW_PARAKEET_GGUF and TW_PARAKEET_WAV (16 kHz mono).
+    // TW_TRANSCRIBE_CPP_RUNTIME (the extracted archive), TW_PARAKEET_GGUF, and TW_PARAKEET_WAV: LibriSpeech
+    // test-clean utterance 1089-134686-0000 ("He hoped there would be stew for dinner, ...") as a 16 kHz mono WAV.
     [LocalTranscribeCppFact]
     public async Task LocalVulkanLoad_TranscribesSpeechOnTheGraphicsCard()
     {
@@ -446,6 +571,16 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         using var ln = System.Diagnostics.Process.Start("ln", [source, destination]);
         ln.WaitForExit();
         Assert.Equal(0, ln.ExitCode);
+    }
+
+    // A recognizer with a null native handle, as in SherpaOnnxCanaryLanguageSwitchTests.
+    private static OfflineRecognizer CreateStubRecognizer()
+    {
+        var recognizer = (OfflineRecognizer)RuntimeHelpers.GetUninitializedObject(typeof(OfflineRecognizer));
+#pragma warning disable CA1816 // Its finalizer would call the native library, which the test host can't load.
+        GC.SuppressFinalize(recognizer);
+#pragma warning restore CA1816
+        return recognizer;
     }
 
     private SherpaOnnxPlugin CreatePlugin(FakeRepository server, long? ggufSize = null, string? ggufSha = null, string? root = null)
@@ -585,6 +720,8 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
 
     private sealed class FakeGpuSession : IParakeetGpuSession
     {
+        public Func<CancellationToken, TranscribeCppResult>? OnTranscribe { get; init; }
+
         public int Calls { get; private set; }
 
         public bool Disposed { get; private set; }
@@ -595,6 +732,8 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         public TranscribeCppResult Transcribe(float[] samples, CancellationToken cancellationToken)
         {
             Calls++;
+            if (OnTranscribe is not null)
+                return OnTranscribe(cancellationToken);
             return new TranscribeCppResult("Hello there.", [
                 new TranscribeCppToken(" Hello", .2, .6),
                 new TranscribeCppToken(" there", .7, 1.1),

@@ -10,7 +10,7 @@ The exports are int8-quantized ONNX conversions of the original NeMo checkpoints
 
 ## Vulkan runtime and GGUF models
 
-Neither the runtime nor the GGUF models are part of this package. When Vulkan is chosen as the acceleration, the plugin downloads them on the next Parakeet load and checks each against a pinned size and SHA-256 before it is used.
+Neither the runtime nor the GGUF models are part of this package. When Vulkan is chosen as the acceleration, the plugin downloads them on the next Parakeet load and checks each download against its pinned size and SHA-256.
 
 - **transcribe.cpp 0.3.1** — the transcribe.cpp authors, [MIT](https://github.com/handy-computer/transcribe.cpp). The plugin downloads the `transcribe-native-0.3.1-linux-x86_64-cpu-vulkan` release archive and keeps its `.so` libraries, `contract.json` and the license texts in its `licenses` folder.
 - **ggml** (vendored in transcribe.cpp) — the ggml authors, [MIT](https://github.com/ggml-org/ggml).

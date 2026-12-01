@@ -19,6 +19,7 @@ internal static class TranscribeCppNative
     internal const string HeaderHash = "57b1af43650f195d";
 
     internal const int Ok = 0;
+    internal const int ErrBackend = 8;
 
     internal const int BackendVulkan = 3;
 
@@ -411,6 +412,13 @@ internal static class TranscribeCppRuntime
         name == TranscribeCppNative.LibraryName ? s_library : IntPtr.Zero;
 }
 
+/// <summary>A run failed in the graphics backend; transcribe.h says a CPU load can retry it in this process.</summary>
+internal sealed class TranscribeCppBackendException(string message) : InvalidOperationException(message);
+
+/// <summary>transcribe.cpp started without a Vulkan device; its registry stays that way until the worker restarts.</summary>
+internal sealed class TranscribeCppNoVulkanDeviceException()
+    : InvalidOperationException("transcribe.cpp found no Vulkan graphics card.");
+
 /// <summary>A Parakeet model loaded on the graphics card; the plugin serializes calls.</summary>
 internal interface IParakeetGpuSession : IDisposable
 {
@@ -504,6 +512,8 @@ internal sealed class TranscribeCppSession : IParakeetGpuSession
             {
                 var status = TranscribeCppNative.transcribe_run(_session, samples, samples.Length, ref parameters);
                 cancellationToken.ThrowIfCancellationRequested();
+                if (status == TranscribeCppNative.ErrBackend)
+                    throw new TranscribeCppBackendException("transcribe.cpp failed: " + TranscribeCppNative.StatusText(status));
                 if (status != TranscribeCppNative.Ok)
                     throw new InvalidOperationException("transcribe.cpp failed: " + TranscribeCppNative.StatusText(status));
             }
