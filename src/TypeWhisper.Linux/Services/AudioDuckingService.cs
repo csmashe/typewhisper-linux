@@ -170,8 +170,14 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     // Test seam: runs after a set-volume exits, before the duck settles it.
     internal Action? DuckCommandExited { get; init; }
 
+    // Test seam: runs after the pass settles a set-volume, before it journals what the settle dropped.
+    internal Action? DuckSettled { get; init; }
+
     // Test seam: runs after the pass journals its planned ducks, before any of them launches.
     internal Action? DuckPlansJournaled { get; init; }
+
+    // Test seam: runs after a stream's inherited restore is journaled, before the stream is tracked.
+    internal Action? InheritedRestoreJournaled { get; init; }
 
     // A failed restore is retried once this task completes; null leaves it to the next recording's stop.
     internal Func<Task>? RestoreRetryWait { get; init; }
@@ -260,6 +266,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
         bool stillRunning;
         var landedAfterShutdownRestore = false;
+        var restoreDropped = false;
         lock (_volumesGate)
         {
             stillRunning = inFlightDuck is { Settled: false, Command.IsCompleted: false };
@@ -282,8 +289,13 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             else
             {
                 // An earlier shutdown call may have restored without it; whoever settles it owes the undo.
-                landedAfterShutdownRestore = SettleDuck(inFlightDuck);
+                landedAfterShutdownRestore = SettleDuck(inFlightDuck, out restoreDropped);
             }
+        }
+
+        if (restoreDropped)
+        {
+            WriteJournal();
         }
 
         if (landedAfterShutdownRestore)
@@ -463,17 +475,31 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             .ToHashSet(StringComparer.Ordinal);
 
         // Removed together at the end, so a mid-pass claim write never journals one entry's removal (and its claims) early.
-        List<(JournalEntry Entry, bool StreamAlive, List<string>? Awaited)> settled = [];
-        var inherited = false;
-        foreach (var pendingEntry in pending)
+        // Positions into pending, which an inheritance updates for every entry it excludes the stream from.
+        List<(int Position, bool StreamAlive, List<string>? Awaited)> settled = [];
+        for (var position = 0; position < pending.Count; position++)
         {
-            var entry = pendingEntry;
+            var entry = pending[position];
             var allRepaired = true;
             var anyMatched = false;
             // Streams left to another entry's repair; the entry stays pending if one of them fails.
             List<string>? awaited = null;
             var streamAlive = entry.IsOwnStream(entry.InputId, serverCookie)
                 && sinkInputs.Exists(input => input.Id == entry.InputId);
+            // Nothing to restore; settling it keeps its live stream from becoming another entry's replacement.
+            if (entry.NeverStarted)
+            {
+                // Another layout can't be compared, so the stream stays out of this pass's ducks, as for any entry.
+                if (streamAlive && sinkInputs.Find(input => input.Id == entry.InputId)?.Volumes.Length != entry.Ducked.Length)
+                {
+                    unrepaired.Add(entry.InputId);
+                    continue;
+                }
+
+                settled.Add((position, streamAlive, null));
+                continue;
+            }
+
             for (var index = 0; index < sinkInputs.Count; index++)
             {
                 var input = sinkInputs[index];
@@ -564,11 +590,10 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
                 if (laterDuck is not null && laterDuck.DuckSequence > entry.DuckSequence)
                 {
-                    if (InheritLaterDuck(ref entry, input, serverCookie, laterDuck))
-                    {
-                        inherited = true;
-                    }
-                    else
+                    pending[position] = entry;
+                    var inherited = InheritLaterDuck(pending, position, input, serverCookie, laterDuck);
+                    entry = pending[position];
+                    if (!inherited)
                     {
                         unrepaired.Add(input.Id);
                         allRepaired = false;
@@ -643,6 +668,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 }
             }
 
+            pending[position] = entry;
             // An entry whose id is gone and that has no identity can never match again.
             var unreachable = !anyMatched && !streamAlive && entry.Identity is null;
             if (!(anyMatched && allRepaired) && !unreachable)
@@ -650,18 +676,19 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 continue;
             }
 
-            settled.Add((entry, streamAlive, awaited));
+            settled.Add((position, streamAlive, awaited));
         }
 
         List<JournalEntry> handled = [];
         List<StreamRef> handledLiveStreams = [];
-        foreach (var (entry, streamAlive, awaited) in settled)
+        foreach (var (position, streamAlive, awaited) in settled)
         {
             if (awaited?.Exists(unrepaired.Contains) == true)
             {
                 continue;
             }
 
+            var entry = pending[position];
             handled.Add(entry);
             if (streamAlive)
             {
@@ -671,11 +698,6 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
         if (handled.Count == 0)
         {
-            if (inherited)
-            {
-                WriteJournal();
-            }
-
             return;
         }
 
@@ -739,44 +761,68 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         return true;
     }
 
-    // Restored to the later duck's original, which can sit within this entry's ducked level, so the
-    // entry's exclusion of the stream is journaled before the stream is tracked.
-    private bool InheritLaterDuck(ref JournalEntry entry, SinkInput input, string serverCookie, SavedVolumeState laterDuck)
+    // Restored to the later duck's original, which can sit within any older entry's ducked level, so every entry
+    // that could claim the stream excludes it in the journal write that keeps its restore. Updates pending to match.
+    private bool InheritLaterDuck(List<JournalEntry> pending, int position, SinkInput input, string serverCookie, SavedVolumeState laterDuck)
     {
-        var unexcluded = entry;
+        var stream = new StreamRef(input.Id, serverCookie);
+        var restore = new JournalEntry(input.Identity, input.Id, serverCookie, laterDuck.Volumes, input.Volumes, DuckSequence: laterDuck.DuckSequence);
+        List<(JournalEntry Unexcluded, JournalEntry Excluded)> excluded = [];
         lock (_volumesGate)
         {
-            var index = _pendingRestores.IndexOf(entry);
-            if (_shutDown || index < 0)
+            if (_shutDown || !_pendingRestores.Contains(pending[position]))
             {
                 return false;
             }
 
-            entry = entry with { Unrelated = [.. entry.Unrelated ?? [], new StreamRef(input.Id, serverCookie)] };
-            _pendingRestores[index] = entry;
+            for (var index = 0; index < _pendingRestores.Count; index++)
+            {
+                var other = _pendingRestores[index];
+                if (!other.Matches(input, serverCookie))
+                {
+                    continue;
+                }
+
+                _pendingRestores[index] = other with { Unrelated = [.. other.Unrelated ?? [], stream] };
+                excluded.Add((other, _pendingRestores[index]));
+            }
+
+            // A pending entry of its own until it is tracked, so a shutdown in between leaves it to the next run.
+            _pendingRestores.Add(restore);
         }
 
         if (!WriteJournal())
         {
-            // Untracked, so the entry must still be able to repair it.
+            // Untracked, so the entries must still be able to repair it.
             lock (_volumesGate)
             {
-                var index = _pendingRestores.IndexOf(entry);
-                if (index < 0)
+                _pendingRestores.Remove(restore);
+                foreach (var (unexcluded, excludedEntry) in excluded)
                 {
-                    return false;
+                    var index = _pendingRestores.IndexOf(excludedEntry);
+                    if (index >= 0)
+                    {
+                        _pendingRestores[index] = unexcluded;
+                    }
                 }
-
-                _pendingRestores[index] = unexcluded;
-                entry = unexcluded;
             }
 
             return false;
         }
 
+        foreach (var (unexcluded, excludedEntry) in excluded)
+        {
+            var index = pending.IndexOf(unexcluded);
+            if (index >= 0)
+            {
+                pending[index] = excludedEntry;
+            }
+        }
+
+        InheritedRestoreJournaled?.Invoke();
         lock (_volumesGate)
         {
-            if (_shutDown)
+            if (_shutDown || !_pendingRestores.Remove(restore))
             {
                 return false;
             }
@@ -945,9 +991,16 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             {
                 DuckCommandExited?.Invoke();
                 bool landedAfterShutdownRestore;
+                bool restoreDropped;
                 lock (_volumesGate)
                 {
-                    landedAfterShutdownRestore = SettleDuck(duck);
+                    landedAfterShutdownRestore = SettleDuck(duck, out restoreDropped);
+                }
+
+                DuckSettled?.Invoke();
+                if (restoreDropped)
+                {
+                    WriteJournal();
                 }
 
                 if (landedAfterShutdownRestore)
@@ -1042,9 +1095,11 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     }
 
     // Caller holds _volumesGate and the set has finished. Returns true when it may have lowered
-    // the stream after shutdown's restore started, so the caller must undo it.
-    private bool SettleDuck(InFlightDuck duck)
+    // the stream after shutdown's restore started, so the caller must undo it. restoreDropped: the
+    // caller must journal that the stream owes no restore.
+    private bool SettleDuck(InFlightDuck duck, out bool restoreDropped)
     {
+        restoreDropped = false;
         if (duck.Settled)
         {
             return false;
@@ -1056,12 +1111,15 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             _inFlightDuck = null;
         }
 
-        // Nothing was lowered, so no new stream starts at its level. A timeout may still have landed.
+        // Nothing was lowered: no restore, even after a crash, and no stream starts at its level. Kept tracked so a
+        // later pass never gives it a sibling's original. A timeout may still have landed.
+        // ReSharper disable once InvertIf -- inverting would duplicate the shutdown-undo return below.
         if (duck.Command is { IsCompletedSuccessfully: true, Result.Started: false }
             && _savedVolumes.TryGetValue(duck.InputId, out var state)
             && state.DuckSequence == duck.DuckSequence)
         {
             _savedVolumes[duck.InputId] = state with { SetNeverStarted = true };
+            restoreDropped = true;
         }
 
         // A timed-out set may still have landed: the server can apply it before pactl reads the reply.
@@ -1218,6 +1276,13 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 {
                     retry = false;
                     break;
+                }
+
+                // Never lowered, so there is nothing to set; until here its journal entry kept the stream unclaimed.
+                if (state.SetNeverStarted)
+                {
+                    RemoveSavedVolume(inputId);
+                    continue;
                 }
 
                 var result = SetSinkInputVolume(inputId, state.Volumes);
@@ -1395,7 +1460,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             state.ServerCookie,
             state.Volumes,
             state.Ducked,
-            DuckSequence: state.DuckSequence
+            DuckSequence: state.DuckSequence,
+            NeverStarted: state.SetNeverStarted
         );
     }
 
@@ -1733,7 +1799,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     // Identity is the server's stream-restore key, which outlives the sink input id and the server run.
     // Repairs: other streams this entry sets back to Original. Unrelated: streams that are never its replacement.
     // OwnStreamTakenOver: a later duck owns InputId's stream, so the entry only covers its app's other streams.
-    // DuckSequence: higher for a later duck.
+    // DuckSequence: higher for a later duck. NeverStarted: its set never started, so it only keeps its own stream unclaimed.
     private sealed record JournalEntry(
         string? Identity,
         string InputId,
@@ -1743,15 +1809,17 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StreamRef[]? Repairs = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StreamRef[]? Unrelated = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool OwnStreamTakenOver = false,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long DuckSequence = 0
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long DuckSequence = 0,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool NeverStarted = false
     )
     {
         public bool Matches(SinkInput input, string serverCookie)
         {
-            return IsOwnStream(input.Id, serverCookie)
+            return !NeverStarted
+                && (IsOwnStream(input.Id, serverCookie)
                 || (Identity is not null
                     && Identity == input.Identity
-                    && Unrelated?.Contains(new StreamRef(input.Id, serverCookie)) != true);
+                    && Unrelated?.Contains(new StreamRef(input.Id, serverCookie)) != true));
         }
 
         public bool IsOwnStream(string inputId, string serverCookie)
