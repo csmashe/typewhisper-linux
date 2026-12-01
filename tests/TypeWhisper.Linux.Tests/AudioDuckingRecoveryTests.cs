@@ -321,6 +321,24 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
+    public void Two_streams_of_a_ducked_app_starting_in_one_pass_are_both_restored()
+    {
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunner(
+            Stream(10, 40000, Firefox),
+            Stream(10, 20000, Firefox) + Stream(11, 20000, Firefox) + Stream(12, 20000, Firefox)
+        );
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), newStreamWatcher: watcher);
+
+        service.DuckAudio(0.5f);
+        watcher.RaiseNewStream();
+        service.RestoreAudio();
+
+        Assert.Equal(1, CountSets(runner, "11", "40000"));
+        Assert.Equal(1, CountSets(runner, "12", "40000"));
+    }
+
+    [Fact]
     public void A_stream_that_ends_while_ducked_is_restored_when_its_app_plays_again()
     {
         using var directory = new TempDirectory();
@@ -1292,6 +1310,43 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
+    public async Task A_stream_that_inherited_a_later_ducks_volume_from_a_level_no_entry_matches_is_never_raised_by_an_older_entry()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunner(
+            Stream(10, 64000, Firefox) + Stream(11, 32050, Firefox),
+            // The duck lists again before each set after the first.
+            Stream(10, 32000, Firefox) + Stream(11, 32050, Firefox),
+            // Stream 10 ends before the restore, so its entry waits for Firefox's next stream.
+            Stream(11, 16025, Firefox),
+            Stream(11, 16025, Firefox),
+            Stream(11, 32050, Firefox),
+            // A recording lowers 11 out of the old entry's reach; 12 starts at that level, and a stereo stream keeps the old entry pending.
+            Stream(11, 32050, Firefox),
+            Stream(11, 31730, Firefox) + Stream(12, 31730, Firefox) + StereoStream(30, 40000, Firefox)
+        );
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal, watcher);
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+        service.DuckAudio(0.99f);
+        watcher.RaiseNewStream();
+        service.RestoreAudio();
+        Assert.Equal(1, CountSets(runner, "12", "32050"));
+
+        // 12 now sits within tolerance of the old entry's ducked level; 13 shows the entry still repairs other streams.
+        var nextRunner = CreateRunner(
+            Stream(11, 32050, Firefox) + Stream(12, 32050, Firefox) + Stream(13, 31960, Firefox) + StereoStream(30, 40000, Firefox)
+        );
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
+        await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, CountSets(nextRunner, "13", "64000"));
+        Assert.DoesNotContain(nextRunner.InvocationsSnapshot(), invocation => invocation.Args is ["set-sink-input-volume", "12", ..]);
+    }
+
+    [Fact]
     public async Task A_stream_whose_inheritance_shutdown_interrupts_gets_the_later_ducks_volume_from_the_next_run()
     {
         using var directory = new TempDirectory();
@@ -1397,6 +1452,100 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
+    public void A_stream_whose_set_never_started_is_never_claimed_by_the_entry_a_siblings_failed_restore_leaves()
+    {
+        var watcher = new FakeStreamWatcher();
+        var runner = new FakeProcessRunner();
+        var listCalls = 0;
+        var newStreamStarted = false;
+        runner.RespondWith((_, args) => args.SequenceEqual(s_list) && listCalls++ == 0, Stream(10, 64000, Firefox) + Stream(11, 32000, Firefox));
+        // ReSharper disable once AccessToModifiedClosure -- 12 starts once the restores have given up.
+        runner.RespondWith((_, args) => args.SequenceEqual(s_list) && newStreamStarted, Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox) + Stream(12, 32000, Firefox));
+        // 11 stays where it was, at 10's ducked level.
+        runner.RespondWith((_, args) => args.SequenceEqual(s_list), Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox));
+        runner.RespondWith((_, args) => args.SequenceEqual(["info"]), $"Cookie: {ServerCookie}\n");
+        runner.FailWhen((_, args) => args.SequenceEqual(["set-sink-input-volume", "10", "64000"]), "restore denied");
+        runner.Hold(["set-sink-input-volume", "11", "16000"]).Exit.SetResult(FakeProcessRunner.NotStarted());
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), newStreamWatcher: watcher);
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+        service.RestoreAudio();
+        service.RestoreAudio();
+
+        newStreamStarted = true;
+        watcher.RaiseNewStream();
+
+        Assert.Equal(1, CountSets(runner, "12", "64000"));
+        Assert.Equal(0, CountSets(runner, "11", "64000"));
+    }
+
+    [Fact]
+    public void A_stream_whose_set_never_started_moved_to_a_siblings_ducked_level_is_never_claimed_by_the_entry_its_failed_restore_leaves()
+    {
+        var watcher = new FakeStreamWatcher();
+        var runner = new FakeProcessRunner();
+        var listCalls = 0;
+        runner.RespondWith((_, args) => args.SequenceEqual(s_list) && listCalls++ == 0, Stream(10, 64000, Firefox) + Stream(11, 50000, Firefox));
+        // The duck lists again before 11's set.
+        runner.RespondWith((_, args) => args.SequenceEqual(s_list) && listCalls == 2, Stream(10, 32000, Firefox) + Stream(11, 50000, Firefox));
+        // The user then moves 11 to 10's ducked level.
+        runner.RespondWith((_, args) => args.SequenceEqual(s_list), Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox));
+        runner.RespondWith((_, args) => args.SequenceEqual(["info"]), $"Cookie: {ServerCookie}\n");
+        runner.FailWhen((_, args) => args.SequenceEqual(["set-sink-input-volume", "10", "64000"]), "restore denied");
+        runner.Hold(["set-sink-input-volume", "11", "25000"]).Exit.SetResult(FakeProcessRunner.NotStarted());
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), newStreamWatcher: watcher);
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+        service.RestoreAudio();
+        service.RestoreAudio();
+
+        watcher.RaiseNewStream();
+
+        Assert.Equal(0, CountSets(runner, "11", "64000"));
+    }
+
+    [Fact]
+    public async Task A_stream_whose_set_never_started_keeps_its_own_volume_when_a_recording_starts_during_startup_repair()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var runner = CreateRunner(
+            Stream(10, 64000, Firefox) + Stream(11, 32000, Firefox),
+            // The duck lists again before each set after the first; 11 stays where it was, at 10's ducked level.
+            Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox)
+        );
+        runner.Hold(["set-sink-input-volume", "11", "16000"]).Exit.SetResult(FakeProcessRunner.NotStarted());
+        var crashed = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+        crashed.DuckAudio(0.5f);
+
+        // A recording starts while the startup repair runs; 12 starts at 10's ducked level in its next pass.
+        var nextRunner = CreateRunner(
+            Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox),
+            Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox) + Stream(12, 32000, Firefox)
+        );
+        var startupCookie = nextRunner.Hold(["info"]);
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
+        try
+        {
+            Assert.True(startupCookie.Launched.Wait(TimeSpan.FromSeconds(10)));
+            next.DuckAudio(0.5f);
+            startupCookie.ExitWith(stdout: $"Cookie: {ServerCookie}\n");
+        }
+        finally
+        {
+            startupCookie.TryExitWith();
+            await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        next.RestoreAudio();
+
+        Assert.Equal(1, CountSets(nextRunner, "10", "64000"));
+        Assert.Equal(1, CountSets(nextRunner, "11", "16000"));
+        Assert.Equal(0, CountSets(nextRunner, "11", "64000"));
+        Assert.Equal(1, CountSets(nextRunner, "12", "64000"));
+    }
+
+    [Fact]
     public async Task A_stream_whose_set_never_started_listed_in_another_layout_is_not_lowered_by_a_recording_during_startup_repair()
     {
         using var directory = new TempDirectory();
@@ -1459,6 +1608,7 @@ public sealed class AudioDuckingRecoveryTests
         try
         {
             Assert.True(shutDown.Wait(TimeSpan.FromSeconds(10)));
+            Assert.Equal(0, CountSets(runner, "11", "80100"));
 
             var nextRunner = CreateRunner(Stream(40, 32040, Firefox));
             var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
