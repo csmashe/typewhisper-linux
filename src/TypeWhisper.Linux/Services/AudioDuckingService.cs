@@ -468,7 +468,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         }
     }
 
-    // Returns false when the server could not be read.
+    // Returns false when the server could not be read or a repair failed in a way worth retrying.
     private bool RunPass()
     {
         // The cookie must read the same on both sides of the listing: a restart in
@@ -507,7 +507,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         return repairListed;
     }
 
-    // Returns false when a listing just before a repair failed.
+    // Returns false when a listing just before a repair failed, or a repair's set failed on a stream that is still there.
     private bool RepairRememberedVolumes(List<SinkInput> sinkInputs, string serverCookie, HashSet<string> unrepaired)
     {
         List<JournalEntry> pending;
@@ -713,9 +713,9 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                         unrepaired.Add(input.Id);
                         allRepaired = false;
                     }
-                    else if (ownStream)
+                    else
                     {
-                        // The user's level; a recording may have started during the listing.
+                        // The user's level, set on this stream since the pass listed it; a recording may have started during the listing.
                         lock (_volumesGate)
                         {
                             _ownLevelStreams.Add(new StreamRef(input.Id, serverCookie));
@@ -738,6 +738,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 {
                     unrepaired.Add(input.Id);
                     allRepaired = false;
+                    // Retried like a failed listing: no new-stream event may come for a stream that is still playing.
+                    listed &= s_vanishedSinkInputErrors.Contains(result.StandardError.Trim());
                 }
             }
 
@@ -1371,7 +1373,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             {
                 if (currentCookie is null)
                 {
-                    retry |= RecordRestoreFailure(inputId, state, "could not read the audio server cookie", tracked);
+                    retry |= RecordRestoreFailure(inputId, state, "could not read the audio server cookie", tracked, ref retired);
                     continue;
                 }
 
@@ -1388,7 +1390,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 var current = ListSinkInputs();
                 if (current is null)
                 {
-                    retry |= RecordRestoreFailure(inputId, state, "could not list the sink inputs", tracked);
+                    retry |= RecordRestoreFailure(inputId, state, "could not list the sink inputs", tracked, ref retired);
                     continue;
                 }
 
@@ -1450,11 +1452,11 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     continue;
                 }
 
-                retry |= RecordRestoreFailure(inputId, state, DescribeFailure(result), tracked);
+                retry |= RecordRestoreFailure(inputId, state, DescribeFailure(result), tracked, ref retired);
             }
             catch (Exception ex)
             {
-                retry |= RecordRestoreFailure(inputId, state, $"exception: {ex.Message}", tracked);
+                retry |= RecordRestoreFailure(inputId, state, $"exception: {ex.Message}", tracked, ref retired);
             }
         }
 
@@ -1540,10 +1542,10 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         _newStreamWatcher?.Dispose();
     }
 
-    // Returns true when the entry is still tracked, so a later restore can retry it.
-    private bool RecordRestoreFailure(string inputId, SavedVolumeState state, string failure, StreamRef[] unrelated)
+    // Returns true when the entry is still tracked, so a later restore can retry it; sets retired once it gives up.
+    private bool RecordRestoreFailure(string inputId, SavedVolumeState state, string failure, StreamRef[] unrelated, ref bool retired)
     {
-        bool retired;
+        bool gaveUp;
         lock (_volumesGate)
         {
             // Never write back an entry that is no longer tracked, or is tracked again — a concurrent pass may
@@ -1557,8 +1559,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             }
 
             var attempts = current.FailedRestoreAttempts + 1;
-            retired = attempts >= MaxRestoreAttempts;
-            if (retired)
+            gaveUp = attempts >= MaxRestoreAttempts;
+            if (gaveUp)
             {
                 // The stream may still be lowered; the journal keeps it for a later check.
                 _savedVolumes.Remove(inputId);
@@ -1570,12 +1572,13 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             }
         }
 
+        retired |= gaveUp;
         ReportRestoreFailure(
-            retired
+            gaveUp
                 ? $"Failed to restore sink input {inputId}: {failure}. Giving up after {MaxRestoreAttempts} attempts."
                 : $"Failed to restore sink input {inputId}: {failure}"
         );
-        return !retired;
+        return !gaveUp;
     }
 
     // pactl can fail for a moment; waiting for the next recording's stop would leave the stream quiet until then.

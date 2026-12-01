@@ -261,8 +261,8 @@ public sealed class AudioDuckingServiceTests
         service.RestoreAudio();
         service.DuckAudio(0.5f);
 
-        // Two ducks plus a volume check before each of the three restores.
-        Assert.Equal(5, CountInvocations(runner, list));
+        // Two ducks, a volume check before each of the three restores, and the repair pass that follows giving up.
+        Assert.Equal(6, CountInvocations(runner, list));
         Assert.Equal(2, CountInvocations(runner, duck));
         Assert.Equal(3, CountInvocations(runner, restore));
         errorLog.Verify(

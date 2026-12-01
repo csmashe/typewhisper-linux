@@ -629,7 +629,7 @@ public sealed class AudioDuckingRecoveryTests
     {
         using var directory = new TempDirectory();
         var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
-        var runner = CreateRunner(Stream(10, 40000));
+        var runner = CreateRunner(Stream(10, 40000), Stream(10, 20000));
         runner.FailWhen((_, args) => args.SequenceEqual(["set-sink-input-volume", "10", "40000"]), "restore denied");
         var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
 
@@ -638,8 +638,25 @@ public sealed class AudioDuckingRecoveryTests
         service.RestoreAudio();
         service.RestoreAudio();
 
-        Assert.Equal(3, CountSets(runner, "10", "40000"));
+        // Three restores, then the repair pass that follows giving up.
+        Assert.Equal(4, CountSets(runner, "10", "40000"));
         Assert.Contains("\"10\"", File.ReadAllText(journal), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void An_apps_replacement_stream_already_playing_when_its_restore_gives_up_is_repaired_without_waiting_for_an_event()
+    {
+        var runner = CreateRunner(Stream(10, 40000, Firefox), Stream(10, 20000, Firefox) + Stream(11, 20000, Firefox));
+        runner.FailWhen((_, args) => args.SequenceEqual(["set-sink-input-volume", "10", "40000"]), "restore denied");
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>());
+
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+        service.RestoreAudio();
+        Assert.Equal(0, CountSets(runner, "11", "40000"));
+        service.RestoreAudio();
+
+        Assert.Equal(1, CountSets(runner, "11", "40000"));
     }
 
     [Fact]
@@ -1046,6 +1063,9 @@ public sealed class AudioDuckingRecoveryTests
             Stream(10, 32040, Firefox) + StereoStream(30, 40000, Firefox),
             Stream(10, 32040, Firefox) + StereoStream(30, 40000, Firefox),
             Stream(10, 32040, Firefox) + StereoStream(30, 40000, Firefox),
+            // The repair pass that follows the last failed restore lists twice and fails its set too.
+            Stream(10, 32040, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(10, 32040, Firefox) + StereoStream(30, 40000, Firefox),
             Stream(10, 50000, Firefox) + StereoStream(30, 40000, Firefox),
             Stream(10, 25000, Firefox) + StereoStream(30, 40000, Firefox),
             Stream(40, 32020, Firefox)
@@ -1307,6 +1327,9 @@ public sealed class AudioDuckingRecoveryTests
             Stream(11, 32040, Firefox) + StereoStream(30, 40000, Firefox),
             Stream(11, 32040, Firefox) + StereoStream(30, 40000, Firefox),
             Stream(11, 32040, Firefox) + StereoStream(30, 40000, Firefox),
+            // The repair pass that follows the last failed restore lists twice and fails its set too.
+            Stream(11, 32040, Firefox) + StereoStream(30, 40000, Firefox),
+            Stream(11, 32040, Firefox) + StereoStream(30, 40000, Firefox),
             Stream(11, 50000, Firefox) + StereoStream(30, 40000, Firefox),
             Stream(11, 25000, Firefox) + StereoStream(30, 40000, Firefox),
             Stream(40, 32020, Firefox) + StereoStream(30, 40000, Firefox)
@@ -1528,15 +1551,22 @@ public sealed class AudioDuckingRecoveryTests
             Stream(11, 32018, Firefox) + Stream(12, 32018, Firefox) + StereoStream(30, 40000, Firefox)
         );
         AudioDuckingService service = null!;
+        var shutDown = false;
         service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal, watcher)
         {
-            // ReSharper disable once AccessToModifiedClosure -- the seam only runs after service is assigned.
-            InheritedRestoreJournaled = () => service.RestoreAudioForShutdown(TimeSpan.FromSeconds(1)),
+            InheritedRestoreJournaled = () =>
+            {
+                // ReSharper disable once AccessToModifiedClosure -- the seam only runs after service is assigned.
+                service.RestoreAudioForShutdown(TimeSpan.FromSeconds(1));
+                shutDown = true;
+            },
         };
         service.DuckAudio(0.5f);
         service.RestoreAudio();
         service.DuckAudio(0.999f);
         watcher.RaiseNewStream();
+        Assert.True(shutDown);
+        Assert.Equal(0, CountSets(runner, "12", "32050"));
 
         var nextRunner = CreateRunner(Stream(11, 32050, Firefox) + Stream(12, 32018, Firefox) + StereoStream(30, 40000, Firefox));
         var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
@@ -1781,6 +1811,47 @@ public sealed class AudioDuckingRecoveryTests
         Assert.Equal(1, CountSets(nextRunner, "10", "64000"));
         Assert.Equal(1, CountSets(nextRunner, "11", "16000"));
         Assert.Equal(0, CountSets(nextRunner, "11", "64000"));
+    }
+
+    [Fact]
+    public async Task A_replacement_the_user_changes_during_its_repair_keeps_its_own_volume_when_a_recording_starts_then()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        // 10 is ducked first, so its entry is repaired before 11's.
+        var crashed = new AudioDuckingService(
+            CreateRunner(Stream(10, 64000, Firefox) + Stream(11, 80000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
+        );
+        crashed.DuckAudio(0.5f);
+
+        // 20 replaces 10 at its ducked level.
+        var nextRunner = CreateRunner(Stream(20, 40000, Firefox) + Stream(11, 40000, Firefox));
+        var listing = nextRunner.Hold(s_list);
+        var relisting = nextRunner.Hold(s_list);
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
+        try
+        {
+            Assert.True(listing.Launched.Wait(TimeSpan.FromSeconds(10)));
+            listing.ExitWith(stdout: Stream(20, 32000, Firefox) + Stream(11, 40000, Firefox));
+            // The recording starts while 20's repair lists again, and the user has set 20 to 11's ducked level.
+            Assert.True(relisting.Launched.Wait(TimeSpan.FromSeconds(10)));
+            next.DuckAudio(0.5f);
+            relisting.ExitWith(stdout: Stream(20, 40000, Firefox) + Stream(11, 40000, Firefox));
+        }
+        finally
+        {
+            listing.TryExitWith(1);
+            relisting.TryExitWith(1);
+            await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        next.RestoreAudio();
+
+        Assert.Equal(1, CountSets(nextRunner, "11", "80000"));
+        Assert.Equal(1, CountSets(nextRunner, "20", "40000"));
+        Assert.Equal(0, CountSets(nextRunner, "20", "80000"));
     }
 
     [Fact]
@@ -2471,6 +2542,28 @@ public sealed class AudioDuckingRecoveryTests
         await WaitForRepairRetries(restarted);
 
         Assert.Equal(1, CountSets(runner, "10", "40000"));
+        Assert.False(File.Exists(journal));
+    }
+
+    [Fact]
+    public async Task A_startup_repair_whose_set_fails_is_retried()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(CreateRunner(Stream(10, 40000)), Mock.Of<IErrorLogService>(), journal);
+        crashed.DuckAudio(0.5f);
+
+        var runner = CreateRunner(Stream(10, 20000));
+        var setCalls = 0;
+        runner.FailWhen(
+            (_, args) => args.SequenceEqual(["set-sink-input-volume", "10", "40000"]) && Interlocked.Increment(ref setCalls) == 1,
+            "Connection failure"
+        );
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal, restoreRetryWait: () => Task.CompletedTask);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitForRepairRetries(restarted);
+
+        Assert.Equal(2, CountSets(runner, "10", "40000"));
         Assert.False(File.Exists(journal));
     }
 
