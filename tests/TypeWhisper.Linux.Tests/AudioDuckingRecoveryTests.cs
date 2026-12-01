@@ -287,6 +287,44 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
+    public void A_stream_the_user_moves_to_a_siblings_ducked_level_keeps_its_own_volume_when_the_next_recording_inherits_the_duck()
+    {
+        var runner = CreateRunner(
+            Stream(10, 64000, Firefox) + Stream(11, 50000, Firefox) + Stream(12, 40000),
+            // The user lowers 11 to 10's ducked level while 10 is being lowered.
+            Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox) + Stream(12, 40000),
+            Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox) + Stream(12, 40000),
+            Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox) + Stream(12, 20000)
+        );
+        var restarted = false;
+        AudioDuckingService service = null!;
+        service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>())
+        {
+            DuckCommandExited = () =>
+            {
+                if (restarted || CountSets(runner, "12", "20000") == 0)
+                {
+                    return;
+                }
+
+                // The next recording starts while 12's set runs, so it inherits 10's duck.
+                restarted = true;
+                // ReSharper disable AccessToModifiedClosure -- the seam only runs after service is assigned.
+                service.RestoreAudio();
+                service.DuckAudio(0.5f);
+                // ReSharper restore AccessToModifiedClosure
+            },
+        };
+
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+
+        Assert.True(restarted);
+        Assert.Equal(1, CountSets(runner, "10", "64000"));
+        Assert.Equal(0, CountSets(runner, "11", "64000"));
+    }
+
+    [Fact]
     public async Task A_stream_the_user_moves_to_a_siblings_ducked_level_mid_duck_is_never_raised_after_that_sibling_ends()
     {
         using var directory = new TempDirectory();
@@ -1671,6 +1709,81 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
+    public async Task A_stream_the_user_moved_to_a_siblings_ducked_level_before_a_crash_keeps_its_own_volume_when_a_recording_starts_during_startup_repair()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(
+            CreateRunner(Stream(10, 64000, Firefox) + Stream(11, 80000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
+        );
+        crashed.DuckAudio(0.5f);
+
+        // Before the crash the user set 11 to 10's ducked level.
+        var nextRunner = CreateRunner(Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox));
+        var startupCookie = nextRunner.Hold(["info"]);
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
+        try
+        {
+            Assert.True(startupCookie.Launched.Wait(TimeSpan.FromSeconds(10)));
+            next.DuckAudio(0.5f);
+            startupCookie.ExitWith(stdout: $"Cookie: {ServerCookie}\n");
+        }
+        finally
+        {
+            startupCookie.TryExitWith();
+            await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        next.RestoreAudio();
+
+        Assert.Equal(1, CountSets(nextRunner, "10", "64000"));
+        Assert.Equal(1, CountSets(nextRunner, "11", "16000"));
+        Assert.Equal(0, CountSets(nextRunner, "11", "64000"));
+    }
+
+    [Fact]
+    public async Task A_stream_the_user_moves_to_a_siblings_ducked_level_during_its_repair_keeps_its_own_volume_when_a_recording_starts_then()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        // 11 is ducked first, so its entry is repaired before 10's.
+        var crashed = new AudioDuckingService(
+            CreateRunner(Stream(11, 80000, Firefox) + Stream(10, 64000, Firefox)),
+            Mock.Of<IErrorLogService>(),
+            journal
+        );
+        crashed.DuckAudio(0.5f);
+
+        var nextRunner = CreateRunner(Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox));
+        var listing = nextRunner.Hold(s_list);
+        var relisting = nextRunner.Hold(s_list);
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
+        try
+        {
+            Assert.True(listing.Launched.Wait(TimeSpan.FromSeconds(10)));
+            listing.ExitWith(stdout: Stream(10, 32000, Firefox) + Stream(11, 40000, Firefox));
+            // The recording starts while 11's repair lists again, and the user has set 11 to 10's ducked level.
+            Assert.True(relisting.Launched.Wait(TimeSpan.FromSeconds(10)));
+            next.DuckAudio(0.5f);
+            relisting.ExitWith(stdout: Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox));
+        }
+        finally
+        {
+            listing.TryExitWith(1);
+            relisting.TryExitWith(1);
+            await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        next.RestoreAudio();
+
+        Assert.Equal(1, CountSets(nextRunner, "10", "64000"));
+        Assert.Equal(1, CountSets(nextRunner, "11", "16000"));
+        Assert.Equal(0, CountSets(nextRunner, "11", "64000"));
+    }
+
+    [Fact]
     public async Task A_stream_whose_set_never_started_listed_in_another_layout_is_not_lowered_by_a_recording_during_startup_repair()
     {
         using var directory = new TempDirectory();
@@ -2173,22 +2286,40 @@ public sealed class AudioDuckingRecoveryTests
         using var directory = new TempDirectory();
         var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
         var runner = CreateRunner(Stream(10, 40000) + Stream(11, 30000));
-        var duck10 = runner.Hold(["set-sink-input-volume", "10", "20000"]);
-        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+        var plansJournaled = 0;
+        using var plan11Journaled = new ManualResetEventSlim();
+        using var releaseDuck = new ManualResetEventSlim();
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal)
+        {
+            // The duck waits right after 11's plan is journaled, before its set launches.
+            DuckPlansJournaled = () =>
+            {
+                if (Interlocked.Increment(ref plansJournaled) != 2)
+                {
+                    return;
+                }
+
+                // ReSharper disable AccessToDisposedClosure -- runs once, inside the duck task the finally awaits before disposal.
+                plan11Journaled.Set();
+                releaseDuck.Wait();
+                // ReSharper restore AccessToDisposedClosure
+            },
+        };
 
         var duck = Task.Run(() => service.DuckAudio(0.5f));
         try
         {
-            Assert.True(duck10.Launched.Wait(TimeSpan.FromSeconds(10)));
+            Assert.True(plan11Journaled.Wait(TimeSpan.FromSeconds(10)));
+            Assert.Contains("\"11\"", await File.ReadAllTextAsync(journal), StringComparison.Ordinal);
+            Assert.Equal(0, CountSets(runner, "11", "15000"));
+
             await Task.Run(() => service.RestoreAudioForShutdown(TimeSpan.Zero)).WaitAsync(TimeSpan.FromSeconds(10));
 
-            var entries = await File.ReadAllTextAsync(journal);
-            Assert.Contains("\"10\"", entries, StringComparison.Ordinal);
-            Assert.DoesNotContain("\"11\"", entries, StringComparison.Ordinal);
+            Assert.False(File.Exists(journal) && (await File.ReadAllTextAsync(journal)).Contains("\"11\"", StringComparison.Ordinal));
         }
         finally
         {
-            duck10.ExitWith();
+            releaseDuck.Set();
             await duck.WaitAsync(TimeSpan.FromSeconds(10));
         }
 
@@ -2320,6 +2451,27 @@ public sealed class AudioDuckingRecoveryTests
 
         Assert.Equal(4, runner.InvocationsSnapshot().Count(invocation => invocation.Args.SequenceEqual(["info"])));
         Assert.True(File.Exists(journal));
+    }
+
+    [Fact]
+    public async Task A_startup_repair_whose_listing_before_its_set_fails_is_retried()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashed = new AudioDuckingService(CreateRunner(Stream(10, 40000)), Mock.Of<IErrorLogService>(), journal);
+        crashed.DuckAudio(0.5f);
+
+        var runner = new FakeProcessRunner();
+        var listCalls = 0;
+        runner.FailWhen((_, args) => args.SequenceEqual(s_list) && Interlocked.Increment(ref listCalls) == 2, "Connection failure");
+        runner.RespondWith((_, args) => args.SequenceEqual(s_list), Stream(10, 20000));
+        runner.RespondWith((_, args) => args.SequenceEqual(["info"]), $"Cookie: {ServerCookie}\n");
+        var restarted = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal, restoreRetryWait: () => Task.CompletedTask);
+        await restarted.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitForRepairRetries(restarted);
+
+        Assert.Equal(1, CountSets(runner, "10", "40000"));
+        Assert.False(File.Exists(journal));
     }
 
     [Fact]

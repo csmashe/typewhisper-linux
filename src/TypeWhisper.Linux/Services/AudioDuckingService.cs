@@ -98,10 +98,14 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     private float _sessionFactor;
     // Bumped by each recording, so a pass never launches an earlier recording's plans in a later one.
     private long _sessionGeneration;
-    // Plans dropped after a volume change: those streams play at their own level, not a sibling's. Cleared per recording.
+    // Streams at a level the user set mid-duck or before a crash: lowered from their own level, never given a sibling's.
+    // Cleared when a recording starts with no duck tracked; a recording that inherits ducks keeps them.
     private readonly HashSet<StreamRef> _ownLevelStreams = [];
     // Retries scheduled since a pass last read the server.
     private int _repairRetries;
+    // Numbers each scheduled repair retry, so an earlier one is never published over a later one.
+    private long _repairRetrySequence;
+    private long _publishedRepairRetry;
     // A recording started over a failed restore without ducking; its stop restores, so the idle retry waits.
     private bool _recordingOverFailedRestore;
     // Another pass was asked for while one ran; the running pass runs it next.
@@ -214,11 +218,11 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             {
                 // A repair or a previous recording's pass is running; it ducks for this
                 // recording once it ends. Its deferred restore is dropped: the streams it
-                // would restore stay lowered for this recording and are restored with it.
+                // would restore stay lowered for this recording and are restored with it. Its
+                // own-level streams are kept too, so none takes a carried duck's original.
                 _sessionActive = true;
                 _sessionFactor = factor;
                 _sessionGeneration++;
-                _ownLevelStreams.Clear();
                 _restorePending = false;
                 _passRequested = true;
                 return;
@@ -400,7 +404,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             bool plansDropped;
             bool runAgain;
             var restoreDeferred = false;
-            var retryRepair = false;
+            long retryRepair = 0;
             lock (_volumesGate)
             {
                 // Plans still here never launched.
@@ -424,7 +428,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     if (serverUnread && !_shutDown && _pendingRestores.Count > 0 && _repairRetries < MaxRepairRetries)
                     {
                         _repairRetries++;
-                        retryRepair = true;
+                        retryRepair = ++_repairRetrySequence;
                     }
                 }
             }
@@ -440,9 +444,18 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 continue;
             }
 
-            if (retryRepair && RestoreRetryWait is not null)
+            if (retryRepair > 0 && RestoreRetryWait is not null)
             {
-                RepairRetry = RestoreRetryWait().ContinueWith(_ => RequestPass(), TaskScheduler.Default);
+                var retry = RestoreRetryWait().ContinueWith(_ => RequestPass(), TaskScheduler.Default);
+                // The retry may already have run and published its successor.
+                lock (_volumesGate)
+                {
+                    if (retryRepair > _publishedRepairRetry)
+                    {
+                        _publishedRepairRetry = retryRepair;
+                        RepairRetry = retry;
+                    }
+                }
             }
 
             // Outside the gate: the restore retakes it and runs pactl round trips.
@@ -489,12 +502,13 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
         // Left at an earlier duck's level by a repair that could not finish; ducking it again would save that level.
         HashSet<string> unrepaired = new(StringComparer.Ordinal);
-        RepairRememberedVolumes(sinkInputs, serverCookie, unrepaired);
+        var repairListed = RepairRememberedVolumes(sinkInputs, serverCookie, unrepaired);
         DuckUntrackedStreams(sinkInputs, serverCookie, unrepaired);
-        return true;
+        return repairListed;
     }
 
-    private void RepairRememberedVolumes(List<SinkInput> sinkInputs, string serverCookie, HashSet<string> unrepaired)
+    // Returns false when a listing just before a repair failed.
+    private bool RepairRememberedVolumes(List<SinkInput> sinkInputs, string serverCookie, HashSet<string> unrepaired)
     {
         List<JournalEntry> pending;
         lock (_volumesGate)
@@ -520,6 +534,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         // Removed together at the end, so a mid-pass claim write never journals one entry's removal (and its claims) early.
         // Positions into pending, which an inheritance updates for every entry it excludes the stream from.
         List<(int Position, bool StreamAlive, List<string>? Awaited)> settled = [];
+        var listed = true;
         for (var position = 0; position < pending.Count; position++)
         {
             var entry = pending[position];
@@ -580,7 +595,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 {
                     if (_shutDown)
                     {
-                        return;
+                        return true;
                     }
 
                     // Tracked by this recording, which restores it; its app's remembered level is ours again.
@@ -598,6 +613,11 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                         {
                             unrepaired.Add(input.Id);
                             allRepaired = false;
+                        }
+                        else if (ownStream)
+                        {
+                            // The user's level, which can be a sibling's ducked one; a recording lowers it from there.
+                            _ownLevelStreams.Add(new StreamRef(input.Id, serverCookie));
                         }
 
                         continue;
@@ -675,7 +695,9 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 }
 
                 // Listed again just before the set, so a change made during an earlier repair is seen.
-                var current = ListSinkInputs()?.Find(listed => listed.Id == input.Id);
+                var relisted = ListSinkInputs();
+                listed &= relisted is not null;
+                var current = relisted?.Find(stream => stream.Id == input.Id);
                 if (current is null || current.Identity != input.Identity)
                 {
                     unrepaired.Add(input.Id);
@@ -690,6 +712,14 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     {
                         unrepaired.Add(input.Id);
                         allRepaired = false;
+                    }
+                    else if (ownStream)
+                    {
+                        // The user's level; a recording may have started during the listing.
+                        lock (_volumesGate)
+                        {
+                            _ownLevelStreams.Add(new StreamRef(input.Id, serverCookie));
+                        }
                     }
 
                     continue;
@@ -753,7 +783,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
 
             if (handled.Count == 0)
             {
-                return;
+                return listed;
             }
 
             foreach (var entry in handled)
@@ -774,6 +804,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         }
 
         WriteJournal();
+        return listed;
     }
 
     // Returns false when the repair can't be journaled first.
