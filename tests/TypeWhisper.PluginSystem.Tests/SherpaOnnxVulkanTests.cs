@@ -124,14 +124,15 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         var server = new FakeRepository();
         using var plugin = CreatePlugin(server);
         var installer = new FakeVulkanInstaller(_root);
-        var session = new FakeGpuSession();
+        var sessions = new List<FakeGpuSession>();
         string? openedModel = null;
         string? openedRuntime = null;
         plugin.SetVulkanDependenciesForTests(installer, (runtime, model) =>
         {
             openedRuntime = runtime;
             openedModel = model;
-            return session;
+            sessions.Add(new FakeGpuSession());
+            return sessions[^1];
         });
         plugin.SetParakeetRecognizerFactoryForTests((_, _) => throw new InvalidOperationException("sherpa must not load"));
         WriteOnnxFiles();
@@ -157,14 +158,20 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         var result = await plugin.TranscribeAsync(Wav(seconds: 2), null, false, null, CancellationToken.None);
         Assert.Equal("Hello there.", result.Text);
         Assert.Equal([" Hello", " there", "."], result.TokenTimings.Select(t => t.Text));
-        Assert.Equal(1, session.Calls);
+        var first = Assert.Single(sessions);
+        Assert.Equal(1, first.Calls);
 
-        // A second load reuses the downloaded GGUF.
+        // A second load reuses the downloaded GGUF and opens a new session.
         await plugin.LoadModelAsync(ModelId, CancellationToken.None);
         Assert.Single(server.RequestedPaths);
-        Assert.True(session.Disposed);
+        Assert.Equal(2, sessions.Count);
+        Assert.True(first.Disposed);
+        Assert.Equal("Hello there.", (await plugin.TranscribeAsync(Wav(seconds: 2), null, false, null, CancellationToken.None)).Text);
+        Assert.Equal(1, first.Calls);
+        Assert.Equal(1, sessions[1].Calls);
 
         await plugin.UnloadModelAsync();
+        Assert.True(sessions[1].Disposed);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             plugin.TranscribeAsync(Wav(seconds: 1), null, false, null, CancellationToken.None));
     }
@@ -309,6 +316,101 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => plugin.LoadModelAsync(ModelId, CancellationToken.None));
         Assert.True(File.Exists(gguf));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task VulkanLoad_KeepsAGgufItCannotRead(bool lockedBeforeOpen)
+    {
+        // Not disposed: that frees the stub recognizer through the native library.
+        var plugin = CreatePlugin(new FakeRepository());
+        var gguf = Path.Join(_root, "Models", ModelId, "model.gguf");
+        FileStream? held = null;
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) =>
+        {
+            // .NET locks FileShare.None on Linux, so the pin check after this failed open cannot read the file.
+            held = new FileStream(gguf, FileMode.Open, FileAccess.Read, FileShare.None);
+            throw new InvalidOperationException("transcribe.cpp could not load the model: out of memory");
+        });
+        plugin.SetParakeetRecognizerFactoryForTests((_, _) => CreateStubRecognizer());
+        WriteOnnxFiles();
+        await File.WriteAllBytesAsync(gguf, s_gguf);
+        if (lockedBeforeOpen)
+            held = new FileStream(gguf, FileMode.Open, FileAccess.Read, FileShare.None);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+
+        try
+        {
+            await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        }
+        finally
+        {
+            if (held is not null)
+                await held.DisposeAsync();
+        }
+
+        Assert.Equal(s_gguf, await File.ReadAllBytesAsync(gguf));
+        Assert.Equal(TranscriptionAccelerationBackend.Cpu, plugin.AccelerationStatus.ActiveBackend);
+        Assert.StartsWith("Vulkan unavailable: ", plugin.AccelerationStatus.Detail, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task VulkanLoad_CancelledWhileOpeningPublishesNothing(bool opens)
+    {
+        using var plugin = CreatePlugin(new FakeRepository());
+        using var cancel = new CancellationTokenSource();
+        var session = new FakeGpuSession();
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) =>
+        {
+            // ReSharper disable once AccessToDisposedClosure -- runs inside the awaited LoadModelAsync, before cancel is disposed.
+            cancel.Cancel();
+            return opens ? session : throw new InvalidOperationException("transcribe.cpp could not load the model: out of memory");
+        });
+        string? provider = null;
+        plugin.SetParakeetRecognizerFactoryForTests((_, requested) =>
+        {
+            provider = requested;
+            throw new InvalidOperationException("must not fall back");
+        });
+        WriteOnnxFiles();
+        await File.WriteAllBytesAsync(Path.Join(_root, "Models", ModelId, "model.gguf"), s_gguf, CancellationToken.None);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+        var pending = plugin.AccelerationStatus;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => plugin.LoadModelAsync(ModelId, cancel.Token));
+
+        Assert.Equal(opens, session.Disposed);
+        Assert.Null(provider);
+        Assert.Null(plugin.LoadedModelIdForTests);
+        Assert.Equal(pending, plugin.AccelerationStatus);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            plugin.TranscribeAsync(Wav(seconds: 1), null, false, null, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task VulkanStatus_AsksForARestartWhenCudaIsChosenOnACpuPinnedRuntime()
+    {
+        using var plugin = CreatePlugin(new FakeRepository());
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) => new FakeGpuSession());
+        WriteOnnxFiles();
+        await File.WriteAllBytesAsync(Path.Join(_root, "Models", ModelId, "model.gguf"), s_gguf);
+        // An earlier CPU load pinned the CPU-only ONNX Runtime.
+        plugin.MarkNativeRuntimeLoadedForTests("cpu");
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        Assert.Equal(
+            new TranscriptionAccelerationStatus(TranscriptionAccelerationBackend.Vulkan, "Using Vulkan", "NVIDIA GeForce GTX 1070"),
+            plugin.AccelerationStatus
+        );
+
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.NvidiaCuda);
+
+        Assert.Equal(TranscriptionAccelerationBackend.Vulkan, plugin.AccelerationStatus.ActiveBackend);
+        Assert.True(plugin.AccelerationStatus.RequiresRestart);
+        Assert.Equal("vulkan", plugin.ComputeBackendForTests);
     }
 
     [Theory]

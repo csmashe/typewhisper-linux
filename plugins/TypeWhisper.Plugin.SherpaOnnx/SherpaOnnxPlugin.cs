@@ -801,9 +801,10 @@ public sealed partial class SherpaOnnxPlugin
                         {
                             if (vulkanUnavailableDetail is null && model.GpuFile is { } file)
                             {
+                                IParakeetGpuSession? opened = null;
                                 try
                                 {
-                                    _gpuSession = OpenGpuSession(model, file, dir);
+                                    opened = OpenGpuSession(model, file, dir);
                                 }
                                 catch (Exception ex)
                                 {
@@ -814,6 +815,15 @@ public sealed partial class SherpaOnnxPlugin
                                     vulkanUnavailableDetail = ex.Message;
                                     vulkanNeedsRestart = ex is TranscribeCppNoVulkanDeviceException;
                                 }
+
+                                // Opening can take seconds; a load cancelled meanwhile publishes nothing.
+                                if (ct.IsCancellationRequested)
+                                {
+                                    opened?.Dispose();
+                                    ct.ThrowIfCancellationRequested();
+                                }
+
+                                _gpuSession = opened;
                             }
 
                             if (_gpuSession is null)
@@ -1118,7 +1128,8 @@ public sealed partial class SherpaOnnxPlugin
             throw new InvalidDataException($"{Path.GetFileName(path)} is not a GGUF file.");
     }
 
-    // Called under _sync. A GGUF that fails its structural check is deleted so the next load fetches it again.
+    // Called under _sync. A GGUF that fails its structural check is deleted so the next load fetches it again;
+    // one that cannot be read is kept and the read error falls back to the CPU.
     private IParakeetGpuSession OpenGpuSession(ModelDefinition model, ModelFileDefinition file, string dir)
     {
         var path = Path.Join(dir, file.FileName);
@@ -1128,7 +1139,7 @@ public sealed partial class SherpaOnnxPlugin
                 throw new InvalidDataException($"{file.FileName} is missing or incomplete.");
             VerifyGgufHeader(path);
         }
-        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+        catch (InvalidDataException ex)
         {
             TryDeleteFile(path);
             throw new InvalidDataException($"The {model.DisplayName} GPU model was invalid and is downloaded again on the next load.", ex);
@@ -1149,10 +1160,17 @@ public sealed partial class SherpaOnnxPlugin
             {
                 VerifyPinnedFile(path, file);
             }
-            catch (Exception verify) when (verify is InvalidDataException or IOException or UnauthorizedAccessException)
+            catch (InvalidDataException)
             {
                 TryDeleteFile(path);
                 throw new InvalidDataException($"The {model.DisplayName} GPU model was invalid and is downloaded again on the next load.", ex);
+            }
+            catch (Exception verify) when (verify is IOException or UnauthorizedAccessException)
+            {
+                _host?.Log(
+                    PluginLogLevel.Warning,
+                    $"sherpa-onnx could not read the {model.DisplayName} GPU model to check it ({verify.Message}); keeping it."
+                );
             }
 
             throw;
@@ -1992,7 +2010,9 @@ public sealed partial class SherpaOnnxPlugin
             ? new TranscriptionAccelerationStatus(
                 TranscriptionAccelerationBackend.Vulkan,
                 "Using Vulkan",
-                _gpuSession.DeviceName
+                _gpuSession.DeviceName,
+                // Vulkan loads no ONNX Runtime, so a CPU-only pin still blocks a later CUDA choice.
+                CreateLoadedAccelerationStatus("cpu", preference).RequiresRestart
             )
         : model?.Family == SherpaModelFamily.Qwen3Asr
             ? new TranscriptionAccelerationStatus(

@@ -475,16 +475,18 @@ internal sealed class TranscribeCppSession : IParakeetGpuSession
             throw new InvalidOperationException(
                 "transcribe.cpp could not load the model: " + TranscribeCppNative.StatusText(status)
             );
+        var session = IntPtr.Zero;
         try
         {
             var options = new TranscribeCppNative.SessionParams();
             TranscribeCppNative.transcribe_session_params_init(ref options);
             options.Threads = threads;
-            status = TranscribeCppNative.transcribe_session_init(model, ref options, out var session);
+            status = TranscribeCppNative.transcribe_session_init(model, ref options, out var opened);
             if (status != TranscribeCppNative.Ok)
                 throw new InvalidOperationException(
                     "transcribe.cpp could not open a session: " + TranscribeCppNative.StatusText(status)
                 );
+            session = opened;
             return new TranscribeCppSession(
                 model,
                 session,
@@ -493,6 +495,9 @@ internal sealed class TranscribeCppSession : IParakeetGpuSession
         }
         catch
         {
+            // The session uses the model, so it goes first.
+            if (session != IntPtr.Zero)
+                TranscribeCppNative.transcribe_session_free(session);
             TranscribeCppNative.transcribe_model_free(model);
             throw;
         }
