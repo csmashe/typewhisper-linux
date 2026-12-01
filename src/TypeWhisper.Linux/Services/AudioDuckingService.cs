@@ -445,13 +445,14 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             .ToHashSet(StringComparer.Ordinal);
 
         // Removed together at the end, so a mid-pass claim write never journals one entry's removal (and its claims) early.
-        List<JournalEntry> handled = [];
-        List<StreamRef> handledLiveStreams = [];
+        List<(JournalEntry Entry, bool StreamAlive, List<string>? Awaited)> settled = [];
         foreach (var pendingEntry in pending)
         {
             var entry = pendingEntry;
             var allRepaired = true;
             var anyMatched = false;
+            // Streams left to another entry's repair; the entry stays pending if one of them fails.
+            List<string>? awaited = null;
             var streamAlive = entry.IsOwnStream(entry.InputId, serverCookie)
                 && sinkInputs.Exists(input => input.Id == entry.InputId);
             for (var index = 0; index < sinkInputs.Count; index++)
@@ -475,6 +476,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     if (input.Volumes.Length == entry.Ducked.Length)
                     {
                         anyMatched = true;
+                        (awaited ??= []).Add(input.Id);
                     }
                     else
                     {
@@ -519,6 +521,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                             && VolumesMatch(input.Volumes, other.Ducked)
                         ))
                     {
+                        (awaited ??= []).Add(input.Id);
                         continue;
                     }
 
@@ -602,6 +605,18 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             // An entry whose id is gone and that has no identity can never match again.
             var unreachable = !anyMatched && !streamAlive && entry.Identity is null;
             if (!(anyMatched && allRepaired) && !unreachable)
+            {
+                continue;
+            }
+
+            settled.Add((entry, streamAlive, awaited));
+        }
+
+        List<JournalEntry> handled = [];
+        List<StreamRef> handledLiveStreams = [];
+        foreach (var (entry, streamAlive, awaited) in settled)
+        {
+            if (awaited?.Exists(unrepaired.Contains) == true)
             {
                 continue;
             }
@@ -721,14 +736,17 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 ReleaseClaimsLocked(input.Id, serverCookie);
 
                 // A ducked app's new stream starts at the level the server remembered from
-                // the duck; lowering it again would save that level as its original.
+                // the duck; lowering it again would save that level as its original. The server
+                // remembers the level set last, so the latest matching duck holds the original.
                 var sibling = input.Identity is null
                     ? null
-                    : _savedVolumes.Values.FirstOrDefault(state =>
-                        state.Identity == input.Identity
-                        && state.ServerCookie == serverCookie
-                        && VolumesMatch(input.Volumes, state.Ducked)
-                    );
+                    : _savedVolumes.Values
+                        .Where(state =>
+                            state.Identity == input.Identity
+                            && state.ServerCookie == serverCookie
+                            && VolumesMatch(input.Volumes, state.Ducked)
+                        )
+                        .MaxBy(state => state.DuckSequence);
                 if (sibling is not null)
                 {
                     _savedVolumes.Add(
