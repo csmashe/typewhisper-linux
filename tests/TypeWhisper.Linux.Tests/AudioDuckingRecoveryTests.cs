@@ -73,7 +73,7 @@ public sealed class AudioDuckingRecoveryTests
         runner.RespondWith((_, args) => args.SequenceEqual(s_list) && listCalls == 1, Stream(10, 40000));
         runner.RespondWith((_, args) => args.SequenceEqual(s_list), Stream(10, 20000));
         runner.RespondWith((_, args) => args.SequenceEqual(["info"]), $"Cookie: {ServerCookie}\n");
-        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>()) { RestoreRetryDelay = TimeSpan.Zero };
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>()) { RestoreRetryWait = () => Task.CompletedTask };
 
         service.DuckAudio(0.5f);
         service.RestoreAudio();
@@ -91,11 +91,13 @@ public sealed class AudioDuckingRecoveryTests
         runner.RespondWith((_, args) => args.SequenceEqual(s_list) && listCalls == 1, Stream(10, 40000));
         runner.RespondWith((_, args) => args.SequenceEqual(s_list), Stream(10, 20000));
         runner.RespondWith((_, args) => args.SequenceEqual(["info"]), $"Cookie: {ServerCookie}\n");
-        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>()) { RestoreRetryDelay = TimeSpan.FromMilliseconds(50) };
+        var retryTrigger = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>()) { RestoreRetryWait = () => retryTrigger.Task };
 
         service.DuckAudio(0.5f);
         service.RestoreAudio();
         service.DuckAudio(0.5f);
+        retryTrigger.SetResult();
         await service.RestoreRetry.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(0, CountSets(runner, "10", "40000"));
 
@@ -113,15 +115,25 @@ public sealed class AudioDuckingRecoveryTests
         runner.RespondWith((_, args) => args.SequenceEqual(s_list) && listCalls == 1, Stream(10, 40000));
         runner.RespondWith((_, args) => args.SequenceEqual(s_list), Stream(10, 20000));
         runner.RespondWith((_, args) => args.SequenceEqual(["info"]), $"Cookie: {ServerCookie}\n");
-        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>()) { RestoreRetryDelay = TimeSpan.FromSeconds(1) };
+        var retryTrigger = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>()) { RestoreRetryWait = () => retryTrigger.Task };
 
         service.DuckAudio(0.5f);
         service.RestoreAudio();
         var retryListing = runner.Hold(s_list);
-        Assert.True(retryListing.Launched.Wait(TimeSpan.FromSeconds(10)));
-        service.DuckAudio(0.5f);
-        retryListing.ExitWith(stdout: Stream(10, 20000));
-        await service.RestoreRetry.WaitAsync(TimeSpan.FromSeconds(10));
+        retryTrigger.SetResult();
+        try
+        {
+            Assert.True(retryListing.Launched.Wait(TimeSpan.FromSeconds(10)));
+            service.DuckAudio(0.5f);
+            retryListing.ExitWith(stdout: Stream(10, 20000));
+        }
+        finally
+        {
+            retryListing.TryExitWith();
+            await service.RestoreRetry.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
         Assert.Equal(0, CountSets(runner, "10", "40000"));
 
         service.RestoreAudio();
@@ -213,6 +225,22 @@ public sealed class AudioDuckingRecoveryTests
 
         Assert.Equal(1, CountSets(runner, "10", "40000"));
         Assert.DoesNotContain(runner.InvocationsSnapshot(), invocation => invocation.Args[0] == "set-sink-input-volume" && invocation.Args[1] == "11");
+    }
+
+    [Fact]
+    public void A_listing_that_fails_between_two_sets_is_retried_before_the_next_set()
+    {
+        var runner = new FakeProcessRunner();
+        var listCalls = 0;
+        runner.FailWhen((_, args) => args.SequenceEqual(s_list) && ++listCalls == 2, "Connection failure");
+        runner.RespondWith((_, args) => args.SequenceEqual(s_list) && listCalls == 1, Stream(10, 40000) + Stream(11, 30000));
+        runner.RespondWith((_, args) => args.SequenceEqual(s_list), Stream(10, 20000) + Stream(11, 30000));
+        runner.RespondWith((_, args) => args.SequenceEqual(["info"]), $"Cookie: {ServerCookie}\n");
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>());
+
+        service.DuckAudio(0.5f);
+
+        Assert.Equal(1, CountSets(runner, "11", "15000"));
     }
 
     [Fact]
@@ -1167,6 +1195,59 @@ public sealed class AudioDuckingRecoveryTests
         Assert.Equal(0, CountSets(runner, "40", "80000"));
     }
 
+    [Fact]
+    public void A_stream_starting_mid_recording_never_takes_the_volume_of_a_duck_whose_set_never_started()
+    {
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunner(
+            Stream(10, 80000, Firefox) + Stream(11, 80100, Firefox),
+            // The duck lists again before each set after the first.
+            Stream(10, 32000, Firefox) + Stream(11, 80100, Firefox),
+            Stream(10, 32000, Firefox) + Stream(11, 80100, Firefox) + Stream(40, 32000, Firefox)
+        );
+        runner.Hold(["set-sink-input-volume", "11", "32040"]).Exit.SetResult(FakeProcessRunner.NotStarted());
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), newStreamWatcher: watcher);
+        service.DuckAudio(0.4f);
+        watcher.RaiseNewStream();
+        service.RestoreAudio();
+
+        Assert.Equal(1, CountSets(runner, "40", "80000"));
+        Assert.Equal(0, CountSets(runner, "40", "80100"));
+    }
+
+    [Fact]
+    public async Task A_stream_that_inherited_a_later_ducks_volume_is_never_raised_by_an_older_entry()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunner(
+            Stream(10, 64000, Firefox) + Stream(11, 32050, Firefox),
+            // The duck lists again before each set after the first.
+            Stream(10, 32000, Firefox) + Stream(11, 32050, Firefox),
+            // Stream 10 ends before the restore, so its entry waits for Firefox's next stream.
+            Stream(11, 16025, Firefox),
+            Stream(11, 16025, Firefox),
+            Stream(11, 32050, Firefox),
+            // A recording lowers 11 a little; 12 starts at that level, and a stereo stream keeps the old entry pending.
+            Stream(11, 32050, Firefox),
+            Stream(11, 32018, Firefox) + Stream(12, 32018, Firefox) + StereoStream(30, 40000, Firefox)
+        );
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal, watcher);
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+        service.DuckAudio(0.999f);
+        watcher.RaiseNewStream();
+        service.RestoreAudio();
+        Assert.Equal(1, CountSets(runner, "12", "32050"));
+
+        // 12 now sits within tolerance of the old entry's ducked level.
+        var nextRunner = CreateRunner(Stream(11, 32050, Firefox) + Stream(12, 32050, Firefox) + StereoStream(30, 40000, Firefox));
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), journal);
+        await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(0, CountSets(nextRunner, "12", "64000"));
+    }
 
     [Fact]
     public async Task A_stream_starting_mid_recording_at_this_recordings_level_takes_its_volume_over_an_older_entrys()

@@ -27,6 +27,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     internal const string JournalFileName = "audio-ducking.json";
     private const double MaximumRawVolume = 98_304d;
     private const int MaxRestoreAttempts = 3;
+    private const int MaxPlanChecks = 3;
     // The server stores volumes as floats, so a remembered raw volume can come back a unit or two off.
     private const ulong RawVolumeTolerance = 64;
     private static readonly TimeSpan s_pactlTimeout = TimeSpan.FromMilliseconds(1500);
@@ -34,6 +35,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     // Steady stream churn would otherwise keep pushing the pass past the end of a short recording.
     private static readonly TimeSpan s_newStreamMaxDelay = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan s_restoreRetryDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_planCheckRetryDelay = TimeSpan.FromMilliseconds(100);
     private static readonly IReadOnlyDictionary<string, string> s_pactlEnvironment =
         new Dictionary<string, string>(StringComparer.Ordinal) { ["LC_ALL"] = "C" };
     // pactl 16+ looks the sink input up before setting its volume, so a vanished
@@ -127,7 +129,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             )
         )
     {
-        RestoreRetryDelay = s_restoreRetryDelay;
+        RestoreRetryWait = () => Task.Delay(s_restoreRetryDelay);
     }
 
     // A null journal path turns journaling off; only tests do that.
@@ -171,8 +173,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     // Test seam: runs after the pass journals its planned ducks, before any of them launches.
     internal Action? DuckPlansJournaled { get; init; }
 
-    // A failed restore is retried after this; null leaves it to the next recording's stop.
-    internal TimeSpan? RestoreRetryDelay { get; init; }
+    // A failed restore is retried once this task completes; null leaves it to the next recording's stop.
+    internal Func<Task>? RestoreRetryWait { get; init; }
 
     // The latest scheduled retry, for tests to wait on.
     internal Task RestoreRetry { get; private set; } = Task.CompletedTask;
@@ -504,6 +506,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 }
 
                 bool track;
+                SavedVolumeState? laterDuck = null;
                 lock (_volumesGate)
                 {
                     if (_shutDown)
@@ -545,17 +548,9 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                     // During a recording the stream is already where the duck wants it.
                     track = _sessionActive;
                     // Likewise for a later duck of this recording, which holds the original the user set last.
-                    var laterDuck = track && !ownStream && !repairing
-                        ? LatestSiblingDuckLocked(input, serverCookie)
-                        : null;
-                    if (laterDuck is not null && laterDuck.DuckSequence > entry.DuckSequence)
+                    if (track && !ownStream && !repairing)
                     {
-                        _savedVolumes.Add(
-                            input.Id,
-                            new SavedVolumeState(laterDuck.Volumes, input.Volumes, input.Identity, serverCookie, 0, laterDuck.DuckSequence)
-                        );
-                        inherited = true;
-                        continue;
+                        laterDuck = LatestSiblingDuckLocked(input, serverCookie);
                     }
 
                     if (track && ownStream)
@@ -565,6 +560,21 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                             new SavedVolumeState(entry.Original, input.Volumes, input.Identity, serverCookie, 0, entry.DuckSequence)
                         );
                     }
+                }
+
+                if (laterDuck is not null && laterDuck.DuckSequence > entry.DuckSequence)
+                {
+                    if (InheritLaterDuck(ref entry, input, serverCookie, laterDuck))
+                    {
+                        inherited = true;
+                    }
+                    else
+                    {
+                        unrepaired.Add(input.Id);
+                        allRepaired = false;
+                    }
+
+                    continue;
                 }
 
                 if (track)
@@ -729,6 +739,57 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         return true;
     }
 
+    // Restored to the later duck's original, which can sit within this entry's ducked level, so the
+    // entry's exclusion of the stream is journaled before the stream is tracked.
+    private bool InheritLaterDuck(ref JournalEntry entry, SinkInput input, string serverCookie, SavedVolumeState laterDuck)
+    {
+        var unexcluded = entry;
+        lock (_volumesGate)
+        {
+            var index = _pendingRestores.IndexOf(entry);
+            if (_shutDown || index < 0)
+            {
+                return false;
+            }
+
+            entry = entry with { Unrelated = [.. entry.Unrelated ?? [], new StreamRef(input.Id, serverCookie)] };
+            _pendingRestores[index] = entry;
+        }
+
+        if (!WriteJournal())
+        {
+            // Untracked, so the entry must still be able to repair it.
+            lock (_volumesGate)
+            {
+                var index = _pendingRestores.IndexOf(entry);
+                if (index < 0)
+                {
+                    return false;
+                }
+
+                _pendingRestores[index] = unexcluded;
+                entry = unexcluded;
+            }
+
+            return false;
+        }
+
+        lock (_volumesGate)
+        {
+            if (_shutDown)
+            {
+                return false;
+            }
+
+            _savedVolumes.TryAdd(
+                input.Id,
+                new SavedVolumeState(laterDuck.Volumes, input.Volumes, input.Identity, serverCookie, 0, laterDuck.DuckSequence)
+            );
+        }
+
+        return true;
+    }
+
     // Caller holds _volumesGate. Returns false when the entry is no longer pending.
     private bool AddRepairLocked(ref JournalEntry entry, string inputId, string serverCookie)
     {
@@ -831,7 +892,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         {
             var plan = planned[index];
             // An earlier set took time; a volume the user changed meanwhile is theirs, so the plan is dropped.
-            if (index > 0 && MayLaunch(generation) && !IsPlanCurrent(plan))
+            if (index > 0 && MayLaunch(generation) && !IsPlanCurrent(plan, generation))
             {
                 lock (_volumesGate)
                 {
@@ -904,7 +965,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             ? null
             : _savedVolumes.Values
                 .Where(state =>
-                    state.Identity == input.Identity
+                    !state.SetNeverStarted
+                    && state.Identity == input.Identity
                     && state.ServerCookie == serverCookie
                     && VolumesMatch(input.Volumes, state.Ducked)
                 )
@@ -948,10 +1010,27 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         return !_shutDown && _sessionActive && _sessionGeneration == generation;
     }
 
-    private bool IsPlanCurrent(JournalEntry plan)
+    // A failed listing is retried; only a listing that shows a change drops the plan.
+    private bool IsPlanCurrent(JournalEntry plan, long generation)
     {
-        var current = ListSinkInputs()?.Find(input => input.Id == plan.InputId);
-        return current is not null && current.Identity == plan.Identity && VolumesMatch(current.Volumes, plan.Original);
+        for (var attempt = 1; MayLaunch(generation); attempt++)
+        {
+            var listed = ListSinkInputs();
+            if (listed is not null)
+            {
+                var current = listed.Find(input => input.Id == plan.InputId);
+                return current is not null && current.Identity == plan.Identity && VolumesMatch(current.Volumes, plan.Original);
+            }
+
+            if (attempt == MaxPlanChecks)
+            {
+                break;
+            }
+
+            Thread.Sleep(s_planCheckRetryDelay);
+        }
+
+        return false;
     }
 
     private bool IsShutDown()
@@ -975,6 +1054,14 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         if (ReferenceEquals(_inFlightDuck, duck))
         {
             _inFlightDuck = null;
+        }
+
+        // Nothing was lowered, so no new stream starts at its level. A timeout may still have landed.
+        if (duck.Command is { IsCompletedSuccessfully: true, Result.Started: false }
+            && _savedVolumes.TryGetValue(duck.InputId, out var state)
+            && state.DuckSequence == duck.DuckSequence)
+        {
+            _savedVolumes[duck.InputId] = state with { SetNeverStarted = true };
         }
 
         // A timed-out set may still have landed: the server can apply it before pactl reads the reply.
@@ -1261,9 +1348,9 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     // pactl can fail for a moment; waiting for the next recording's stop would leave the stream quiet until then.
     private void ScheduleRestoreRetry()
     {
-        if (RestoreRetryDelay is { } delay)
+        if (RestoreRetryWait is not null)
         {
-            RestoreRetry = Task.Delay(delay).ContinueWith(_ => RetryRestore(), TaskScheduler.Default);
+            RestoreRetry = RestoreRetryWait().ContinueWith(_ => RetryRestore(), TaskScheduler.Default);
         }
     }
 
@@ -1637,7 +1724,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         string? Identity,
         string ServerCookie,
         int FailedRestoreAttempts,
-        long DuckSequence
+        long DuckSequence,
+        bool SetNeverStarted = false
     );
 
     private sealed record StreamRef(string InputId, string ServerCookie);
