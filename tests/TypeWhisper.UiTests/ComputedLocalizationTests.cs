@@ -28,6 +28,7 @@ public sealed class ComputedLocalizationTests(UiSession ui)
             var settings = ui.Services.GetRequiredService<ISettingsService>();
             var oldSelectedId = settings.Current.SelectedModelId;
             var dictation = ui.Services.GetRequiredService<DictationSectionViewModel>();
+            // ReSharper disable once MoveLocalFunctionAfterJumpStatement -- local function kept near its point of use for readability.
             void NotifyPlugins() => PluginManagerTestAccess.SetLoadedPlugins(manager, manager.AllPlugins,
                 manager.AllPlugins.Where(plugin => manager.IsEnabled(plugin.Manifest.Id)).Select(plugin => plugin.Manifest.Id).ToArray());
             try
@@ -87,7 +88,7 @@ public sealed class ComputedLocalizationTests(UiSession ui)
             MainWindowRenderTests.Settle();
             try
             {
-                main.SelectedItem = main.NavItems.Single(item => item.Content == profiles);
+                main.SelectedItem = main.NavItems.Single(item => ReferenceEquals(item.Content, profiles));
                 profiles.SelectedProfile = profiles.Profiles.Single(p => p.Id == profile.Id);
                 MainWindowRenderTests.Settle();
                 profiles.EditPriority = 42;
@@ -106,7 +107,7 @@ public sealed class ComputedLocalizationTests(UiSession ui)
                 Assert.Equal(42, profileService.Profiles.Single(p => p.Id == profile.Id).Priority);
 
                 Loc.Instance.CurrentLanguage = "en";
-                main.SelectedItem = main.NavItems.Single(item => item.Content == prompts);
+                main.SelectedItem = main.NavItems.Single(item => ReferenceEquals(item.Content, prompts));
                 prompts.SelectedAction = prompts.Actions.Single(p => p.Id == action.Id);
                 MainWindowRenderTests.Settle();
                 prompts.EditSystemPrompt = "Keep this unsaved prompt body.";
