@@ -1648,6 +1648,11 @@ public sealed partial class HttpApiService : IDisposable
         var id = ResolveRequestedModelId(engine, model)!;
         var plugin = _models.GetTranscriptionPlugin(id)
             ?? throw new HttpApiRequestException(404, $"Unknown model: {id}");
+        if (ProviderNotConfiguredResponse(plugin) is { } notConfigured)
+        {
+            return notConfigured;
+        }
+
         var downloaded = _models.IsDownloaded(id);
         if (!downloaded && !awaitDownload)
         {
@@ -2072,6 +2077,11 @@ public sealed partial class HttpApiService : IDisposable
         if (opts.Task == TranscriptionTask.Translate && _models.GetTranslationRejection(resolvedModelId) is not null)
         {
             return TranslationUnsupportedResponse();
+        }
+
+        if (ProviderNotConfiguredResponse(_models.GetTranscriptionPlugin(resolvedModelId)) is { } notConfigured)
+        {
+            return notConfigured;
         }
 
         // Refuse to block on a model download unless the caller opted in via
@@ -3173,6 +3183,21 @@ public sealed partial class HttpApiService : IDisposable
                 }
             )
         );
+
+    // A cloud engine has nothing to download, so without credentials no wait or load can help.
+    private static HttpApiResponse? ProviderNotConfiguredResponse(ITranscriptionEngineRole? plugin) =>
+        plugin is { SupportsModelDownload: false, IsConfigured: false }
+            ? (
+                503,
+                Serialize(
+                    new
+                    {
+                        error = $"{plugin.ProviderDisplayName} is not configured. Add its credentials in the plugin settings.",
+                        reason = "provider_not_configured",
+                    }
+                )
+            )
+            : null;
 
     // The model's declaration wins, so an unconfigured engine reports that, not a refusal.
     private static bool CanTranslate(ITranscriptionEngineRole plugin) =>
