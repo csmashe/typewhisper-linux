@@ -287,6 +287,72 @@ public sealed class AudioDuckingRecoveryTests
     }
 
     [Fact]
+    public async Task A_stream_the_user_moves_to_a_siblings_ducked_level_mid_duck_is_never_raised_after_that_sibling_ends()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashJournal = Path.Join(directory.Path, "crash.json");
+        var runner = CreateRunner(
+            Stream(10, 64000, Firefox) + Stream(11, 50000, Firefox),
+            // The user lowers 11 to 10's ducked level while 10 is being lowered.
+            Stream(10, 32000, Firefox) + Stream(11, 32000, Firefox),
+            // 10 ends before the restore, so its entry waits for Firefox's next stream.
+            Stream(11, 32000, Firefox)
+        );
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal);
+
+        service.DuckAudio(0.5f);
+        // The journal a crash before the restore leaves behind.
+        File.Copy(journal, crashJournal);
+        service.RestoreAudio();
+
+        Assert.Equal(0, CountSets(runner, "11", "64000"));
+
+        var nextRunner = CreateRunner(Stream(11, 32000, Firefox));
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), crashJournal);
+        await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(0, CountSets(nextRunner, "11", "64000"));
+    }
+
+    [Fact]
+    public async Task A_stream_the_user_moves_to_an_older_entrys_ducked_level_mid_duck_is_never_raised_by_that_entry()
+    {
+        using var directory = new TempDirectory();
+        var journal = Path.Join(directory.Path, AudioDuckingService.JournalFileName);
+        var crashJournal = Path.Join(directory.Path, "crash.json");
+        var watcher = new FakeStreamWatcher();
+        var runner = CreateRunner(
+            Stream(9, 64000, Firefox),
+            // 9 ends while ducked, so its entry waits for Firefox's next stream.
+            string.Empty,
+            string.Empty,
+            // A stereo stream keeps the entry pending.
+            Stream(10, 40000) + Stream(11, 50000, Firefox) + StereoStream(30, 40000, Firefox),
+            // The user lowers 11 to the entry's ducked level while 10 is being lowered.
+            Stream(10, 20000) + Stream(11, 32000, Firefox) + StereoStream(30, 40000, Firefox)
+        );
+        var service = new AudioDuckingService(runner, Mock.Of<IErrorLogService>(), journal, watcher);
+        service.DuckAudio(0.5f);
+        service.RestoreAudio();
+
+        service.DuckAudio(0.5f);
+        // The journal a crash right after 11's plan was dropped leaves behind.
+        File.Copy(journal, crashJournal);
+        watcher.RaiseNewStream();
+        service.RestoreAudio();
+
+        Assert.Equal(1, CountSets(runner, "10", "40000"));
+        Assert.Equal(0, CountSets(runner, "11", "64000"));
+
+        var nextRunner = CreateRunner(Stream(11, 32000, Firefox) + StereoStream(30, 40000, Firefox));
+        var next = new AudioDuckingService(nextRunner, Mock.Of<IErrorLogService>(), crashJournal);
+        await next.StartupRepair.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(0, CountSets(nextRunner, "11", "64000"));
+    }
+
+    [Fact]
     public void A_listing_that_fails_between_two_sets_is_retried_before_the_next_set()
     {
         var runner = new FakeProcessRunner();

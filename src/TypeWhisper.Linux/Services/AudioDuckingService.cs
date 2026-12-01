@@ -1019,10 +1019,11 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 lock (_volumesGate)
                 {
                     _plannedDucks.Remove(plan);
-                    // At the user's level, which can be a sibling's ducked one.
+                    // At the user's level, which can be a sibling's or an older entry's ducked one.
                     if (_sessionGeneration == generation)
                     {
                         _ownLevelStreams.Add(new StreamRef(plan.InputId, serverCookie));
+                        ExcludeFromEntriesLocked(new SinkInput(plan.InputId, plan.Original, null, plan.Identity), serverCookie);
                     }
                 }
 
@@ -1302,6 +1303,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
     private void RestoreSavedVolumes(bool idleRetry = false)
     {
         KeyValuePair<string, SavedVolumeState>[] entries;
+        StreamRef[] ownLevel;
         lock (_volumesGate)
         {
             if (_savedVolumes.Count == 0)
@@ -1310,6 +1312,7 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             }
 
             entries = [.. _savedVolumes];
+            ownLevel = [.. _ownLevelStreams];
         }
 
         // Ids are only unique within one server run; after a restart an unrelated stream
@@ -1318,11 +1321,14 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
         // below is not covered.
         var currentCookie = ReadServerCookie();
         // Streams tracked on this server (or any, without a cookie) were already playing, so none is an ended stream's replacement.
+        // Neither is a stream whose plan was dropped at the user's level.
         StreamRef[] tracked =
         [
             .. entries
-                .Where(saved => currentCookie is null || saved.Value.ServerCookie == currentCookie)
-                .Select(saved => new StreamRef(saved.Key, saved.Value.ServerCookie)),
+                .Select(saved => new StreamRef(saved.Key, saved.Value.ServerCookie))
+                .Concat(ownLevel)
+                .Where(stream => currentCookie is null || stream.ServerCookie == currentCookie)
+                .Distinct(),
         ];
         var retired = false;
         var retry = false;
@@ -1650,7 +1656,8 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
             {
                 entries =
                 [
-                    .. _savedVolumes.Select(saved => ToJournalEntry(saved.Key, saved.Value)),
+                    // After a crash an ended stream's entry must still leave a stream at the user's level alone.
+                    .. _savedVolumes.Select(saved => ToJournalEntry(saved.Key, saved.Value) with { Unrelated = OwnLevelStreamsLocked(saved.Key, saved.Value) }),
                     .. _plannedDucks,
                     .. _pendingRestores,
                 ];
@@ -1674,6 +1681,13 @@ public sealed partial class AudioDuckingService : IAudioDuckingService, IDisposa
                 return false;
             }
         }
+    }
+
+    // Caller holds _volumesGate.
+    private StreamRef[]? OwnLevelStreamsLocked(string inputId, SavedVolumeState state)
+    {
+        StreamRef[] streams = [.. _ownLevelStreams.Where(stream => stream.ServerCookie == state.ServerCookie && stream.InputId != inputId)];
+        return streams.Length > 0 ? streams : null;
     }
 
     // Null when pactl fails, so callers can tell "no streams" from "could not look".
