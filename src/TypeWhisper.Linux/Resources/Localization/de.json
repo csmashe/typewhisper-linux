@@ -427,7 +427,7 @@
   "Dictation.LoadingModel": "{0} wird geladen...",
   "Dictation.LocalModelAcceleration": "Lokale Modellbeschleunigung",
   "Dictation.LockPasteToFocusedField": "Einfügen auf das ursprüngliche Textfeld beschränken",
-  "Dictation.LockPasteToFocusedFieldHint": "Stellt vor dem Einfügen den Fokus des Feldes wieder her, das beim Start des Diktats aktiv war. Zeigt eine Anwendung kein Textfeld an, wird nur eingefügt, solange das Fenster, in dem das Diktat begann, noch den Fokus hat. Klappt beides nicht oder hat ein Passwortfeld den Fokus, bleibt der Text in der Zwischenablage. Benötigt den Bedienungshilfen-Listener, den das Lernen von Korrekturen pro Zielanwendung einschaltet.",
+  "Dictation.LockPasteToFocusedFieldHint": "Stellt vor dem Einfügen den Fokus des Feldes wieder her, das beim Start des Diktats aktiv war. Meldet eine Anwendung über die Bedienungshilfen kein Textfeld, erhält stattdessen das Fenster, in dem das Diktat begann, den Fokus zurück; unter Wayland muss dieses Fenster noch den Fokus haben. Lässt sich keines von beiden wiederherstellen oder hat ein Passwortfeld den Fokus, bleibt der Text in der Zwischenablage. Benötigt den Bedienungshilfen-Listener, den das Lernen von Korrekturen pro Zielanwendung einschaltet.",
   "Dictation.PreserveClipboard": "Inhalt der Zwischenablage beibehalten",
   "Dictation.PreserveClipboardHint": "Stellt nach dem Einfügen den vorherigen Inhalt der Zwischenablage wieder her. Ausgeschaltet bleibt der diktierte Text in der Zwischenablage, wo der Zwischenablage-Verlauf ihn sieht.",
   "Dictation.FitDictationToCursorContext": "Diktat an den Text um den Cursor anpassen",

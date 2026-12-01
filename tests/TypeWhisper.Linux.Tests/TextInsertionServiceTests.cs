@@ -297,6 +297,52 @@ public sealed class TextInsertionServiceTests
         Assert.Null(platform.TypedText);
     }
 
+    // Like a locked field, the window is restored before input, so another window focused at stop never receives the text.
+    [Theory]
+    [InlineData(TextInsertionStrategy.ClipboardPaste)]
+    [InlineData(TextInsertionStrategy.DirectTyping)]
+    public async Task WindowOnlyLock_AnotherWindowFocusedAtStop_RestoresTheStartWindowAndInserts(TextInsertionStrategy strategy)
+    {
+        var activated = false;
+        bool? activatedBeforeInput = null;
+        var platform = new FakeTextInsertionPlatform
+        {
+            ActiveWindowId = "other",
+            OnActivateWindow = () => activated = true,
+            OnPasteSent = () => activatedBeforeInput = activated,
+            OnTypeText = () => activatedBeforeInput = activated,
+        };
+        var sut = new TextInsertionService(platform, atSpiClient: new FakeAtSpiEventClient());
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest(
+            "dictated", TargetWindowId: "target", Strategy: strategy,
+            LockedFocusTarget: LockedFocusTarget.Window
+        ));
+
+        Assert.Equal(strategy == TextInsertionStrategy.DirectTyping
+            ? InsertionResult.Typed : InsertionResult.Pasted, result);
+        Assert.Equal(1, platform.ActivationAttemptCount);
+        Assert.Equal("target", platform.ActiveWindowId);
+        Assert.True(activatedBeforeInput);
+    }
+
+    [Fact]
+    public async Task WindowOnlyLock_StartWindowCannotBeRestored_LeavesTextOnClipboard()
+    {
+        var platform = new FakeTextInsertionPlatform { ActiveWindowId = "other", ActivateSucceeds = false };
+        var sut = new TextInsertionService(platform, atSpiClient: new FakeAtSpiEventClient());
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest(
+            "dictated", TargetWindowId: "target", Strategy: TextInsertionStrategy.ClipboardPaste,
+            LockedFocusTarget: LockedFocusTarget.Window
+        ));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        Assert.Equal("dictated", platform.Clipboard);
+        Assert.False(platform.PasteSent);
+    }
+
     [Theory]
     [InlineData(true, TextInsertionStrategy.ClipboardPaste)]
     [InlineData(true, TextInsertionStrategy.DirectTyping)]
