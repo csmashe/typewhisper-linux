@@ -246,7 +246,7 @@ public sealed class TextInsertionService
     }
 
     // No field was found at recording start, so its window stands in for one: a field focused in it
-    // since must be positively not a password field, and the window must still hold focus.
+    // since must be positively not a password field, and the window must hold focus once it has been restored.
     private async Task<bool?> IsWindowFallbackSafeAsync(LockedFocusTarget lockedTarget, string? targetWindowId)
     {
         // A stopped listener can no longer report a password field gaining focus.
