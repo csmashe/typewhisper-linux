@@ -900,10 +900,21 @@ public sealed class WhisperCppPlugin
         }
     }
 
+    // whisper.cpp reports silence as a marker such as "[BLANK_AUDIO]", which is no speech, not text.
+    internal static async Task<PluginTranscriptionResult> TranscribeWithPromptAsync(
+        Func<string?, Task<PluginTranscriptionResult>> decode,
+        string? prompt,
+        Action<string> log
+    )
+    {
+        var result = await DecodeWithPromptAsync(decode, prompt, log);
+        return DictionaryPromptEcho.IsOnlyNonSpeechMarkers(result.Text) ? result with { Text = "" } : result;
+    }
+
     // Without speech, Whisper tends to repeat its prompt. A transcript that only resembles it is decoded
     // again without the terms; the prompted spelling survives only if that pass confidently hears words.
     // Otherwise the host's silence-artifact filter sees the plain result, as it would without a prompt.
-    internal static async Task<PluginTranscriptionResult> TranscribeWithPromptAsync(
+    private static async Task<PluginTranscriptionResult> DecodeWithPromptAsync(
         Func<string?, Task<PluginTranscriptionResult>> decode,
         string? prompt,
         Action<string> log

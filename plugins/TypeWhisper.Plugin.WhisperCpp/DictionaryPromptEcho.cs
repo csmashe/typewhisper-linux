@@ -28,6 +28,10 @@ internal static partial class DictionaryPromptEcho
         return words.All(word => promptWords.Any(promptWord => Resembles(word, promptWord)));
     }
 
+    /// <summary>Whether the transcript holds non-speech markers and nothing else but punctuation and whitespace.</summary>
+    internal static bool IsOnlyNonSpeechMarkers(string? text) =>
+        !string.IsNullOrWhiteSpace(text) && !HasWords(text) && NonSpeechMarkerRegex().IsMatch(text);
+
     /// <summary>Whether the transcript contains anything besides punctuation, whitespace and non-speech markers.</summary>
     internal static bool HasWords(string? text) => SpokenWords(text).Count > 0;
 

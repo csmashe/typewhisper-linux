@@ -254,6 +254,43 @@ public partial class WhisperCppPluginTests
         Assert.Equal([null], prompts);
     }
 
+    [Theory]
+    [InlineData("[BLANK_AUDIO]", "")]
+    [InlineData(" [BLANK_AUDIO] [MUSIC] ", "")]
+    [InlineData("(wind blowing)", "")]
+    [InlineData("[MUSIC] Please send the build.", "[MUSIC] Please send the build.")]
+    [InlineData(".", ".")]
+    public async Task AMarkerOnlyTranscriptWithoutAPromptIsEmpty(string decoded, string expected)
+    {
+        var (decode, _) = FakeDecoder(withPrompt: "unused", withoutPrompt: decoded);
+
+        var result = await WhisperCppPlugin.TranscribeWithPromptAsync(decode, null, _ => { });
+
+        Assert.Equal(expected, result.Text);
+    }
+
+    [Fact]
+    public async Task AMarkerFromThePlainPassAfterAnEchoIsEmpty()
+    {
+        var (decode, prompts) = FakeDecoder(withPrompt: "Kwek, Hillger", withoutPrompt: "[BLANK_AUDIO]");
+
+        var result = await WhisperCppPlugin.TranscribeWithPromptAsync(
+            decode, PluginTranscriptionPrompt.Encode(null, EchoPrompt.Split(", ")), _ => { });
+
+        Assert.Equal("", result.Text);
+        Assert.Equal(2, prompts.Count);
+    }
+
+    [Theory]
+    [InlineData("[BLANK_AUDIO]", true)]
+    [InlineData("[BLANK_AUDIO]. [SOUND]", true)]
+    [InlineData("[MUSIC] Please send the build.", false)]
+    [InlineData(" ... ", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void OnlyMarkersWithoutWordsAreNonSpeech(string? text, bool nonSpeech) =>
+        Assert.Equal(nonSpeech, DictionaryPromptEcho.IsOnlyNonSpeechMarkers(text));
+
     // Opt-in: set TYPEWHISPER_TEST_WHISPER_ASSETS to a folder containing Models/ggml-tiny.en.bin.
     [Fact]
     public async Task SilenceAndNoiseWithADictionaryPromptStayEmpty()
@@ -279,6 +316,7 @@ public partial class WhisperCppPluginTests
             var result = await plugin.TranscribeAsync(WavEncoder.Encode(clip), "en", false, prompt, CancellationToken.None);
             Assert.False(DictionaryPromptEcho.HasWords(result.Text), result.Text);
             Assert.False(DictionaryPromptEcho.IsSuspected(result.Text, EchoPrompt), result.Text);
+            Assert.False(DictionaryPromptEcho.IsOnlyNonSpeechMarkers(result.Text), result.Text);
         }
     }
 
