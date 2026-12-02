@@ -47,6 +47,36 @@ public sealed class DefaultDeviceChangeDispatcherTests
     }
 
     [Fact]
+    public void Signal_WithAMaxDelay_FiresDuringASteadyBurst()
+    {
+        var time = new ManualTimeProvider();
+        var fired = 0;
+        using var sut = new DefaultDeviceChangeDispatcher(
+            () => fired++,
+            TimeSpan.FromMilliseconds(100),
+            time,
+            maxDelay: TimeSpan.FromMilliseconds(300)
+        );
+
+        // Signals 50 ms apart never leave the 100 ms debounce idle.
+        sut.Signal();
+        for (var step = 0; step < 5; step++)
+        {
+            time.Advance(TimeSpan.FromMilliseconds(50));
+            sut.Signal();
+        }
+
+        Assert.Equal(0, fired);
+        time.Advance(TimeSpan.FromMilliseconds(50));
+        Assert.Equal(1, fired);
+
+        // The burst goes on: the next signal starts a new bounded wait.
+        sut.Signal();
+        time.Advance(TimeSpan.FromMilliseconds(100));
+        Assert.Equal(2, fired);
+    }
+
+    [Fact]
     public void Signal_AfterFiring_ArmsANewDebounce()
     {
         var time = new ManualTimeProvider();
@@ -142,6 +172,21 @@ public sealed class DefaultDeviceChangeDispatcherTests
         // gen 2's deadline elapses and its callback runs → exactly one fire for the burst.
         time.ElapseAndCapturePending();
         time.RunCapturedPending();
+        Assert.Equal(1, fired);
+    }
+
+    [Fact]
+    public void A_signal_after_the_max_delay_deadline_does_not_cancel_the_queued_callback()
+    {
+        var time = new DeferredFireTimeProvider();
+        var fired = 0;
+        using var sut = new DefaultDeviceChangeDispatcher(() => fired++, s_debounce, time, maxDelay: TimeSpan.Zero);
+
+        sut.Signal();
+        time.ElapseAndCapturePending();
+        sut.Signal();
+        time.RunCapturedPending();
+
         Assert.Equal(1, fired);
     }
 }

@@ -46,11 +46,16 @@ public interface IDefaultDeviceChangeWatcher : IDisposable
 public sealed class DefaultDeviceChangeDispatcher : IDisposable
 {
     private readonly TimeSpan _debounce;
+    private readonly TimeSpan? _maxDelay;
     private readonly TimeProvider _timeProvider;
     private readonly Lock _gate = new();
     private Action? _callback;
     private ITimer? _timer;
     private int _disposed;
+    // Start of the burst not yet fired; tracked only with a max delay.
+    private long? _burstStarted;
+    // The timer already targets the burst's max-delay deadline, so later signals join it.
+    private bool _deadlineArmed;
 
     // Debounce generation guard. Each Signal() bumps _armedGeneration and records it as
     // the generation the timer is now armed for. A timer callback can already be queued
@@ -84,16 +89,22 @@ public sealed class DefaultDeviceChangeDispatcher : IDisposable
     ///     Clock/timer source. Injected so tests can drive the debounce deterministically
     ///     without wall-clock sleeps; defaults to <see cref="TimeProvider.System" />.
     /// </param>
+    /// <param name="maxDelay">
+    ///     Longest a burst's first signal waits for its callback, however long the burst
+    ///     lasts. Null leaves a burst coalescing until it settles.
+    /// </param>
     public DefaultDeviceChangeDispatcher(
         Action onChanged,
         TimeSpan? debounce = null,
-        TimeProvider? timeProvider = null
+        TimeProvider? timeProvider = null,
+        TimeSpan? maxDelay = null
     )
     {
         ArgumentNullException.ThrowIfNull(onChanged);
         _callback = onChanged;
         _debounce = debounce ?? TimeSpan.FromMilliseconds(350);
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _maxDelay = maxDelay;
     }
 
     /// <summary>
@@ -105,9 +116,22 @@ public sealed class DefaultDeviceChangeDispatcher : IDisposable
     {
         lock (_gate)
         {
-            if (Volatile.Read(ref _disposed) == 1)
+            if (Volatile.Read(ref _disposed) == 1 || _deadlineArmed)
             {
                 return;
+            }
+
+            var dueTime = _debounce;
+            if (_maxDelay is { } maxDelay)
+            {
+                var now = _timeProvider.GetTimestamp();
+                _burstStarted ??= now;
+                var remaining = maxDelay - _timeProvider.GetElapsedTime(_burstStarted.Value, now);
+                if (remaining <= _debounce)
+                {
+                    dueTime = remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+                    _deadlineArmed = true;
+                }
             }
 
             // Bump the armed generation so an already-queued Fire() for the previous
@@ -131,7 +155,7 @@ public sealed class DefaultDeviceChangeDispatcher : IDisposable
             _timer = _timeProvider.CreateTimer(
                 _ => Fire(scheduledGeneration),
                 null,
-                _debounce,
+                dueTime,
                 Timeout.InfiniteTimeSpan
             );
         }
@@ -166,6 +190,8 @@ public sealed class DefaultDeviceChangeDispatcher : IDisposable
             }
 
             _firedGeneration = scheduledGeneration;
+            _burstStarted = null;
+            _deadlineArmed = false;
             callback = _callback;
         }
 
@@ -222,7 +248,9 @@ public sealed class PactlDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
 {
     private readonly Func<bool> _isPactlAvailable;
     private readonly Func<PactlSubscription> _subscriptionFactory;
+    private readonly Func<string?, bool> _isRelevant;
     private readonly TimeSpan _debounce;
+    private readonly TimeSpan? _maxDelay;
     private readonly Lock _gate = new();
     private readonly Lock _disposeGate = new();
 
@@ -279,6 +307,24 @@ public sealed class PactlDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
     public PactlDefaultDeviceWatcher(SystemCommandAvailabilityService commands)
         : this(commands, new ProcessRunner()) { }
 
+    // The same subscription for other events (AudioDuckingService watches for new streams).
+    internal PactlDefaultDeviceWatcher(
+        SystemCommandAvailabilityService commands,
+        IProcessRunner processRunner,
+        Func<string?, bool> isRelevant,
+        TimeSpan debounce,
+        TimeSpan maxDelay
+    )
+        : this(
+            () => commands.HasPactl,
+            () => LaunchPactlSubscribe(processRunner),
+            isRelevant: isRelevant,
+            debounce: debounce,
+            maxDelay: maxDelay
+        )
+    {
+    }
+
     // Availability-probe seam: tests inject a probe that reports pactl absent so the
     // graceful-fallback path (Start does nothing, never throws) is verifiable without
     // a real pactl on PATH.
@@ -298,13 +344,18 @@ public sealed class PactlDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
         Func<PactlSubscription> subscriptionFactory,
         TimeSpan? minRunBeforeRestart = null,
         TimeSpan? retryBackoff = null,
-        Func<Action, IDisposable>? registerSigtermHandler = null
+        Func<Action, IDisposable>? registerSigtermHandler = null,
+        Func<string?, bool>? isRelevant = null,
+        TimeSpan? debounce = null,
+        TimeSpan? maxDelay = null
     )
     {
         _registerSigtermHandler = registerSigtermHandler ?? RegisterSigtermHandler;
         _isPactlAvailable = isPactlAvailable;
         _subscriptionFactory = subscriptionFactory;
-        _debounce = TimeSpan.FromMilliseconds(350);
+        _isRelevant = isRelevant ?? IsDefaultDeviceRelevant;
+        _debounce = debounce ?? TimeSpan.FromMilliseconds(350);
+        _maxDelay = maxDelay;
         _minRunBeforeRestart = minRunBeforeRestart ?? TimeSpan.FromSeconds(5);
         _retryBackoff = retryBackoff ?? TimeSpan.FromSeconds(1);
     }
@@ -469,7 +520,7 @@ public sealed class PactlDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
             return null;
         }
 
-        _dispatcher = new DefaultDeviceChangeDispatcher(_callback, _debounce);
+        _dispatcher = new DefaultDeviceChangeDispatcher(_callback, _debounce, maxDelay: _maxDelay);
 
         PactlSubscription subscription;
         try
@@ -531,7 +582,7 @@ public sealed class PactlDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
                     .ConfigureAwait(false)
             )
             {
-                if (IsDefaultDeviceRelevant(line))
+                if (_isRelevant(line))
                 {
                     dispatcher.Signal();
                 }
