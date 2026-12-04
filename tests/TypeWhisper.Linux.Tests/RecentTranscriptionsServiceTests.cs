@@ -115,19 +115,48 @@ public sealed class RecentTranscriptionsServiceTests
     }
 
     [Fact]
-    public async Task OwnWindowReportedByOtherProvider_DoesNotReactivateCapturedTarget()
+    public async Task OwnWindowReportedByOtherProvider_DoesNotReactivateAfterTheFirstPoll()
     {
         var captured = Snapshot("editor", "Document", "kwin-editor", "editor", "kwin");
         var staleXwayland = Snapshot("typewhisper", "TypeWhisper", "0x1", "typewhisper", "xdotool");
-        var fixture = new Fixture(isWayland: true, null, captured, staleXwayland)
-        {
-            OnActivate = _ => captured,
-        };
+        var fixture = new Fixture(isWayland: true, null, captured, staleXwayland);
 
         var result = await fixture.CaptureAndInsertAsync();
 
         Assert.Equal(InsertionResult.CopiedToClipboard, result);
-        Assert.Empty(fixture.Activations);
+        Assert.Same(captured, Assert.Single(fixture.Activations));
+    }
+
+    [Fact]
+    public async Task NoWindowFocusedAsThePaletteCloses_ReactivatesCapturedTargetAndInserts()
+    {
+        var captured = Snapshot("editor", "Document", "kwin-editor", "editor", "kwin");
+        var fixture = new Fixture(isWayland: true, null, captured, null)
+        {
+            OnActivate = window => window.WindowId == "kwin-editor" ? captured : null,
+        };
+
+        var result = await fixture.CaptureAndInsertAsync();
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.True(Assert.Single(fixture.InsertionRequests).AutoPaste);
+        Assert.Same(captured, Assert.Single(fixture.Activations));
+    }
+
+    [Fact]
+    public async Task StaleXwaylandFocusAsThePaletteCloses_ReactivatesCapturedTargetAndInserts()
+    {
+        var captured = Snapshot("editor", "Document", "kwin-editor", "editor", "kwin");
+        var staleXwayland = Snapshot("typewhisper", "Window", "0x1", "typewhisper", "xdotool");
+        var fixture = new Fixture(isWayland: true, null, captured, staleXwayland)
+        {
+            OnActivate = window => window.WindowId == "kwin-editor" ? captured : null,
+        };
+
+        var result = await fixture.CaptureAndInsertAsync();
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.Same(captured, Assert.Single(fixture.Activations));
     }
 
     [Theory]

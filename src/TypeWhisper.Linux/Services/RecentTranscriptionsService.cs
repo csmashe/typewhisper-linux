@@ -454,15 +454,17 @@ public sealed class RecentTranscriptionsService
                 break;
             }
 
-            // KWin hands focus to another TypeWhisper window when the palette closes, so ask the
-            // compositor for the captured window back; the next poll still has to confirm it.
-            // Focus the user moved to a different app is left alone, and so is a snapshot from
-            // another provider: on Wayland an xdotool fallback reports stale XWayland focus.
-            if (
-                current is { } focused
-                && string.Equals(focused.Source, target.Source, StringComparison.OrdinalIgnoreCase)
-                && IsOwnWindow(focused)
-            )
+            // KWin hands focus to another TypeWhisper window when the palette closes, or to no
+            // window when the palette sat alone on its monitor, so ask the compositor for the
+            // captured window back; the next poll still has to confirm it. Focus the user moved
+            // to a different app is left alone. No-window or other-provider readings (on Wayland
+            // an xdotool fallback reports stale XWayland focus) only count on the first poll,
+            // which starts as the palette closes, leaving little time for an app switch to be
+            // overridden.
+            var compositorFocus =
+                current is not null
+                && string.Equals(current.Source, target.Source, StringComparison.OrdinalIgnoreCase);
+            if (compositorFocus ? IsOwnWindow(current) : attempt == 0)
             {
                 await TryActivateTargetAsync(target, timeout.Token);
             }
