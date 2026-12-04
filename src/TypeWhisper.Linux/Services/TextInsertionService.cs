@@ -1041,27 +1041,7 @@ public sealed class TextInsertionService
                 return;
             }
 
-            // Ownership check: only restore when the clipboard still holds OUR text —
-            // content equality, not identity, since Wayland re-serves can differ by a
-            // trailing newline. If another app replaced it meanwhile, restoring would
-            // clobber the user's newer copy.
-            var current = await _platform.TryGetClipboardTextAsync();
-            if (current is null)
-            {
-                // Null is not proof the clipboard is still ours: another app may have replaced
-                // it with content serving no plain text (an image, a file list), or the read
-                // timed out. Unproven ownership is not permission to overwrite.
-                LogInsertionFallback(ClipboardUnprovableRestoreSkippedMessage);
-                return;
-            }
-
-            if (
-                !string.Equals(
-                    current.TrimEnd('\n'),
-                    pastedText.TrimEnd('\n'),
-                    StringComparison.Ordinal
-                )
-            )
+            if (!await ClipboardStillHoldsPastedTextAsync())
             {
                 return;
             }
@@ -1070,7 +1050,11 @@ public sealed class TextInsertionService
             {
                 if (
                     previousRichFormats is null
-                    || !await _platform.TryRestoreRichClipboardAsync(previousClipboard, previousRichFormats)
+                    || !await _platform.TryRestoreRichClipboardAsync(
+                        previousClipboard,
+                        previousRichFormats,
+                        ClipboardStillHoldsPastedTextAsync
+                    )
                 )
                 {
                     LogInsertionFallback(ClipboardRichRestoreSkippedMessage);
@@ -1087,6 +1071,29 @@ public sealed class TextInsertionService
             {
                 /* best effort restore */
             }
+        }
+
+        // Ownership check: only restore when the clipboard still holds OUR text —
+        // content equality, not identity, since Wayland re-serves can differ by a
+        // trailing newline. If another app replaced it meanwhile, restoring would
+        // clobber the user's newer copy.
+        async Task<bool> ClipboardStillHoldsPastedTextAsync()
+        {
+            var current = await _platform.TryGetClipboardTextAsync();
+            if (current is null)
+            {
+                // Null is not proof the clipboard is still ours: another app may have replaced
+                // it with content serving no plain text (an image, a file list), or the read
+                // timed out. Unproven ownership is not permission to overwrite.
+                LogInsertionFallback(ClipboardUnprovableRestoreSkippedMessage);
+                return false;
+            }
+
+            return string.Equals(
+                current.TrimEnd('\n'),
+                pastedText.TrimEnd('\n'),
+                StringComparison.Ordinal
+            );
         }
     }
 
@@ -1425,8 +1432,16 @@ internal interface ITextInsertionPlatform
     Task<IReadOnlyList<ClipboardFormatData>?> TryCaptureRichClipboardAsync() =>
         Task.FromResult<IReadOnlyList<ClipboardFormatData>?>(null);
 
-    /// <summary>Owns the clipboard with <paramref name="text" /> plus every captured format.</summary>
-    Task<bool> TryRestoreRichClipboardAsync(string text, IReadOnlyList<ClipboardFormatData> formats) =>
+    /// <summary>
+    ///     Owns the clipboard with <paramref name="text" /> plus every captured format. Where the
+    ///     write needs setup first (Wayland), <paramref name="stillOwnsClipboard" /> is asked again
+    ///     right before it; a newer copy found then is left alone and counts as handled.
+    /// </summary>
+    Task<bool> TryRestoreRichClipboardAsync(
+        string text,
+        IReadOnlyList<ClipboardFormatData> formats,
+        Func<Task<bool>> stillOwnsClipboard
+    ) =>
         Task.FromResult(false);
 
     Task DelayAsync(TimeSpan delay);
@@ -1869,9 +1884,13 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     }
 
     // The Wayland snapshot already holds the owner's own text encodings, so it is served as captured.
-    public Task<bool> TryRestoreRichClipboardAsync(string text, IReadOnlyList<ClipboardFormatData> formats) =>
+    public Task<bool> TryRestoreRichClipboardAsync(
+        string text,
+        IReadOnlyList<ClipboardFormatData> formats,
+        Func<Task<bool>> stillOwnsClipboard
+    ) =>
         UsesWaylandClipboard
-            ? WaylandDataControlClipboard.TrySetAsync(formats)
+            ? WaylandDataControlClipboard.TrySetAsync(formats, stillOwnsClipboard)
             : RichClipboardWriter.TrySetAsync(text, formats);
 
     // Captures every type the owner lists, text encodings included: the Wayland restore serves exactly

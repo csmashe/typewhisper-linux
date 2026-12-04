@@ -17,10 +17,15 @@ internal static partial class WaylandDataControlClipboard
     private static readonly TimeSpan s_roundTripTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_writeTimeout = TimeSpan.FromSeconds(10);
 
-    public static Task<bool> TrySetAsync(IReadOnlyList<ClipboardFormatData> formats) =>
-        Task.Run(() => TrySet(formats));
-
-    private static bool TrySet(IReadOnlyList<ClipboardFormatData> formats)
+    /// <summary>
+    ///     Connects and prepares the source first, then asks <paramref name="stillOwnsClipboard" />
+    ///     right before taking the selection, so a copy made during setup is not overwritten.
+    ///     A newer copy counts as handled (true): there is nothing to restore over it.
+    /// </summary>
+    public static async Task<bool> TrySetAsync(
+        IReadOnlyList<ClipboardFormatData> formats,
+        Func<Task<bool>> stillOwnsClipboard
+    )
     {
         // The msghdr/cmsghdr layouts below are the 64-bit Linux ones.
         if (formats.Count == 0 || IntPtr.Size != 8 || ResolveSocketPath() is not { } path)
@@ -31,8 +36,20 @@ internal static partial class WaylandDataControlClipboard
         Connection? connection = null;
         try
         {
-            connection = new Connection(path, formats);
-            if (!connection.TryClaimSelection())
+            connection = await Task.Run(() => new Connection(path, formats)).ConfigureAwait(false);
+            if (!await Task.Run(connection.TryPrepare).ConfigureAwait(false))
+            {
+                connection.Dispose();
+                return false;
+            }
+
+            if (!await stillOwnsClipboard().ConfigureAwait(false))
+            {
+                connection.Dispose();
+                return true;
+            }
+
+            if (!await Task.Run(connection.TryClaimSelection).ConfigureAwait(false))
             {
                 connection.Dispose();
                 return false;
@@ -88,6 +105,7 @@ internal static partial class WaylandDataControlClipboard
         private bool _disposed;
         private uint _nextId = 2;
         private uint _sourceId;
+        private bool _stillOwned = true;
 
         public Connection(string path, IReadOnlyList<ClipboardFormatData> formats)
         {
@@ -126,7 +144,7 @@ internal static partial class WaylandDataControlClipboard
             }
         }
 
-        public bool TryClaimSelection()
+        public bool TryPrepare()
         {
             var registryId = _nextId++;
             Send(DisplayId, 1, registryId); // wl_display.get_registry
@@ -159,19 +177,7 @@ internal static partial class WaylandDataControlClipboard
             }
 
             Send(managerId, 1, _deviceId, seatId); // get_data_device
-            Send(_deviceId, 0, _sourceId); // device.set_selection
-
-            // The compositor answers protocol errors before the sync, and a client such as a
-            // clipboard manager may already request the data here.
-            var stillOwned = true;
-            return RoundTrip((objectId, opcode, payload) =>
-                       {
-                           if (!HandleSourceEvent(objectId, opcode, payload))
-                           {
-                               stillOwned = false;
-                           }
-                       })
-                   && stillOwned;
+            return RoundTrip(HandleSetupEvent);
 
             void OnEvent(uint objectId, ushort opcode, byte[] payload)
             {
@@ -197,6 +203,24 @@ internal static partial class WaylandDataControlClipboard
                         seatName = name;
                         break;
                 }
+            }
+        }
+
+        public bool TryClaimSelection()
+        {
+            Send(_deviceId, 0, _sourceId); // device.set_selection
+
+            // The compositor answers protocol errors before the sync, and a client such as a
+            // clipboard manager may already request the data here.
+            _stillOwned = true;
+            return RoundTrip(HandleSetupEvent) && _stillOwned;
+        }
+
+        private void HandleSetupEvent(uint objectId, ushort opcode, byte[] payload)
+        {
+            if (!HandleSourceEvent(objectId, opcode, payload))
+            {
+                _stillOwned = false;
             }
         }
 
@@ -470,6 +494,12 @@ internal static partial class WaylandDataControlClipboard
                     var written = 0;
                     while (written < data.Length)
                     {
+                        var remaining = s_writeTimeout - deadline.Elapsed;
+                        if (remaining <= TimeSpan.Zero)
+                        {
+                            return; // the reader stalled
+                        }
+
                         var result = Write(fd, start + written, (nuint)(data.Length - written));
                         if (result > 0)
                         {
@@ -483,10 +513,9 @@ internal static partial class WaylandDataControlClipboard
                             continue;
                         }
 
-                        var remaining = s_writeTimeout - deadline.Elapsed;
-                        if (result == 0 || error != Eagain || remaining <= TimeSpan.Zero)
+                        if (result == 0 || error != Eagain)
                         {
-                            return; // the reader went away or stalled
+                            return; // the reader went away
                         }
 
                         var pollFd = new PollFd { Fd = fd, Events = PollOut };

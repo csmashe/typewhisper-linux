@@ -1566,6 +1566,28 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
+    public async Task InsertTextAsync_rich_restore_leaves_a_copy_made_during_its_setup()
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            ClipboardHasNonTextFormats = true,
+            RichFormats = [new ClipboardFormatData("text/html", "<p>previous</p>"u8.ToArray())],
+            CopyDuringRichRestoreSetup = "newer copy",
+            PasteSucceeds = true,
+        };
+        var errorLog = new RecordingErrorLogService();
+        var sut = new TextInsertionService(platform, errorLog, new FakePasteConfirmationSource { Result = true });
+
+        var result = await sut.InsertTextAsync("new text");
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.Equal("newer copy", platform.Clipboard);
+        Assert.Null(platform.RestoredRichFormats);
+        Assert.Empty(errorLog.AddedEntries);
+    }
+
+    [Fact]
     public async Task InsertTextAsync_failed_rich_restore_keeps_dictated_text_and_logs()
     {
         var platform = new FakeTextInsertionPlatform
@@ -5184,16 +5206,33 @@ public sealed class TextInsertionServiceTests
             return Task.FromResult(RichFormats);
         }
 
-        public Task<bool> TryRestoreRichClipboardAsync(string text, IReadOnlyList<ClipboardFormatData> formats)
+        // A copy another app makes while the rich restore is being set up.
+        public string? CopyDuringRichRestoreSetup { get; init; }
+
+        public async Task<bool> TryRestoreRichClipboardAsync(
+            string text,
+            IReadOnlyList<ClipboardFormatData> formats,
+            Func<Task<bool>> stillOwnsClipboard
+        )
         {
             if (!RichRestoreSucceeds)
             {
-                return Task.FromResult(false);
+                return false;
+            }
+
+            if (CopyDuringRichRestoreSetup is not null)
+            {
+                Clipboard = CopyDuringRichRestoreSetup;
+            }
+
+            if (!await stillOwnsClipboard())
+            {
+                return true;
             }
 
             Clipboard = text;
             RestoredRichFormats = formats;
-            return Task.FromResult(true);
+            return true;
         }
 
         public Task DelayAsync(TimeSpan delay)
