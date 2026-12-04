@@ -3263,6 +3263,20 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
+    public void LinuxTextInsertionPlatform_ContentTargets_keeps_text_encodings_and_drops_protocol_targets()
+    {
+        // The Wayland snapshot is served back as captured, so the owner's text encodings must survive.
+        const string listing =
+            "SAVE_TARGETS\nTIMESTAMP\nTARGETS\nMULTIPLE\ntext/html\nUTF8_STRING\nCOMPOUND_TEXT\n"
+            + "text/plain\ntext/plain;charset=utf-8\nimage/png\ntext/plain\n";
+
+        Assert.Equal(
+            ["text/html", "UTF8_STRING", "COMPOUND_TEXT", "text/plain", "text/plain;charset=utf-8", "image/png"],
+            LinuxTextInsertionPlatform.ContentTargets(listing)
+        );
+    }
+
+    [Fact]
     public async Task LinuxTextInsertionPlatform_X11ClipboardRead_FallsBackToCompoundText()
     {
         var runner = new FakeProcessRunner();

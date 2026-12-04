@@ -1418,8 +1418,9 @@ internal interface ITextInsertionPlatform
     Task<bool> ClipboardHasNonTextFormatsAsync();
 
     /// <summary>
-    ///     Reads the clipboard's non-text formats (e.g. <c>text/html</c>) as raw bytes so they
-    ///     can be put back after an insertion. Null when the platform cannot restore them.
+    ///     Reads the clipboard's formats (e.g. <c>text/html</c>) as raw bytes so they can be put
+    ///     back after an insertion: the non-text ones on X11, every listed one on Wayland.
+    ///     Null when the platform cannot capture them.
     /// </summary>
     Task<IReadOnlyList<ClipboardFormatData>?> TryCaptureRichClipboardAsync() =>
         Task.FromResult<IReadOnlyList<ClipboardFormatData>?>(null);
@@ -1472,7 +1473,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     // content of their own alongside the plain-text encodings. None count as non-text content.
     // wl-paste listings need the same set: Xwayland bridges an X11 owner's target names to
     // Wayland verbatim, and GTK owners advertise COMPOUND_TEXT and SAVE_TARGETS there too.
-    private static readonly HashSet<string> s_textSafeTargets = new(
+    private static readonly HashSet<string> s_protocolTargets = new(
         [
             "TARGETS",
             "MULTIPLE",
@@ -1484,11 +1485,12 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
             "DELETE",
             "INSERT_SELECTION",
             "INSERT_PROPERTY",
-            "STRING",
-            "UTF8_STRING",
-            "TEXT",
-            "COMPOUND_TEXT",
         ],
+        StringComparer.OrdinalIgnoreCase
+    );
+
+    private static readonly HashSet<string> s_textSafeTargets = new(
+        [.. s_protocolTargets, "STRING", "UTF8_STRING", "TEXT", "COMPOUND_TEXT"],
         StringComparer.OrdinalIgnoreCase
     );
 
@@ -1828,14 +1830,13 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
     public async Task<IReadOnlyList<ClipboardFormatData>?> TryCaptureRichClipboardAsync()
     {
-        // wl-copy serves a single MIME type, so it cannot rebuild a multi-format clipboard.
-        if (UsesWaylandClipboard)
-        {
-            return null;
-        }
-
         try
         {
+            if (UsesWaylandClipboard)
+            {
+                return await TryCaptureWaylandClipboardAsync().ConfigureAwait(false);
+            }
+
             var listing = await RunClipboardReadAsync(["-selection", "clipboard", "-o", "-t", "TARGETS"], MaxRichClipboardBytes)
                 .ConfigureAwait(false);
             if (listing is null)
@@ -1867,8 +1868,44 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         }
     }
 
+    // The Wayland snapshot already holds the owner's own text encodings, so it is served as captured.
     public Task<bool> TryRestoreRichClipboardAsync(string text, IReadOnlyList<ClipboardFormatData> formats) =>
-        UsesWaylandClipboard ? Task.FromResult(false) : RichClipboardWriter.TrySetAsync(text, formats);
+        UsesWaylandClipboard
+            ? WaylandDataControlClipboard.TrySetAsync(formats)
+            : RichClipboardWriter.TrySetAsync(text, formats);
+
+    // Captures every type the owner lists, text encodings included: the Wayland restore serves exactly
+    // this snapshot instead of rebuilding text the owner may never have offered (an HTML-only copy).
+    private async Task<IReadOnlyList<ClipboardFormatData>?> TryCaptureWaylandClipboardAsync()
+    {
+        var listing = await RunClipboardToolReadAsync("wl-paste", ["--list-types"], MaxRichClipboardBytes, CancellationToken.None)
+            .ConfigureAwait(false);
+        if (listing is null)
+        {
+            return null;
+        }
+
+        var formats = new List<ClipboardFormatData>();
+        var remaining = MaxRichClipboardBytes;
+        foreach (var mimeType in ContentTargets(Encoding.UTF8.GetString(listing)))
+        {
+            var data = await RunClipboardToolReadAsync(
+                "wl-paste",
+                ["--no-newline", "-t", mimeType],
+                remaining,
+                CancellationToken.None
+            ).ConfigureAwait(false);
+            if (data is null)
+            {
+                return null;
+            }
+
+            remaining -= data.Length;
+            formats.Add(new ClipboardFormatData(mimeType, data));
+        }
+
+        return formats.Count == 0 ? null : formats;
+    }
 
     private Task<byte[]?> RunClipboardReadAsync(
         IReadOnlyList<string> args,
@@ -1900,11 +1937,15 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     }
 
     internal static IEnumerable<string> RichTargets(string listing) =>
+        ContentTargets(listing)
+            .Where(target => !s_textSafeTargets.Contains(target)
+                             && !target.StartsWith("text/plain", StringComparison.OrdinalIgnoreCase));
+
+    // Every listed target that carries data, text encodings included.
+    internal static IEnumerable<string> ContentTargets(string listing) =>
         listing.Split('\n')
             .Select(rawLine => rawLine.Trim())
-            .Where(target => target.Length != 0
-                             && !s_textSafeTargets.Contains(target)
-                             && !target.StartsWith("text/plain", StringComparison.OrdinalIgnoreCase))
+            .Where(target => target.Length != 0 && !s_protocolTargets.Contains(target))
             .Distinct(StringComparer.Ordinal);
 
     internal static bool ListingHasNonTextFormats(string listing) => RichTargets(listing).Any();
