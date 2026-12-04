@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Media.Imaging;
 using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
@@ -19,6 +20,10 @@ public sealed class UpdateBannerTests(UiSession ui)
     private const string Version = "9999.0.0";
 
     private static readonly string[] s_languages = ["en", "de", "es", "ru", "ja", "zh"];
+
+    // The shared render sizes plus the narrow German window where the label used to vanish entirely.
+    private static readonly (string Name, double Width, double Height)[] s_sizes =
+        [.. MainWindowRenderTests.s_sizes, ("narrow", 780, 690)];
 
     [Fact]
     public async Task BannerOffersReleaseNotesLaterAndSkipReadablyInEveryLanguage()
@@ -45,12 +50,13 @@ public sealed class UpdateBannerTests(UiSession ui)
                 foreach (var language in s_languages)
                 {
                     Loc.Instance.CurrentLanguage = language;
-                    foreach (var (sizeName, width, height) in MainWindowRenderTests.s_sizes)
+                    foreach (var (sizeName, width, height) in s_sizes)
                         found.AddRange(InspectBanner(viewModel, language, sizeName, width, height));
                 }
 
-                Loc.Instance.CurrentLanguage = "en";
-                var window = new MainWindow(viewModel) { Width = 960, Height = 640 };
+                // Click in the narrow German window, where the actions sit on a wrapped line.
+                Loc.Instance.CurrentLanguage = "de";
+                var window = new MainWindow(viewModel) { Width = 780, Height = 690 };
                 window.Show();
                 try
                 {
@@ -112,13 +118,22 @@ public sealed class UpdateBannerTests(UiSession ui)
                 .Where(text => FindButton(window, text) is not { IsEffectivelyVisible: true })
                 .Select(text => $"{language}/{sizeName}: '{text}' is not shown")
                 .ToList();
-            // The inspector doesn't detect overlap, so check the banner ends before Open Wizard.
-            var skip = FindButton(window, Loc.Instance["Update.SkipVersion"]);
+            // The inspector doesn't detect overlap, so check every banner action ends before Open Wizard.
             var wizard = FindButton(window, Loc.Instance["Common.OpenWizard"]);
-            if (skip is not null && wizard is not null
-                && skip.TranslatePoint(new Point(skip.Bounds.Width, 0), window)!.Value.X
-                > wizard.TranslatePoint(new Point(0, 0), window)!.Value.X)
-                problems.Add($"{language}/{sizeName}: the banner runs under Open Wizard");
+            if (wizard is not { IsEffectivelyVisible: true })
+                problems.Add($"{language}/{sizeName}: Open Wizard is not shown");
+            var wizardLeft = wizard?.TranslatePoint(new Point(0, 0), window)!.Value.X;
+            foreach (var text in bannerText)
+            {
+                if (FindButton(window, text) is { } button && wizardLeft is { } left
+                    && button.TranslatePoint(new Point(button.Bounds.Width, 0), window)!.Value.X > left)
+                    problems.Add($"{language}/{sizeName}: '{text}' runs under Open Wizard");
+            }
+
+            // A trimmed label still has to name the version, or the banner doesn't say what it offers.
+            var shown = ShownText(FindLabel(window, bannerText[0]));
+            if (!shown.Contains("v" + Version, StringComparison.Ordinal))
+                problems.Add($"{language}/{sizeName}: the update label shows '{shown}' instead of the version");
             problems.AddRange(UiInspector.Inspect(window, new HashSet<string>())
                 .Where(finding => bannerText.Any(text => finding.Detail.Contains(text, StringComparison.Ordinal)))
                 .Select(finding => $"{language}/{sizeName}: {finding.Kind} {finding.Detail} at {finding.Location}"));
@@ -145,12 +160,23 @@ public sealed class UpdateBannerTests(UiSession ui)
             Equals(button.Content, text)
             || button.GetVisualDescendants().OfType<TextBlock>().Any(block => block.Text == text));
 
+    private static TextBlock? FindLabel(Window window, string text) =>
+        window.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault(block => block.Text == text);
+
+    // The text actually drawn, after trimming swaps part of it for an ellipsis.
+    private static string ShownText(TextBlock? block) =>
+        block is not { IsEffectivelyVisible: true, Bounds.Width: > 0 }
+            ? string.Empty
+            : string.Concat(block.TextLayout.TextLines.SelectMany(line => line.TextRuns).Select(run => run.Text.ToString()));
+
     private static void Click(Window window, string text)
     {
+        // A real pointer click, so it also proves nothing covers the button where it is drawn.
         var button = FindButton(window, text);
         Assert.NotNull(button);
-        Assert.True(button.Command?.CanExecute(button.CommandParameter) ?? false, text);
-        button.Command!.Execute(button.CommandParameter);
+        var point = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), window)!.Value;
+        window.MouseDown(point, MouseButton.Left);
+        window.MouseUp(point, MouseButton.Left);
         MainWindowRenderTests.Settle();
     }
 }

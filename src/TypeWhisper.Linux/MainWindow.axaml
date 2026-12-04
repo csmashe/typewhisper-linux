@@ -107,8 +107,9 @@
 
         <Border Grid.Column="1" Background="{DynamicResource TwSurfaceStrongBrush}" Margin="0,18,0,18" />
 
-        <Grid Grid.Column="2" Margin="0,18,18,18" RowDefinitions="52,1,*">
-            <Grid Grid.Row="0" Margin="28,0,28,0" ColumnDefinitions="*,Auto">
+        <Grid Grid.Column="2" Margin="0,18,18,18" RowDefinitions="Auto,1,*">
+            <!-- Grows past 52 only when a narrow window wraps the update banner's actions. -->
+            <Grid Grid.Row="0" Margin="28,0,28,0" MinHeight="52" ColumnDefinitions="*,Auto">
                 <Border Grid.Column="0"
                         IsVisible="{Binding UpdateBannerVisible}"
                         HorizontalAlignment="Left"
@@ -118,12 +119,11 @@
                         BorderThickness="1"
                         CornerRadius="6"
                         Padding="2">
-                    <!-- The version text trims in a narrow window so the actions stay clear of Open Wizard. -->
-                    <Grid ColumnDefinitions="*,Auto,Auto,Auto"
-                          ColumnSpacing="2"
-                          VerticalAlignment="Center">
-                        <Button Grid.Column="0"
-                                Command="{Binding OpenUpdateCommand}"
+                    <!-- A narrow window wraps the actions onto another line, so the label keeps room
+                         and the banner stays clear of Open Wizard. -->
+                    <WrapPanel ItemSpacing="2"
+                               VerticalAlignment="Center">
+                        <Button Command="{Binding OpenUpdateCommand}"
                                 Background="Transparent"
                                 BorderThickness="0"
                                 Padding="8,4"
@@ -138,15 +138,15 @@
                                            FontWeight="Bold"
                                            Foreground="{DynamicResource TwAccentTextBrush}"
                                            VerticalAlignment="Center" />
+                                <!-- Every language ends the label with the version, so trim its start. -->
                                 <TextBlock Text="{Binding UpdateBannerText}"
                                            FontSize="12"
-                                           TextTrimming="CharacterEllipsis"
+                                           TextTrimming="PrefixCharacterEllipsis"
                                            Foreground="{DynamicResource TwAccentSubtleTextBrush}"
                                            VerticalAlignment="Center" />
                             </DockPanel>
                         </Button>
-                        <Button Grid.Column="1"
-                                Command="{Binding OpenReleaseNotesCommand}"
+                        <Button Command="{Binding OpenReleaseNotesCommand}"
                                 Content="{loc:Str Update.ReleaseNotes}"
                                 FontSize="12"
                                 Background="Transparent"
@@ -154,8 +154,7 @@
                                 Padding="6,4"
                                 MinHeight="0"
                                 Foreground="{DynamicResource TwAccentTextBrush}" />
-                        <Button Grid.Column="2"
-                                Command="{Binding SnoozeUpdateCommand}"
+                        <Button Command="{Binding SnoozeUpdateCommand}"
                                 Content="{loc:Str Update.Later}"
                                 FontSize="12"
                                 Background="Transparent"
@@ -164,8 +163,7 @@
                                 MinHeight="0"
                                 Foreground="{DynamicResource TwTextSecondaryBrush}"
                                 ToolTip.Tip="{loc:Str Update.LaterTooltip}" />
-                        <Button Grid.Column="3"
-                                Command="{Binding DismissUpdateCommand}"
+                        <Button Command="{Binding DismissUpdateCommand}"
                                 Content="{loc:Str Update.SkipVersion}"
                                 FontSize="12"
                                 Background="Transparent"
@@ -174,7 +172,7 @@
                                 MinHeight="0"
                                 Foreground="{DynamicResource TwTextSecondaryBrush}"
                                 ToolTip.Tip="{loc:Str Update.SkipVersionTooltip}" />
-                    </Grid>
+                    </WrapPanel>
                 </Border>
 
                 <StackPanel Grid.Column="1"
