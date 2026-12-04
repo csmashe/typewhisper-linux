@@ -139,6 +139,38 @@ public sealed class ProfilesSmallWindowTests(UiSession ui)
         Assert.True(findings.Count == 0, string.Join("\n", findings));
     }
 
+    [Fact]
+    public async Task UrlPatternsCanBeAddedOnWaylandWithoutBrowserAccessibility()
+    {
+        // The browser extension reports the active tab, so URL rules don't depend on browser accessibility.
+        var visible = await ui.Session.Dispatch(() =>
+        {
+            var sessionType = Environment.GetEnvironmentVariable("XDG_SESSION_TYPE");
+            Environment.SetEnvironmentVariable("XDG_SESSION_TYPE", "wayland");
+            var viewModel = ui.Services.GetRequiredService<MainWindowViewModel>();
+            var profiles = (ProfilesSectionViewModel)viewModel.NavItems.First(item => item.Content is ProfilesSectionViewModel).Content!;
+            var window = new MainWindow(viewModel) { Width = 800, Height = 600 };
+            window.Show();
+            try
+            {
+                viewModel.SelectedItem = viewModel.NavItems.First(item => ReferenceEquals(item.Content, profiles));
+                profiles.AddProfileCommand.Execute(null);
+                MainWindowRenderTests.Settle();
+
+                var watermark = Loc.Instance["Profiles.UrlPatternWatermark"];
+                return Assert.Single(window.GetVisualDescendants().OfType<TextBox>(),
+                    box => box.PlaceholderText == watermark).IsEffectivelyVisible;
+            }
+            finally
+            {
+                window.Close();
+                Environment.SetEnvironmentVariable("XDG_SESSION_TYPE", sessionType);
+            }
+        }, CancellationToken.None);
+
+        Assert.True(visible);
+    }
+
     private static string? Label(Button button) => button.Content switch
     {
         string text => text,

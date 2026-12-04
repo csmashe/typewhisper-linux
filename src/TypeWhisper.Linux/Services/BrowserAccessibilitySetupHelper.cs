@@ -67,8 +67,9 @@ public sealed partial class BrowserAccessibilitySetupHelper
     ];
 
     /// <summary>
-    ///     True only on Wayland sessions, where the AT-SPI walker is the
-    ///     only way to capture a browser's current URL. On X11 the existing
+    ///     True only on Wayland sessions, where the AT-SPI walker reads a
+    ///     browser's current URL unless the TypeWhisper browser extension
+    ///     reports it. On X11 the existing
     ///     xdotool + xclip Ctrl+L/Ctrl+C path already covers URL capture,
     ///     so prompting the user to enable browser accessibility there
     ///     would just be noise.
