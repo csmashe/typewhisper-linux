@@ -49,7 +49,8 @@ internal static partial class WaylandDataControlClipboard
                 return true;
             }
 
-            if (!await Task.Run(connection.TryClaimSelection).ConfigureAwait(false))
+            // Claimed on this continuation, not queued, so nothing runs between check and claim.
+            if (!connection.TryClaimSelection())
             {
                 connection.Dispose();
                 return false;
