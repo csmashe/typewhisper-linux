@@ -15,6 +15,7 @@ namespace TypeWhisper.Linux.Services.Insertion;
 internal static partial class WaylandDataControlClipboard
 {
     private static readonly TimeSpan s_roundTripTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_writeTimeout = TimeSpan.FromSeconds(10);
 
     public static Task<bool> TrySetAsync(IReadOnlyList<ClipboardFormatData> formats) =>
         Task.Run(() => TrySet(formats));
@@ -97,7 +98,15 @@ internal static partial class WaylandDataControlClipboard
             }
 
             _socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            _socket.Connect(new UnixDomainSocketEndPoint(path));
+            try
+            {
+                _socket.Connect(new UnixDomainSocketEndPoint(path));
+            }
+            catch
+            {
+                _socket.Dispose();
+                throw;
+            }
         }
 
         private int SocketFd => (int)_socket.SafeHandle.DangerousGetHandle();
@@ -396,7 +405,16 @@ internal static partial class WaylandDataControlClipboard
                     received = RecvMsg(SocketFd, &header, MsgDontWait | MsgCmsgCloexec);
                 } while (received < 0 && Marshal.GetLastPInvokeError() == Eintr);
 
-                CollectFds(control, (int)header.ControlLen);
+                if (received > 0)
+                {
+                    CollectFds(control, (int)header.ControlLen);
+                }
+
+                // Lost descriptors would pair later send events with the wrong fds.
+                if ((header.Flags & MsgCtrunc) != 0)
+                {
+                    throw new InvalidOperationException("Wayland ancillary data was truncated");
+                }
             }
 
             if (received <= 0)
@@ -438,30 +456,41 @@ internal static partial class WaylandDataControlClipboard
         {
             try
             {
-                // The reader's pipe may be non-blocking; a blocking write keeps this simple.
+                // Non-blocking writes bounded by a deadline, so a reader that stops draining
+                // cannot hold this thread, the fd and the payload forever.
                 var flags = Fcntl(fd, FGetFl, 0);
-                if (flags >= 0 && (flags & ONonBlock) != 0)
+                if (flags < 0 || (flags & ONonBlock) == 0 && Fcntl(fd, FSetFl, flags | ONonBlock) < 0)
                 {
-                    _ = Fcntl(fd, FSetFl, flags & ~ONonBlock);
+                    return;
                 }
 
+                var deadline = Stopwatch.StartNew();
                 fixed (byte* start = data)
                 {
                     var written = 0;
                     while (written < data.Length)
                     {
                         var result = Write(fd, start + written, (nuint)(data.Length - written));
-                        if (result < 0 && Marshal.GetLastPInvokeError() == Eintr)
+                        if (result > 0)
+                        {
+                            written += (int)result;
+                            continue;
+                        }
+
+                        var error = Marshal.GetLastPInvokeError();
+                        if (result < 0 && error == Eintr)
                         {
                             continue;
                         }
 
-                        if (result <= 0)
+                        var remaining = s_writeTimeout - deadline.Elapsed;
+                        if (result == 0 || error != Eagain || remaining <= TimeSpan.Zero)
                         {
-                            return; // the reader went away
+                            return; // the reader went away or stalled
                         }
 
-                        written += (int)result;
+                        var pollFd = new PollFd { Fd = fd, Events = PollOut };
+                        _ = Poll(&pollFd, 1, (int)Math.Ceiling(remaining.TotalMilliseconds));
                     }
                 }
             }
@@ -488,7 +517,10 @@ internal static partial class WaylandDataControlClipboard
     }
 
     private const int Eintr = 4;
+    private const int Eagain = 11;
     private const short PollIn = 1;
+    private const short PollOut = 4;
+    private const int MsgCtrunc = 0x8;
     private const int MsgDontWait = 0x40;
     private const int MsgCmsgCloexec = 0x40000000;
     private const int SolSocket = 1;
