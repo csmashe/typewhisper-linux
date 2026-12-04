@@ -1035,7 +1035,7 @@
   "Profiles.BrowserSetupRestartFirefox": "Starten Sie Firefox neu, damit die Änderung wirksam wird.",
   "Profiles.BrowserSetupUnwritableProfiles": "Schreiben nicht möglich in: {0}.",
   "Profiles.BrowserStatusConfigured": "Browser-Barrierefreiheit ist konfiguriert. Falls die URL-Erkennung weiterhin fehlschlägt, starten Sie den Browser neu.",
-  "Profiles.BrowserStatusDisabled": "URL-basierte Profilregeln erfordern die Aktivierung der Browser-Barrierefreiheit. Klicken Sie unten, um genau zu sehen, was TypeWhisper ändert.",
+  "Profiles.BrowserStatusDisabled": "URL-basierte Profilregeln benötigen die Adresse der aktuellen Seite – von der TypeWhisper-Browser-Erweiterung (Allgemein → Browser-Erweiterung) oder über die Browser-Barrierefreiheit. Um die Browser-Barrierefreiheit zu nutzen, klicken Sie unten, um genau zu sehen, was TypeWhisper ändert.",
   "Profiles.BrowserStatusPartial": "Browser-Barrierefreiheit ist teilweise konfiguriert — mindestens ein Browser, Profil oder Starter muss noch eingerichtet werden. Klicken Sie auf Aktivieren, um abzuschließen (der Bestätigungsdialog listet nur das Fehlende auf), oder auf Zurücksetzen, um alles von TypeWhisper Installierte rückgängig zu machen.",
   "Profiles.CaptureCurrent": "Aktuelles erfassen",
   "Profiles.CleanupHigh": "Hoch",

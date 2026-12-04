@@ -1035,7 +1035,7 @@
   "Profiles.BrowserSetupRestartFirefox": "重启 Firefox 后更改才会生效。",
   "Profiles.BrowserSetupUnwritableProfiles": "无法写入：{0}。",
   "Profiles.BrowserStatusConfigured": "浏览器无障碍已配置。如果URL检测仍然失败，请重新启动浏览器。",
-  "Profiles.BrowserStatusDisabled": "基于URL的配置方案规则需要启用浏览器无障碍。点击下方查看TypeWhisper将具体更改哪些内容。",
+  "Profiles.BrowserStatusDisabled": "基于URL的配置方案规则需要当前页面的地址，可由TypeWhisper浏览器扩展（常规 → 浏览器扩展）或浏览器无障碍提供。如需使用浏览器无障碍，请点击下方查看TypeWhisper将具体更改哪些内容。",
   "Profiles.BrowserStatusPartial": "浏览器无障碍仅部分配置，至少还有一个浏览器、配置文件或启动器需要设置。点击“启用”完成设置（确认对话框只会列出缺少的项），或点击“撤销”还原TypeWhisper安装的所有内容。",
   "Profiles.CaptureCurrent": "捕获当前应用",
   "Profiles.CleanupHigh": "高",

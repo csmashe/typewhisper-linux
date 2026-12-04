@@ -182,7 +182,6 @@ public partial class ProfilesSectionViewModel : ObservableObject
         _promptActions.ActionsChanged += () => Dispatcher.UIThread.Post(RefreshPromptActionOptions);
         UrlPatternChips.CollectionChanged += (_, _) =>
         {
-            OnPropertyChanged(nameof(IsUrlPatternsSectionVisible));
             OnPropertyChanged(nameof(IsContextMatchModeVisible));
             OnPropertyChanged(nameof(IsGlobalFallbackProfile));
         };
@@ -249,13 +248,6 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     public ObservableCollection<string> ProcessNameChips { get; } = [];
     public ObservableCollection<string> UrlPatternChips { get; } = [];
-
-    // URL rules always work on X11; on Wayland they need browser accessibility configured.
-    // Keep the section visible when the profile already has saved patterns to avoid data loss.
-    public bool IsUrlPatternsSectionVisible =>
-        !BrowserAccessibilitySetupHelper.IsApplicable()
-        || BrowserAccessibilitySetupHelper.IsCurrentlyConfigured().IsFullyConfigured
-        || UrlPatternChips.Count > 0;
 
     /// <summary>
     ///     True when the edited profile has no app matchers and no URL patterns.
@@ -1791,8 +1783,6 @@ public partial class ProfilesSectionViewModel : ObservableObject
         // Offer Revert whenever anything was installed, including partial state.
         CanRevertBrowserAccessibility = hasAnyInstall;
         _browserStatusResult = null;
-
-        OnPropertyChanged(nameof(IsUrlPatternsSectionVisible));
     }
 
     [RelayCommand]

@@ -275,7 +275,7 @@
                                     Classes="page-subtitle"
                                     Margin="0,0,0,14" />
 
-                                <StackPanel IsVisible="{Binding IsUrlPatternsSectionVisible}">
+                                <StackPanel>
                                     <TextBlock Text="{loc:Str Profiles.UrlPatterns}"
                                                Classes="field-label" />
                                     <ItemsControl ItemsSource="{Binding UrlPatternChips}"
