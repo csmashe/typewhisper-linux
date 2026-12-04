@@ -1588,6 +1588,53 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
+    public async Task InsertTextAsync_rich_restore_leaves_a_rich_copy_of_the_dictated_text_made_during_its_setup()
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            ClipboardHasNonTextFormats = true,
+            RichFormats = [new ClipboardFormatData("text/html", "<p>previous</p>"u8.ToArray())],
+            CopyDuringRichRestoreSetup = "new text",
+            CopyDuringRichRestoreSetupHasNonTextFormats = true,
+            PasteSucceeds = true,
+        };
+        var errorLog = new RecordingErrorLogService();
+        var sut = new TextInsertionService(platform, errorLog, new FakePasteConfirmationSource { Result = true });
+
+        var result = await sut.InsertTextAsync("new text");
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.Equal("new text", platform.Clipboard);
+        Assert.True(platform.ClipboardHasNonTextFormats);
+        Assert.Null(platform.RestoredRichFormats);
+        Assert.Empty(errorLog.AddedEntries);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_rich_restore_leaves_a_rich_copy_of_the_dictated_text_made_after_the_paste()
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            ClipboardHasNonTextFormats = true,
+            RichFormats = [new ClipboardFormatData("text/html", "<p>previous</p>"u8.ToArray())],
+            PasteSucceeds = true,
+        };
+        // The user copies the pasted text back out of a rich editor during the restore delay.
+        platform.OnDelay = _ => platform.ClipboardHasNonTextFormats = platform.SetClipboardCount > 0;
+        var errorLog = new RecordingErrorLogService();
+        var sut = new TextInsertionService(platform, errorLog);
+
+        var result = await sut.InsertTextAsync("new text");
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.Equal("new text", platform.Clipboard);
+        Assert.Null(platform.RestoredRichFormats);
+        Assert.Empty(errorLog.AddedEntries);
+    }
+
+    [Fact]
     public async Task InsertTextAsync_failed_rich_restore_keeps_dictated_text_and_logs()
     {
         var platform = new FakeTextInsertionPlatform
@@ -3299,6 +3346,68 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
+    public async Task LinuxTextInsertionPlatform_WaylandRichCapture_without_data_control_reads_nothing()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith(
+            (file, args) => file == "wl-paste" && args.SequenceEqual(["--list-types"]),
+            "text/html\ntext/plain\n"
+        );
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true),
+            runner,
+            () => Task.FromResult(false)
+        );
+
+        Assert.Null(await platform.TryCaptureRichClipboardAsync());
+        Assert.Empty(runner.Invocations);
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_WaylandRichCapture_with_data_control_reads_every_type()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith(
+            (file, args) => file == "wl-paste" && args.SequenceEqual(["--list-types"]),
+            "text/html\ntext/plain\n"
+        );
+        runner.RespondWith(
+            (file, args) => file == "wl-paste" && args.SequenceEqual(["--no-newline", "-t", "text/html"]),
+            "<p>previous</p>"
+        );
+        runner.RespondWith(
+            (file, args) => file == "wl-paste" && args.SequenceEqual(["--no-newline", "-t", "text/plain"]),
+            "previous"
+        );
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true),
+            runner,
+            () => Task.FromResult(true)
+        );
+
+        var formats = await platform.TryCaptureRichClipboardAsync();
+
+        Assert.NotNull(formats);
+        Assert.Equal(["text/html", "text/plain"], formats.Select(format => format.MimeType));
+        Assert.Equal("<p>previous</p>"u8.ToArray(), formats[0].Data);
+    }
+
+    [Theory]
+    [InlineData(null, "/run/user/1000", "/run/user/1000/wayland-0")]
+    [InlineData("", "/run/user/1000", "/run/user/1000/wayland-0")]
+    [InlineData("wayland-1", "/run/user/1000", "/run/user/1000/wayland-1")]
+    [InlineData("/tmp/custom-socket", null, "/tmp/custom-socket")]
+    [InlineData("wayland-1", null, null)]
+    public void WaylandDataControlClipboard_ResolveSocketPath_matches_libwayland(
+        string? display,
+        string? runtimeDir,
+        string? expected
+    )
+    {
+        Assert.Equal(expected, WaylandDataControlClipboard.ResolveSocketPath(display, runtimeDir));
+    }
+
+    [Fact]
     public async Task LinuxTextInsertionPlatform_X11ClipboardRead_FallsBackToCompoundText()
     {
         var runner = new FakeProcessRunner();
@@ -3707,6 +3816,7 @@ public sealed class TextInsertionServiceTests
         Assert.True(result);
         var call = Assert.Single(runner.Invocations);
         Assert.Equal("wl-copy", call.FileName);
+        Assert.Equal(["--type", "text/plain;charset=utf-8"], call.Args);
         Assert.Equal("hello", call.StandardInput);
         Assert.Equal(TimeSpan.FromSeconds(5), call.Timeout);
     }
@@ -3822,6 +3932,26 @@ public sealed class TextInsertionServiceTests
 
         Assert.False(result);
         Assert.Single(runner.Invocations);
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_ClipboardOffersOnlyText_needs_a_successful_listing()
+    {
+        var timedOut = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), CreateTimedOutProcessRunner());
+        var notStarted = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true),
+            new FakeProcessRunner { Default = FakeProcessRunner.NotStarted() }
+        );
+        var textOnlyRunner = new FakeProcessRunner();
+        textOnlyRunner.RespondWith(
+            (file, args) => file == "wl-paste" && args.SequenceEqual(["--list-types"]),
+            "text/plain;charset=utf-8\ntext/plain\nUTF8_STRING\n"
+        );
+        var textOnly = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), textOnlyRunner);
+
+        Assert.False(await timedOut.ClipboardOffersOnlyTextAsync());
+        Assert.False(await notStarted.ClipboardOffersOnlyTextAsync());
+        Assert.True(await textOnly.ClipboardOffersOnlyTextAsync());
     }
 
     [Fact]
@@ -5113,7 +5243,7 @@ public sealed class TextInsertionServiceTests
     private sealed class FakeTextInsertionPlatform : ITextInsertionPlatform
     {
         public string? Clipboard { get; set; }
-        public bool ClipboardHasNonTextFormats { get; init; }
+        public bool ClipboardHasNonTextFormats { get; set; }
         public string? ActiveWindowId { get; set; }
         public bool ClipboardSetAvailable { get; init; } = true;
         public bool PasteAvailable { get; init; } = true;
@@ -5184,12 +5314,14 @@ public sealed class TextInsertionServiceTests
             SetClipboardCount++;
             var succeeds =
                 ClipboardSetResults is not { Count: > 0 } || ClipboardSetResults.Dequeue();
-            if (succeeds)
+            if (!succeeds)
             {
-                Clipboard = text;
+                return Task.FromResult(false);
             }
 
-            return Task.FromResult(succeeds);
+            Clipboard = text;
+            ClipboardHasNonTextFormats = false;
+            return Task.FromResult(true);
         }
 
         public Task<bool> ClipboardHasNonTextFormatsAsync()
@@ -5208,6 +5340,7 @@ public sealed class TextInsertionServiceTests
 
         // A copy another app makes while the rich restore is being set up.
         public string? CopyDuringRichRestoreSetup { get; init; }
+        public bool CopyDuringRichRestoreSetupHasNonTextFormats { get; init; }
 
         public async Task<bool> TryRestoreRichClipboardAsync(
             string text,
@@ -5223,6 +5356,7 @@ public sealed class TextInsertionServiceTests
             if (CopyDuringRichRestoreSetup is not null)
             {
                 Clipboard = CopyDuringRichRestoreSetup;
+                ClipboardHasNonTextFormats = CopyDuringRichRestoreSetupHasNonTextFormats;
             }
 
             if (!await stillOwnsClipboard())

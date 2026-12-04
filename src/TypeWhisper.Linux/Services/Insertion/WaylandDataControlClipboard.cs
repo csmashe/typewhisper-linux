@@ -14,8 +14,55 @@ namespace TypeWhisper.Linux.Services.Insertion;
 /// </summary>
 internal static partial class WaylandDataControlClipboard
 {
+    private const int MaxPendingWrites = 4;
     private static readonly TimeSpan s_roundTripTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_writeTimeout = TimeSpan.FromSeconds(10);
+
+    // 0 = not probed yet, 1 = available, 2 = unavailable.
+    private static int s_availability;
+
+    /// <summary>Whether the compositor offers a data-control manager. A definite answer is cached.</summary>
+    public static async Task<bool> IsAvailableAsync()
+    {
+        switch (Volatile.Read(ref s_availability))
+        {
+            case 1:
+                return true;
+            case 2:
+                return false;
+        }
+
+        if (IntPtr.Size != 8 || ResolveSocketPath() is not { } path)
+        {
+            return false;
+        }
+
+        try
+        {
+            var available = await Task.Run(() =>
+            {
+                using var connection = new Connection(path, []);
+                return connection.TryDiscover();
+            }).ConfigureAwait(false);
+            if (available is not { } known)
+            {
+                return false;
+            }
+
+            Volatile.Write(ref s_availability, known ? 1 : 2);
+            if (!known)
+            {
+                TraceUnavailable();
+            }
+
+            return known;
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[TextInsertionService] Wayland data-control probe failed: {ex.Message}");
+            return false;
+        }
+    }
 
     /// <summary>
     ///     Connects and prepares the source first, then asks <paramref name="stillOwnsClipboard" />
@@ -49,15 +96,15 @@ internal static partial class WaylandDataControlClipboard
                 return true;
             }
 
-            // Claimed on this continuation, not queued, so nothing runs between check and claim.
+            // Best effort: claiming on this continuation saves a local scheduling step, but the
+            // compositor can still apply another client's copy before it sees set_selection.
             if (!connection.TryClaimSelection())
             {
                 connection.Dispose();
                 return false;
             }
 
-            var owned = connection;
-            new Thread(() => owned.ServeUntilReplaced()) { IsBackground = true, Name = "Wayland clipboard source" }
+            new Thread(connection.ServeUntilReplaced) { IsBackground = true, Name = "Wayland clipboard source" }
                 .Start();
             return true;
         }
@@ -69,12 +116,12 @@ internal static partial class WaylandDataControlClipboard
         }
     }
 
-    private static string? ResolveSocketPath()
+    // Same default as libwayland and wl-paste.
+    internal static string? ResolveSocketPath(string? display, string? runtimeDir)
     {
-        var display = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
         if (string.IsNullOrEmpty(display))
         {
-            return null;
+            display = "wayland-0";
         }
 
         if (Path.IsPathRooted(display))
@@ -82,8 +129,25 @@ internal static partial class WaylandDataControlClipboard
             return display;
         }
 
-        var runtimeDir = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
-        return string.IsNullOrEmpty(runtimeDir) ? null : Path.Combine(runtimeDir, display);
+        return string.IsNullOrEmpty(runtimeDir) ? null : Path.Join(runtimeDir, display);
+    }
+
+    private static string? ResolveSocketPath() =>
+        ResolveSocketPath(
+            Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"),
+            Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR")
+        );
+
+    private static void TraceUnavailable() =>
+        Trace.WriteLine(
+            "[TextInsertionService] Wayland rich clipboard restore unavailable: the compositor offers no data-control protocol."
+        );
+
+    private enum Reply
+    {
+        Received,
+        TimedOut,
+        Failed,
     }
 
     private sealed class Connection : IDisposable
@@ -93,7 +157,10 @@ internal static partial class WaylandDataControlClipboard
         private const ushort RegistryGlobal = 0;
         private const ushort SourceSend = 0;
         private const ushort SourceCancelled = 1;
+        private const ushort DeviceSelection = 1;
         private const ushort DeviceFinished = 2;
+        private const ushort DevicePrimarySelection = 3;
+        private const ushort OfferDestroy = 1;
 
         private readonly Dictionary<string, byte[]> _data = new(StringComparer.Ordinal);
         private readonly IReadOnlyList<ClipboardFormatData> _formats;
@@ -103,10 +170,18 @@ internal static partial class WaylandDataControlClipboard
         private int _bufferEnd;
         private int _bufferStart;
         private uint _deviceId;
-        private bool _disposed;
+        private volatile bool _disposed;
+        private string _managerInterface = "";
+        private uint? _managerName;
         private uint _nextId = 2;
+        private int _pendingWrites;
+        private uint _primaryOffer;
+        private uint _registryId;
+        private uint? _seatName;
+        private uint _selectionOffer;
         private uint _sourceId;
         private bool _stillOwned = true;
+        private bool _timedOut;
 
         public Connection(string path, IReadOnlyList<ClipboardFormatData> formats)
         {
@@ -145,23 +220,29 @@ internal static partial class WaylandDataControlClipboard
             }
         }
 
+        // Whether the compositor lists a data-control manager and a seat; null if it did not answer.
+        public bool? TryDiscover()
+        {
+            _registryId = _nextId++;
+            Send(DisplayId, 1, _registryId); // wl_display.get_registry
+            if (RoundTrip(OnRegistryEvent) != Reply.Received)
+            {
+                return null;
+            }
+
+            return _managerName is not null && _seatName is not null;
+        }
+
         public bool TryPrepare()
         {
-            var registryId = _nextId++;
-            Send(DisplayId, 1, registryId); // wl_display.get_registry
-
-            uint? managerName = null, seatName = null;
-            var managerInterface = "";
-            if (!RoundTrip(OnEvent))
+            if (TryDiscover() is not { } available)
             {
                 return false;
             }
 
-            if (managerName is null || seatName is null)
+            if (!available)
             {
-                Trace.WriteLine(
-                    "[TextInsertionService] Wayland rich clipboard restore unavailable: the compositor offers no data-control protocol."
-                );
+                TraceUnavailable();
                 return false;
             }
 
@@ -169,8 +250,8 @@ internal static partial class WaylandDataControlClipboard
             var seatId = _nextId++;
             _sourceId = _nextId++;
             _deviceId = _nextId++;
-            Send(registryId, 0, managerName.Value, managerInterface, 1u, managerId); // wl_registry.bind
-            Send(registryId, 0, seatName.Value, "wl_seat", 1u, seatId);
+            Send(_registryId, 0, _managerName!.Value, _managerInterface, 1u, managerId); // wl_registry.bind
+            Send(_registryId, 0, _seatName!.Value, "wl_seat", 1u, seatId);
             Send(managerId, 0, _sourceId); // create_data_source
             foreach (var format in _formats)
             {
@@ -178,35 +259,34 @@ internal static partial class WaylandDataControlClipboard
             }
 
             Send(managerId, 1, _deviceId, seatId); // get_data_device
-            return RoundTrip(HandleSetupEvent);
+            return RoundTrip(HandleSetupEvent) == Reply.Received && _stillOwned;
+        }
 
-            void OnEvent(uint objectId, ushort opcode, byte[] payload)
+        private void OnRegistryEvent(uint objectId, ushort opcode, byte[] payload)
+        {
+            if (objectId != _registryId || opcode != RegistryGlobal)
             {
-                if (objectId != registryId || opcode != RegistryGlobal)
-                {
-                    return;
-                }
+                return;
+            }
 
-                var offset = 0;
-                var name = ReadUInt(payload, ref offset);
-                var iface = ReadString(payload, ref offset);
-                switch (iface)
-                {
-                    case "ext_data_control_manager_v1":
-                        managerName = name;
-                        managerInterface = iface;
-                        break;
-                    case "zwlr_data_control_manager_v1" when managerInterface != "ext_data_control_manager_v1":
-                        managerName = name;
-                        managerInterface = iface;
-                        break;
-                    case "wl_seat" when seatName is null:
-                        seatName = name;
-                        break;
-                }
+            var offset = 0;
+            var name = ReadUInt(payload, ref offset);
+            var iface = ReadString(payload, ref offset);
+            switch (iface)
+            {
+                case "ext_data_control_manager_v1":
+                case "zwlr_data_control_manager_v1" when _managerInterface != "ext_data_control_manager_v1":
+                    _managerName = name;
+                    _managerInterface = iface;
+                    break;
+                case "wl_seat" when _seatName is null:
+                    _seatName = name;
+                    break;
             }
         }
 
+        // False only on a definite failure: an unanswered sync after set_selection went out may
+        // still mean the compositor uses this source, so it keeps serving.
         public bool TryClaimSelection()
         {
             Send(_deviceId, 0, _sourceId); // device.set_selection
@@ -214,7 +294,17 @@ internal static partial class WaylandDataControlClipboard
             // The compositor answers protocol errors before the sync, and a client such as a
             // clipboard manager may already request the data here.
             _stillOwned = true;
-            return RoundTrip(HandleSetupEvent) && _stillOwned;
+            var reply = RoundTrip(HandleSetupEvent);
+            // ReSharper disable once InvertIf -- early-return special case; the general result follows
+            if (reply == Reply.TimedOut && _stillOwned)
+            {
+                Trace.WriteLine(
+                    "[TextInsertionService] Wayland rich clipboard restore unconfirmed: the compositor did not answer in time; still serving."
+                );
+                return true;
+            }
+
+            return reply == Reply.Received && _stillOwned;
         }
 
         private void HandleSetupEvent(uint objectId, ushort opcode, byte[] payload)
@@ -229,7 +319,7 @@ internal static partial class WaylandDataControlClipboard
         {
             try
             {
-                while (TryReadEvent(-1, out var objectId, out var opcode, out var payload))
+                while (TryReadEvent(null, out var objectId, out var opcode, out var payload))
                 {
                     if (!HandleSourceEvent(objectId, opcode, payload))
                     {
@@ -264,40 +354,72 @@ internal static partial class WaylandDataControlClipboard
                     return true;
                 }
 
-                if (_data.TryGetValue(mimeType, out var bytes))
-                {
-                    // A slow reader must not stall the event loop.
-                    _ = Task.Run(() => WriteAndClose(fd, bytes));
-                }
-                else
+                if (!_data.TryGetValue(mimeType, out var bytes))
                 {
                     _ = Close(fd);
+                    return true;
                 }
 
+                // Past the cap the reader gets an empty transfer instead of an unbounded queue.
+                if (Interlocked.Increment(ref _pendingWrites) > MaxPendingWrites)
+                {
+                    Interlocked.Decrement(ref _pendingWrites);
+                    _ = Close(fd);
+                    return true;
+                }
+
+                // A slow reader must not stall the event loop.
+                var acceptedAt = Stopwatch.GetTimestamp();
+                _ = Task.Run(() => WriteAndClose(fd, bytes, acceptedAt));
                 return true;
+            }
+
+            // ReSharper disable once InvertIf -- inverting would duplicate the ownership result below
+            if (objectId == _deviceId)
+            {
+                switch (opcode)
+                {
+                    case DeviceSelection:
+                        TrackOffer(ref _selectionOffer, payload);
+                        break;
+                    case DevicePrimarySelection:
+                        TrackOffer(ref _primaryOffer, payload);
+                        break;
+                }
             }
 
             return !(objectId == _sourceId && opcode == SourceCancelled)
                    && !(objectId == _deviceId && opcode == DeviceFinished);
         }
 
-        private bool RoundTrip(Action<uint, ushort, byte[]> onEvent)
+        // Destroys the offer a slot drops, so compositor-side offers do not pile up while serving.
+        private void TrackOffer(ref uint slot, byte[] payload)
+        {
+            var offset = 0;
+            var offer = ReadUInt(payload, ref offset);
+            var previous = slot;
+            slot = offer;
+            if (previous != 0 && previous != offer)
+            {
+                Send(previous, OfferDestroy);
+            }
+        }
+
+        private Reply RoundTrip(Action<uint, ushort, byte[]> onEvent)
         {
             var callbackId = _nextId++;
             Send(DisplayId, 0, callbackId); // wl_display.sync
-            var deadline = Stopwatch.StartNew();
+            var deadline = Stopwatch.GetTimestamp() + (long)(s_roundTripTimeout.TotalSeconds * Stopwatch.Frequency);
             while (true)
             {
-                var remaining = s_roundTripTimeout - deadline.Elapsed;
-                if (remaining <= TimeSpan.Zero
-                    || !TryReadEvent((int)remaining.TotalMilliseconds, out var objectId, out var opcode, out var payload))
+                if (!TryReadEvent(deadline, out var objectId, out var opcode, out var payload))
                 {
-                    return false;
+                    return _timedOut ? Reply.TimedOut : Reply.Failed;
                 }
 
                 if (objectId == callbackId)
                 {
-                    return true;
+                    return Reply.Received;
                 }
 
                 if (objectId == DisplayId && opcode == DisplayError)
@@ -307,7 +429,7 @@ internal static partial class WaylandDataControlClipboard
                     Trace.WriteLine(
                         $"[TextInsertionService] Wayland rich clipboard restore failed: protocol error {code}: {ReadString(payload, ref offset)}"
                     );
-                    return false;
+                    return Reply.Failed;
                 }
 
                 onEvent(objectId, opcode, payload);
@@ -351,7 +473,8 @@ internal static partial class WaylandDataControlClipboard
             }
         }
 
-        private bool TryReadEvent(int timeoutMs, out uint objectId, out ushort opcode, out byte[] payload)
+        // deadline is a Stopwatch timestamp shared by every read of a round trip; null waits indefinitely.
+        private bool TryReadEvent(long? deadline, out uint objectId, out ushort opcode, out byte[] payload)
         {
             objectId = 0;
             opcode = 0;
@@ -378,7 +501,7 @@ internal static partial class WaylandDataControlClipboard
                     }
                 }
 
-                if (!Receive(timeoutMs))
+                if (!Receive(deadline))
                 {
                     return false;
                 }
@@ -386,8 +509,9 @@ internal static partial class WaylandDataControlClipboard
         }
 
         // Appends the next chunk from the socket, collecting any passed fds. False on EOF or timeout.
-        private unsafe bool Receive(int timeoutMs)
+        private unsafe bool Receive(long? deadline)
         {
+            _timedOut = false;
             if (_bufferStart > 0)
             {
                 Buffer.BlockCopy(_buffer, _bufferStart, _buffer, 0, _bufferEnd - _bufferStart);
@@ -401,15 +525,26 @@ internal static partial class WaylandDataControlClipboard
             }
 
             var pollFd = new PollFd { Fd = SocketFd, Events = PollIn };
-            int ready;
-            do
+            // Recomputed before every poll, so EINTR cannot stretch the wait past the deadline.
+            while (true)
             {
-                ready = Poll(&pollFd, 1, timeoutMs);
-            } while (ready < 0 && Marshal.GetLastPInvokeError() == Eintr);
+                var timeoutMs = RemainingMilliseconds(deadline);
+                if (timeoutMs == 0)
+                {
+                    _timedOut = true;
+                    return false;
+                }
 
-            if (ready <= 0)
-            {
-                return false;
+                var ready = Poll(&pollFd, 1, timeoutMs);
+                if (ready > 0)
+                {
+                    break;
+                }
+
+                if (ready < 0 && Marshal.GetLastPInvokeError() != Eintr)
+                {
+                    return false;
+                }
             }
 
             const int controlLength = 256;
@@ -477,10 +612,27 @@ internal static partial class WaylandDataControlClipboard
             }
         }
 
-        private static unsafe void WriteAndClose(int fd, byte[] data)
+        private static int RemainingMilliseconds(long? deadline)
+        {
+            if (deadline is not { } end)
+            {
+                return -1;
+            }
+
+            var remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), end);
+            return remaining <= TimeSpan.Zero ? 0 : (int)Math.Ceiling(remaining.TotalMilliseconds);
+        }
+
+        private unsafe void WriteAndClose(int fd, byte[] data, long acceptedAt)
         {
             try
             {
+                // Still queued when the connection closed: release the fd without writing.
+                if (_disposed)
+                {
+                    return;
+                }
+
                 // Non-blocking writes bounded by a deadline, so a reader that stops draining
                 // cannot hold this thread, the fd and the payload forever.
                 var flags = Fcntl(fd, FGetFl, 0);
@@ -489,13 +641,12 @@ internal static partial class WaylandDataControlClipboard
                     return;
                 }
 
-                var deadline = Stopwatch.StartNew();
                 fixed (byte* start = data)
                 {
                     var written = 0;
                     while (written < data.Length)
                     {
-                        var remaining = s_writeTimeout - deadline.Elapsed;
+                        var remaining = s_writeTimeout - Stopwatch.GetElapsedTime(acceptedAt);
                         if (remaining <= TimeSpan.Zero)
                         {
                             return; // the reader stalled
@@ -527,6 +678,7 @@ internal static partial class WaylandDataControlClipboard
             finally
             {
                 _ = Close(fd);
+                Interlocked.Decrement(ref _pendingWrites);
             }
         }
 

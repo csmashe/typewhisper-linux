@@ -1048,14 +1048,23 @@ public sealed class TextInsertionService
 
             if (previousClipboardHasNonTextFormats)
             {
-                if (
-                    previousRichFormats is null
-                    || !await _platform.TryRestoreRichClipboardAsync(
+                if (previousRichFormats is null)
+                {
+                    LogInsertionFallback(ClipboardRichRestoreSkippedMessage);
+                    return;
+                }
+
+                // Our staged copy offers only text, so anything else may be a newer copy.
+                if (!await _platform.ClipboardOffersOnlyTextAsync())
+                {
+                    return;
+                }
+
+                if (!await _platform.TryRestoreRichClipboardAsync(
                         previousClipboard,
                         previousRichFormats,
-                        ClipboardStillHoldsPastedTextAsync
-                    )
-                )
+                        StagedTextStillOwnsClipboardAsync
+                    ))
                 {
                     LogInsertionFallback(ClipboardRichRestoreSkippedMessage);
                 }
@@ -1073,6 +1082,8 @@ public sealed class TextInsertionService
             }
         }
 
+        return;
+
         // Ownership check: only restore when the clipboard still holds OUR text —
         // content equality, not identity, since Wayland re-serves can differ by a
         // trailing newline. If another app replaced it meanwhile, restoring would
@@ -1080,6 +1091,7 @@ public sealed class TextInsertionService
         async Task<bool> ClipboardStillHoldsPastedTextAsync()
         {
             var current = await _platform.TryGetClipboardTextAsync();
+            // ReSharper disable once InvertIf -- early-return guard clause; inverting would nest the happy path
             if (current is null)
             {
                 // Null is not proof the clipboard is still ours: another app may have replaced
@@ -1095,6 +1107,11 @@ public sealed class TextInsertionService
                 StringComparison.Ordinal
             );
         }
+
+        // Matching text is not enough for the rich restore: a rich copy of the dictated text adds
+        // formats our staged copy never offered.
+        async Task<bool> StagedTextStillOwnsClipboardAsync() =>
+            await ClipboardStillHoldsPastedTextAsync() && await _platform.ClipboardOffersOnlyTextAsync();
     }
 
     private async Task<bool> AwaitPasteDeliveryAsync(IPasteWatch? watch)
@@ -1424,6 +1441,9 @@ internal interface ITextInsertionPlatform
     /// </summary>
     Task<bool> ClipboardHasNonTextFormatsAsync();
 
+    /// <summary>True only when the format listing succeeded and showed nothing but text.</summary>
+    async Task<bool> ClipboardOffersOnlyTextAsync() => !await ClipboardHasNonTextFormatsAsync();
+
     /// <summary>
     ///     Reads the clipboard's formats (e.g. <c>text/html</c>) as raw bytes so they can be put
     ///     back after an insertion: the non-text ones on X11, every listed one on Wayland.
@@ -1521,6 +1541,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     private readonly Func<Task<bool>> _focusedWindowIsXWayland;
     private readonly Func<Task<bool>> _focusedWindowIsGtk3;
     private readonly bool _isWayland;
+    private readonly Func<Task<bool>> _waylandRichRestoreAvailable;
     private readonly ProcessRunnerWithEnv _processRunner;
 
     private readonly Func<
@@ -1598,13 +1619,15 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         _processRunnerWithStderr = processRunnerWithStderr;
         _focusedWindowIsXWayland = focusedWindowIsXWayland ?? (() => Task.FromResult(false));
         _focusedWindowIsGtk3 = focusedWindowIsGtk3 ?? (() => Task.FromResult(false));
+        _waylandRichRestoreAvailable = WaylandDataControlClipboard.IsAvailableAsync;
         _isWayland = snapshot.SessionType == "Wayland";
         _chain = BuildChain(snapshot);
     }
 
     internal LinuxTextInsertionPlatform(
         LinuxCapabilitySnapshot snapshot,
-        IProcessRunner processRunner
+        IProcessRunner processRunner,
+        Func<Task<bool>>? waylandRichRestoreAvailable = null
     )
     {
         _ioRunner = processRunner;
@@ -1613,6 +1636,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         _processRunnerWithStderr = DefaultProcessRunnerWithStderr;
         _focusedWindowIsXWayland = IsHyprlandFocusedWindowXWaylandAsync;
         _focusedWindowIsGtk3 = IsSwayFocusedWindowGtk3Async;
+        _waylandRichRestoreAvailable = waylandRichRestoreAvailable ?? WaylandDataControlClipboard.IsAvailableAsync;
         _isWayland = snapshot.SessionType == "Wayland";
         _chain = BuildChain(snapshot);
     }
@@ -1799,7 +1823,14 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         return text[..length];
     }
 
-    public async Task<bool> ClipboardHasNonTextFormatsAsync()
+    public async Task<bool> ClipboardHasNonTextFormatsAsync() =>
+        await TryListNonTextFormatsAsync().ConfigureAwait(false) == true;
+
+    public async Task<bool> ClipboardOffersOnlyTextAsync() =>
+        await TryListNonTextFormatsAsync().ConfigureAwait(false) == false;
+
+    // Null when the listing failed or timed out.
+    private async Task<bool?> TryListNonTextFormatsAsync()
     {
         var useWaylandClipboard = UsesWaylandClipboard;
         var fileName = useWaylandClipboard ? "wl-paste" : "xclip";
@@ -1819,7 +1850,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                 Trace.WriteLine(
                     $"[TextInsertionService] clipboard format listing timed out after {s_clipboardOperationTimeout.TotalSeconds:0} seconds and was killed."
                 );
-                return false;
+                return null;
             }
 
             // ReSharper disable once InvertIf -- early-return guard clause; inverting would nest the happy path
@@ -1828,18 +1859,17 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                 Trace.WriteLine(
                     $"[TextInsertionService] clipboard format listing failed: {result.StandardError}"
                 );
-                return false;
+                return null;
             }
 
-            return result.Succeeded
-                   && ListingHasNonTextFormats(result.StandardOutput);
+            return result.Succeeded ? ListingHasNonTextFormats(result.StandardOutput) : null;
         }
         catch (Exception ex)
         {
             Trace.WriteLine(
                 $"[TextInsertionService] clipboard format listing failed: {ex.Message}"
             );
-            return false;
+            return null;
         }
     }
 
@@ -1897,6 +1927,12 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     // this snapshot instead of rebuilding text the owner may never have offered (an HTML-only copy).
     private async Task<IReadOnlyList<ClipboardFormatData>?> TryCaptureWaylandClipboardAsync()
     {
+        // Without data-control (GNOME) nothing could restore the snapshot, so skip the transfers.
+        if (!await _waylandRichRestoreAvailable().ConfigureAwait(false))
+        {
+            return null;
+        }
+
         var listing = await RunClipboardToolReadAsync("wl-paste", ["--list-types"], MaxRichClipboardBytes, CancellationToken.None)
             .ConfigureAwait(false);
         if (listing is null)
@@ -1973,7 +2009,10 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     {
         var useWaylandClipboard = UsesWaylandClipboard;
         var fileName = useWaylandClipboard ? "wl-copy" : "xclip";
-        IReadOnlyList<string> args = useWaylandClipboard ? [] : ["-selection", "clipboard"];
+        // An explicit type stops wl-copy guessing text/html or application/json from the content.
+        IReadOnlyList<string> args = useWaylandClipboard
+            ? ["--type", "text/plain;charset=utf-8"]
+            : ["-selection", "clipboard"];
 
         try
         {
