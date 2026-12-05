@@ -66,18 +66,27 @@ internal static partial class WaylandDataControlClipboard
 
     /// <summary>
     ///     Connects and prepares the source first, then asks <paramref name="stillOwnsClipboard" />
-    ///     right before taking the selection, so a copy made during setup is not overwritten.
-    ///     A newer copy counts as handled (true): there is nothing to restore over it.
+    ///     (true: still ours, false: a newer copy, null: unknown) right before taking the
+    ///     selection, so a copy made during setup is not overwritten.
     /// </summary>
-    public static async Task<bool> TrySetAsync(
+    public static Task<RichClipboardRestoreResult> TrySetAsync(
         IReadOnlyList<ClipboardFormatData> formats,
-        Func<Task<bool>> stillOwnsClipboard
+        Func<Task<bool?>> stillOwnsClipboard
+    ) =>
+        ResolveSocketPath() is { } path
+            ? TrySetAsync(path, formats, stillOwnsClipboard)
+            : Task.FromResult(RichClipboardRestoreResult.Failed);
+
+    internal static async Task<RichClipboardRestoreResult> TrySetAsync(
+        string path,
+        IReadOnlyList<ClipboardFormatData> formats,
+        Func<Task<bool?>> stillOwnsClipboard
     )
     {
         // The msghdr/cmsghdr layouts below are the 64-bit Linux ones.
-        if (formats.Count == 0 || IntPtr.Size != 8 || ResolveSocketPath() is not { } path)
+        if (formats.Count == 0 || IntPtr.Size != 8)
         {
-            return false;
+            return RichClipboardRestoreResult.Failed;
         }
 
         Connection? connection = null;
@@ -87,41 +96,49 @@ internal static partial class WaylandDataControlClipboard
             if (!await Task.Run(connection.TryPrepare).ConfigureAwait(false))
             {
                 connection.Dispose();
-                return false;
+                return RichClipboardRestoreResult.Failed;
             }
 
-            if (!await stillOwnsClipboard().ConfigureAwait(false))
+            switch (await stillOwnsClipboard().ConfigureAwait(false))
             {
-                connection.Dispose();
-                return true;
+                case null:
+                    connection.Dispose();
+                    return RichClipboardRestoreResult.OwnershipUnknown;
+                case false:
+                    connection.Dispose();
+                    return RichClipboardRestoreResult.Superseded;
             }
 
             // Best effort: claiming on this continuation saves a local scheduling step, but the
             // compositor can still apply another client's copy before it sees set_selection.
-            if (!connection.TryClaimSelection())
+            var result = connection.TryClaimSelection();
+            if (result != RichClipboardRestoreResult.Restored)
             {
                 connection.Dispose();
-                return false;
+                return result;
             }
 
             new Thread(connection.ServeUntilReplaced) { IsBackground = true, Name = "Wayland clipboard source" }
                 .Start();
-            return true;
+            return RichClipboardRestoreResult.Restored;
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"[TextInsertionService] Wayland rich clipboard restore failed: {ex.Message}");
             connection?.Dispose();
-            return false;
+            return RichClipboardRestoreResult.Failed;
         }
     }
 
-    // Same default as libwayland and wl-paste.
+    // The same lookup as libwayland, which wl-paste and wl-copy use: only an unset WAYLAND_DISPLAY
+    // means wayland-0, an empty one names no socket, and a relative name needs an absolute
+    // XDG_RUNTIME_DIR.
     internal static string? ResolveSocketPath(string? display, string? runtimeDir)
     {
-        if (string.IsNullOrEmpty(display))
+        display ??= "wayland-0";
+        if (display.Length == 0)
         {
-            display = "wayland-0";
+            return null;
         }
 
         if (Path.IsPathRooted(display))
@@ -129,7 +146,7 @@ internal static partial class WaylandDataControlClipboard
             return display;
         }
 
-        return string.IsNullOrEmpty(runtimeDir) ? null : Path.Join(runtimeDir, display);
+        return runtimeDir is null || !Path.IsPathRooted(runtimeDir) ? null : Path.Join(runtimeDir, display);
     }
 
     private static string? ResolveSocketPath() =>
@@ -169,6 +186,8 @@ internal static partial class WaylandDataControlClipboard
         private byte[] _buffer = new byte[4096];
         private int _bufferEnd;
         private int _bufferStart;
+        // Stopwatch timestamp bounding the current setup step's sends and reply; null while serving.
+        private long? _deadline;
         private uint _deviceId;
         private volatile bool _disposed;
         private string _managerInterface = "";
@@ -181,6 +200,7 @@ internal static partial class WaylandDataControlClipboard
         private uint _selectionOffer;
         private uint _sourceId;
         private bool _stillOwned = true;
+        private bool _superseded;
         private bool _timedOut;
 
         public Connection(string path, IReadOnlyList<ClipboardFormatData> formats)
@@ -223,6 +243,7 @@ internal static partial class WaylandDataControlClipboard
         // Whether the compositor lists a data-control manager and a seat; null if it did not answer.
         public bool? TryDiscover()
         {
+            StartStep();
             _registryId = _nextId++;
             Send(DisplayId, 1, _registryId); // wl_display.get_registry
             if (RoundTrip(OnRegistryEvent) != Reply.Received)
@@ -246,6 +267,7 @@ internal static partial class WaylandDataControlClipboard
                 return false;
             }
 
+            StartStep();
             var managerId = _nextId++;
             var seatId = _nextId++;
             _sourceId = _nextId++;
@@ -285,38 +307,55 @@ internal static partial class WaylandDataControlClipboard
             }
         }
 
-        // False only on a definite failure: an unanswered sync after set_selection went out may
-        // still mean the compositor uses this source, so it keeps serving.
-        public bool TryClaimSelection()
+        // Failed only on a definite failure: an unanswered sync after set_selection went out may
+        // still mean the compositor uses this source, so it keeps serving. A send that fails or
+        // times out throws.
+        public RichClipboardRestoreResult TryClaimSelection()
         {
+            StartStep();
             Send(_deviceId, 0, _sourceId); // device.set_selection
 
             // The compositor answers protocol errors before the sync, and a client such as a
             // clipboard manager may already request the data here.
             _stillOwned = true;
             var reply = RoundTrip(HandleSetupEvent);
+            // A newer copy replaced ours after the compositor applied it.
+            if (_superseded)
+            {
+                return RichClipboardRestoreResult.Superseded;
+            }
+
             // ReSharper disable once InvertIf -- early-return special case; the general result follows
             if (reply == Reply.TimedOut && _stillOwned)
             {
                 Trace.WriteLine(
                     "[TextInsertionService] Wayland rich clipboard restore unconfirmed: the compositor did not answer in time; still serving."
                 );
-                return true;
+                return RichClipboardRestoreResult.Restored;
             }
 
-            return reply == Reply.Received && _stillOwned;
+            return reply == Reply.Received && _stillOwned
+                ? RichClipboardRestoreResult.Restored
+                : RichClipboardRestoreResult.Failed;
         }
 
         private void HandleSetupEvent(uint objectId, ushort opcode, byte[] payload)
         {
-            if (!HandleSourceEvent(objectId, opcode, payload))
+            if (HandleSourceEvent(objectId, opcode, payload))
             {
-                _stillOwned = false;
+                return;
             }
+
+            _stillOwned = false;
+            _superseded |= objectId == _sourceId && opcode == SourceCancelled;
         }
+
+        private void StartStep() =>
+            _deadline = Stopwatch.GetTimestamp() + (long)(s_roundTripTimeout.TotalSeconds * Stopwatch.Frequency);
 
         public void ServeUntilReplaced()
         {
+            _deadline = null;
             try
             {
                 while (TryReadEvent(null, out var objectId, out var opcode, out var payload))
@@ -409,10 +448,9 @@ internal static partial class WaylandDataControlClipboard
         {
             var callbackId = _nextId++;
             Send(DisplayId, 0, callbackId); // wl_display.sync
-            var deadline = Stopwatch.GetTimestamp() + (long)(s_roundTripTimeout.TotalSeconds * Stopwatch.Frequency);
             while (true)
             {
-                if (!TryReadEvent(deadline, out var objectId, out var opcode, out var payload))
+                if (!TryReadEvent(_deadline, out var objectId, out var opcode, out var payload))
                 {
                     return _timedOut ? Reply.TimedOut : Reply.Failed;
                 }
@@ -433,6 +471,11 @@ internal static partial class WaylandDataControlClipboard
                 }
 
                 onEvent(objectId, opcode, payload);
+                // A newer copy replaced ours; nothing after it can change the result.
+                if (_superseded)
+                {
+                    return Reply.Received;
+                }
             }
         }
 
@@ -466,10 +509,44 @@ internal static partial class WaylandDataControlClipboard
             BitConverter.GetBytes(objectId).CopyTo(message, 0);
             BitConverter.GetBytes(((uint)message.Length << 16) | opcode).CopyTo(message, 4);
             body.CopyTo(message, 8);
-            var sent = 0;
-            while (sent < message.Length)
+            SendAll(message);
+        }
+
+        // Non-blocking sends bounded by the step's deadline, so a compositor that stops reading
+        // cannot hold the insertion. A partial message breaks the stream, so any failure throws.
+        private unsafe void SendAll(byte[] message)
+        {
+            fixed (byte* start = message)
             {
-                sent += _socket.Send(message, sent, message.Length - sent, SocketFlags.None);
+                var sent = 0;
+                while (sent < message.Length)
+                {
+                    if (RemainingMilliseconds(_deadline) == 0)
+                    {
+                        throw new TimeoutException("the compositor stopped reading");
+                    }
+
+                    var result = SendBytes(SocketFd, start + sent, (nuint)(message.Length - sent), MsgDontWait | MsgNoSignal);
+                    if (result > 0)
+                    {
+                        sent += (int)result;
+                        continue;
+                    }
+
+                    var error = Marshal.GetLastPInvokeError();
+                    if (result < 0 && error == Eintr)
+                    {
+                        continue;
+                    }
+
+                    if (result == 0 || error != Eagain)
+                    {
+                        throw new IOException($"Wayland socket send failed (errno {error})");
+                    }
+
+                    var pollFd = new PollFd { Fd = SocketFd, Events = PollOut };
+                    _ = Poll(&pollFd, 1, RemainingMilliseconds(_deadline));
+                }
             }
         }
 
@@ -704,6 +781,7 @@ internal static partial class WaylandDataControlClipboard
     private const short PollOut = 4;
     private const int MsgCtrunc = 0x8;
     private const int MsgDontWait = 0x40;
+    private const int MsgNoSignal = 0x4000;
     private const int MsgCmsgCloexec = 0x40000000;
     private const int SolSocket = 1;
     private const int ScmRights = 1;
@@ -743,6 +821,9 @@ internal static partial class WaylandDataControlClipboard
 
     [LibraryImport("libc", EntryPoint = "recvmsg", SetLastError = true)]
     private static unsafe partial nint RecvMsg(int socket, MsgHdr* message, int flags);
+
+    [LibraryImport("libc", EntryPoint = "send", SetLastError = true)]
+    private static unsafe partial nint SendBytes(int socket, byte* buffer, nuint length, int flags);
 
     [LibraryImport("libc", EntryPoint = "write", SetLastError = true)]
     private static unsafe partial nint Write(int fd, byte* buffer, nuint count);

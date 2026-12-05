@@ -64,7 +64,8 @@ internal sealed class FakeProcessRunner : IProcessRunner
         LastStandardInput = standardInput;
         if (held is not null)
         {
-            return held.Exit.Task;
+            // Like the real runner, a cancelled token ends the wait.
+            return held.Exit.Task.WaitAsync(ct);
         }
 
         foreach (var (match, stdout) in _byteOverrides)
