@@ -10,6 +10,20 @@ namespace TypeWhisper.Linux.Services.Insertion;
 /// <summary>One clipboard target and the exact bytes its owner served for it.</summary>
 public sealed record ClipboardFormatData(string MimeType, byte[] Data);
 
+/// <summary>How a rich clipboard restore ended.</summary>
+internal enum RichClipboardRestoreResult
+{
+    Restored,
+
+    /// <summary>A newer copy took the clipboard first, so there was nothing to restore over.</summary>
+    Superseded,
+
+    /// <summary>The clipboard's formats could not be listed, so the restore was not attempted.</summary>
+    OwnershipUnknown,
+
+    Failed,
+}
+
 /// <summary>
 ///     Puts a multi-format clipboard back through Avalonia's X11 clipboard, which (unlike
 ///     xclip, which serves a single target) answers TARGETS with every format at once.

@@ -19,6 +19,10 @@ namespace TypeWhisper.Linux.Tests;
 /// </summary>
 public sealed class PluginCollectionSettingsViewModelTests : IDisposable
 {
+    // Plugin boundary and settle timeout for tests that do not test timeouts. A 2 s boundary
+    // timed out on a starved thread pool during a full suite run and failed the reload.
+    private static readonly TimeSpan s_settleTimeout = TimeSpan.FromSeconds(15);
+
     private readonly string _tempDir;
 
     public PluginCollectionSettingsViewModelTests()
@@ -465,7 +469,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         {
             ValidationResult = new PluginSettingsValidationResult(false, "Could not connect."),
         };
-        var vm = CreateSection([plugin], TimeSpan.FromSeconds(2), new ErrorLogService(_tempDir));
+        var vm = CreateSection([plugin], s_settleTimeout, new ErrorLogService(_tempDir));
         var row = AllGroups(vm).SelectMany(group => group.Plugins).Single();
         await vm.ToggleExpandedCommand.ExecuteAsync(row);
         await vm.ValidateSettingsCommand.ExecuteAsync(row);
@@ -474,7 +478,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         InvokeRefresh(vm);
 
         var rebuiltRow = AllGroups(vm).SelectMany(group => group.Plugins).Single();
-        await WaitForAsync(() => rebuiltRow.SettingFields.Count > 0, TimeSpan.FromSeconds(2));
+        await WaitForAsync(() => rebuiltRow.SettingFields.Count > 0, s_settleTimeout);
         Assert.Single(rebuiltRow.SettingFields);
         Assert.Equal("Could not connect.", rebuiltRow.Status);
     }
@@ -486,7 +490,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         {
             ValidationResult = new PluginSettingsValidationResult(false, "Could not connect."),
         };
-        var vm = CreateSection([plugin], TimeSpan.FromSeconds(2), new ErrorLogService(_tempDir));
+        var vm = CreateSection([plugin], s_settleTimeout, new ErrorLogService(_tempDir));
         plugin.DuringValidate = () => InvokeRefresh(vm);
         var row = AllGroups(vm).SelectMany(group => group.Plugins).Single();
         await vm.ToggleExpandedCommand.ExecuteAsync(row);
@@ -494,7 +498,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         await vm.ValidateSettingsCommand.ExecuteAsync(row);
 
         var currentRow = AllGroups(vm).SelectMany(group => group.Plugins).Single();
-        await WaitForAsync(() => currentRow.SettingFields.Count > 0, TimeSpan.FromSeconds(2));
+        await WaitForAsync(() => currentRow.SettingFields.Count > 0, s_settleTimeout);
         await Task.Delay(100);
         Assert.Equal("Could not connect.", currentRow.Status);
     }
@@ -503,7 +507,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
     public async Task PluginStateChanged_DuringFailedValidation_ShowsTheFailureOnTheVisibleRow()
     {
         var plugin = new FakeSettingsPlugin("com.test.validate-throws-race") { ThrowOnValidate = true };
-        var vm = CreateSection([plugin], TimeSpan.FromSeconds(2), new ErrorLogService(_tempDir));
+        var vm = CreateSection([plugin], s_settleTimeout, new ErrorLogService(_tempDir));
         plugin.DuringValidate = () => InvokeRefresh(vm);
         var row = AllGroups(vm).SelectMany(group => group.Plugins).Single();
         await vm.ToggleExpandedCommand.ExecuteAsync(row);
@@ -512,7 +516,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
 
         var currentRow = AllGroups(vm).SelectMany(group => group.Plugins).Single();
         Assert.NotSame(row, currentRow);
-        await WaitForAsync(() => currentRow.SettingFields.Count > 0, TimeSpan.FromSeconds(2));
+        await WaitForAsync(() => currentRow.SettingFields.Count > 0, s_settleTimeout);
         Assert.Equal(Loc.Instance["Plugins.UnableToLoadSettings"], currentRow.Status);
     }
 
@@ -520,7 +524,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
     public async Task PluginStateChanged_AfterThrowingValidation_KeepsTheFailure()
     {
         var plugin = new FakeSettingsPlugin("com.test.validate-throws") { ThrowOnValidate = true };
-        var vm = CreateSection([plugin], TimeSpan.FromSeconds(2), new ErrorLogService(_tempDir));
+        var vm = CreateSection([plugin], s_settleTimeout, new ErrorLogService(_tempDir));
         var row = AllGroups(vm).SelectMany(group => group.Plugins).Single();
         await vm.ToggleExpandedCommand.ExecuteAsync(row);
         await vm.ValidateSettingsCommand.ExecuteAsync(row);
@@ -528,7 +532,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         InvokeRefresh(vm);
 
         var rebuiltRow = AllGroups(vm).SelectMany(group => group.Plugins).Single();
-        await WaitForAsync(() => rebuiltRow.SettingFields.Count > 0, TimeSpan.FromSeconds(2));
+        await WaitForAsync(() => rebuiltRow.SettingFields.Count > 0, s_settleTimeout);
         Assert.Equal(Loc.Instance["Plugins.UnableToLoadSettings"], rebuiltRow.Status);
     }
 
@@ -539,7 +543,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         {
             ValidationResult = new PluginSettingsValidationResult(false, "Could not connect."),
         };
-        var vm = CreateSection([plugin], TimeSpan.FromSeconds(2), new ErrorLogService(_tempDir));
+        var vm = CreateSection([plugin], s_settleTimeout, new ErrorLogService(_tempDir));
         var row = AllGroups(vm).SelectMany(group => group.Plugins).Single();
         await vm.ToggleExpandedCommand.ExecuteAsync(row);
         await vm.ValidateSettingsCommand.ExecuteAsync(row);
