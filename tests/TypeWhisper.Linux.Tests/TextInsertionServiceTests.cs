@@ -3424,9 +3424,11 @@ public sealed class TextInsertionServiceTests
     [Fact]
     public async Task LinuxTextInsertionPlatform_WaylandRichCapture_shares_one_budget_across_the_probe_and_reads()
     {
-        // Each step leaves 300 ms of scheduling margin on its own; together they overrun the budget.
+        // Each step fits the budget on its own; together they overrun it.
         var budget = TimeSpan.FromMilliseconds(1000);
         var step = TimeSpan.FromMilliseconds(700);
+        var clock = new ManualTimeProvider();
+        var probe = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var runner = new FakeProcessRunner();
         runner.RespondWith(
             (file, args) => file == "wl-paste" && args.SequenceEqual(["--list-types"]),
@@ -3440,30 +3442,21 @@ public sealed class TextInsertionServiceTests
         var platform = new LinuxTextInsertionPlatform(
             SnapshotFor("Wayland", false, true),
             runner,
-            async () =>
-            {
-                await Task.Delay(step);
-                return true;
-            },
-            budget
+            () => probe.Task,
+            budget,
+            clock
         );
 
         try
         {
             var capture = platform.TryCaptureRichClipboardAsync();
-            _ = Task.Run(() =>
-            {
-                if (!slowRead.Launched.Wait(TimeSpan.FromSeconds(10)))
-                {
-                    return;
-                }
+            clock.Advance(step);
+            probe.SetResult(true);
+            Assert.True(slowRead.Launched.Wait(TimeSpan.FromSeconds(10)));
 
-                Thread.Sleep(step);
-                slowRead.TryExitWith();
-            });
+            clock.Advance(step);
 
             Assert.Null(await capture.WaitAsync(TimeSpan.FromSeconds(10)));
-            Assert.True(slowRead.Launched.IsSet);
         }
         finally
         {
@@ -3532,6 +3525,39 @@ public sealed class TextInsertionServiceTests
         Assert.NotNull(formats);
         Assert.Equal(["text/html", "text/plain"], formats.Select(format => format.MimeType));
         Assert.Equal("<p>previous</p>"u8.ToArray(), formats[0].Data);
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_WaylandRichCapture_leaves_out_the_text_target_wl_paste_cannot_read()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith(
+            (file, args) => file == "wl-paste" && args.SequenceEqual(["--list-types"]),
+            "text/html\ntext\nTEXT\ntext/plain\n"
+        );
+        runner.RespondWith(
+            (file, args) => file == "wl-paste" && args.SequenceEqual(["--no-newline", "-t", "text/html"]),
+            "<p>previous</p>"
+        );
+        runner.RespondWith(
+            (file, args) => file == "wl-paste" && args.SequenceEqual(["--no-newline", "-t", "TEXT"]),
+            "previous"
+        );
+        runner.RespondWith(
+            (file, args) => file == "wl-paste" && args.SequenceEqual(["--no-newline", "-t", "text/plain"]),
+            "previous"
+        );
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true),
+            runner,
+            () => Task.FromResult(true)
+        );
+
+        var formats = await platform.TryCaptureRichClipboardAsync();
+
+        Assert.NotNull(formats);
+        Assert.Equal(["text/html", "TEXT", "text/plain"], formats.Select(format => format.MimeType));
+        Assert.DoesNotContain(runner.Invocations, invocation => invocation.Args.SequenceEqual(["--no-newline", "-t", "text"]));
     }
 
     [Theory]

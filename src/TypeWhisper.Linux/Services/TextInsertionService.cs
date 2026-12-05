@@ -1561,6 +1561,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     private readonly bool _isWayland;
     private readonly Func<Task<bool>> _waylandRichRestoreAvailable;
     private readonly TimeSpan _waylandCaptureBudget = s_clipboardOperationTimeout;
+    private readonly TimeProvider _waylandCaptureClock = TimeProvider.System;
     private readonly ProcessRunnerWithEnv _processRunner;
 
     private readonly Func<
@@ -1647,7 +1648,8 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         LinuxCapabilitySnapshot snapshot,
         IProcessRunner processRunner,
         Func<Task<bool>>? waylandRichRestoreAvailable = null,
-        TimeSpan? waylandCaptureBudget = null
+        TimeSpan? waylandCaptureBudget = null,
+        TimeProvider? waylandCaptureClock = null
     )
     {
         _ioRunner = processRunner;
@@ -1658,6 +1660,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         _focusedWindowIsGtk3 = IsSwayFocusedWindowGtk3Async;
         _waylandRichRestoreAvailable = waylandRichRestoreAvailable ?? WaylandDataControlClipboard.IsAvailableAsync;
         _waylandCaptureBudget = waylandCaptureBudget ?? s_clipboardOperationTimeout;
+        _waylandCaptureClock = waylandCaptureClock ?? TimeProvider.System;
         _isWayland = snapshot.SessionType == "Wayland";
         _chain = BuildChain(snapshot);
     }
@@ -1951,13 +1954,14 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
             : RichClipboardRestoreResult.Failed;
     }
 
-    // Captures every type the owner lists, text encodings included: the Wayland restore serves exactly
-    // this snapshot instead of rebuilding text the owner may never have offered (an HTML-only copy).
+    // Captures every listed type wl-paste can read exactly, text encodings included: the Wayland
+    // restore serves exactly this snapshot instead of rebuilding text the owner may never have
+    // offered (an HTML-only copy).
     // The dictated text is staged only after this capture, so the probe, the listing and every
     // read share one budget. Past it the partial snapshot is dropped and the paste goes ahead.
     private async Task<IReadOnlyList<ClipboardFormatData>?> TryCaptureWaylandClipboardAsync()
     {
-        using var budget = new CancellationTokenSource(_waylandCaptureBudget);
+        using var budget = new CancellationTokenSource(_waylandCaptureBudget, _waylandCaptureClock);
         try
         {
             // Without data-control (GNOME) nothing could restore the snapshot, so skip the transfers.
@@ -1975,7 +1979,8 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
             var formats = new List<ClipboardFormatData>();
             var remaining = MaxRichClipboardBytes;
-            foreach (var mimeType in ContentTargets(Encoding.UTF8.GetString(listing)))
+            // wl-paste -t text reads text/plain or another text type, never the target named text.
+            foreach (var mimeType in ContentTargets(Encoding.UTF8.GetString(listing)).Where(target => target != "text"))
             {
                 var data = await RunClipboardToolReadAsync(
                     "wl-paste",

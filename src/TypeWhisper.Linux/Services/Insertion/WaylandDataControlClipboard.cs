@@ -214,6 +214,9 @@ internal static partial class WaylandDataControlClipboard
             _socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             try
             {
+                // A Unix connect waits for a full accept backlog only up to the send timeout. Later
+                // sends pass MSG_DONTWAIT, so it bounds nothing else.
+                _socket.SendTimeout = (int)s_roundTripTimeout.TotalMilliseconds;
                 _socket.Connect(new UnixDomainSocketEndPoint(path));
             }
             catch
