@@ -55,7 +55,8 @@ public sealed class DictationOrchestratorLockedFocusTests
             await BoundedTest.WaitAsync(resultTask);
 
             Assert.Equal(expectedLock ? target : null, fixture.AtSpi.LastFocusReadElement);
-            Assert.Equal(expectedLock ? 1 : 0, fixture.AtSpi.FocusReadCount);
+            // Capture confirms the field holds focus, then insertion checks it again before pasting.
+            Assert.Equal(expectedLock ? 2 : 0, fixture.AtSpi.FocusReadCount);
             if (enabled && autoPaste && running && !expectedLock)
             {
                 Assert.Equal(InsertionFailureReason.LockedFieldUnavailable,
@@ -119,6 +120,51 @@ public sealed class DictationOrchestratorLockedFocusTests
             }
 
             Assert.Empty(fixture.InsertionPlatform.Typed);
+        });
+    }
+
+    // Chromium without renderer accessibility emits no focus event, so the tracked field can belong
+    // to the window the user left; returning there must not hand it the browser dictation.
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task StaleFieldFromAnotherWindow_IsNotLocked_WhenTheUserReturnsToIt()
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture(
+                focusedApp: ("chromium", "QA Browser Page"),
+                focusedWindowId: "chromium-window"
+            );
+            // Keep the learner's listener lifecycle separate from the focus-lock assertions.
+            fixture.Provider.GetRequiredService<TargetAppCorrectionLearningService>().Dispose();
+            fixture.Settings.Update(settings => settings with
+            {
+                LockPasteToFocusedField = true,
+                TargetAppCorrectionLearningEnabled = true,
+            });
+            fixture.AtSpi.IsRunning = true;
+            fixture.AtSpi.CurrentFocusedElement = new AtSpiElementRef("gtk", "/entry");
+            fixture.AtSpi.FocusedResult = false;
+            var atSpi = fixture.AtSpi;
+            var window = fixture.ActiveWindow!;
+            fixture.Plugin.EnqueueResult(_ =>
+            {
+                window.Focus("gtkfield", "QA GTK Guard", "gtk-window");
+                atSpi.FocusedResult = true;
+                return Task.FromResult(new PluginTranscriptionResult("dictated text", "en", 1));
+            });
+
+            var sessionId = await BoundedTest.WaitAsync(fixture.Orchestrator.StartAsync());
+            await BoundedTest.WaitAsync(fixture.RecordingStarted.Task);
+            fixture.FeedNonSilentAudio();
+            var resultTask = fixture.WaitForResultAsync(sessionId);
+            await BoundedTest.WaitAsync(fixture.Orchestrator.StopAsync());
+            await BoundedTest.WaitAsync(resultTask);
+
+            Assert.Equal("dictated text ", fixture.InsertionPlatform.Clipboard);
+            Assert.Equal(0, fixture.InsertionPlatform.PasteAttemptCount);
+            Assert.Empty(fixture.InsertionPlatform.Typed);
+            Assert.Equal(0, fixture.AtSpi.GrabFocusCount);
         });
     }
 
@@ -324,7 +370,8 @@ public sealed class DictationOrchestratorLockedFocusTests
             await BoundedTest.WaitAsync(fixture.Orchestrator.StopAsync());
             await BoundedTest.WaitAsync(resultTask);
 
-            Assert.Equal(0, fixture.AtSpi.FocusReadCount);
+            // Only the capture read the field; insertion never touched it.
+            Assert.Equal(1, fixture.AtSpi.FocusReadCount);
             Assert.NotEqual(InsertionFailureReason.LockedFieldUnavailable,
                 fixture.Provider.GetRequiredService<TextInsertionService>().LastFailureReason);
             Assert.Equal(1, fixture.InsertionPlatform.PasteAttemptCount);
@@ -365,7 +412,8 @@ public sealed class DictationOrchestratorLockedFocusTests
             await BoundedTest.WaitAsync(fixture.Orchestrator.StopAsync());
             await BoundedTest.WaitAsync(resultTask);
 
-            Assert.Equal(0, fixture.AtSpi.FocusReadCount);
+            // Only the capture read the field; insertion never touched it.
+            Assert.Equal(1, fixture.AtSpi.FocusReadCount);
             Assert.NotEqual(InsertionFailureReason.LockedFieldUnavailable,
                 fixture.Provider.GetRequiredService<TextInsertionService>().LastFailureReason);
             Assert.Equal(1, fixture.InsertionPlatform.PasteAttemptCount);
@@ -408,7 +456,8 @@ public sealed class DictationOrchestratorLockedFocusTests
             await BoundedTest.WaitAsync(resultTask);
 
             Assert.Equal(1, fixture.Llm.BatchCalls);
-            Assert.Null(fixture.AtSpi.LastFocusReadElement);
+            // Only the capture read the field; insertion never touched it.
+            Assert.Equal(1, fixture.AtSpi.FocusReadCount);
             Assert.Single(fixture.InsertionPlatform.Typed);
             Assert.Equal(0, fixture.InsertionPlatform.PasteAttemptCount);
         });

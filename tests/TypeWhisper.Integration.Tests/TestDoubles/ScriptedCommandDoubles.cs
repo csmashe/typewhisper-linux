@@ -84,9 +84,14 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
 // so a test that needs a known focused app (insertion strategy, profile match) supplies it here.
 internal sealed class ScriptedActiveWindowProvider : IActiveWindowProvider
 {
-    private readonly ActiveWindowSnapshot _snapshot;
+    private volatile ActiveWindowSnapshot _snapshot;
 
     internal ScriptedActiveWindowProvider(string processName, string? title, string? windowId = null)
+    {
+        _snapshot = new ActiveWindowSnapshot(processName, title, windowId, null, Name);
+    }
+
+    internal void Focus(string processName, string? title, string? windowId)
     {
         _snapshot = new ActiveWindowSnapshot(processName, title, windowId, null, Name);
     }
