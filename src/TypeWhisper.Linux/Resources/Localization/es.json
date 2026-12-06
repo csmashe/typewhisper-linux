@@ -1035,7 +1035,7 @@
   "Profiles.BrowserSetupRestartFirefox": "Reinicia Firefox para que el cambio surta efecto.",
   "Profiles.BrowserSetupUnwritableProfiles": "No se pudo escribir en: {0}.",
   "Profiles.BrowserStatusConfigured": "La accesibilidad del navegador está configurada. Si la detección de URL sigue fallando, reinicia el navegador.",
-  "Profiles.BrowserStatusDisabled": "Las reglas de perfil basadas en URL requieren habilitar la accesibilidad del navegador. Haz clic abajo para ver exactamente qué cambiará TypeWhisper.",
+  "Profiles.BrowserStatusDisabled": "Las reglas de perfil basadas en URL necesitan la dirección de la página actual, que proporciona la extensión de navegador de TypeWhisper (General → Extensión de navegador) o la accesibilidad del navegador. Para usar la accesibilidad del navegador, haz clic abajo para ver exactamente qué cambiará TypeWhisper.",
   "Profiles.BrowserStatusPartial": "La accesibilidad del navegador está configurada parcialmente: al menos un navegador, perfil o lanzador todavía necesita configuración. Haz clic en Habilitar para terminar (el diálogo de confirmación mostrará solo lo que falta) o en Revertir para deshacer todo lo que instaló TypeWhisper.",
   "Profiles.CaptureCurrent": "Capturar actual",
   "Profiles.CleanupHigh": "Alta",

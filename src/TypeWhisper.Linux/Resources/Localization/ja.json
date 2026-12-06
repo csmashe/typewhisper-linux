@@ -1035,7 +1035,7 @@
   "Profiles.BrowserSetupRestartFirefox": "変更を反映するには Firefox を再起動してください。",
   "Profiles.BrowserSetupUnwritableProfiles": "書き込めませんでした: {0}。",
   "Profiles.BrowserStatusConfigured": "ブラウザーのアクセシビリティは設定済みです。それでもURLを検出できない場合は、ブラウザーを再起動してください。",
-  "Profiles.BrowserStatusDisabled": "URLに基づくプロファイルのルールには、ブラウザーのアクセシビリティを有効にする必要があります。下をクリックすると、TypeWhisperが変更する内容を正確に確認できます。",
+  "Profiles.BrowserStatusDisabled": "URLに基づくプロファイルのルールには、現在のページのアドレスが必要です。アドレスはTypeWhisperのブラウザー拡張機能（一般 → ブラウザー拡張機能）またはブラウザーのアクセシビリティから取得します。ブラウザーのアクセシビリティを使う場合は、下をクリックするとTypeWhisperが変更する内容を正確に確認できます。",
   "Profiles.BrowserStatusPartial": "ブラウザーのアクセシビリティは一部のみ設定されています。少なくとも1つのブラウザー、プロファイル、またはランチャーでセットアップが必要です。「有効にする」をクリックして完了するか（確認ダイアログには不足している項目のみが表示されます）、「元に戻す」をクリックしてTypeWhisperがインストールしたものをすべて取り消してください。",
   "Profiles.CaptureCurrent": "現在のアプリを取得",
   "Profiles.CleanupHigh": "高",
