@@ -4420,7 +4420,7 @@ public sealed class TextInsertionServiceTests
         Assert.True(result);
         var call = Assert.Single(runner.Calls);
         Assert.Equal("wtype", call.FileName);
-        Assert.Equal(["--", "--flag value"], call.Arguments);
+        Assert.Equal(["-p", "VoidSymbol", "--", "--flag value"], call.Arguments);
     }
 
     [Fact]
@@ -5015,9 +5015,9 @@ public sealed class TextInsertionServiceTests
         Assert.All(runner.Calls, call => Assert.Equal("wtype", call.FileName));
         Assert.Equal(
             [
-                ["--", "line one"],
+                ["-p", "VoidSymbol", "--", "line one"],
                 ["-M", "shift", "-k", "Return", "-m", "shift"],
-                ["--", "line two"],
+                ["-p", "VoidSymbol", "--", "line two"],
             ],
             runner.Calls.Select(c => c.Arguments).ToArray()
         );
@@ -5078,6 +5078,72 @@ public sealed class TextInsertionServiceTests
         );
 
         var result = await platform.TypeTextAsync("line one\nline two");
+
+        Assert.False(result);
+        Assert.Equal(2, runner.Calls.Count);
+        Assert.All(runner.Calls, call => Assert.Equal("wtype", call.FileName));
+        Assert.Equal(InsertionFailureReason.PartialTypingFailure, platform.LastFailureReason);
+        Assert.True(platform.LastTypingDeliveredPartialText);
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_Wtype_SplitsTextSoNoCharacterReachesChromiumBackspaceKeycode()
+    {
+        // Regression #389: typed in one wtype run, "." took evdev code 14, which Chromium reads
+        // as Backspace, so "Talk to the meeting. " arrived as "Talk to the meetin ".
+        var runner = new RecordingProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "hyprland", false, false),
+            runner.Run
+        );
+
+        var result = await platform.TypeTextAsync("Talk to the meeting. ");
+
+        Assert.True(result);
+        Assert.All(runner.Calls, call => Assert.Equal("wtype", call.FileName));
+        Assert.Equal(
+            [
+                ["-p", "VoidSymbol", "--", "Talk to the meetin"],
+                ["-p", "VoidSymbol", "--", "g. "],
+            ],
+            runner.Calls.Select(c => c.Arguments).ToArray()
+        );
+    }
+
+    [Fact]
+    public void SplitForWtypeKeycodes_CapsDistinctCharactersPerRunAndKeepsSurrogatePairsWhole()
+    {
+        const string text = "abcdefghijk🎉🎉l🎉m, abc";
+
+        var runs = LinuxTextInsertionPlatform.SplitForWtypeKeycodes(text);
+
+        Assert.Equal(["abcdefghijk🎉🎉", "l🎉m, abc"], runs);
+        Assert.Equal(text, string.Concat(runs));
+        Assert.All(
+            runs,
+            run => Assert.True(
+                run.EnumerateRunes().Distinct().Count()
+                <= LinuxTextInsertionPlatform.MaxDistinctCharactersPerWtypeRun
+            )
+        );
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_Wtype_LaterRunFailureStopsChainInsteadOfRetyping()
+    {
+        // The first run already reached the target, so falling through to ydotool would
+        // retype it from the start.
+        var runner = new ScriptedProcessRunner();
+        runner.Queue.Enqueue(("wtype", 0, string.Empty));
+        runner.Queue.Enqueue(("wtype", 1, string.Empty));
+
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "hyprland", true, true),
+            (file, args, _) => runner.Run(file, args),
+            runner.RunWithStderr
+        );
+
+        var result = await platform.TypeTextAsync("Talk to the meeting. ");
 
         Assert.False(result);
         Assert.Equal(2, runner.Calls.Count);
@@ -5228,10 +5294,10 @@ public sealed class TextInsertionServiceTests
         Assert.True(result);
         Assert.Equal(
             [
-                ["--", "first"],
+                ["-p", "VoidSymbol", "--", "first"],
                 ["-M", "shift", "-k", "Return", "-m", "shift"],
                 ["-M", "shift", "-k", "Return", "-m", "shift"],
-                ["--", "second"],
+                ["-p", "VoidSymbol", "--", "second"],
             ],
             runner.Calls.Select(c => c.Arguments).ToArray()
         );
@@ -5251,9 +5317,9 @@ public sealed class TextInsertionServiceTests
         Assert.True(result);
         Assert.Equal(
             [
-                ["--", "a"],
+                ["-p", "VoidSymbol", "--", "a"],
                 ["-M", "shift", "-k", "Return", "-m", "shift"],
-                ["--", "b"],
+                ["-p", "VoidSymbol", "--", "b"],
             ],
             runner.Calls.Select(c => c.Arguments).ToArray()
         );
@@ -5275,7 +5341,7 @@ public sealed class TextInsertionServiceTests
         Assert.True(result);
         var call = Assert.Single(runner.Calls);
         Assert.Equal("wtype", call.FileName);
-        Assert.Equal(["--", "just one line"], call.Arguments);
+        Assert.Equal(["-p", "VoidSymbol", "--", "just one line"], call.Arguments);
     }
 
     private static LinuxCapabilitySnapshot SnapshotFor(

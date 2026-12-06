@@ -2193,11 +2193,6 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     {
         // Normalize CRLF / lone CR to LF so each line break is one Shift+Enter.
         var normalized = text.Replace("\r\n", "\n").Replace('\r', '\n');
-        if (!normalized.Contains('\n'))
-        {
-            return await TypeSegmentAsync(backend, normalized);
-        }
-
         var segments = normalized.Split('\n');
         var delivered = false;
         for (var i = 0; i < segments.Length; i++)
@@ -2222,12 +2217,16 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                 continue;
             }
 
-            if (!await TypeSegmentAsync(backend, segment))
+            var runs = backend == InputBackend.Wtype ? SplitForWtypeKeycodes(segment) : [segment];
+            foreach (var run in runs)
             {
-                return FailPartway(delivered);
-            }
+                if (!await TypeSegmentAsync(backend, run))
+                {
+                    return FailPartway(delivered);
+                }
 
-            delivered = true;
+                delivered = true;
+            }
         }
 
         return true;
@@ -2254,11 +2253,45 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         }
     }
 
+    // wtype gives each new character the next evdev code (1, 2, 3, ...), but Chromium derives the
+    // DOM keyCode from that code for anything other than an ASCII letter or digit. Punctuation on
+    // code 1 (Escape) is dropped, and on 14 (Backspace) it deletes the previous character. So each
+    // wtype run takes code 1 with a release-only VoidSymbol, which no client acts on, and types at
+    // most 12 distinct characters, keeping them on the digit row's codes 2-13.
+    internal const int MaxDistinctCharactersPerWtypeRun = 12;
+
+    internal static List<string> SplitForWtypeKeycodes(string text)
+    {
+        var runs = new List<string>();
+        var distinct = new HashSet<Rune>();
+        var start = 0;
+        var index = 0;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (distinct.Count == MaxDistinctCharactersPerWtypeRun && !distinct.Contains(rune))
+            {
+                runs.Add(text[start..index]);
+                start = index;
+                distinct.Clear();
+            }
+
+            distinct.Add(rune);
+            index += rune.Utf16SequenceLength;
+        }
+
+        if (index > start)
+        {
+            runs.Add(text[start..index]);
+        }
+
+        return runs;
+    }
+
     private async Task<bool> TypeSegmentAsync(InputBackend backend, string segment)
     {
         return backend switch
         {
-            InputBackend.Wtype => await RunWtypeAsync("--", segment),
+            InputBackend.Wtype => await RunWtypeAsync("-p", "VoidSymbol", "--", segment),
             InputBackend.Xdotool => await RunWithEnv(
                 "xdotool",
                 ["type", "--clearmodifiers", "--delay", "8", "--", segment],
