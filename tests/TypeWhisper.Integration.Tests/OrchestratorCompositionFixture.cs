@@ -112,12 +112,8 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         {
             // First in the chain, so the production providers' blocked compositor probes can't
             // decide the snapshot before the scripted one is reached.
-            services.Insert(
-                0,
-                ServiceDescriptor.Singleton<IActiveWindowProvider>(
-                    new ScriptedActiveWindowProvider(focused.Process, focused.Title, focusedWindowId)
-                )
-            );
+            ActiveWindow = new ScriptedActiveWindowProvider(focused.Process, focused.Title, focusedWindowId);
+            services.Insert(0, ServiceDescriptor.Singleton<IActiveWindowProvider>(ActiveWindow));
         }
 
         services.Replace(
@@ -196,6 +192,7 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
     internal HeadlessDefaultDeviceWatcher DeviceWatcher { get; }
     internal HeadlessSessionActivityMonitor SessionActivity { get; }
     internal HeadlessAtSpiClient AtSpi { get; }
+    internal ScriptedActiveWindowProvider? ActiveWindow { get; }
     internal HeadlessProcessRunner ProcessRunner { get; }
     internal GatedCueProcessRunner CueProcessRunner { get; }
     internal TaskCompletionSource<RecordingStartedEvent> RecordingStarted { get; }

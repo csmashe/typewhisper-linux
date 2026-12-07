@@ -308,9 +308,11 @@ internal sealed class HeadlessAtSpiClient : IAtSpiEventClient
     }
 
     public Task<bool?>? EditableTask { get; set; }
+    public Action? OnEditableRead { get; set; }
 
     public Task<bool?> IsElementEditableAsync(AtSpiElementRef element)
     {
+        OnEditableRead?.Invoke();
         return EditableTask ?? Task.FromResult(EditableResult);
     }
 

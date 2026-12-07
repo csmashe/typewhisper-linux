@@ -4511,7 +4511,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             switch (await _atSpiClient.IsElementEditableAsync(element).WaitAsync(cancellationToken))
             {
                 case true:
-                    return new LockedFocusTarget(element);
+                    return await CaptureEditableFieldAsync(element, cancellationToken);
                 case false:
                     Trace.WriteLine("[Dictation] Focus lock fell back to the window: focused element is not an editable field.");
                     return LockedFocusTarget.Window;
@@ -4524,6 +4524,37 @@ public sealed partial class DictationOrchestrator : IDisposable
         {
             Trace.WriteLine($"[Dictation] Focus lock capture failed: {ex.Message}");
             return LockedFocusTarget.Refused;
+        }
+    }
+
+    // An app that emits no focus events (Chromium without renderer accessibility) leaves the field
+    // of the window the user left as the tracked focus. Locking it would paste there once they return.
+    private async Task<LockedFocusTarget?> CaptureEditableFieldAsync(
+        AtSpiElementRef element,
+        CancellationToken cancellationToken
+    )
+    {
+        // Consent can be withdrawn during the editable read.
+        if (!_settings.Current.TargetAppCorrectionLearningEnabled)
+        {
+            Trace.WriteLine("[Dictation] Focus lock skipped: target-app correction learning is off.");
+            return null;
+        }
+
+        switch (await _atSpiClient!.IsElementFocusedAsync(element).WaitAsync(cancellationToken))
+        {
+            case true:
+                Trace.WriteLine($"[Dictation] Focus lock captured field {element.BusName} {element.ObjectPath}.");
+                return new LockedFocusTarget(element);
+            case false:
+                Trace.WriteLine(
+                    $"[Dictation] Focus lock fell back to the window: tracked field {element.BusName} "
+                    + $"{element.ObjectPath} no longer holds focus."
+                );
+                return LockedFocusTarget.Window;
+            default:
+                Trace.WriteLine("[Dictation] Focus lock rejected: the focused element's state is unreadable.");
+                return LockedFocusTarget.Refused;
         }
     }
 
