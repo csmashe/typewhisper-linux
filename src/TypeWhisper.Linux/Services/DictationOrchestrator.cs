@@ -4529,11 +4529,18 @@ public sealed partial class DictationOrchestrator : IDisposable
 
     // An app that emits no focus events (Chromium without renderer accessibility) leaves the field
     // of the window the user left as the tracked focus. Locking it would paste there once they return.
-    private async Task<LockedFocusTarget> CaptureEditableFieldAsync(
+    private async Task<LockedFocusTarget?> CaptureEditableFieldAsync(
         AtSpiElementRef element,
         CancellationToken cancellationToken
     )
     {
+        // Consent can be withdrawn during the editable read.
+        if (!_settings.Current.TargetAppCorrectionLearningEnabled)
+        {
+            Trace.WriteLine("[Dictation] Focus lock skipped: target-app correction learning is off.");
+            return null;
+        }
+
         switch (await _atSpiClient!.IsElementFocusedAsync(element).WaitAsync(cancellationToken))
         {
             case true:

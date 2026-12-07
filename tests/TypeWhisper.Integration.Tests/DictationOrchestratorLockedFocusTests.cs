@@ -380,6 +380,48 @@ public sealed class DictationOrchestratorLockedFocusTests
 
     [Fact]
     [Trait("Category", "Integration")]
+    public Task ConsentWithdrawnDuringEditableRead_SkipsTheFocusRead()
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture(
+                focusedApp: ("gedit", "Editor")
+            );
+            // Keep the learner's listener lifecycle separate from the focus-lock assertions.
+            fixture.Provider.GetRequiredService<TargetAppCorrectionLearningService>().Dispose();
+            fixture.Settings.Update(settings => settings with
+            {
+                LockPasteToFocusedField = true,
+                TargetAppCorrectionLearningEnabled = true,
+                // Its own focus read would hide whether capture read the field.
+                FitDictationToCursorContext = false,
+            });
+            fixture.AtSpi.IsRunning = true;
+            fixture.AtSpi.CurrentFocusedElement = new AtSpiElementRef("app", "/initial");
+            var settingsService = fixture.Settings;
+            fixture.AtSpi.OnEditableRead = () =>
+                settingsService.Update(settings => settings with { TargetAppCorrectionLearningEnabled = false });
+            // Non-ASCII text selects the paste path.
+            fixture.Plugin.EnqueueText("dictated café");
+
+            var sessionId = await BoundedTest.WaitAsync(fixture.Orchestrator.StartAsync());
+            await BoundedTest.WaitAsync(fixture.RecordingStarted.Task);
+            // Restored consent keeps the captured result, so the paste proves capture turned the lock off.
+            fixture.Settings.Update(settings => settings with { TargetAppCorrectionLearningEnabled = true });
+            fixture.FeedNonSilentAudio();
+            var resultTask = fixture.WaitForResultAsync(sessionId);
+            await BoundedTest.WaitAsync(fixture.Orchestrator.StopAsync());
+            await BoundedTest.WaitAsync(resultTask);
+
+            Assert.Equal(0, fixture.AtSpi.FocusReadCount);
+            Assert.NotEqual(InsertionFailureReason.LockedFieldUnavailable,
+                fixture.Provider.GetRequiredService<TextInsertionService>().LastFailureReason);
+            Assert.Equal(1, fixture.InsertionPlatform.PasteAttemptCount);
+        });
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public Task ConsentWithdrawnAfterStop_PastesWithoutTouchingTheField()
     {
         return BoundedTest.RunAsync(async () =>
