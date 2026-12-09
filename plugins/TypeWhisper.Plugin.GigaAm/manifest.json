@@ -2,7 +2,7 @@
   "id": "com.typewhisper.gigaam",
   "name": "GigaAM",
   "version": "1.0.0",
-  "minHostVersion": "0.19.0",
+  "minHostVersion": "0.20.0",
   "author": "TypeWhisper",
   "description": "Local Russian speech-to-text with GigaAM v3 by Sber. Adds punctuation and capitalization and runs on the CPU. Russian only.",
   "networkAccess": "local",
