@@ -327,7 +327,8 @@ jobs:
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
-          curl -fsSL https://sentry.io/get-cli/ | bash
+          # Sentry CLI 4 renamed sentry-cli to sentry and changed the release commands.
+          curl -fsSL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION=3.8.4 bash
 
       - name: Create and finalize Sentry release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
