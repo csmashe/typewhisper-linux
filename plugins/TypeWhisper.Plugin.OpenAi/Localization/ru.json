@@ -35,6 +35,8 @@
   "Settings.VoiceDescription": "Выберите голос синтеза речи OpenAI.",
   "Settings.VoiceInstructions": "Инструкции для голоса",
   "Settings.VoiceInstructionsDescription": "Необязательно. Указания по стилю, применяемые к голосу синтеза речи.",
+  "Settings.VoiceNoLongerAvailable": "{0} (больше недоступен)",
+  "Settings.VoiceRetired": "OpenAI больше не предлагает голос {0}. Выберите другой голос.",
   "Settings.Optional": "Необязательно",
   "Settings.ForgetChatGptLogin": "Забыть вход ChatGPT",
   "Settings.ForgetChatGptLoginDescription": "Если включено, следующая проверка удалит сохранённый вход ChatGPT.",
