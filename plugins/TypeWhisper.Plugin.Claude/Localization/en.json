@@ -11,6 +11,7 @@
   "Settings.ModelRefreshFailed": "Could not load Claude models: {0} The saved model list is unchanged.",
   "Settings.ModelRefreshStale": "The API key changed while models were loading. Validate again.",
   "Errors.ModelNotFound": "Claude could not find the model {0}. Validate the API key in Extensions to refresh the model list, then choose an available model.",
+  "Errors.UnscopedApiKey": "This API key isn't assigned to a workspace. In the Claude Console, create a key in a workspace such as Default.",
   "Manifest.Name": "Claude",
   "Manifest.Description": "Anthropic Claude LLM for prompt processing"
 }
