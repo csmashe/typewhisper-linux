@@ -4,7 +4,7 @@
   "version": "1.3.0",
   "minHostVersion": "0.20.0",
   "author": "TypeWhisper",
-  "description": "AssemblyAI Universal-3.5 Pro and Universal-2 transcription engine",
+  "description": "AssemblyAI-STT-3.7 and Universal-2 transcription engine",
   "networkAccess": "network",
   "categories": ["transcription"],
   "assemblyName": "TypeWhisper.Plugin.AssemblyAi.dll",

@@ -1062,10 +1062,12 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             {
                 SelectedModelId = MigrateModelId(current.SelectedModelId),
                 FileTranscriptionModelOverride = MigrateOverrideModelId(
-                    current.FileTranscriptionModelOverride
+                    current.FileTranscriptionModelOverride,
+                    current.FileTranscriptionEngineOverride
                 ),
                 WatchFolderModelOverride = MigrateOverrideModelId(
-                    current.WatchFolderModelOverride
+                    current.WatchFolderModelOverride,
+                    current.WatchFolderEngineOverride
                 ),
             }
         );
@@ -1100,8 +1102,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             "plugin:com.typewhisper.voxtral:mistral-whisper"
                 or "plugin:com.typewhisper.voxtral:voxtral-mini-latest" =>
                 GetPluginModelId("com.typewhisper.voxtral", "voxtral-mini-transcribe-3-0"),
-            "plugin:com.typewhisper.assemblyai:universal-3-pro" =>
-                GetPluginModelId("com.typewhisper.assemblyai", "universal-3-5-pro"),
+            "plugin:com.typewhisper.assemblyai:universal-3-pro"
+                or "plugin:com.typewhisper.assemblyai:universal-3-5-pro" =>
+                GetPluginModelId("com.typewhisper.assemblyai", "assemblyai-stt-3-7"),
             _ => modelId,
         };
     }
@@ -1109,17 +1112,22 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     /// <summary>
     ///     Unlike the global selection, overrides are (engine, model) pairs, so only
     ///     fully-qualified legacy IDs are rewritten: a bare "mistral-whisper" may belong
-    ///     to a different engine (e.g. an OpenAI-compatible custom model).
+    ///     to a different engine (e.g. an OpenAI-compatible custom model), unless
+    ///     <paramref name="engineId" /> names the engine it belongs to.
     /// </summary>
-    private static string? MigrateOverrideModelId(string? modelId)
+    private static string? MigrateOverrideModelId(string? modelId, string? engineId = null)
     {
+        var assemblyAi = string.Equals(engineId, "assemblyai", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(engineId, "com.typewhisper.assemblyai", StringComparison.OrdinalIgnoreCase);
         return modelId switch
         {
+            "universal-3-pro" or "universal-3-5-pro" when assemblyAi => "assemblyai-stt-3-7",
             "plugin:com.typewhisper.voxtral:mistral-whisper"
                 or "plugin:com.typewhisper.voxtral:voxtral-mini-latest" =>
                 GetPluginModelId("com.typewhisper.voxtral", "voxtral-mini-transcribe-3-0"),
-            "plugin:com.typewhisper.assemblyai:universal-3-pro" =>
-                GetPluginModelId("com.typewhisper.assemblyai", "universal-3-5-pro"),
+            "plugin:com.typewhisper.assemblyai:universal-3-pro"
+                or "plugin:com.typewhisper.assemblyai:universal-3-5-pro" =>
+                GetPluginModelId("com.typewhisper.assemblyai", "assemblyai-stt-3-7"),
             _ => modelId,
         };
     }
