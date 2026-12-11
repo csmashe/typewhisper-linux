@@ -199,6 +199,7 @@ public sealed partial class HttpApiService : IDisposable
     internal const int MaxConcurrentRequests = 2;
     internal const long MaxTranscribeRequestBytes = 100 * 1024 * 1024;
     private const string ApiVersion = "1.0";
+    private const string UploadFilePrefix = "typewhisper-api-";
     private static readonly string[] s_responseFormats = ["json", "verbose_json", "text", "srt", "vtt"];
     private const int LifecycleRunning = 0;
     private const int LifecycleQuiescing = 1;
@@ -248,6 +249,7 @@ public sealed partial class HttpApiService : IDisposable
     private readonly IVocabularyBoostingService _vocabularyBoosting;
     private readonly IVocabularyRescoringService _vocabularyRescoring;
     private readonly string? _apiSocketPathOverride;
+    private int _leftoverUploadsChecked;
     private readonly Func<Socket, bool> _validateUnixPeer;
     private readonly string _secretProtectionKeyFilePath;
     private bool _disposeStarted;
@@ -550,6 +552,14 @@ public sealed partial class HttpApiService : IDisposable
                 throw new IOException(
                     $"API socket path {socketPath} could not be prepared ({cleanup})."
                 );
+            }
+
+            // Owning the user's real API socket means no other instance has uploads in flight.
+            if (_apiSocketPathOverride is null && Interlocked.Exchange(ref _leftoverUploadsChecked, 1) == 0)
+            {
+                using var process = Process.GetCurrentProcess();
+                var processStartUtc = process.StartTime.ToUniversalTime();
+                _ = Task.Run(() => RemoveLeftoverUploads(Path.GetTempPath(), processStartUtc), CancellationToken.None);
             }
 
             host = BuildHost(port, socketPath);
@@ -1313,6 +1323,14 @@ public sealed partial class HttpApiService : IDisposable
             var path = request.Path.Value ?? "";
             var method = request.Method;
             var allowedOrigin = GetAllowedOrigin(request);
+            var isPublicRoute = method == "GET" && path is "/docs" or "/docs/";
+
+            // Before the preflight and auth, so every request another page triggers gets 403.
+            if (!isPublicRoute && !IsAllowedFetchSite(request))
+            {
+                await WriteJsonAsync(response, 403, Serialize(new { error = "Forbidden" }), null, ct);
+                return;
+            }
 
             // CORS preflight: respond before auth so browsers can complete the handshake.
             if (string.Equals(method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
@@ -1331,7 +1349,6 @@ public sealed partial class HttpApiService : IDisposable
                 return;
             }
 
-            var isPublicRoute = method == "GET" && path is "/docs" or "/docs/";
             if (!isPublicRoute && !IsAuthorized(request))
             {
                 response.Headers["WWW-Authenticate"] = "Bearer";
@@ -1783,7 +1800,7 @@ public sealed partial class HttpApiService : IDisposable
 
         var tempPath = Path.Join(
             Path.GetTempPath(),
-            $"typewhisper-api-{Guid.NewGuid():N}.{SanitizeExtension(transcribeRequest.FileExtension)}"
+            $"{UploadFilePrefix}{Guid.NewGuid():N}.{SanitizeExtension(transcribeRequest.FileExtension)}"
         );
         try
         {
@@ -1823,6 +1840,43 @@ public sealed partial class HttpApiService : IDisposable
             DeleteTemporaryFileBestEffort(tempPath);
             throw;
         }
+    }
+
+    /// <summary>
+    ///     Deletes uploads a crash or kill left in <paramref name="directory" />: this user's
+    ///     regular files with the upload prefix written before <paramref name="cutoffUtc" />.
+    ///     Each request deletes its own upload, so only leftovers match.
+    /// </summary>
+    internal static int RemoveLeftoverUploads(string directory, DateTime cutoffUtc)
+    {
+        var removed = 0;
+        try
+        {
+            foreach (var path in Directory.EnumerateFiles(directory, UploadFilePrefix + "*"))
+            {
+                try
+                {
+                    // No symlinks, other users' files, or uploads an in-flight request may still own.
+                    if (!NativeFile.IsOwnedRegularFile(path) || File.GetLastWriteTimeUtc(path) >= cutoffUtc)
+                    {
+                        continue;
+                    }
+
+                    File.Delete(path);
+                    removed++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Trace.WriteLine($"[HttpApiService] Could not remove leftover upload: {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Trace.WriteLine($"[HttpApiService] Could not scan for leftover uploads: {ex.Message}");
+        }
+
+        return removed;
     }
 
     private static void DeleteTemporaryFileBestEffort(string tempPath)
@@ -1974,57 +2028,6 @@ public sealed partial class HttpApiService : IDisposable
             return (400, Serialize(new { error = "Missing required field: path" }));
         }
 
-        if (!File.Exists(payload.Path))
-        {
-            return (400, Serialize(new { error = "File not found" }));
-        }
-
-        // File.Exists admits FIFOs and device nodes, whose opens can block
-        // ffmpeg indefinitely and pin a dispatcher slot — reject them up front.
-        if (!NativeFile.IsRegularFile(payload.Path))
-        {
-            return (
-                400,
-                Serialize(
-                    new
-                    {
-                        error = "Not a regular file",
-                        reason = "not_a_regular_file",
-                    }
-                )
-            );
-        }
-
-        try
-        {
-            if (!await _audioFiles.IsSupportedAsync(payload.Path, ct))
-            {
-                return (
-                    400,
-                    Serialize(
-                        new
-                        {
-                            error = "Unsupported format",
-                            reason = "unsupported_audio_format",
-                        }
-                    )
-                );
-            }
-        }
-        catch (TimeoutException)
-        {
-            return (
-                503,
-                Serialize(
-                    new
-                    {
-                        error = "Audio probe timed out",
-                        reason = "audio_probe_timeout",
-                    }
-                )
-            );
-        }
-
         var (task, responseFormat) = HttpApiRequestParser.ParseTranscriptionOptions(
             payload.Task,
             payload.ResponseFormat
@@ -2042,7 +2045,7 @@ public sealed partial class HttpApiService : IDisposable
             payload.AwaitDownload,
             payload.ApplyCorrections ?? true
         );
-        return await RunTranscriptionAsync(payload.Path, opts, ct);
+        return await RunTranscriptionAsync(payload.Path, opts, ct, isLocalFile: true);
     }
 
     // Plugin messages are already credential-redacted, so they can be returned as-is.
@@ -2064,10 +2067,55 @@ public sealed partial class HttpApiService : IDisposable
         return (status, Serialize(new { error = ex.Message, reason }));
     }
 
+    // One answer for every unusable local file, given after the model and option checks,
+    // so a caller cannot probe which paths exist.
+    private static HttpApiResponse UnreadableLocalFileResponse()
+    {
+        return (
+            422,
+            Serialize(
+                new
+                {
+                    error = "The audio file could not be read or decoded. Use an existing, readable audio or video file.",
+                    reason = "audio_file_unreadable",
+                }
+            )
+        );
+    }
+
+    private async Task<HttpApiResponse?> CheckLocalFileAsync(string path, CancellationToken ct)
+    {
+        // File.Exists admits FIFOs and device nodes, whose opens can block ffmpeg
+        // indefinitely and pin a dispatcher slot — reject them before any probe.
+        if (!File.Exists(path) || !NativeFile.IsRegularFile(path))
+        {
+            return UnreadableLocalFileResponse();
+        }
+
+        try
+        {
+            return await _audioFiles.IsSupportedAsync(path, ct) ? null : UnreadableLocalFileResponse();
+        }
+        catch (TimeoutException)
+        {
+            return (
+                503,
+                Serialize(
+                    new
+                    {
+                        error = "Audio probe timed out",
+                        reason = "audio_probe_timeout",
+                    }
+                )
+            );
+        }
+    }
+
     private async Task<HttpApiResponse> RunTranscriptionAsync(
         string audioPath,
         TranscriptionRunOptions opts,
-        CancellationToken ct
+        CancellationToken ct,
+        bool isLocalFile = false
     )
     {
         var modelId = ResolveRequestedModelId(opts.Engine, opts.Model);
@@ -2124,12 +2172,23 @@ public sealed partial class HttpApiService : IDisposable
             );
         }
 
+        if (isLocalFile && await CheckLocalFileAsync(audioPath, ct) is { } refused)
+        {
+            return refused;
+        }
+
         // Decode audio before acquiring the lease — ffmpeg shells out and
         // must not hold the model lock while no transcription runs.
         byte[] wav;
         try
         {
             wav = await _audioFiles.LoadAudioAsWavAsync(audioPath, ct);
+        }
+        catch (Exception ex) when (isLocalFile && ex is AudioDecodeException or IOException or UnauthorizedAccessException)
+        {
+            // ffmpeg's message names the file, so it stays in the log.
+            Trace.WriteLine($"[HttpApiService] Local file could not be decoded: {ex.Message}");
+            return UnreadableLocalFileResponse();
         }
         catch (TimeoutException)
         {
@@ -3385,6 +3444,26 @@ public sealed partial class HttpApiService : IDisposable
             || string.Equals(origin, GetAllowedOrigin(request), StringComparison.OrdinalIgnoreCase);
     }
 
+    // Images, links and forms from other pages carry Sec-Fetch-Site but no Origin. Only "none"
+    // (user-started) and "same-origin" (the docs page) pass; local tools send neither header.
+    // IsValidOrigin covers requests with an Origin.
+    private static bool IsAllowedFetchSite(HttpRequest request)
+    {
+        if (!string.IsNullOrWhiteSpace(request.Headers.Origin.ToString()))
+        {
+            return true;
+        }
+
+        if (!request.Headers.TryGetValue("Sec-Fetch-Site", out var values))
+        {
+            return true;
+        }
+
+        var fetchSite = values.ToString().Trim();
+        return fetchSite.Equals("none", StringComparison.OrdinalIgnoreCase)
+            || fetchSite.Equals("same-origin", StringComparison.OrdinalIgnoreCase);
+    }
+
     // Web pages (http(s) or "null" origin) stay blocked. Extensions call with host permission, so they need no
     // CORS headers; the token is still required.
     private static bool IsBrowserExtensionOrigin(string origin)
@@ -3434,7 +3513,9 @@ public sealed partial class HttpApiService : IDisposable
     private static partial class NativeFile
     {
         private const int AtCurrentWorkingDirectory = -100;
+        private const int AtSymlinkNoFollow = 0x100;
         private const uint StatxType = 0x0001;
+        private const uint StatxUid = 0x0008;
         private const ushort FileTypeMask = 0xF000;
         private const ushort FileTypeRegular = 0x8000;
 
@@ -3442,6 +3523,19 @@ public sealed partial class HttpApiService : IDisposable
         // transcode — the threat is opens that block (FIFOs, device nodes),
         // not path identity. Fails closed on statx errors or an unreported
         // type field.
+        // NOFOLLOW: a symlink is never an upload this process wrote.
+        internal static bool IsOwnedRegularFile(string path)
+        {
+            if (statx(AtCurrentWorkingDirectory, path, AtSymlinkNoFollow, StatxType | StatxUid, out var stat) != 0)
+            {
+                return false;
+            }
+
+            return (stat.Mask & (StatxType | StatxUid)) == (StatxType | StatxUid)
+                   && (ushort)(stat.Mode & FileTypeMask) == FileTypeRegular
+                   && stat.UserId == geteuid();
+        }
+
         internal static bool IsRegularFile(string path)
         {
             if (statx(AtCurrentWorkingDirectory, path, 0, StatxType, out var stat) != 0)
@@ -3480,6 +3574,10 @@ public sealed partial class HttpApiService : IDisposable
             uint mask,
             out StatxBuffer buffer
         );
+
+        // ReSharper disable once InconsistentNaming -- native libc function name; LibraryImport EntryPoint defaults to the method name.
+        [LibraryImport("libc")]
+        private static partial uint geteuid();
     }
 
     /// <summary>Host lifetime that owns no process signals — the desktop app owns shutdown.</summary>

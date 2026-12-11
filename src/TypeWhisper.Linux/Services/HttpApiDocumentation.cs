@@ -88,14 +88,16 @@ internal static class HttpApiDocumentation
         it is restricted to the current user and removed when the API stops.</p>
         <h2>Status codes</h2>
         <table><thead><tr><th>Code</th><th>Meaning</th></tr></thead><tbody>
-        <tr><td>400</td><td>Invalid request, options, or JSON, or audio that cannot be decoded.</td></tr>
+        <tr><td>400</td><td>Invalid request, options, or JSON, or uploaded audio that cannot be decoded.</td></tr>
         <tr><td>401</td><td>Missing or invalid bearer token.</td></tr>
-        <tr><td>403</td><td>Forbidden origin or host. Web page origins are blocked; browser extension origins are allowed.</td></tr>
+        <tr><td>403</td><td>Forbidden origin or host. Web page origins are blocked; browser extension origins are allowed.
+        Requests other pages trigger (a Sec-Fetch-Site other than none or same-origin) are blocked too.</td></tr>
         <tr><td>404</td><td>Unknown route or requested resource.</td></tr>
         <tr><td>405</td><td>Unsupported method for a known path; see Allow.</td></tr>
         <tr><td>409</td><td>Conflicting profile shortcut, dictation or recorder state.</td></tr>
         <tr><td>413</td><td>Request body exceeds the upload or JSON limit.</td></tr>
-        <tr><td>422</td><td>Subtitle output requires valid segment timestamps.</td></tr>
+        <tr><td>422</td><td>Subtitle output requires valid segment timestamps, or the local-file path is missing, not a regular file,
+        unreadable, or not decodable (one answer for all, after the model and option checks).</td></tr>
         <tr><td>429</td><td>Request queue is full.</td></tr>
         <tr><td>500</td><td>Unexpected server error.</td></tr>
         <tr><td>501</td><td>Requested translation is unavailable or unsupported.</td></tr>
