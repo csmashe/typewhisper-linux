@@ -2626,7 +2626,7 @@ public sealed partial class HttpApiService : IDisposable
 
         try
         {
-            if (!await _recorder.StartAsync())
+            if (!await _recorder.StartAsync(RecorderStartSource.Api))
             {
                 return (409, Serialize(new { error = "Failed to start recording" }));
             }

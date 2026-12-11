@@ -74,8 +74,11 @@ public sealed class HttpApiUnixSocketTests
         using var fixture = new ApiFixture();
         fixture.Start();
         using var client = fixture.CreateUnixClient(withBearer: true);
+        var startSources = new List<RecorderStartSource>();
+        fixture.Recorder.RecordingStarted += args => startSources.Add(args.Source);
         using var start = await client.PostAsync("/v1/recorder/start", null);
         Assert.Equal(HttpStatusCode.OK, start.StatusCode);
+        Assert.Equal([RecorderStartSource.Api], startSources);
         using var started = JsonDocument.Parse(await start.Content.ReadAsStringAsync());
         Assert.Equal("recording", started.RootElement.GetProperty("status").GetString());
         var id = started.RootElement.GetProperty("id").GetString();

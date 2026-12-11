@@ -162,4 +162,94 @@ public sealed class DictionaryServiceCorrectionsTests : IDisposable
         Assert.True(deleted);
         Assert.Single(_sut.GetCorrections());
     }
+
+    [Fact]
+    public void ApplyCorrections_SkipsARuleThatWouldMultiplyTheText()
+    {
+        _sut.AddEntry(new DictionaryEntry
+        {
+            Id = "everywhere", EntryType = DictionaryEntryType.Correction,
+            Original = "(?:)", Replacement = new string('x', 10_000), IsRegex = true,
+        });
+        _sut.UpsertCorrection("teh", "the", caseSensitive: false);
+
+        Assert.Equal("the text stays short", _sut.ApplyCorrections("teh text stays short"));
+        Assert.Equal(0, _sut.SuspendedCorrectionCount);
+    }
+
+    [Fact]
+    public void ApplyCorrections_KeepsALongReplacementOfAShortDictation()
+    {
+        var signature = new string('s', 10_000);
+        _sut.UpsertCorrection("my signature", signature, caseSensitive: false);
+
+        Assert.Equal(signature, _sut.ApplyCorrections("my signature"));
+    }
+
+    [Fact]
+    public void ApplyCorrections_KeepsAResultUnderTheLimitWhenALaterMatchShrinksTheText()
+    {
+        _sut.AddEntry(new DictionaryEntry
+        {
+            Id = "mixed", EntryType = DictionaryEntryType.Correction,
+            Original = "a|b+", Replacement = new string('x', 1_000), IsRegex = true,
+        });
+
+        var result = _sut.ApplyCorrections(new string('a', 34) + new string('b', 5_000));
+
+        Assert.Equal(new string('x', 35_000), result);
+    }
+
+    [Fact]
+    public void PreviewCorrections_DoesNotSetATimedOutRuleAside()
+    {
+        _sut.AddEntry(new DictionaryEntry
+        {
+            Id = "slow", EntryType = DictionaryEntryType.Correction,
+            Original = "(a+)+$", Replacement = "b", IsRegex = true,
+        });
+
+        _sut.PreviewCorrections(new string('a', 40) + "!");
+
+        Assert.Equal(0, _sut.SuspendedCorrectionCount);
+    }
+
+    [Fact]
+    public void ApplyCorrections_SetsATimedOutRuleAsideUntilTheDictionaryChanges()
+    {
+        _sut.AddEntry(new DictionaryEntry
+        {
+            Id = "slow", EntryType = DictionaryEntryType.Correction,
+            Original = "(a+)+$", Replacement = "b", IsRegex = true,
+        });
+        _sut.UpsertCorrection("teh", "the", caseSensitive: false);
+        var input = "teh " + new string('a', 40) + "!";
+        var expected = "the " + new string('a', 40) + "!";
+
+        Assert.Equal(expected, _sut.ApplyCorrections(input));
+        Assert.Equal(1, _sut.SuspendedCorrectionCount);
+        Assert.Equal(expected, _sut.ApplyCorrections(input));
+        Assert.Equal(1, _sut.SuspendedCorrectionCount);
+
+        _sut.UpsertCorrection("recieve", "receive", caseSensitive: false);
+
+        Assert.Equal(0, _sut.SuspendedCorrectionCount);
+        Assert.Equal(expected, _sut.ApplyCorrections(input));
+        Assert.Equal(1, _sut.SuspendedCorrectionCount);
+    }
+
+    [Fact]
+    public void ApplyCorrections_StopsOnceTheTimeBudgetIsSpent()
+    {
+        _sut.AddEntries(Enumerable.Range(0, 8).Select(index => new DictionaryEntry
+        {
+            Id = "slow" + index, EntryType = DictionaryEntryType.Correction,
+            Original = "(a+)+" + new string('$', index + 1), Replacement = "b", IsRegex = true,
+        }));
+
+        _sut.ApplyCorrections(new string('a', 40) + "!");
+
+        // Each rule may take 250 ms, so the one-second budget leaves some of the eight unrun.
+        Assert.InRange(_sut.SuspendedCorrectionCount, 1, 6);
+    }
 }

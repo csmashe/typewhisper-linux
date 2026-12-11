@@ -26,6 +26,12 @@ public sealed partial class DictionaryService : IDictionaryService
 
     private static readonly TimeSpan s_correctionRegexTimeout = TimeSpan.FromMilliseconds(250);
 
+    // Shared by all corrections of one text.
+    private static readonly TimeSpan s_correctionBudget = TimeSpan.FromSeconds(1);
+
+    // A correction may grow the text to 4x plus this, enough for one full-length replacement in a short dictation.
+    private const int CorrectionGrowthAllowance = 16_384;
+
     private const int MaxCachedCorrectionPatterns = 512;
 
     private readonly AtomicJsonStore<ImmutableArray<DictionaryEntry>> _store;
@@ -36,6 +42,12 @@ public sealed partial class DictionaryService : IDictionaryService
     // 15 patterns and thrashes once a user has more corrections than that.
     private readonly ConcurrentDictionary<(string Original, bool CaseSensitive, bool IsRegex, bool SwallowCommandPunctuation), Regex>
         _correctionPatterns = new();
+
+    // Timed-out patterns, skipped until the dictionary changes so later dictations don't pay the timeout again.
+    private readonly ConcurrentDictionary<(string Original, bool CaseSensitive, bool IsRegex, bool SwallowCommandPunctuation), byte>
+        _suspendedPatterns = new();
+
+    internal int SuspendedCorrectionCount => _suspendedPatterns.Count;
 
     public DictionaryService(string filePath) : this(filePath, AtomicFileWrite.WriteAllText)
     {
@@ -165,7 +177,7 @@ public sealed partial class DictionaryService : IDictionaryService
         catch (AtomicFileWriteIndeterminateCommitException)
         {
             // The entries are in the published file the store now reloads; only crash durability is unknown.
-            EntriesChanged?.Invoke();
+            OnEntriesChanged();
             return DictionaryImportCommitResult.ImportedNotDurable;
         }
 
@@ -265,9 +277,16 @@ public sealed partial class DictionaryService : IDictionaryService
 
         // Accumulate usage increments and persist once at the end to avoid N file writes per dictation.
         var usedCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var lengthLimit = 4L * text.Length + CorrectionGrowthAllowance;
+        var clock = Stopwatch.StartNew();
 
         foreach (var entry in corrections)
         {
+            if (clock.Elapsed >= s_correctionBudget)
+            {
+                break;
+            }
+
             var comparison = entry.CaseSensitive
                 ? StringComparison.Ordinal
                 : StringComparison.OrdinalIgnoreCase;
@@ -285,15 +304,30 @@ public sealed partial class DictionaryService : IDictionaryService
                 && replacement.Length > 0
                 && (replacement.Contains('\r') || replacement.Contains('\n'))
                 && replacement.All(char.IsWhiteSpace);
+            var patternKey = (entry.Original, entry.CaseSensitive, entry.IsRegex, swallowCommandPunctuation);
+            if (_suspendedPatterns.ContainsKey(patternKey))
+            {
+                continue;
+            }
+
             var matchCount = 0;
+            var growth = 0L;
             string replaced;
             // A broken or slow rule must not prevent the remaining corrections from running.
             try
             {
-                replaced = GetCorrectionRegex(entry.Original, entry.CaseSensitive, entry.IsRegex, swallowCommandPunctuation).Replace(
+                replaced = GetCorrectionRegex(patternKey).Replace(
                     text,
-                    _ =>
+                    match =>
                     {
+                        // The output so far only grows, so this stops early, e.g. for a pattern matching between every character.
+                        if (match.Index + growth + replacement.Length > lengthLimit)
+                        {
+                            throw new CorrectionTooLongException();
+                        }
+
+                        growth += replacement.Length - match.Length;
+
                         matchCount++;
                         return replacement;
                     }
@@ -305,9 +339,20 @@ public sealed partial class DictionaryService : IDictionaryService
             }
             catch (RegexMatchTimeoutException)
             {
+                // A live preview's provisional text doesn't set the rule aside for the final one.
+                if (recordUsage)
+                {
+                    _suspendedPatterns.TryAdd(patternKey, 0);
+                }
+
                 continue;
             }
-            if (matchCount == 0 || string.Equals(replaced, text, StringComparison.Ordinal))
+            catch (CorrectionTooLongException)
+            {
+                // The text keeps its state from before this rule.
+                continue;
+            }
+            if (matchCount == 0 || replaced.Length > lengthLimit || string.Equals(replaced, text, StringComparison.Ordinal))
             {
                 continue;
             }
@@ -374,7 +419,9 @@ public sealed partial class DictionaryService : IDictionaryService
         return builder.ToString();
     }
 
-    private Regex GetCorrectionRegex(string original, bool caseSensitive, bool isRegex, bool swallowCommandPunctuation)
+    private Regex GetCorrectionRegex(
+        (string Original, bool CaseSensitive, bool IsRegex, bool SwallowCommandPunctuation) patternKey
+    )
     {
         // Bounded only against a pathological session that edits thousands of distinct originals;
         // a clear costs nothing but a rebuild on next use.
@@ -384,7 +431,7 @@ public sealed partial class DictionaryService : IDictionaryService
         }
 
         return _correctionPatterns.GetOrAdd(
-            (original, caseSensitive, isRegex, swallowCommandPunctuation),
+            patternKey,
             static key =>
             {
                 var (text, isCaseSensitive, useRegex, swallowPunctuation) = key;
@@ -902,11 +949,19 @@ public sealed partial class DictionaryService : IDictionaryService
 
         if (changed && raiseEvent)
         {
-            EntriesChanged?.Invoke();
+            OnEntriesChanged();
         }
 
         return changed;
     }
+
+    private void OnEntriesChanged()
+    {
+        _suspendedPatterns.Clear();
+        EntriesChanged?.Invoke();
+    }
+
+    private sealed class CorrectionTooLongException : Exception;
 
     private static List<string> NormalizeTerms(IEnumerable<string> terms)
     {

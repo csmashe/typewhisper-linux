@@ -55,6 +55,24 @@ public sealed class RecorderServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Start_ReportsItsSourceToStartObservers()
+    {
+        using var audio = Audio();
+        using var recorder = new RecorderService(audio, Settings(), _directory);
+        var sources = new List<RecorderStartSource>();
+        recorder.RecordingStarted += _ => throw new InvalidOperationException("observer failed");
+        recorder.RecordingStarted += args => sources.Add(args.Source);
+
+        Assert.True(await recorder.StartAsync());
+        Assert.Equal(RecorderState.Recording, recorder.State);
+        audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+        Assert.NotNull(await recorder.StopAsync());
+        Assert.True(await recorder.StartAsync(RecorderStartSource.Api));
+
+        Assert.Equal([RecorderStartSource.App, RecorderStartSource.Api], sources);
+    }
+
+    [Fact]
     public async Task Stop_MovesPreviewToDefaultChangedDuringRecording()
     {
         var table = new StaleWhileOpenDeviceTable();
@@ -275,7 +293,7 @@ public sealed class RecorderServiceTests : IDisposable
         audio.ProcessAudioBufferForTest([0.1f]);
 
         var stop = recorder.StopAsync();
-        await Assert.ThrowsAsync<RecorderBusyException>(recorder.StartAsync);
+        await Assert.ThrowsAsync<RecorderBusyException>(() => recorder.StartAsync());
 
         Assert.NotNull(await stop);
     }
@@ -285,7 +303,7 @@ public sealed class RecorderServiceTests : IDisposable
     {
         using var audio = new AudioRecordingService(_ => throw new IOException("busy"), () => 0, () => { });
         using var recorder = new RecorderService(audio, Settings(), _directory);
-        await Assert.ThrowsAsync<IOException>(recorder.StartAsync);
+        await Assert.ThrowsAsync<IOException>(() => recorder.StartAsync());
         Assert.Equal(RecorderState.Ready, recorder.State);
         Assert.Null(recorder.ActiveSessionId);
         Assert.False(audio.IsCaptureReserved);

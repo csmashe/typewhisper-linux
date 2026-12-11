@@ -19,6 +19,16 @@ public sealed class RecorderBusyException(string message) : InvalidOperationExce
 
 public sealed record RecorderStopResult(string SessionId, string FilePath, byte[] Wav, TimeSpan Duration);
 public sealed record RecorderSavedEventArgs(RecorderStopResult Result, object? Initiator);
+
+// The local API marks its starts, since a recording another app began needs announcing.
+public enum RecorderStartSource
+{
+    App,
+    Api,
+}
+
+public sealed record RecorderStartedEventArgs(RecorderStartSource Source);
+
 public sealed record RecorderSessionSnapshot(
     string Id,
     string Status,
@@ -105,13 +115,14 @@ public sealed class RecorderService : IDisposable
 
     public event Action? Changed;
     public event Action<RecorderSavedEventArgs>? RecordingSaved;
+    public event Action<RecorderStartedEventArgs>? RecordingStarted;
     public event EventHandler<float>? LevelChanged
     {
         add => _audio.LevelChanged += value;
         remove => _audio.LevelChanged -= value;
     }
 
-    public async Task<bool> StartAsync()
+    public async Task<bool> StartAsync(RecorderStartSource source = RecorderStartSource.App)
     {
         if (!await _gate.WaitAsync(0).ConfigureAwait(false))
         {
@@ -166,6 +177,7 @@ public sealed class RecorderService : IDisposable
             }
 
             NotifyChanged();
+            NotifyStarted(source);
             return true;
         }
         finally
@@ -438,6 +450,28 @@ public sealed class RecorderService : IDisposable
         _sessions[_activeSessionId!] = new RecorderSessionSnapshot(
             _activeSessionId!, status, outputFile, error, DurationLocked().TotalSeconds
         );
+    }
+
+    // The recording runs; an observer that fails must neither report it as failed nor skip the others.
+    private void NotifyStarted(RecorderStartSource source)
+    {
+        if (RecordingStarted is not { } started)
+        {
+            return;
+        }
+
+        var args = new RecorderStartedEventArgs(source);
+        foreach (var handler in started.GetInvocationList().Cast<Action<RecorderStartedEventArgs>>())
+        {
+            try
+            {
+                handler(args);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.WriteLine($"[Recorder] Start observer failed: {ex}");
+            }
+        }
     }
 
     private void NotifyChanged()
