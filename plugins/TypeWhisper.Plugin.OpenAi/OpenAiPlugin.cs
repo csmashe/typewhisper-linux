@@ -662,11 +662,19 @@ public sealed class OpenAiPlugin
         // o-series fallbacks like o4-mini silently failed at runtime.
         var lowered = BaseModelId(modelId.ToLowerInvariant());
         return lowered.StartsWith("gpt-5", StringComparison.Ordinal)
-            || MatchesModelFamily(lowered, "gpt-6-astra")
+            || IsGpt6Model(lowered)
             || MatchesModelFamily(lowered, "o1")
             || MatchesModelFamily(lowered, "o3")
             || MatchesModelFamily(lowered, "o4");
     }
+
+    /// <summary>
+    ///     Every GPT-6 model and snapshot. Like GPT-5 they are reasoning models, and they
+    ///     accept every reasoning effort the settings offer.
+    /// </summary>
+    private static bool IsGpt6Model(string lowered) =>
+        MatchesModelFamily(lowered, "gpt-6")
+        || lowered.StartsWith("gpt-6.", StringComparison.Ordinal);
 
     internal static string? MapApiReasoningEffort(string? effort) =>
         // OpenAI's /v1/responses accepts low/medium/high (and newer "minimal").
@@ -679,7 +687,7 @@ public sealed class OpenAiPlugin
     {
         var lowered = BaseModelId(modelId.ToLowerInvariant());
         return lowered.StartsWith("gpt-5", StringComparison.Ordinal)
-            || MatchesModelFamily(lowered, "gpt-6-astra")
+            || IsGpt6Model(lowered)
             || MatchesModelFamily(lowered, "o1")
             || MatchesModelFamily(lowered, "o3")
             || MatchesModelFamily(lowered, "o4")
@@ -688,42 +696,38 @@ public sealed class OpenAiPlugin
 
     /// <summary>
     ///     Returns the chat-completion body field used to cap output tokens.
-    ///     Newer GPT-5 / o-series models reject the legacy <c>max_tokens</c>
-    ///     and require <c>max_completion_tokens</c>; everything else keeps
-    ///     <c>max_tokens</c>.
+    ///     Chat Completions deprecated <c>max_tokens</c> and reasoning models reject it,
+    ///     so only GPT-3.5, GPT-4, ChatGPT-4o and their fine-tunes keep it; a model
+    ///     family this list doesn't know yet gets <c>max_completion_tokens</c>.
     /// </summary>
     internal static string OutputTokenParameter(string modelId)
     {
         var lowered = BaseModelId(modelId.ToLowerInvariant());
-        if (lowered.StartsWith("gpt-5", StringComparison.Ordinal)
-            || MatchesModelFamily(lowered, "gpt-6-astra")
-            || MatchesModelFamily(lowered, "o1")
-            || MatchesModelFamily(lowered, "o3")
-            || MatchesModelFamily(lowered, "o4"))
-        {
-            return "max_completion_tokens";
-        }
-
-        return "max_tokens";
+        return lowered.StartsWith("gpt-3.5", StringComparison.Ordinal)
+            || lowered.StartsWith("gpt-4", StringComparison.Ordinal)
+            || lowered.StartsWith("chatgpt-", StringComparison.Ordinal)
+            || lowered.StartsWith("ft:", StringComparison.Ordinal)
+            ? "max_tokens"
+            : "max_completion_tokens";
     }
 
     /// <summary>
     ///     Whether the model accepts a user-supplied <c>temperature</c> parameter
-    ///     in chat-completion mode. Astra and GPT-5 with reasoning_effort set do not.
+    ///     in chat-completion mode. GPT-6 and GPT-5 with reasoning_effort set do not.
     /// </summary>
     internal static bool SupportsCustomTemperature(string modelId, string? reasoningEffort) =>
         ChatCompletionTemperature(modelId, reasoningEffort) is not null;
 
     /// <summary>
     ///     Provider-default chat-completion temperature for the given model.
-    ///     Returns <c>null</c> for Astra or GPT-5 with reasoning_effort set (the model
+    ///     Returns <c>null</c> for GPT-6 or GPT-5 with reasoning_effort set (the model
     ///     rejects the field outright in that mode); otherwise 0.3 — the value
     ///     upstream picked when surfacing the setting to users.
     /// </summary>
     internal static double? ChatCompletionTemperature(string modelId, string? reasoningEffort)
     {
         var lowered = BaseModelId(modelId.ToLowerInvariant());
-        if (MatchesModelFamily(lowered, "gpt-6-astra")
+        if (IsGpt6Model(lowered)
             || (lowered.StartsWith("gpt-5", StringComparison.Ordinal)
                 && !string.IsNullOrWhiteSpace(reasoningEffort)))
         {
