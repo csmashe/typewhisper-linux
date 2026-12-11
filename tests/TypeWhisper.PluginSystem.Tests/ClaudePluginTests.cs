@@ -552,6 +552,110 @@ public sealed class ClaudePluginTests
         Assert.Equal("Settings.ApiKeyRejected", result.Message);
     }
 
+    // Anthropic's answer to a key created for the whole organization instead of a workspace (upstream #841).
+    private const string UnscopedKeyBody =
+        """{"type":"error","error":{"type":"invalid_request_error","message":"This API key is not scoped to a workspace, so this request must include the anthropic-workspace-id header with the ID of the workspace to use. Add the header, or use an API key that is scoped to a workspace…"}}""";
+
+    private const string OtherBadRequestBody =
+        """{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: Field required"}}""";
+
+    [Theory]
+    [InlineData(UnscopedKeyBody, true)]
+    [InlineData("""{"type":"error","error":{"type":"invalid_request_error","message":"Include the ANTHROPIC-WORKSPACE-ID header."}}""", true)]
+    [InlineData("""{"type":"error","error":{"type":"invalid_request_error","message":"This key is Not Scoped To A Workspace."}}""", true)]
+    [InlineData(OtherBadRequestBody, false)]
+    [InlineData("""{"type":"error","error":{"type":"authentication_error","message":"This API key is not scoped to a workspace."}}""", false)]
+    [InlineData("""{"type":"error","error":{"message":"This API key is not scoped to a workspace."}}""", false)]
+    [InlineData("""{"type":"error","error":"This API key is not scoped to a workspace."}""", false)]
+    [InlineData("""["not scoped to a workspace"]""", false)]
+    [InlineData("""{"type":"error","error":{"type":"invalid_request_error","message":"not scoped to a workspace \ud800"}}""", false)]
+    [InlineData("This API key is not scoped to a workspace.", false)]
+    [InlineData("", false)]
+    public void IsUnscopedKeyError_MatchesTypeAndMessage(string body, bool expected) =>
+        Assert.Equal(expected, ClaudePlugin.IsUnscopedKeyError(body));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnscopedKey_FailsProcessingAsConfigurationWithTheWorkspaceHint(bool streaming)
+    {
+        var host = new TestPluginHostServices();
+        using var sut = await ActivatedAsync(new CapturingHandler((_, _) =>
+            Json(UnscopedKeyBody, HttpStatusCode.BadRequest)), host);
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(async () =>
+        {
+            if (streaming)
+            {
+                await foreach (var _ in sut.ProcessStreamingAsync("system", "user", "claude", CancellationToken.None)) { }
+            }
+            else
+                await sut.ProcessAsync("system", "user", "claude", CancellationToken.None);
+        });
+
+        Assert.Equal("Errors.UnscopedApiKey", error.Message);
+        Assert.Equal(PluginRequestFailureKind.Configuration, error.FailureKind);
+        Assert.Equal(400, error.HttpStatusCode);
+        Assert.False(error.IsTransient);
+        Assert.All(host.Messages, message => Assert.DoesNotContain("not scoped", message));
+    }
+
+    [Fact]
+    public async Task OtherBadRequest_StaysAGenericInvalidRequest()
+    {
+        using var sut = await ActivatedAsync(new CapturingHandler((_, _) =>
+            Json(OtherBadRequestBody, HttpStatusCode.BadRequest)));
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            sut.ProcessAsync("system", "user", "claude", CancellationToken.None));
+
+        Assert.Equal(PluginRequestFailureKind.InvalidRequest, error.FailureKind);
+        Assert.Equal(400, error.HttpStatusCode);
+        Assert.StartsWith("Anthropic API returned 400", error.Message);
+    }
+
+    [Fact]
+    public async Task UnscopedKeyOnOtherStatus_KeepsThatStatusClassification()
+    {
+        using var sut = await ActivatedAsync(new CapturingHandler((_, _) =>
+            Json(UnscopedKeyBody, HttpStatusCode.Forbidden)));
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            sut.ProcessAsync("system", "user", "claude", CancellationToken.None));
+
+        Assert.Equal(PluginRequestFailureKind.Permission, error.FailureKind);
+    }
+
+    [Fact]
+    public async Task ValidateAsync_UnscopedKeyShowsTheWorkspaceHint()
+    {
+        var host = new TestPluginHostServices();
+        using var sut = await ActivatedAsync(new CapturingHandler((request, _) =>
+        {
+            Assert.Equal("/v1/models", request.RequestUri!.AbsolutePath);
+            return Json(UnscopedKeyBody, HttpStatusCode.BadRequest);
+        }), host);
+
+        var result = await sut.ValidateAsync();
+
+        Assert.False(result!.IsSuccess);
+        Assert.Equal("Errors.UnscopedApiKey", result.Message);
+        Assert.Equal(0, host.SettingWrites);
+        Assert.Equal(s_fallbackIds, Ids(sut));
+    }
+
+    [Fact]
+    public async Task ValidateAsync_OtherBadRequestIsAModelRefreshFailure()
+    {
+        using var sut = await ActivatedAsync(new CapturingHandler((_, _) =>
+            Json(OtherBadRequestBody, HttpStatusCode.BadRequest)));
+
+        var result = await sut.ValidateAsync();
+
+        Assert.False(result!.IsSuccess);
+        Assert.StartsWith("Settings.ModelRefreshFailed", result.Message);
+    }
+
     [Fact]
     public async Task ValidateAsync_BadKeyFormatStaysOffline()
     {
