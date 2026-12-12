@@ -1830,7 +1830,16 @@ public partial class OpenAiPluginTests
     [InlineData("gpt-6-astra", true)]
     [InlineData("gpt-6-astra-2026-09-01", true)]
     [InlineData("GPT-6-ASTRA", true)]
-    [InlineData("gpt-6-astral", false)]
+    [InlineData("gpt-6", true)]
+    [InlineData("gpt-6-luna", true)]
+    [InlineData("gpt-6-luna-2026-11-20", true)]
+    [InlineData("gpt-6-sol", true)]
+    [InlineData("GPT-6.1-Terra", true)]
+    [InlineData("gpt-6.1-sol-2026-12-01", true)]
+    [InlineData("gpt-6.2-astra", true)]
+    [InlineData("ft:gpt-6-luna-2026-11-20:org::id", true)]
+    [InlineData("gpt-60", false)]
+    [InlineData("gpt-6o", false)]
     [InlineData("o10", false)]
     [InlineData("o30", false)]
     [InlineData("o1", true)]
@@ -1842,14 +1851,34 @@ public partial class OpenAiPluginTests
     {
         Assert.Equal(expected, OpenAiPlugin.UsesResponsesApi(modelId));
         Assert.Equal(expected, OpenAiPlugin.SupportsReasoningEffort(modelId));
-        Assert.Equal(expected ? "max_completion_tokens" : "max_tokens", OpenAiPlugin.OutputTokenParameter(modelId));
     }
+
+    [Theory]
+    [InlineData("gpt-6-luna", "max_completion_tokens")]
+    [InlineData("gpt-6.1-terra", "max_completion_tokens")]
+    [InlineData("gpt-5.5", "max_completion_tokens")]
+    [InlineData("o4-mini", "max_completion_tokens")]
+    [InlineData("ft:o4-mini-2025-04-16:org::id", "max_completion_tokens")]
+    [InlineData("gpt-7-nova", "max_completion_tokens")]
+    [InlineData("chatgpt-future", "max_completion_tokens")]
+    [InlineData("chatgpt-5-latest", "max_completion_tokens")]
+    [InlineData("gpt-4o", "max_tokens")]
+    [InlineData("gpt-4.1-mini", "max_tokens")]
+    [InlineData("gpt-3.5-turbo", "max_tokens")]
+    [InlineData("chatgpt-4o-latest", "max_tokens")]
+    [InlineData("ft:gpt-4o-mini:org:suffix:id", "max_tokens")]
+    [InlineData("ft:gpt-4o", "max_tokens")]
+    public void OutputTokenParameter_KeepsMaxTokensOnlyForLegacyChatModels(string modelId, string expected) =>
+        Assert.Equal(expected, OpenAiPlugin.OutputTokenParameter(modelId));
 
     [Theory]
     [InlineData("gpt-6-astra", null, null)]
     [InlineData("GPT-6-ASTRA-2026-09-01", "medium", null)]
+    [InlineData("gpt-6-luna", null, null)]
+    [InlineData("gpt-6.1-terra", "low", null)]
+    [InlineData("gpt-6.2-sol-2026-12-01", null, null)]
     [InlineData("gpt-4.1", null, 0.3)]
-    public void ChatCompletionTemperature_DisablesCustomTemperatureForAstra(
+    public void ChatCompletionTemperature_DisablesCustomTemperatureForGpt6(
         string modelId, string? reasoningEffort, double? expected)
     {
         Assert.Equal(expected, OpenAiPlugin.ChatCompletionTemperature(modelId, reasoningEffort));
@@ -1998,6 +2027,11 @@ public partial class OpenAiPluginTests
     [InlineData("gpt-5.5")]
     [InlineData("gpt-6-astra")]
     [InlineData("gpt-6-astra-2026-09-01")]
+    [InlineData("gpt-6-luna")]
+    [InlineData("gpt-6-sol")]
+    [InlineData("gpt-6.1-sol")]
+    [InlineData("gpt-6.1-terra")]
+    [InlineData("gpt-6.2-astra")]
     [InlineData("ft:o4-mini-2025-04-16:org::id")]
     public async Task ProcessAsync_UsesResponsesApiForReasoningModels(string modelId)
     {
@@ -2030,6 +2064,64 @@ public partial class OpenAiPluginTests
         Assert.False(doc.RootElement.GetProperty("store").GetBoolean());
         Assert.Equal("medium", doc.RootElement.GetProperty("reasoning").GetProperty("effort").GetString());
         Assert.False(doc.RootElement.TryGetProperty("temperature", out _));
+        Assert.False(doc.RootElement.TryGetProperty("max_tokens", out _));
+    }
+
+    [Theory]
+    [InlineData("gpt-6-luna", "low", "low")]
+    [InlineData("gpt-6.1-terra", "high", "high")]
+    [InlineData("gpt-6.2-astra", "xhigh", "high")]
+    [InlineData("gpt-6-sol", "bogus", "medium")]
+    public async Task ProcessAsync_SendsAReasoningEffortEveryGpt6ModelAccepts(
+        string modelId, string savedEffort, string expectedEffort)
+    {
+        string? capturedBody = null;
+        var handler = new CapturingHandler((_, body) =>
+        {
+            capturedBody = body;
+            return Task.FromResult(JsonResponse("""{"output_text":"OK"}"""));
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "sk-live" } };
+        host.SetSetting("reasoningEffort", savedEffort);
+        host.SetSetting("llmTemperatureMode", "custom");
+        host.SetSetting("llmTemperatureValue", 0.7);
+        var sut = new OpenAiPlugin(httpClient);
+        await sut.ActivateAsync(host);
+
+        await sut.ProcessAsync("system", "user", modelId, CancellationToken.None);
+
+        Assert.NotNull(capturedBody);
+        using var doc = JsonDocument.Parse(capturedBody!);
+        Assert.Equal(expectedEffort, doc.RootElement.GetProperty("reasoning").GetProperty("effort").GetString());
+        Assert.False(doc.RootElement.TryGetProperty("temperature", out _));
+    }
+
+    [Fact]
+    public async Task ProcessAsync_SendsMaxCompletionTokensToChatModelsOfAnUnknownFamily()
+    {
+        HttpRequestMessage? capturedRequest = null;
+        string? capturedBody = null;
+        var handler = new CapturingHandler((request, body) =>
+        {
+            capturedRequest = request;
+            capturedBody = body;
+            return Task.FromResult(JsonResponse(
+                """{"choices":[{"message":{"content":"OK"}}]}"""));
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "sk-test" } };
+        var sut = new OpenAiPlugin(httpClient);
+        await sut.ActivateAsync(host);
+
+        await sut.ProcessAsync("system", "user", "gpt-7-nova", CancellationToken.None);
+
+        Assert.Equal("https://api.openai.com/v1/chat/completions", capturedRequest?.RequestUri?.ToString());
+        Assert.NotNull(capturedBody);
+        using var doc = JsonDocument.Parse(capturedBody!);
+        Assert.Equal(2048, doc.RootElement.GetProperty("max_completion_tokens").GetInt32());
         Assert.False(doc.RootElement.TryGetProperty("max_tokens", out _));
     }
 
