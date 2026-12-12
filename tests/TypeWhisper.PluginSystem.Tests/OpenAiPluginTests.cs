@@ -1860,6 +1860,8 @@ public partial class OpenAiPluginTests
     [InlineData("o4-mini", "max_completion_tokens")]
     [InlineData("ft:o4-mini-2025-04-16:org::id", "max_completion_tokens")]
     [InlineData("gpt-7-nova", "max_completion_tokens")]
+    [InlineData("chatgpt-future", "max_completion_tokens")]
+    [InlineData("chatgpt-5-latest", "max_completion_tokens")]
     [InlineData("gpt-4o", "max_tokens")]
     [InlineData("gpt-4.1-mini", "max_tokens")]
     [InlineData("gpt-3.5-turbo", "max_tokens")]

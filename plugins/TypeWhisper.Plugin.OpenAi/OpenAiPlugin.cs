@@ -705,7 +705,7 @@ public sealed class OpenAiPlugin
         var lowered = BaseModelId(modelId.ToLowerInvariant());
         return lowered.StartsWith("gpt-3.5", StringComparison.Ordinal)
             || lowered.StartsWith("gpt-4", StringComparison.Ordinal)
-            || lowered.StartsWith("chatgpt-", StringComparison.Ordinal)
+            || MatchesModelFamily(lowered, "chatgpt-4o")
             || lowered.StartsWith("ft:", StringComparison.Ordinal)
             ? "max_tokens"
             : "max_completion_tokens";
