@@ -938,14 +938,24 @@ public sealed partial class DictionaryService : IDictionaryService
     )
     {
         var changed = false;
-        _store.Update(
-            current =>
-            {
-                var next = current.ToList();
-                changed = update(next);
-                return changed ? [.. next] : current;
-            }
-        );
+        try
+        {
+            _store.Update(
+                current =>
+                {
+                    var next = current.ToList();
+                    changed = update(next);
+                    return changed ? [.. next] : current;
+                }
+            );
+        }
+        catch (AtomicFileWriteIndeterminateCommitException ex)
+            when (changed && raiseEvent && ex.PublishedPath == _store.FilePath)
+        {
+            // The edit is published and reloaded; only its durability is unknown.
+            _suspendedPatterns.Clear();
+            throw;
+        }
 
         if (changed && raiseEvent)
         {

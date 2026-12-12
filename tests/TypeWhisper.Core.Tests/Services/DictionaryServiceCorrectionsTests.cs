@@ -239,6 +239,49 @@ public sealed class DictionaryServiceCorrectionsTests : IDisposable
     }
 
     [Fact]
+    public void AnEditPublishedWithoutADirectorySyncLiftsATimedOutRule()
+    {
+        var syncFails = false;
+        var sut = new DictionaryService(
+            _filePath,
+            (file, json) =>
+            {
+                AtomicFileWrite.WriteAllText(file, json);
+                // ReSharper disable once AccessToModifiedClosure -- the test flips syncFails between writes on purpose.
+                if (syncFails)
+                {
+                    throw new AtomicFileWriteIndeterminateCommitException(
+                        file,
+                        Path.GetDirectoryName(file)!,
+                        new IOException("fsync failed")
+                    );
+                }
+            }
+        );
+        var slow = new DictionaryEntry
+        {
+            Id = "slow", EntryType = DictionaryEntryType.Correction,
+            Original = "(a+)+$", Replacement = "b", IsRegex = true,
+        };
+        sut.AddEntry(slow);
+        sut.UpsertCorrection("teh", "the", caseSensitive: false);
+        sut.ApplyCorrections(new string('a', 40) + "!");
+        Assert.Equal(1, sut.SuspendedCorrectionCount);
+        syncFails = true;
+
+        // Usage counters don't change any pattern, so they keep the rule set aside.
+        Assert.Equal("the", sut.ApplyCorrections("teh"));
+        Assert.Equal(1, sut.SuspendedCorrectionCount);
+
+        Assert.Throws<AtomicFileWriteIndeterminateCommitException>(() =>
+            sut.UpdateEntry(slow with { Replacement = "c" })
+        );
+
+        Assert.Equal(0, sut.SuspendedCorrectionCount);
+        Assert.Equal("c", sut.ApplyCorrections("aaa"));
+    }
+
+    [Fact]
     public void ApplyCorrections_StopsOnceTheTimeBudgetIsSpent()
     {
         _sut.AddEntries(Enumerable.Range(0, 8).Select(index => new DictionaryEntry
