@@ -1192,6 +1192,8 @@
   "RecentTranscriptions.SearchPlaceholder": "検索",
   "RecentTranscriptions.Title": "最近の文字起こし",
   "RecentTranscriptions.Typed": "最近の文字起こしを入力しました。",
+  "Recorder.ApiStartedBody": "TypeWhisper がマイクを録音しています。レコーダーで停止できます。",
+  "Recorder.ApiStartedTitle": "別のアプリが録音を開始しました",
   "Recorder.Capture": "キャプチャ",
   "Recorder.InputLevel": "入力レベル",
   "Recorder.Pause": "一時停止",

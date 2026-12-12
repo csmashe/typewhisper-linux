@@ -188,6 +188,7 @@ public class App : Application
             // GeneralSection's close-to-tray binding latches (the probe raises no PropertyChanged).
             var tray = services.GetRequiredService<TrayIconService>();
             tray.Initialize();
+            services.GetRequiredService<RecorderIndicatorService>().Initialize();
             BootTrace.Stage("tray.Initialize");
 
             var main = services.GetRequiredService<MainWindow>();

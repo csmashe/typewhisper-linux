@@ -1192,6 +1192,8 @@
   "RecentTranscriptions.SearchPlaceholder": "Suche",
   "RecentTranscriptions.Title": "Letzte Transkriptionen",
   "RecentTranscriptions.Typed": "Letzte Transkription eingegeben.",
+  "Recorder.ApiStartedBody": "TypeWhisper nimmt das Mikrofon auf. Stoppe die Aufnahme unter Aufnahmen.",
+  "Recorder.ApiStartedTitle": "Eine andere App hat eine Aufnahme gestartet",
   "Recorder.Capture": "Aufnahme",
   "Recorder.InputLevel": "Eingangspegel",
   "Recorder.Pause": "Pause",
