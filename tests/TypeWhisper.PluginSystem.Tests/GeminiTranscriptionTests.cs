@@ -207,7 +207,8 @@ public sealed class GeminiTranscriptionTests
             sut.TranscriptionModels.Select(model => model.Id).ToArray());
         Assert.True(sut.TranscriptionModels[0].IsRecommended);
         Assert.Equal("gemini-3.7-transcribe", sut.SelectedModelId);
-        Assert.Equal("gemini-3.7-transcribe", host.GetSetting<string>("selectedTranscriptionModel"));
+        // The default is resolved when read, so a refresh never writes a choice the user didn't make.
+        Assert.Null(host.GetSetting<string>("selectedTranscriptionModel"));
         Assert.Equal("Gemini 3.7 Transcribe", sut.TranscriptionModels[0].DisplayName);
     }
 
@@ -1021,31 +1022,57 @@ public sealed class GeminiTranscriptionTests
     }
 
     [Fact]
-    public async Task ApiKeyChange_RepairsTheTranscriptionSelectionAgainstTheFallbackCatalog()
+    public async Task ApiKeyChange_KeepsTheSavedTranscriptionModelUntilTheNewListOffersIt()
     {
         var host = new GeminiTestHost { Secrets = { ["api-key"] = "first-key" } };
         using var sut = new GeminiPlugin();
         await sut.ActivateAsync(host);
         await sut.SetFetchedTranscriptionModelsAsync(
             [new GeminiFetchedTranscriptionModel("gemini-3.7-transcribe", null, "gemini-3.7-transcribe-live")]);
-        Assert.Equal("gemini-3.7-transcribe", sut.SelectedModelId);
+        sut.SelectModel("gemini-3.7-transcribe");
 
         await sut.SetApiKeyAsync("second-key");
 
+        // The fallback list lacks the saved model, so its default is in use meanwhile.
         Assert.Empty(sut.FetchedTranscriptionModels);
         Assert.Equal(GeminiPlugin.DefaultTranscriptionModel, sut.SelectedModelId);
-        // Persisted too: a stale id left in the setting would come back at the next activation,
-        // and a later refresh that finds it unchanged would never rewrite it.
-        Assert.Equal(
-            GeminiPlugin.DefaultTranscriptionModel,
-            host.GetSetting<string>("selectedTranscriptionModel"));
         Assert.Contains(sut.TranscriptionModels, model => model.Id == sut.SelectedModelId);
         Assert.True(sut.SupportsStreaming);
+        Assert.Equal("gemini-3.7-transcribe", host.GetSetting<string>("selectedTranscriptionModel"));
 
-        // Replaying the stale id through the settings pane repairs it instead of throwing.
+        // The settings pane saves the default it shows back; that keeps the saved choice.
+        await sut.SetSettingValueAsync(
+            "selectedTranscriptionModel",
+            await sut.GetSettingValueAsync("selectedTranscriptionModel"));
+        Assert.Equal("gemini-3.7-transcribe", host.GetSetting<string>("selectedTranscriptionModel"));
+
+        await sut.SetFetchedTranscriptionModelsAsync(
+        [
+            new GeminiFetchedTranscriptionModel("gemini-3.8-transcribe", null, null),
+            new GeminiFetchedTranscriptionModel("gemini-3.7-transcribe", null, "gemini-3.7-transcribe-live"),
+        ]);
+
+        Assert.Equal("gemini-3.7-transcribe", sut.SelectedModelId);
+    }
+
+    [Fact]
+    public async Task SettingsPane_PickingAnotherModelReplacesASavedModelTheListLacks()
+    {
+        var host = new GeminiTestHost { Secrets = { ["api-key"] = "gemini-key" } };
+        host.SetSetting("selectedTranscriptionModel", "gemini-3.1-transcribe");
+        using var sut = new GeminiPlugin();
+        await sut.ActivateAsync(host);
+        await sut.SetFetchedTranscriptionModelsAsync(
+        [
+            new GeminiFetchedTranscriptionModel("gemini-3.8-transcribe", null, null),
+            new GeminiFetchedTranscriptionModel("gemini-3.7-transcribe", null, null),
+        ]);
+        Assert.Equal("gemini-3.8-transcribe", sut.SelectedModelId);
+
         await sut.SetSettingValueAsync("selectedTranscriptionModel", "gemini-3.7-transcribe");
 
-        Assert.Equal(GeminiPlugin.DefaultTranscriptionModel, sut.SelectedModelId);
+        Assert.Equal("gemini-3.7-transcribe", sut.SelectedModelId);
+        Assert.Equal("gemini-3.7-transcribe", host.GetSetting<string>("selectedTranscriptionModel"));
     }
 
     private static JsonElement TranscriptionConfig(JsonDocument payload) =>

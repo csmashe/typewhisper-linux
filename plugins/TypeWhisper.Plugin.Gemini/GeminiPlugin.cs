@@ -9,6 +9,7 @@ using System.Text.Json.Serialization;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.Gemini;
 
@@ -29,6 +30,7 @@ public sealed class GeminiPlugin
     private const string FetchedLlmModelsSettingName = "fetchedLlmModels.v2";
     private const string SelectedLlmModelSettingName = "selectedLLMModel";
     private const string FetchedTranscriptionModelsSettingName = "fetchedTranscriptionModels.v1";
+    private const string ModelCatalogFetchedAtSettingName = "modelCatalogFetchedAtUtc";
     private const string SelectedTranscriptionModelSettingName = "selectedTranscriptionModel";
     private const string TranscriptionModeSettingName = "transcriptionMode";
     private const string SmartModeSettingValue = "smart";
@@ -86,6 +88,7 @@ public sealed class GeminiPlugin
     private readonly HttpClient _httpClient;
     private readonly Func<GeminiLiveConnectionOptions, CancellationToken, Task<IStreamingSession>> _connectStream;
     private readonly SemaphoreSlim _configurationGate = new(1, 1);
+    private readonly ModelCatalogAutoRefresh _modelRefresh;
     // SelectModel is a synchronous interface member, so the transcription selection and mode
     // need a plain lock rather than the async configuration gate a catalog refresh holds.
     private readonly Lock _transcriptionSelectionSync = new();
@@ -93,21 +96,29 @@ public sealed class GeminiPlugin
     private List<GeminiFetchedModel> _fetchedLlmModels = [];
     private List<GeminiFetchedTranscriptionModel> _fetchedTranscriptionModels = [];
     private string? _selectedLlmModel;
-    private string _selectedTranscriptionModelId = DefaultTranscriptionModel;
+    // The saved choice. It stays when a model list lacks it and applies again once a list offers it;
+    // meanwhile SelectedTranscriptionModel falls back to the list's default.
+    private string? _preferredTranscriptionModelId;
     private GeminiTranscriptionMode _transcriptionMode = GeminiTranscriptionMode.Smart;
     private IPluginHostServices? _host;
     private bool _streamResponses = true;
 
     public GeminiPlugin()
-        : this(new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
+        : this(
+            new HttpClient { Timeout = TimeSpan.FromMinutes(5) },
+            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
+    // Tests keep the background model list refresh off unless they opt in, so they never reach Gemini.
     internal GeminiPlugin(
         HttpClient httpClient,
-        Func<GeminiLiveConnectionOptions, CancellationToken, Task<IStreamingSession>>? connectStream = null)
+        Func<GeminiLiveConnectionOptions, CancellationToken, Task<IStreamingSession>>? connectStream = null,
+        bool refreshModelsAutomatically = false,
+        TimeProvider? clock = null)
     {
         _httpClient = httpClient;
+        _modelRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
         _connectStream = connectStream
             ?? (async (options, ct) => await GeminiStreamingSession.ConnectAsync(
                 options.ApiKey,
@@ -138,18 +149,43 @@ public sealed class GeminiPlugin
             _fetchedTranscriptionModels = NormalizeFetchedTranscriptionModels(
                 host.GetSetting<List<GeminiFetchedTranscriptionModel>>(FetchedTranscriptionModelsSettingName) ?? []);
             _transcriptionMode = ParseTranscriptionMode(host.GetSetting<string>(TranscriptionModeSettingName));
-            _selectedTranscriptionModelId = NormalizeSelectedTranscriptionModelId(
+            _preferredTranscriptionModelId = NormalizePreferredModelId(
                 host.GetSetting<string>(SelectedTranscriptionModelSettingName));
         }
 
+        ModelCatalogFetchedAt = LoadCatalogFetchedAt(host);
         _streamResponses = host.GetSetting<bool?>(LlmStreamingSettings.StreamResponsesSettingKey) ?? true;
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsAvailable})");
+
+        await _configurationGate.WaitAsync();
+        try
+        {
+            StartModelCatalogRefreshIfStale();
+        }
+        finally
+        {
+            _configurationGate.Release();
+        }
+
+        // The app often runs for days without activating plugins again, so an active plugin checks every hour.
+        _modelRefresh.StartRechecks(RecheckModelCatalog);
     }
 
-    public Task DeactivateAsync()
+    public async Task DeactivateAsync()
     {
-        _host = null;
-        return Task.CompletedTask;
+        // Under the gate, so an hourly check on a timer thread either started its refresh before this
+        // cancels it, or finds the plugin deactivated.
+        await _configurationGate.WaitAsync();
+        try
+        {
+            _modelRefresh.StopRechecks();
+            _modelRefresh.Cancel();
+            _host = null;
+        }
+        finally
+        {
+            _configurationGate.Release();
+        }
     }
 
     // ITranscriptionEnginePlugin
@@ -179,14 +215,7 @@ public sealed class GeminiPlugin
     }
 
     // ReSharper disable once ReturnTypeCanBeNotNullable -- matches the interface contract, which declares this member nullable.
-    public string? SelectedModelId
-    {
-        get
-        {
-            lock (_transcriptionSelectionSync)
-                return _selectedTranscriptionModelId;
-        }
-    }
+    public string? SelectedModelId => SelectedTranscriptionModel?.Id;
 
     public bool SupportsTranslation => false;
 
@@ -210,11 +239,11 @@ public sealed class GeminiPlugin
             var match = AvailableTranscriptionModels.FirstOrDefault(model =>
                     string.Equals(model.Id, normalized, StringComparison.OrdinalIgnoreCase))
                 ?? throw new ArgumentException($"Unknown transcription model: {modelId}", nameof(modelId));
-            if (string.Equals(_selectedTranscriptionModelId, match.Id, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(_preferredTranscriptionModelId, match.Id, StringComparison.OrdinalIgnoreCase))
                 return;
 
-            _selectedTranscriptionModelId = match.Id;
             _host?.SetSetting(SelectedTranscriptionModelSettingName, match.Id);
+            _preferredTranscriptionModelId = match.Id;
         }
 
         _host?.NotifyCapabilitiesChanged();
@@ -454,35 +483,16 @@ public sealed class GeminiPlugin
             var changed = !string.Equals(previousApiKey, normalized, StringComparison.Ordinal);
             var catalogChanged = changed && _fetchedLlmModels.Count > 0;
             var transcriptionCatalogChanged = changed && _fetchedTranscriptionModels.Count > 0;
-
-            // The transcription role has no id-agnostic fallback, so a selection left pointing at
-            // a fetched model would report "not configured" with a valid key. The repair is read
-            // here and written with the catalog clear below so the persisted value cannot survive
-            // as the stale id a later refresh would then consider unchanged.
-            var previousTranscriptionSelection = string.Empty;
-            var repairedTranscriptionSelection = string.Empty;
-            if (transcriptionCatalogChanged)
-            {
-                lock (_transcriptionSelectionSync)
-                {
-                    previousTranscriptionSelection = _selectedTranscriptionModelId;
-                    repairedTranscriptionSelection = NormalizeSelectedTranscriptionModelId(
-                        _selectedTranscriptionModelId,
-                        s_fallbackTranscriptionModels);
-                }
-            }
-
-            var transcriptionSelectionChanged = !string.Equals(
-                previousTranscriptionSelection,
-                repairedTranscriptionSelection,
-                StringComparison.Ordinal);
+            // The date belongs to the previous key's lists, so the new key's lists load right away.
+            var previousFetchedAt = ModelCatalogFetchedAt;
+            var fetchedAtChanged = changed && previousFetchedAt is not null;
 
             if (_host is not null)
             {
                 var secretPersisted = false;
                 var catalogWriteAttempted = false;
                 var transcriptionCatalogWriteAttempted = false;
-                var transcriptionSelectionWriteAttempted = false;
+                var fetchedAtWriteAttempted = false;
                 try
                 {
                     await PersistApiKeyAsync(_host, normalized);
@@ -500,12 +510,10 @@ public sealed class GeminiPlugin
                             FetchedTranscriptionModelsSettingName, []);
                     }
 
-                    if (transcriptionSelectionChanged)
+                    if (fetchedAtChanged)
                     {
-                        transcriptionSelectionWriteAttempted = true;
-                        _host.SetSetting(
-                            SelectedTranscriptionModelSettingName,
-                            repairedTranscriptionSelection);
+                        fetchedAtWriteAttempted = true;
+                        _host.SetSetting<DateTimeOffset?>(ModelCatalogFetchedAtSettingName, null);
                     }
                 }
                 catch (Exception writeException)
@@ -549,13 +557,11 @@ public sealed class GeminiPlugin
                         }
                     }
 
-                    if (transcriptionSelectionWriteAttempted)
+                    if (fetchedAtWriteAttempted)
                     {
                         try
                         {
-                            _host.SetSetting(
-                                SelectedTranscriptionModelSettingName,
-                                previousTranscriptionSelection);
+                            _host.SetSetting(ModelCatalogFetchedAtSettingName, previousFetchedAt);
                         }
                         catch (Exception rollbackException)
                         {
@@ -576,21 +582,23 @@ public sealed class GeminiPlugin
 
             ApiKey = normalized;
             if (changed)
+            {
                 Interlocked.Increment(ref _connectionRevision);
-            // The LLM selection deliberately survives a key change: the fallback aliases or the
-            // next successful refresh repair it, and re-entering a key keeps the user's choice.
+                // A refresh still loading the previous key's lists must not apply them.
+                _modelRefresh.Cancel();
+            }
+
+            // Both saved selections survive a key change and apply again once the new key's lists offer them.
             if (catalogChanged)
                 _fetchedLlmModels = [];
             if (transcriptionCatalogChanged)
             {
-                // The repaired id read above is applied verbatim so memory and the persisted
-                // setting cannot diverge.
                 lock (_transcriptionSelectionSync)
-                {
                     _fetchedTranscriptionModels = [];
-                    _selectedTranscriptionModelId = repairedTranscriptionSelection;
-                }
             }
+
+            if (fetchedAtChanged)
+                ModelCatalogFetchedAt = null;
 
             if (_host is not null
                 && ((changed && wasAvailable != IsAvailable)
@@ -599,6 +607,9 @@ public sealed class GeminiPlugin
             {
                 _host.NotifyCapabilitiesChanged();
             }
+
+            if (changed)
+                StartModelCatalogRefreshIfStale();
         }
         finally
         {
@@ -609,6 +620,7 @@ public sealed class GeminiPlugin
     internal async Task<bool> SetFetchedLlmModelsAsync(
         IEnumerable<GeminiFetchedModel> models,
         long? expectedRevision = null,
+        bool automatic = false,
         CancellationToken ct = default)
     {
         var normalized = NormalizeFetchedLlmModels(models);
@@ -621,6 +633,9 @@ public sealed class GeminiPlugin
                 _host?.Log(PluginLogLevel.Debug, "Discarded a model catalog fetched for a previous API key.");
                 return false;
             }
+
+            if (automatic && ArrivedTooLate(ct))
+                return false;
 
             var catalogChanged = !ModelCatalogsEqual(_fetchedLlmModels, normalized);
             var selectedModel = normalized.FirstOrDefault(model => string.Equals(
@@ -886,6 +901,7 @@ public sealed class GeminiPlugin
     internal async Task<bool> SetFetchedTranscriptionModelsAsync(
         IEnumerable<GeminiFetchedTranscriptionModel> models,
         long? expectedRevision = null,
+        bool automatic = false,
         CancellationToken ct = default)
     {
         var normalized = NormalizeFetchedTranscriptionModels(models);
@@ -901,34 +917,18 @@ public sealed class GeminiPlugin
                 return false;
             }
 
-            // The selection read, its repair and both writes stay under the same lock a
-            // synchronous SelectModel takes, so a dropdown pick cannot land between them.
+            if (automatic && ArrivedTooLate(ct))
+                return false;
+
+            // The saved transcription model is not rewritten: a list that lacks it falls back to the
+            // list's default until a later list offers it again.
             lock (_transcriptionSelectionSync)
             {
-                var catalogChanged = !TranscriptionModelCatalogsEqual(_fetchedTranscriptionModels, normalized);
-                var selectedModel = NormalizeSelectedTranscriptionModelId(
-                    _selectedTranscriptionModelId,
-                    normalized.Count > 0 ? normalized : s_fallbackTranscriptionModels);
-                var selectionChanged = !string.Equals(
-                    _selectedTranscriptionModelId,
-                    selectedModel,
-                    StringComparison.Ordinal);
-                if (!catalogChanged && !selectionChanged)
+                if (TranscriptionModelCatalogsEqual(_fetchedTranscriptionModels, normalized))
                     return true;
 
-                PersistCatalogAndSelection(
-                    "transcription model catalog",
-                    FetchedTranscriptionModelsSettingName,
-                    normalized,
-                    _fetchedTranscriptionModels,
-                    catalogChanged,
-                    SelectedTranscriptionModelSettingName,
-                    selectedModel,
-                    _selectedTranscriptionModelId,
-                    selectionChanged);
-
+                _host?.SetSetting(FetchedTranscriptionModelsSettingName, normalized);
                 _fetchedTranscriptionModels = normalized;
-                _selectedTranscriptionModelId = selectedModel;
             }
 
             _host?.NotifyCapabilitiesChanged();
@@ -939,6 +939,87 @@ public sealed class GeminiPlugin
             _configurationGate.Release();
         }
     }
+
+    private async Task RecordCatalogFetchedAsync(long revision, bool automatic, CancellationToken ct)
+    {
+        await _configurationGate.WaitAsync(ct);
+        try
+        {
+            if (Interlocked.Read(ref _connectionRevision) != revision || (automatic && ArrivedTooLate(ct)))
+                return;
+
+            var fetchedAt = _modelRefresh.UtcNow;
+            _host?.SetSetting<DateTimeOffset?>(ModelCatalogFetchedAtSettingName, fetchedAt);
+            ModelCatalogFetchedAt = fetchedAt;
+        }
+        finally
+        {
+            _configurationGate.Release();
+        }
+    }
+
+    // Called under the configuration gate. Deactivation and a key change cancel the background refresh
+    // under that gate before they change anything, so a cancelled result arrived too late.
+    private bool ArrivedTooLate(CancellationToken refreshToken) =>
+        refreshToken.IsCancellationRequested || _host is null;
+
+    private static DateTimeOffset? LoadCatalogFetchedAt(IPluginHostServices host)
+    {
+        try
+        {
+            return host.GetSetting<DateTimeOffset?>(ModelCatalogFetchedAtSettingName);
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
+        {
+            // A damaged value only means the lists load again.
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Google renames and retires Gemini models. Reloading both lists once a day drops a retired model
+    /// instead of failing requests with HTTP 404. Called under the configuration gate.
+    /// </summary>
+    private void StartModelCatalogRefreshIfStale()
+    {
+        if (_host is not { } host || ApiKey is null || !_modelRefresh.IsStale(ModelCatalogFetchedAt))
+            return;
+
+        var revision = Interlocked.Read(ref _connectionRevision);
+        _modelRefresh.Start(
+            ct => RefreshCatalogAsync(ct, revision, automatic: true),
+            ex => host.Log(
+                PluginLogLevel.Warning,
+                $"Gemini model list refresh failed with {ex.GetType().Name}. Keeping the current model list."));
+    }
+
+    /// <summary>
+    /// The hourly check. It runs on a timer thread, so it reads the key, host and fetch date under the gate
+    /// that a key change and deactivation hold while they change them. While the gate is busy the check is
+    /// skipped, and the next one follows an hour later.
+    /// </summary>
+    private void RecheckModelCatalog()
+    {
+        if (!_configurationGate.Wait(0))
+            return;
+
+        try
+        {
+            // A key change can start a refresh after the helper checked for one; that refresh keeps running.
+            if (_modelRefresh.Current.IsCompleted)
+                StartModelCatalogRefreshIfStale();
+        }
+        finally
+        {
+            _configurationGate.Release();
+        }
+    }
+
+    /// <summary>The fetch date of the saved lists; null until both lists loaded for the current key.</summary>
+    internal DateTimeOffset? ModelCatalogFetchedAt { get; private set; }
+
+    /// <summary>The running or last background model list refresh. Tests await it.</summary>
+    internal Task ModelCatalogRefreshTask => _modelRefresh.Current;
 
     internal async Task<bool> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
     {
@@ -1098,8 +1179,8 @@ public sealed class GeminiPlugin
             ? _fetchedTranscriptionModels
             : s_fallbackTranscriptionModels;
 
-    // Resolves a selection that is no longer in the catalog to the default rather than to null,
-    // so a configured key never reports the transcription role as unconfigured.
+    // The saved model while the current list offers it, otherwise the list's default, so a
+    // configured key never reports the transcription role as unconfigured.
     private GeminiFetchedTranscriptionModel? SelectedTranscriptionModel
     {
         get
@@ -1107,31 +1188,24 @@ public sealed class GeminiPlugin
             lock (_transcriptionSelectionSync)
             {
                 var models = AvailableTranscriptionModels;
-                var selected = NormalizeSelectedTranscriptionModelId(
-                    _selectedTranscriptionModelId,
-                    models);
-                return models.FirstOrDefault(model => string.Equals(
-                    model.Id,
-                    selected,
-                    StringComparison.OrdinalIgnoreCase));
+                return FindTranscriptionModel(models, _preferredTranscriptionModelId)
+                    ?? FindTranscriptionModel(models, ResolveDefaultTranscriptionModelId(models));
             }
         }
     }
 
-    private string NormalizeSelectedTranscriptionModelId(string? modelId) =>
-        NormalizeSelectedTranscriptionModelId(modelId, AvailableTranscriptionModels);
-
-    private static string NormalizeSelectedTranscriptionModelId(
-        string? modelId,
-        IReadOnlyList<GeminiFetchedTranscriptionModel> available)
-    {
-        var normalized = string.IsNullOrWhiteSpace(modelId) ? null : NormalizeModelId(modelId);
-        return available.FirstOrDefault(model => string.Equals(
+    private static GeminiFetchedTranscriptionModel? FindTranscriptionModel(
+        IReadOnlyList<GeminiFetchedTranscriptionModel> available,
+        string? modelId) =>
+        modelId is null
+            ? null
+            : available.FirstOrDefault(model => string.Equals(
                 model.Id,
-                normalized,
-                StringComparison.OrdinalIgnoreCase))?.Id
-            ?? ResolveDefaultTranscriptionModelId(available);
-    }
+                modelId,
+                StringComparison.OrdinalIgnoreCase));
+
+    private static string? NormalizePreferredModelId(string? modelId) =>
+        string.IsNullOrWhiteSpace(modelId) ? null : NormalizeModelId(modelId);
 
     // A live sibling is only claimed when the listing actually carries it, so a fetched catalog
     // never advertises streaming for a model that has no -live counterpart.
@@ -1272,6 +1346,7 @@ public sealed class GeminiPlugin
 
     public void Dispose()
     {
+        _modelRefresh.Dispose();
         _configurationGate.Dispose();
         _httpClient.Dispose();
     }
@@ -1370,12 +1445,17 @@ public sealed class GeminiPlugin
     {
         lock (_transcriptionSelectionSync)
         {
-            var repaired = NormalizeSelectedTranscriptionModelId(value);
-            if (string.Equals(_selectedTranscriptionModelId, repaired, StringComparison.Ordinal))
+            var models = AvailableTranscriptionModels;
+            var requested = FindTranscriptionModel(models, NormalizePreferredModelId(value))
+                ?? FindTranscriptionModel(models, ResolveDefaultTranscriptionModelId(models));
+            // The pane shows the model in use and saves every field back. While the list lacks the
+            // saved model that is the default, and saving it again must not replace the saved choice.
+            if (requested is null
+                || string.Equals(requested.Id, SelectedTranscriptionModel?.Id, StringComparison.Ordinal))
                 return;
 
-            _selectedTranscriptionModelId = repaired;
-            _host?.SetSetting(SelectedTranscriptionModelSettingName, repaired);
+            _host?.SetSetting(SelectedTranscriptionModelSettingName, requested.Id);
+            _preferredTranscriptionModelId = requested.Id;
         }
 
         _host?.NotifyCapabilitiesChanged();
@@ -1429,34 +1509,32 @@ public sealed class GeminiPlugin
     // catalog and the selection untouched; only a non-empty response replaces them.
     public async Task RefreshModelCatalogAsync(CancellationToken ct = default)
     {
+        // The button loads the same lists; a background refresh would only repeat the requests.
+        _modelRefresh.Cancel();
         await RefreshCatalogAsync(ct);
     }
 
     private async Task<(int? LlmCount, int? TranscriptionCount)> RefreshCatalogAsync(
-        CancellationToken ct, long? expectedRevision = null)
+        CancellationToken ct, long? expectedRevision = null, bool automatic = false)
     {
         var revision = expectedRevision ?? Interlocked.Read(ref _connectionRevision);
-        return (
-            await RefreshLlmCatalogAsync(revision, ct),
-            await RefreshTranscriptionCatalogAsync(revision, ct));
-    }
+        var llmModels = await FetchLlmModelsAsync(ct);
+        var llmCount = llmModels is { Count: > 0 }
+            && await SetFetchedLlmModelsAsync(llmModels, revision, automatic, ct)
+                ? llmModels.Count
+                : (int?)null;
+        var transcriptionModels = await FetchTranscriptionModelsAsync(ct);
+        var transcriptionCount = transcriptionModels is { Count: > 0 }
+            && await SetFetchedTranscriptionModelsAsync(transcriptionModels, revision, automatic, ct)
+                ? transcriptionModels.Count
+                : (int?)null;
 
-    private async Task<int?> RefreshLlmCatalogAsync(long revision, CancellationToken ct)
-    {
-        var models = await FetchLlmModelsAsync(ct);
-        if (models is not { Count: > 0 })
-            return null;
+        // Both requests answered, so the lists are current even when one came back empty and the
+        // saved list stayed. A failed request leaves the date alone, and the hourly check retries.
+        if (llmModels is not null && transcriptionModels is not null)
+            await RecordCatalogFetchedAsync(revision, automatic, ct);
 
-        return await SetFetchedLlmModelsAsync(models, revision, ct) ? models.Count : null;
-    }
-
-    private async Task<int?> RefreshTranscriptionCatalogAsync(long revision, CancellationToken ct)
-    {
-        var models = await FetchTranscriptionModelsAsync(ct);
-        if (models is not { Count: > 0 })
-            return null;
-
-        return await SetFetchedTranscriptionModelsAsync(models, revision, ct) ? models.Count : null;
+        return (llmCount, transcriptionCount);
     }
 
     private string ResolveRequestModel(string model) =>
@@ -1499,6 +1577,7 @@ public sealed class GeminiPlugin
             || Interlocked.Read(ref _connectionRevision) != revision)
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
 
+        _modelRefresh.Cancel();
         var (llmCount, transcriptionCount) = await RefreshCatalogAsync(ct, revision);
         if (Interlocked.Read(ref _connectionRevision) != revision)
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));

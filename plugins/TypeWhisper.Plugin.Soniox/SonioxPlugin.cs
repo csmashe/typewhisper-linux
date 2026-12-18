@@ -8,6 +8,7 @@ using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.Soniox;
 
@@ -44,8 +45,6 @@ public sealed class SonioxPlugin
     private static readonly TimeSpan s_defaultInitialPollDelay = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan s_defaultMaxPollDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_defaultCleanupBudget = TimeSpan.FromSeconds(5);
-    internal static readonly TimeSpan s_catalogMaximumAge = TimeSpan.FromHours(24);
-
     // After a failed background refresh, wait before trying again so an offline machine does not
     // retry on every dictation.
     internal static readonly TimeSpan s_catalogRetryDelay = TimeSpan.FromMinutes(10);
@@ -77,15 +76,14 @@ public sealed class SonioxPlugin
     private readonly SemaphoreSlim _apiKeyWriteLock = new(1, 1);
     private readonly Lock _cleanupChainLock = new();
     private readonly Lock _settingsLock = new();
-    private readonly TimeProvider _timeProvider;
-    private readonly bool _backgroundCatalogRefresh;
+    private readonly ModelCatalogAutoRefresh _catalogRefresh;
     private long _settingsVersion;
     private string _modelSelection = SonioxModels.Automatic;
     private string _transcriptionContext = "";
     private SonioxCatalog? _catalog;
-    private CancellationTokenSource _backgroundCts = new();
-    private Task _catalogRefreshTask = Task.CompletedTask;
-    private int _catalogRefreshQueued;
+    // True while the plugin is active, so a dictation, a settings change or the hourly check may start
+    // a background refresh. Guarded by _settingsLock; deactivation clears it before it cancels the refresh.
+    private bool _catalogRefreshActive;
     // The retry deadline and the settings version it belongs to; both guarded by _settingsLock.
     private long _catalogRetryAfterTicks;
     private long _catalogRetryVersion;
@@ -94,7 +92,7 @@ public sealed class SonioxPlugin
     private string _selectedModelId = DefaultModelId;
 
     public SonioxPlugin()
-        : this(CreateHttpClient(), backgroundCatalogRefresh: true)
+        : this(CreateHttpClient(), backgroundCatalogRefresh: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
@@ -124,8 +122,7 @@ public sealed class SonioxPlugin
         _maxPollDelay = pollDelay ?? s_defaultMaxPollDelay;
         _maxPollAttempts = maxPollAttempts;
         _cleanupBudget = resolvedCleanupBudget;
-        _timeProvider = timeProvider ?? TimeProvider.System;
-        _backgroundCatalogRefresh = backgroundCatalogRefresh;
+        _catalogRefresh = new ModelCatalogAutoRefresh(backgroundCatalogRefresh, timeProvider);
     }
 
     // ITypeWhisperPlugin
@@ -136,12 +133,6 @@ public sealed class SonioxPlugin
 
     public async Task ActivateAsync(IPluginHostServices host)
     {
-        if (_backgroundCts.IsCancellationRequested)
-        {
-            _backgroundCts.Dispose();
-            _backgroundCts = new CancellationTokenSource();
-        }
-
         _host = host;
         ApiKey = NormalizeApiKey(await host.LoadSecretAsync(ApiKeySecretName));
         _selectedModelId = DefaultModelId;
@@ -150,6 +141,13 @@ public sealed class SonioxPlugin
         _transcriptionContext = NormalizeContextText(ReadSetting<string>(host, ContextSettingKey)) ?? "";
         Volatile.Write(ref _catalog, SonioxModels.Sanitize(ReadSetting<SonioxCatalog>(host, CatalogSettingKey)));
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured}, region={RegionId}, model={_modelSelection})");
+
+        lock (_settingsLock)
+            _catalogRefreshActive = true;
+        // Loading at start drops a retired model before the first dictation; the hourly check covers an
+        // app that runs for days without one.
+        RefreshCatalogInBackgroundIfStale();
+        _catalogRefresh.StartRechecks(RefreshCatalogInBackgroundIfStale);
     }
 
     // A damaged or outdated settings value must not keep the plugin from activating.
@@ -170,8 +168,7 @@ public sealed class SonioxPlugin
         // Uploaded audio must not outlive the session: finish pending deletions before the host
         // (and then the HttpClient) go away. CleanupAsync already bounds each deletion. A
         // transcription finishing mid-drain appends to the chain, so loop until it stops growing.
-        await _backgroundCts.CancelAsync();
-        await Volatile.Read(ref _catalogRefreshTask);
+        await StopCatalogRefreshAsync();
 
         Task pending;
         do
@@ -626,23 +623,31 @@ public sealed class SonioxPlugin
 
     internal void SetRegion(string? regionId)
     {
+        bool changed;
         lock (_settingsLock)
         {
-            SetRegionLocked(regionId);
+            changed = SetRegionLocked(regionId);
         }
+
+        // The cached list belongs to the previous region, so the new region's list loads right away.
+        if (changed)
+            StartCatalogRefresh(onlyIfStale: false);
     }
 
-    private void SetRegionLocked(string? regionId)
+    private bool SetRegionLocked(string? regionId)
     {
         var normalized = NormalizeRegionId(regionId);
         if (RegionId == normalized)
-            return;
+            return false;
 
         // Persist first so a failing settings store leaves the live region untouched and the
         // same value can be saved again.
         _host?.SetSetting(RegionSettingKey, normalized);
         RegionId = normalized;
         _settingsVersion++;
+        // A refresh still loading the previous region's list could not save it anyway.
+        _catalogRefresh.Cancel();
+        return true;
     }
 
     /// <summary>Opens the realtime session; tests replace it to observe the endpoint and model the plugin picks.</summary>
@@ -712,6 +717,8 @@ public sealed class SonioxPlugin
             {
                 ApiKey = normalized;
                 _settingsVersion++;
+                // A refresh started with the previous key could not save its list anyway.
+                _catalogRefresh.Cancel();
             }
 
             if (wasConfigured == IsConfigured)
@@ -723,6 +730,9 @@ public sealed class SonioxPlugin
         }
 
         hostToNotify?.NotifyCapabilitiesChanged();
+        // Soniox lists the same models for every key of a region, so the cached list stays until the
+        // new key's list arrives.
+        StartCatalogRefresh(onlyIfStale: false);
     }
 
     internal async Task<bool> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
@@ -765,7 +775,10 @@ public sealed class SonioxPlugin
     // Model catalog
 
     /// <summary>Loads the selected region's model list and caches it for that region.</summary>
-    internal async Task<SonioxCatalog> RefreshCatalogAsync(CancellationToken ct)
+    internal Task<SonioxCatalog> RefreshCatalogAsync(CancellationToken ct) =>
+        RefreshCatalogAsync(automatic: false, ct);
+
+    private async Task<SonioxCatalog> RefreshCatalogAsync(bool automatic, CancellationToken ct)
     {
         var settings = CaptureSettings();
         if (string.IsNullOrEmpty(settings.ApiKey))
@@ -789,12 +802,17 @@ public sealed class SonioxPlugin
         if (models.Count == 0)
             throw new JsonException("Soniox returned no transcription models.");
 
-        var catalog = new SonioxCatalog(settings.Region.Id, _timeProvider.GetUtcNow(), models);
+        var catalog = new SonioxCatalog(settings.Region.Id, _catalogRefresh.UtcNow, models);
         lock (_settingsLock)
         {
             // A list fetched with a key or region the user has since replaced must not be cached.
             if (_settingsVersion != settings.Version)
                 throw new SettingsChangedException();
+
+            // Deactivation clears the flag and cancels the background refresh under this lock, so a
+            // cancelled result arrived too late.
+            if (automatic && (!_catalogRefreshActive || ct.IsCancellationRequested))
+                throw new OperationCanceledException(ct);
 
             CommitCatalogLocked(catalog);
         }
@@ -807,7 +825,7 @@ public sealed class SonioxPlugin
         try
         {
             var models = SonioxModels.ParseSttModels(modelsJson);
-            return models.Count == 0 ? null : new SonioxCatalog(regionId, _timeProvider.GetUtcNow(), models);
+            return models.Count == 0 ? null : new SonioxCatalog(regionId, _catalogRefresh.UtcNow, models);
         }
         catch (JsonException ex)
         {
@@ -824,65 +842,84 @@ public sealed class SonioxPlugin
     }
 
     /// <summary>
-    /// Starts a background refresh when no list is cached for this region or the cached one is a
-    /// day old. The current request keeps the cached list or the built-in v6 fallback.
+    /// Starts a background refresh when no list is cached for this region, the cached one is a day
+    /// old or its date lies in the future. Runs on activation, every hour while the plugin is active
+    /// and whenever Soniox is used; the current request keeps the cached list or the built-in v6
+    /// fallback.
     /// </summary>
-    private void RefreshCatalogInBackgroundIfStale()
+    private void RefreshCatalogInBackgroundIfStale() => StartCatalogRefresh(onlyIfStale: true);
+
+    /// <summary>
+    /// Starts a background refresh. <paramref name="onlyIfStale" /> is false after a key or region
+    /// change, which replaces a running refresh and skips the pause after a failure.
+    /// </summary>
+    private void StartCatalogRefresh(bool onlyIfStale)
     {
         var host = _host;
-        if (!_backgroundCatalogRefresh || host is null || !IsConfigured)
+        if (host is null || !_catalogRefresh.Enabled)
             return;
 
-        var now = _timeProvider.GetUtcNow();
-        if (CurrentCatalog is { } catalog && catalog.FetchedAt <= now && now - catalog.FetchedAt < s_catalogMaximumAge)
-            return;
-
-        long version;
+        // Under the lock deactivation takes to stop the refreshes: this either starts its refresh
+        // before deactivation cancels it, or starts none.
         lock (_settingsLock)
         {
-            // A failure backs off only the key and region it failed with; a change retries at once.
-            version = _settingsVersion;
-            if (_catalogRetryVersion == version && now.UtcTicks < _catalogRetryAfterTicks)
+            if (!_catalogRefreshActive || !IsConfigured)
                 return;
+
+            var version = _settingsVersion;
+            if (onlyIfStale)
+            {
+                if (!_catalogRefresh.IsStale(CurrentCatalog?.FetchedAt))
+                    return;
+
+                // One refresh at a time, and after a failure a pause, so a dictation never waits for
+                // or repeats one. A failure backs off only the key and region it failed with.
+                if (!_catalogRefresh.Current.IsCompleted
+                    || (_catalogRetryVersion == version
+                        && _catalogRefresh.UtcNow.UtcTicks < _catalogRetryAfterTicks))
+                    return;
+            }
+
+            _catalogRefresh.Start(
+                async ct =>
+                {
+                    await RefreshCatalogAsync(automatic: true, ct);
+                    // An open settings panel reloads so the Automatic label and versions match the new list.
+                    host.NotifyCapabilitiesChanged();
+                },
+                ex => OnCatalogRefreshFailed(host, version, ex));
+        }
+    }
+
+    private void OnCatalogRefreshFailed(IPluginHostServices host, long version, Exception ex)
+    {
+        lock (_settingsLock)
+        {
+            // Versions only grow, so this also skips a refresh that failed because the settings
+            // changed under it.
+            if (_settingsVersion == version)
+            {
+                _catalogRetryVersion = version;
+                _catalogRetryAfterTicks = (_catalogRefresh.UtcNow + s_catalogRetryDelay).UtcTicks;
+            }
         }
 
-        if (Interlocked.CompareExchange(ref _catalogRefreshQueued, 1, 0) != 0)
-            return;
+        host.Log(PluginLogLevel.Warning, $"Soniox model list refresh failed: {ex.Message}");
+    }
 
-        var token = _backgroundCts.Token;
-        Volatile.Write(ref _catalogRefreshTask, Task.Run(async () =>
-        {
-            try
-            {
-                await RefreshCatalogAsync(token);
-                // An open settings panel reloads so the Automatic label and versions match the new list.
-                host.NotifyCapabilitiesChanged();
-            }
-            catch (Exception ex)
-            {
-                lock (_settingsLock)
-                {
-                    // Versions only grow, so this also skips a refresh that failed because the
-                    // settings changed under it.
-                    if (_settingsVersion == version)
-                    {
-                        _catalogRetryVersion = version;
-                        _catalogRetryAfterTicks = (_timeProvider.GetUtcNow() + s_catalogRetryDelay).UtcTicks;
-                    }
-                }
+    /// <summary>Stops the hourly checks, cancels a running refresh and waits for it to end.</summary>
+    private Task StopCatalogRefreshAsync()
+    {
+        lock (_settingsLock)
+            _catalogRefreshActive = false;
 
-                if (!token.IsCancellationRequested)
-                    host.Log(PluginLogLevel.Warning, $"Soniox model list refresh failed: {ex.Message}");
-            }
-            finally
-            {
-                Volatile.Write(ref _catalogRefreshQueued, 0);
-            }
-        }, CancellationToken.None));
+        _catalogRefresh.StopRechecks();
+        _catalogRefresh.Cancel();
+        return _catalogRefresh.Current;
     }
 
     /// <summary>Tests await this task to observe the background catalog refresh deterministically.</summary>
-    internal Task CatalogRefreshTask => Volatile.Read(ref _catalogRefreshTask);
+    internal Task CatalogRefreshTask => _catalogRefresh.Current;
 
     private sealed class SettingsChangedException() : Exception("Soniox settings changed while the model list was loading.");
 
@@ -1372,9 +1409,10 @@ public sealed class SonioxPlugin
 
     public void Dispose()
     {
-        _backgroundCts.Cancel();
+        lock (_settingsLock)
+            _catalogRefreshActive = false;
+        _catalogRefresh.Dispose();
         _httpClient.Dispose();
         _apiKeyWriteLock.Dispose();
-        _backgroundCts.Dispose();
     }
 }
