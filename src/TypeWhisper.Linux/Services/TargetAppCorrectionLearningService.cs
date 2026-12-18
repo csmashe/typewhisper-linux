@@ -66,6 +66,11 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // the field (Wayland can return from the injection tool before the app has applied it).
     private static readonly TimeSpan s_defaultBaselineRetryDelay = TimeSpan.FromMilliseconds(150);
 
+    // How soon after a text change the field is read again. Not reset by further changes, so
+    // typing reads at most this often. A chat field that Enter empties no longer holds the
+    // correction; this read keeps it.
+    private static readonly TimeSpan s_defaultTextSnapshotDelay = TimeSpan.FromMilliseconds(200);
+
     // How long a cold-start arm waits for the first-contact poke sweep before bootstrapping
     // focus. The sweep normally finishes in milliseconds; this only caps the wait when some
     // app on the bus is hung (its calls each time out) — proceeding without its unlock is
@@ -88,6 +93,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     private readonly TimeSpan _trackingWindow;
     private readonly TimeSpan _idleCommitDelay;
     private readonly TimeSpan _baselineRetryDelay;
+    private readonly TimeSpan _textSnapshotDelay;
 
     private ArmedState? _armed;
 
@@ -101,6 +107,8 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     private int _armEntrySequence;
     private bool _disposed;
     private Timer? _idleTimer;
+    private Timer? _snapshotTimer;
+    private bool _snapshotPending;
     private bool _initialized;
 
     // Skip reasons already surfaced to the error log — once per distinct reason, so the
@@ -115,6 +123,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // Commits are chained onto this task (see CommitInBackground) so awaiting it covers every
     // scheduled commit, not just the last-started one.
     internal Task? LastCommitTask { get; private set; }
+
+    // Tail of the chain that serializes every commit and text snapshot, so no two of them read
+    // the field or touch an ArmedState at once. Guarded by _gate.
+    private Task _readChain = Task.CompletedTask;
+
+    // Test seam: the most recently scheduled text snapshot (see OnSnapshotDue).
+    internal Task? LastSnapshotTask { get; private set; }
 
     // Test seam: the most recently scheduled start/stop reconcile. Reconciles serialize on
     // _listenGate, so awaiting the last-assigned task guarantees all prior ones have finished.
@@ -137,6 +152,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             s_defaultTrackingWindow,
             s_defaultIdleCommitDelay,
             s_defaultBaselineRetryDelay,
+            s_defaultTextSnapshotDelay,
             windowFrames
         )
     {
@@ -152,6 +168,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         TimeSpan trackingWindow,
         TimeSpan idleCommitDelay,
         TimeSpan baselineRetryDelay,
+        TimeSpan textSnapshotDelay,
         IWindowFrameLocator? windowFrames = null
     )
     {
@@ -163,6 +180,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         _trackingWindow = trackingWindow;
         _idleCommitDelay = idleCommitDelay;
         _baselineRetryDelay = baselineRetryDelay;
+        _textSnapshotDelay = textSnapshotDelay;
     }
 
     /// <summary>
@@ -662,6 +680,21 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             string.Equals(remOriginals[index], remReplacements[index], StringComparison.Ordinal);
     }
 
+    // Whether the suggestion repeats a one-word correction this session already learned, which
+    // SplitAtLearnedWords drops as settled.
+    private static bool RepeatsLearnedWord(
+        CorrectionSuggestion suggestion,
+        Dictionary<string, LearnedEntry> learned
+    )
+    {
+        var replacements = suggestion.Replacement.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return suggestion.Original.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Any(original =>
+                learned.TryGetValue(original, out var known)
+                && replacements.Contains(known.Replacement, StringComparer.Ordinal)
+            );
+    }
+
     /// <summary>
     ///     Pure gate for whether a dictation insertion should arm target-app learning:
     ///     the feature is on, the text went into the field directly (typed or pasted — not
@@ -779,6 +812,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             }
 
             _armed.Edited = true;
+            _armed.TextChanges++;
             _idleTimer ??= new Timer(
                 static state =>
                 {
@@ -790,7 +824,135 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 Timeout.InfiniteTimeSpan
             );
             _idleTimer.Change(_idleCommitDelay, Timeout.InfiniteTimeSpan);
+
+            if (_snapshotPending)
+            {
+                return;
+            }
+
+            _snapshotPending = true;
+            _snapshotTimer ??= new Timer(
+                static state =>
+                {
+                    var token = (TimerToken)state!;
+                    token.Owner.OnSnapshotDue(token.Generation);
+                },
+                new TimerToken(this, _armed.Generation),
+                Timeout.InfiniteTimeSpan,
+                Timeout.InfiniteTimeSpan
+            );
+            _snapshotTimer.Change(_textSnapshotDelay, Timeout.InfiniteTimeSpan);
         }
+    }
+
+    private void OnSnapshotDue(int generation)
+    {
+        lock (_gate)
+        {
+            var state = _armed;
+            if (state is null || state.Generation != generation)
+            {
+                return;
+            }
+
+            _readChain = _readChain
+                .ContinueWith(_ => SnapshotTextAsync(state), TaskScheduler.Default)
+                .Unwrap();
+            LastSnapshotTask = _readChain;
+        }
+    }
+
+    // Remembers the field's latest text. An emptied field most likely means Enter sent it, so the
+    // text it held is learned from at once, before a next draft can replace it. Tracking ends if
+    // that text holds a learned correction; otherwise the user may be clearing to retype.
+    private async Task SnapshotTextAsync(ArmedState state)
+    {
+        try
+        {
+            int changesAtRead;
+            lock (_gate)
+            {
+                if (!ReferenceEquals(_armed, state))
+                {
+                    return;
+                }
+
+                changesAtRead = state.TextChanges;
+
+                // Pending until now, so a slow read can't pile snapshots up behind it; changes
+                // from here on schedule the next one, so the read after the last edit still runs.
+                _snapshotPending = false;
+            }
+
+            if (IsOptedOut())
+            {
+                return;
+            }
+
+            // Fail closed like the commit read: the element may have become a password field.
+            if (await _client.IsPasswordFieldAsync(state.Element).ConfigureAwait(false) != false)
+            {
+                return;
+            }
+
+            if (!IsArmed(state) || IsOptedOut())
+            {
+                return;
+            }
+
+            var text = await _client.TryReadTextAsync(state.Element, MaxTrackedTextLength)
+                .ConfigureAwait(false);
+            if (text is null)
+            {
+                return;
+            }
+
+            if (!IsEmptied(text))
+            {
+                state.LastText = text;
+                state.LastTextChanges = changesAtRead;
+                return;
+            }
+
+            if (TextBeforeEmptied(state) is not { } sentText)
+            {
+                return;
+            }
+
+            // Already inside the serialized chain, so commit inline.
+            await CommitAndFinishAsync(state, sentText).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[TargetAppLearning] Text snapshot failed: {ex.Message}");
+        }
+    }
+
+    private bool IsArmed(ArmedState state)
+    {
+        lock (_gate)
+        {
+            return ReferenceEquals(_armed, state);
+        }
+    }
+
+    // The last snapshot's text, if only the emptying change came after that read started; edits in
+    // between (finishing a word, undoing the fix) are unknown, so a stale snapshot is dropped.
+    // Changes stop being counted once tracking ends, so the count proves nothing then.
+    private string? TextBeforeEmptied(ArmedState state)
+    {
+        lock (_gate)
+        {
+            return ReferenceEquals(_armed, state) && state.TextChanges - state.LastTextChanges <= 1
+                ? state.LastText
+                : null;
+        }
+    }
+
+    // A chat field that Enter sent reads as blank afterwards.
+    private static bool IsEmptied(string text)
+    {
+        return string.IsNullOrWhiteSpace(text);
     }
 
     private void OnFocusChanged(AtSpiElementRef element)
@@ -877,50 +1039,56 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             }
 
             // Serialize commits: a non-final idle commit can race a final focus-out commit,
-            // and both read the field and call LearnCorrection. Chaining onto LastCommitTask
-            // guarantees the previous commit finishes first, so awaiting LastCommitTask covers
-            // every scheduled commit.
-            LastCommitTask = (LastCommitTask ?? Task.CompletedTask)
-                .ContinueWith(_ => CommitAsync(state), TaskScheduler.Default)
+            // and both read the field and call LearnCorrection. Chaining onto _readChain
+            // guarantees the previous commit or snapshot finishes first, so awaiting
+            // LastCommitTask covers every scheduled commit.
+            _readChain = _readChain
+                .ContinueWith(_ => CommitAndFinishAsync(state), TaskScheduler.Default)
                 .Unwrap();
+            LastCommitTask = _readChain;
         }
     }
 
-    private async Task CommitAsync(ArmedState state)
+    // Ends tracking when the commit found the field sent holding a correction this session learned
+    // (now, or by an earlier idle commit). Commits already queued for this state must not read the
+    // next draft.
+    private async Task CommitAndFinishAsync(ArmedState state, string? sentText = null)
+    {
+        if (!await CommitAsync(state, sentText).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        state.SentWithCorrection = true;
+        lock (_gate)
+        {
+            if (ReferenceEquals(_armed, state))
+            {
+                DropArmed();
+                StopTimers();
+            }
+        }
+    }
+
+    // sentText: the text an emptied field held before it was sent, instead of reading the field.
+    // Returns whether the field was sent holding a correction this session has learned.
+    private async Task<bool> CommitAsync(ArmedState state, string? sentText = null)
     {
         try
         {
             // A commit may have been queued before the user opted out; never read the field
             // or learn once the feature is disabled (or the service is being torn down).
-            if (IsOptedOut())
+            if (IsOptedOut() || state.SentWithCorrection)
             {
-                return;
+                return false;
             }
 
-            // Re-check the role right before the final read: up to the whole tracking window
-            // has passed since arming, and the element can have become a password field in
-            // that time (role flip, or the toolkit recycling the object path for a new
-            // widget). Fail closed on indeterminate, mirroring the arm-time guard.
-            if (await _client.IsPasswordFieldAsync(state.Element).ConfigureAwait(false) != false)
-            {
-                Trace.WriteLine(
-                    "[TargetAppLearning] Element is no longer positively non-password at commit; dropping."
-                );
-                return;
-            }
-
-            // The role read above awaited: a disable during it isn't serialized with this commit,
-            // so re-check before reading the field text — never read a target field after opt-out.
-            if (IsOptedOut())
-            {
-                return;
-            }
-
-            var finalText = await _client.TryReadTextAsync(state.Element, MaxTrackedTextLength)
-                .ConfigureAwait(false);
+            var (finalText, sent) = sentText is not null
+                ? (sentText, true)
+                : await ReadFinalTextAsync(state).ConfigureAwait(false);
             if (finalText is null || string.Equals(finalText, state.Baseline, StringComparison.Ordinal))
             {
-                return;
+                return false;
             }
 
             // Confine the diff to the dictated span: find the inserted text inside the baseline
@@ -940,7 +1108,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             if (editedSpan is null
                 || string.Equals(state.InsertedText, editedSpan, StringComparison.Ordinal))
             {
-                return;
+                return false;
             }
 
             var suggestions = CorrectionSuggestionService.GenerateSuggestions(
@@ -949,8 +1117,10 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             );
 
             var batch = new List<CorrectionSuggestion>();
+            var holdsLearnedCorrection = false;
             foreach (var suggestion in suggestions)
             {
+                holdsLearnedCorrection |= RepeatsLearnedWord(suggestion, state.LearnedByOriginal);
                 // De-fuse any edit already learned this session from the genuinely new one (see
                 // SplitAtLearnedWords) before applying the gates below.
                 foreach (var (original, replacement) in SplitAtLearnedWords(
@@ -979,6 +1149,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                         // TimesCorrected.
                         if (string.Equals(previous.Replacement, replacement, StringComparison.Ordinal))
                         {
+                            holdsLearnedCorrection = true;
                             continue;
                         }
 
@@ -1000,7 +1171,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
             if (batch.Count == 0)
             {
-                return;
+                return sent && holdsLearnedCorrection;
             }
 
             // Entries this session already created are the only ones the dictionary may overwrite
@@ -1014,7 +1185,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             // window down to nothing.
             if (IsOptedOut())
             {
-                return;
+                return false;
             }
 
             var learned = _dictionary.LearnCorrections(batch, replaceableIds);
@@ -1022,7 +1193,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             {
                 // The dictionary rejected every pair (unsafe token, existing non-session entry):
                 // record nothing as learned so a later commit doesn't treat it as settled.
-                return;
+                return sent && holdsLearnedCorrection;
             }
 
             foreach (var entry in learned)
@@ -1062,11 +1233,46 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             RaiseCorrectionsLearned(
                 new LearnedCorrectionsBatch(learned, extents) { TargetWindowFrame = windowFrame }
             );
+            return sent;
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"[TargetAppLearning] Commit failed: {ex.Message}");
+            return false;
         }
+    }
+
+    // The field's text at commit, or null when it can't or mustn't be read; Sent when the field
+    // read as emptied and the text is what it held before.
+    private async Task<(string? Text, bool Sent)> ReadFinalTextAsync(ArmedState state)
+    {
+        // Re-check the role right before the final read: up to the whole tracking window
+        // has passed since arming, and the element can have become a password field in
+        // that time (role flip, or the toolkit recycling the object path for a new
+        // widget). Fail closed on indeterminate, mirroring the arm-time guard.
+        if (await _client.IsPasswordFieldAsync(state.Element).ConfigureAwait(false) != false)
+        {
+            Trace.WriteLine(
+                "[TargetAppLearning] Element is no longer positively non-password at commit; dropping."
+            );
+            return (null, false);
+        }
+
+        // The role read above awaited: a disable during it isn't serialized with this commit,
+        // so re-check before reading the field text — never read a target field after opt-out.
+        if (IsOptedOut())
+        {
+            return (null, false);
+        }
+
+        var finalText = await _client.TryReadTextAsync(state.Element, MaxTrackedTextLength)
+            .ConfigureAwait(false);
+
+        // Enter sent and emptied a chat field, so only the last text read before that can hold
+        // the user's correction. Without one, there is nothing to learn.
+        return finalText is not null && IsEmptied(finalText)
+            ? (TextBeforeEmptied(state), true)
+            : (finalText, false);
     }
 
     // Confines the diff to the dictated span: locate the inserted text within the baseline and
@@ -1203,6 +1409,9 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         _idleTimer = null;
         _timeoutTimer?.Dispose();
         _timeoutTimer = null;
+        _snapshotTimer?.Dispose();
+        _snapshotTimer = null;
+        _snapshotPending = false;
     }
 
     private void LogSkipOnce(string message)
@@ -1250,6 +1459,19 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         public string InsertedText { get; } = insertedText;
         public int Generation { get; } = generation;
         public bool Edited { get; set; }
+
+        // Text-changed events seen while armed. Guarded by _gate.
+        public int TextChanges { get; set; }
+
+        // The field's latest non-empty text, from the snapshots taken after text changes, and the
+        // TextChanges count when that read started. Touched only inside the serialized read chain,
+        // so they need no synchronization.
+        public string? LastText { get; set; }
+        public int LastTextChanges { get; set; }
+
+        // Set when the field was sent holding a correction learned this session; tracking ends
+        // then. Touched only inside the serialized read chain.
+        public bool SentWithCorrection { get; set; }
 
         // Frame-locator handle of the window the dictation landed in, for anchoring feedback when
         // the element has no global extents. Awaited only at commit so the lookup never delays arming.
