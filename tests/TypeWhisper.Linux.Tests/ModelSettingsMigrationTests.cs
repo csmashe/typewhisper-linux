@@ -71,4 +71,82 @@ public sealed class ModelSettingsMigrationTests
         Assert.Equal("voxtral", profile.Id);
         Assert.Equal("plugin:com.typewhisper.voxtral:voxtral-mini-transcribe-3-0", profile.TranscriptionModelOverride);
     }
+
+    private const string Cohere032026 = "plugin:com.typewhisper.cohere:cohere-transcribe-03-2026";
+    private const string Cohere2 = "plugin:com.typewhisper.cohere:cohere-transcribe-2.0";
+
+    [Fact]
+    public void ApplyOneTimeModelMoves_MovesCohere032026ToTranscribe2Once()
+    {
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings
+        {
+            SelectedModelId = Cohere032026,
+            FileTranscriptionEngineOverride = "cohere",
+            FileTranscriptionModelOverride = "cohere-transcribe-03-2026",
+            WatchFolderEngineOverride = "com.typewhisper.groq",
+            WatchFolderModelOverride = "cohere-transcribe-03-2026",
+            CompletedModelMigrations = ["earlier-move"],
+        });
+        var (profiles, updated) = CreateProfiles(
+            new Profile { Id = "cohere", Name = "Cohere", TranscriptionModelOverride = Cohere032026 },
+            new Profile { Id = "nano", Name = "Nano", TranscriptionModelOverride = "plugin:com.typewhisper.cohere:cohere-transcribe-2.0-nano" },
+            new Profile { Id = "global", Name = "Global" });
+        using var models = new ModelManagerService(TestPluginManagerFactory.Create(), settings.Object);
+
+        models.ApplyOneTimeModelMoves(profiles.Object);
+
+        var current = settings.Object.Current;
+        Assert.Equal(Cohere2, current.SelectedModelId);
+        Assert.Equal("cohere-transcribe-2.0", current.FileTranscriptionModelOverride);
+        // A bare ID belongs to the override's engine, so another engine's model is left alone.
+        Assert.Equal("cohere-transcribe-03-2026", current.WatchFolderModelOverride);
+        Assert.Equal(["earlier-move", "cohere-transcribe-2"], current.CompletedModelMigrations);
+        var profile = Assert.Single(updated);
+        Assert.Equal("cohere", profile.Id);
+        Assert.Equal(Cohere2, profile.TranscriptionModelOverride);
+    }
+
+    [Fact]
+    public void ApplyOneTimeModelMoves_KeepsACohere032026ChoiceMadeAfterTheMove()
+    {
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings
+        {
+            SelectedModelId = Cohere032026,
+            CompletedModelMigrations = ["cohere-transcribe-2"],
+        });
+        var (profiles, updated) = CreateProfiles(
+            new Profile { Id = "cohere", Name = "Cohere", TranscriptionModelOverride = Cohere032026 });
+        using var models = new ModelManagerService(TestPluginManagerFactory.Create(), settings.Object);
+
+        models.ApplyOneTimeModelMoves(profiles.Object);
+
+        Assert.Equal(Cohere032026, settings.Object.Current.SelectedModelId);
+        Assert.Empty(updated);
+        settings.Verify(service => service.Update(It.IsAny<Func<AppSettings, AppSettings>>()), Times.Never);
+    }
+
+    [Fact]
+    public void ApplyOneTimeModelMoves_OnAFreshInstall_OnlyRecordsTheMove()
+    {
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings());
+        var (profiles, updated) = CreateProfiles();
+        using var models = new ModelManagerService(TestPluginManagerFactory.Create(), settings.Object);
+
+        models.ApplyOneTimeModelMoves(profiles.Object);
+        models.ApplyOneTimeModelMoves(profiles.Object);
+
+        Assert.Null(settings.Object.Current.SelectedModelId);
+        Assert.Equal(["cohere-transcribe-2"], settings.Object.Current.CompletedModelMigrations);
+        Assert.Empty(updated);
+        settings.Verify(service => service.Update(It.IsAny<Func<AppSettings, AppSettings>>()), Times.Once);
+    }
+
+    private static (Mock<IProfileService> Service, List<Profile> Updated) CreateProfiles(params Profile[] profiles)
+    {
+        var service = new Mock<IProfileService>();
+        service.SetupGet(s => s.Profiles).Returns(profiles);
+        var updated = new List<Profile>();
+        service.Setup(s => s.UpdateProfile(It.IsAny<Profile>())).Callback<Profile>(updated.Add);
+        return (service, updated);
+    }
 }

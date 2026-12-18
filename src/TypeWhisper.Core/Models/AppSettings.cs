@@ -96,6 +96,9 @@ public record AppSettings
 
     // Model
     public string? SelectedModelId { get; init; }
+
+    // One-time model moves already applied, so a later choice of the old model sticks.
+    public string[] CompletedModelMigrations { get; init; } = [];
     public string LocalModelAcceleration { get; init; } = LocalModelAccelerationAuto;
 
     // Custom on-disk location for large local model assets. Null = default app-data path.
