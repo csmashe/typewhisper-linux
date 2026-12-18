@@ -1546,6 +1546,7 @@ public sealed partial class HttpApiService : IDisposable
 
     private (int, string) HandleModels()
     {
+        var selectedModelId = _models.ResolveCurrentModelId(_settings.Current.SelectedModelId);
         var models = _models.PluginManager.TranscriptionEngines.SelectMany(engine =>
             engine.TranscriptionModels.Select(model =>
             {
@@ -1561,7 +1562,7 @@ public sealed partial class HttpApiService : IDisposable
                     // Null when the engine declares translation only engine-wide (see /v1/status).
                     supportsTranslation = model.SupportsTranslation,
                     downloaded = _models.IsDownloaded(id),
-                    selected = _settings.Current.SelectedModelId == id,
+                    selected = selectedModelId == id,
                     active = _models.ActiveModelId == id,
                     status = _models.IsDownloaded(id) ? "ready"
                         : engine.SupportsModelDownload ? "not_downloaded"
@@ -1715,7 +1716,7 @@ public sealed partial class HttpApiService : IDisposable
         }
 
         var id = ResolveRequestedModelId(engine, model)!;
-        if (_settings.Current.SelectedModelId == id)
+        if (_models.ResolveCurrentModelId(_settings.Current.SelectedModelId) == id)
         {
             return (409, Serialize(new { error = "The selected model cannot be deleted" }));
         }
@@ -3070,14 +3071,14 @@ public sealed partial class HttpApiService : IDisposable
         );
     }
 
-    private string? ResolveRequestedModelId(string? requestedEngine, string? requestedModel)
+    internal string? ResolveRequestedModelId(string? requestedEngine, string? requestedModel)
     {
         if (
             !string.IsNullOrWhiteSpace(requestedModel)
             && ModelManagerService.IsPluginModel(requestedModel)
         )
         {
-            return requestedModel;
+            return _models.ResolveCurrentModelId(requestedModel);
         }
 
         if (!string.IsNullOrWhiteSpace(requestedEngine))
@@ -3102,10 +3103,11 @@ public sealed partial class HttpApiService : IDisposable
             var model = string.IsNullOrWhiteSpace(requestedModel)
                 ? engine.SelectedModelId ?? (engine.TranscriptionModels.Count > 0 ? engine.TranscriptionModels[0] : null)?.Id
                 : requestedModel;
-            if (
-                string.IsNullOrWhiteSpace(model)
-                || engine.TranscriptionModels.All(candidate => candidate.Id != model)
-            )
+            // A retired ID resolves to its current model.
+            var current = string.IsNullOrWhiteSpace(model)
+                ? null
+                : ModelManagerService.FindTranscriptionModel(engine.TranscriptionModels, model);
+            if (current is null)
             {
                 throw new HttpApiRequestException(
                     404,
@@ -3113,22 +3115,19 @@ public sealed partial class HttpApiService : IDisposable
                 );
             }
 
-            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), model);
+            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), current.Id);
         }
 
         if (string.IsNullOrWhiteSpace(requestedModel))
         {
-            return _settings.Current.SelectedModelId;
+            return _models.ResolveCurrentModelId(_settings.Current.SelectedModelId);
         }
 
         // A bare model id is no longer globally unique: multiple engines/profiles
         // can advertise the same id. Don't silently route to the first match —
         // require the caller to disambiguate with an explicit engine.
-        var matches = _models
-            .PluginManager.TranscriptionEngines.Where(candidate =>
-                candidate.TranscriptionModels.Any(model => model.Id == requestedModel)
-            )
-            .ToList();
+        var matches = ModelManagerService.FindTranscriptionModels(_models.PluginManager.TranscriptionEngines, requestedModel);
+
         return matches.Count switch
         {
             0 => throw new HttpApiRequestException(404, $"Unknown model: {requestedModel}"),
@@ -3137,7 +3136,7 @@ public sealed partial class HttpApiService : IDisposable
                 $"Ambiguous model '{requestedModel}': provided by multiple engines. "
                     + "Specify the engine explicitly or use the full plugin-qualified model id."
             ),
-            _ => ModelManagerService.GetPluginModelId(matches[0].GetTranscriptionSelectionId(), requestedModel),
+            _ => ModelManagerService.GetPluginModelId(matches[0].Engine.GetTranscriptionSelectionId(), matches[0].Model.Id),
         };
     }
 
@@ -3201,7 +3200,9 @@ public sealed partial class HttpApiService : IDisposable
 
     // The model's declaration wins, so an unconfigured engine reports that, not a refusal.
     private static bool CanTranslate(ITranscriptionEngineRole plugin) =>
-        plugin.TranscriptionModels.FirstOrDefault(model => model.Id == plugin.SelectedModelId)?.SupportsTranslation
+        (plugin.SelectedModelId is { } selected
+            ? ModelManagerService.FindTranscriptionModel(plugin.TranscriptionModels, selected)
+            : null)?.SupportsTranslation
         ?? plugin.SupportsTranslation;
 
     private static string Serialize<T>(T value)

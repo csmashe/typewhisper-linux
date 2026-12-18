@@ -330,14 +330,18 @@ public sealed partial class DictationOrchestrator
                     record = record with { EngineUsed = plugin.ProviderId, ModelUsed = plugin.SelectedModelId };
                     supportsTranslation = plugin.SupportsTranslation;
                     (selection, languageHints) = plugin.ResolveEffectiveLanguage(selection, languageHints);
-                    result = await plugin.TranscribeAsync(
-                        wav,
-                        selection,
-                        languageHints,
-                        translate,
-                        TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
-                        ct
-                    );
+                    // The saved audio of a failed dictation is transcribed as the dictation it was.
+                    using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
+                    {
+                        result = await plugin.TranscribeAsync(
+                            wav,
+                            selection,
+                            languageHints,
+                            translate,
+                            TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
+                            ct
+                        );
+                    }
                     transcriptionSeconds = Stopwatch.GetElapsedTime(transcriptionStarted).TotalSeconds;
                 }
                 rawText = SelectRawTextWithPreviewFallback(result.Text, "", out _);

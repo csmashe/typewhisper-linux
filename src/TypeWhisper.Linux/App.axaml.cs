@@ -1709,7 +1709,7 @@ public class App : Application
                 {
                     var settings = services.GetRequiredService<ISettingsService>();
                     var modelManager = services.GetRequiredService<ModelManagerService>();
-                    var selectedModel = settings.Current.SelectedModelId;
+                    var selectedModel = modelManager.ResolveCurrentModelId(settings.Current.SelectedModelId);
                     if (
                         !string.IsNullOrEmpty(selectedModel)
                         && modelManager.IsDownloaded(selectedModel)

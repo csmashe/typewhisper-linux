@@ -1,3 +1,4 @@
+using System.Reflection;
 using Moq;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
@@ -6,6 +7,8 @@ using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.ViewModels.Sections;
+using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.Tests;
 using Xunit;
 
@@ -807,6 +810,99 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
         sut.SaveProfileCommand.Execute(null);
 
         Assert.Equal(ProfileContextMatchMode.Any, service.Profiles.Single(profile => profile.Id == legacy.Id).ContextMatchMode);
+    }
+
+    [Fact]
+    public void SelectingAProfileWithARetiredModelShowsAndSavesTheCurrentModel()
+    {
+        var service = CreateProfileService();
+        using var pluginManager = CreatePluginManager();
+        PluginManagerTestAccess.SetTranscriptionEngines(pluginManager, [new RenamedModelEngine()]);
+        var sut = new ProfilesSectionViewModel(
+            service,
+            CreateActiveWindowService().Object,
+            pluginManager,
+            new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")),
+            _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(),
+            new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(),
+            _uiOperations
+        );
+        var profile = new Profile
+        {
+            Id = "renamed",
+            Name = "Renamed",
+            ProcessNames = ["firefox"],
+            TranscriptionModelOverride = "plugin:test.renamed:model-v1",
+        };
+        service.AddProfile(profile);
+
+        sut.SelectedProfile = profile;
+
+        Assert.Equal("plugin:test.renamed:model-v2", sut.EditModelId);
+        sut.SaveProfileCommand.Execute(null);
+        Assert.Equal(
+            "plugin:test.renamed:model-v2",
+            service.Profiles.Single(saved => saved.Id == "renamed").TranscriptionModelOverride
+        );
+    }
+
+    [Fact]
+    public void ARetiredModelSurvivesTheCatalogArrivingAfterTheProfileWasSelected()
+    {
+        var service = CreateProfileService();
+        using var pluginManager = CreatePluginManager();
+        var sut = new ProfilesSectionViewModel(
+            service,
+            CreateActiveWindowService().Object,
+            pluginManager,
+            new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")),
+            _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(),
+            new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(),
+            _uiOperations
+        );
+        var profile = new Profile
+        {
+            Id = "renamed",
+            Name = "Renamed",
+            ProcessNames = ["firefox"],
+            TranscriptionModelOverride = "plugin:test.renamed:model-v1",
+        };
+        service.AddProfile(profile);
+        sut.SelectedProfile = profile;
+
+        PluginManagerTestAccess.SetTranscriptionEngines(pluginManager, [new RenamedModelEngine()]);
+        typeof(ProfilesSectionViewModel)
+            .GetMethod("RefreshModelOptions", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(sut, null);
+
+        Assert.Equal("plugin:test.renamed:model-v2", sut.EditModelId);
+        sut.SaveProfileCommand.Execute(null);
+        Assert.Equal(
+            "plugin:test.renamed:model-v2",
+            service.Profiles.Single(saved => saved.Id == "renamed").TranscriptionModelOverride
+        );
+    }
+
+    private sealed class RenamedModelEngine : ITranscriptionEngineRole
+    {
+        public string PluginId => "test.renamed";
+        public string ProviderId => "renamed";
+        public string ProviderDisplayName => "Renamed";
+        public bool IsConfigured => true;
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels =>
+            [new("model-v2", "Model v2") { FormerIds = ["model-v1"] }];
+        public string SelectedModelId => "model-v2";
+        public bool SupportsTranslation => false;
+
+        public void SelectModel(string modelId) { }
+
+        public Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct) =>
+            Task.FromResult(new PluginTranscriptionResult("", "en", 0));
     }
 
     [Fact]

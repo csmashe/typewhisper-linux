@@ -186,6 +186,31 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task TheDictationPurposeReachesTheEngineInTheWorkerProcess()
+    {
+        var engine = Engine();
+
+        Assert.Equal("Verbatim", Fields(await engine.TranscribeAsync(s_audio, null, false, null, CancellationToken.None))["purpose"]);
+        using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
+        {
+            Assert.Equal(
+                "Dictation",
+                Fields(await engine.TranscribeAsync(s_audio, null, false, null, CancellationToken.None))["purpose"]
+            );
+            Assert.Equal(
+                "Dictation",
+                Fields(await engine.TranscribeWithLanguageHintsAsync(s_audio, ["de"], false, null, CancellationToken.None))["purpose"]
+            );
+        }
+
+        // The worker returns to the default for the next request.
+        Assert.Equal(
+            "Verbatim",
+            Fields(await engine.TranscribeWithLanguageHintsAsync(s_audio, ["de"], false, null, CancellationToken.None))["purpose"]
+        );
+    }
+
+    [Fact]
     public async Task TheWorkerReadsSettingsOnceAndNeverWritesThem()
     {
         await File.WriteAllTextAsync(SettingsPath, """{ "probe-setting": "from-host", "secret:token": "sealed" }""");

@@ -322,8 +322,15 @@ internal sealed class IsolatedTranscriptionEngine
         CancellationToken ct
     )
     {
+        // The worker sets the purpose again for the engine; Verbatim stays out of the message.
+        var purpose = TranscriptionRequestContext.Purpose == TranscriptionPurpose.Dictation
+            ? TranscriptionWorkerPurposes.Dictation
+            : null;
         var response = await RunAsync(
-            request with { Command = TranscriptionWorkerCommands.Transcribe, ModelId = _inner.SelectedModelId },
+            request with
+            {
+                Command = TranscriptionWorkerCommands.Transcribe, ModelId = _inner.SelectedModelId, Purpose = purpose,
+            },
             audio,
             ct
         ).ConfigureAwait(false);
