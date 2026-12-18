@@ -1417,7 +1417,10 @@ public sealed partial class SherpaOnnxPlugin
     )
     {
         var raw = decode(languageName);
-        if (languageName is not null || s_qwenLanguageOnlyMarker.Match(raw) is not { Success: true } tagOnly)
+        // The period form needs no language set; with one, a spoken "language English." stays.
+        if (languageName is not null)
+            return QwenLanguageMarker().Replace(raw, "").Trim();
+        if (s_qwenLanguageOnlyMarker.Match(raw) is not { Success: true } tagOnly)
             return StripQwenLanguageMarkers(raw);
         var hint = tagOnly.Groups["name"].Value;
         onRetry?.Invoke(hint);

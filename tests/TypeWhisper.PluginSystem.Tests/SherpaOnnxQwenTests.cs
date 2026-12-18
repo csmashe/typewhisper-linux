@@ -317,6 +317,22 @@ public sealed class SherpaOnnxQwenTests : IDisposable
         Assert.Equal(1, calls);
     }
 
+    [Theory]
+    [InlineData(null, "Next, choose your keyboard layout.")]
+    [InlineData("English", "language English. Next, choose your keyboard layout.")]
+    public void DecodeQwenWithLanguageRetry_RemovesThePeriodMarkerOnlyWhenDetectingTheLanguage(
+        string? language,
+        string expected
+    )
+    {
+        var text = SherpaOnnxPlugin.DecodeQwenWithLanguageRetry(
+            _ => "language English. Next, choose your keyboard layout.",
+            language
+        );
+
+        Assert.Equal(expected, text);
+    }
+
     [Fact]
     public void QwenChunks_TileLongAudioInBoundedWindowsWithoutOverlap()
     {
