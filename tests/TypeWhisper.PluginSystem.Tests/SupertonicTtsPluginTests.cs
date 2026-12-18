@@ -638,7 +638,8 @@ public class SupertonicTtsPluginTests
         public string? ActiveAppName => null;
         public IPluginEventBus EventBus { get; } = new TestPluginEventBus();
         public IReadOnlyList<string> AvailableProfileNames => [];
-        public void Log(PluginLogLevel level, string message) { }
+        public Action<PluginLogLevel, string>? OnLog { get; init; }
+        public void Log(PluginLogLevel level, string message) => OnLog?.Invoke(level, message);
         public void NotifyCapabilitiesChanged() => NotifyCapabilitiesChangedCount++;
         public IPluginLocalization Localization { get; } = new TestPluginLocalization();
     }

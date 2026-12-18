@@ -41,14 +41,15 @@ public sealed class SherpaOnnxQwenTests : IDisposable
     }
 
     [Fact]
-    public void Catalog_PinsBothQwenModelsToOneSharedTokenizer()
+    public void Catalog_PinsEveryQwenModelAndTheTwoQwenSizesShareOneTokenizer()
     {
         var catalog = SherpaOnnxPlugin.DefaultModelsForTests;
         var small = catalog.Single(m => m.Id == SherpaOnnxPlugin.Qwen06BModelId);
         var large = catalog.Single(m => m.Id == SherpaOnnxPlugin.Qwen17BModelId);
+        var rumble = catalog.Single(m => m.Id == SherpaOnnxPlugin.RumbleModelId);
 
         // ReSharper disable once ParameterOnlyUsedForPreconditionCheck.Local -- asserting on each model is the test's purpose.
-        Assert.All([small, large], model =>
+        Assert.All([small, large, rumble], model =>
         {
             Assert.Equal(SherpaOnnxPlugin.SherpaModelFamily.Qwen3Asr, model.Family);
             Assert.Equal(s_qwenContent.Keys, model.Files.Select(f => f.FileName));
@@ -64,6 +65,10 @@ public sealed class SherpaOnnxQwenTests : IDisposable
         Assert.Equal(987, small.EstimatedSizeMB);
         Assert.Equal(small.Files.Sum(f => f.SizeBytes) / 1_000_000, small.EstimatedSizeMB);
         Assert.Equal(large.Files.Sum(f => f.SizeBytes) / 1_000_000, large.EstimatedSizeMB);
+        Assert.Equal(rumble.Files.Sum(f => f.SizeBytes) / 1_000_000, rumble.EstimatedSizeMB);
+        Assert.Matches("/resolve/[0-9a-f]{40}/", rumble.Files[0].DownloadUrl);
+        // Unlike the 1.7B model, Rumble detects the language itself.
+        Assert.False(rumble.RequiresExplicitLanguage);
     }
 
     [Fact]
@@ -239,9 +244,77 @@ public sealed class SherpaOnnxQwenTests : IDisposable
     [InlineData("<asr_text>Hello", "Hello")]
     [InlineData("I speak the language English fluently.", "I speak the language English fluently.")]
     [InlineData("  plain text  ", "plain text")]
+    // Rumble-2-Flash ends the marker with a period when no language is set.
+    [InlineData("language German. Raptorium Bergbau scheint profitierter zu sein.", "Raptorium Bergbau scheint profitierter zu sein.")]
+    [InlineData("Someone spilled water on their machine. language English. I, yeah.", "Someone spilled water on their machine. I, yeah.")]
+    [InlineData("Hi. language French. Salut.", "Hi. Salut.")]
+    [InlineData("language Chinese。你好。", "你好。")]
+    [InlineData("你好。language Chinese。多少钱？", "你好。多少钱？")]
+    [InlineData("They teach the language English. Then French.", "They teach the language English. Then French.")]
+    [InlineData("language Python. Next.", "language Python. Next.")]
     public void StripQwenLanguageMarkers_RemovesOnlyTheExportsMarkers(string raw, string expected)
     {
         Assert.Equal(expected, SherpaOnnxPlugin.StripQwenLanguageMarkers(raw));
+    }
+
+    [Theory]
+    [InlineData("language German", "German", "Es leben noch viele Menschen.")]
+    [InlineData("language German.", "German", "Es leben noch viele Menschen.")]
+    [InlineData("language Chinese。", "Chinese", "打开灯。")]
+    [InlineData("language German<asr_text>", "German", "Es leben noch viele Menschen.")]
+    [InlineData("language English language English", "English", "Then again, there was no known way.")]
+    public void DecodeQwenWithLanguageRetry_DecodesAWindowHoldingOnlyTheMarkerAgainInThatLanguage(
+        string tagOnly,
+        string language,
+        string transcript
+    )
+    {
+        var hints = new List<string?>();
+        var retried = new List<string>();
+
+        var text = SherpaOnnxPlugin.DecodeQwenWithLanguageRetry(
+            hint =>
+            {
+                hints.Add(hint);
+                return hint is null ? tagOnly : transcript;
+            },
+            null,
+            retried.Add
+        );
+
+        Assert.Equal(transcript, text);
+        Assert.Equal([null, language], hints);
+        Assert.Equal([language], retried);
+    }
+
+    [Fact]
+    public void DecodeQwenWithLanguageRetry_ReturnsNothingWhenTheRetryIsStillOnlyTheMarker()
+    {
+        var calls = 0;
+
+        var text = SherpaOnnxPlugin.DecodeQwenWithLanguageRetry(_ => ++calls == 1 ? "language German." : "language German", null);
+
+        Assert.Equal("", text);
+        Assert.Equal(2, calls);
+    }
+
+    [Theory]
+    [InlineData("language Chinese。你好。", null, "你好。")]
+    // A language is set, so a bare marker is not retried; the 1.7B export's <asr_text> form is still removed.
+    [InlineData("language German<asr_text>", "German", "")]
+    [InlineData("language Python.", null, "language Python.")]
+    public void DecodeQwenWithLanguageRetry_DecodesOnceUnlessTheWindowHoldsOnlyAnUnhintedMarker(
+        string raw,
+        string? language,
+        string expected
+    )
+    {
+        var calls = 0;
+
+        var text = SherpaOnnxPlugin.DecodeQwenWithLanguageRetry(_ => { calls++; return raw; }, language);
+
+        Assert.Equal(expected, text);
+        Assert.Equal(1, calls);
     }
 
     [Fact]

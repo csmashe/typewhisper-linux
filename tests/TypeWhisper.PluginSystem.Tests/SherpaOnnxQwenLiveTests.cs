@@ -13,7 +13,7 @@ namespace TypeWhisper.PluginSystem.Tests;
 ///     <c>TYPEWHISPER_SHERPA_PLUGIN_DIR</c> the staged Plugins directory (loaded through the host's
 ///     loader as in the app, so the plugin gets its own ONNX Runtime) and
 ///     <c>TYPEWHISPER_SHERPA_RECORDINGS</c> a directory of 16 kHz mono PCM16 WAV files. Downloads the
-///     pinned Qwen3-ASR models (~1 GB and ~2.4 GB) into it if missing, transcribes every recording
+///     pinned Qwen3-ASR models (~1 GB, ~2.4 GB and Rumble-2-Flash's ~660 MB) into it if missing, transcribes every recording
 ///     with each and writes <c>&lt;model&gt;.tsv</c> there. Optional: <c>TYPEWHISPER_QWEN_MODELS</c>
 ///     (comma-separated ids; one per run gives that model's peak memory),
 ///     <c>TYPEWHISPER_QWEN_GAIN</c> (scales every recording, to test quiet input),
@@ -38,7 +38,7 @@ public sealed class SherpaOnnxQwenLiveTests
     public async Task QwenModels_DownloadVerifiedAndTranscribeRecordings()
     {
         var models = (Environment.GetEnvironmentVariable("TYPEWHISPER_QWEN_MODELS")
-                ?? "qwen3-asr-0.6b,qwen3-asr-1.7b")
+                ?? "qwen3-asr-0.6b,qwen3-asr-1.7b,rumble-2-flash")
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var gainText = Environment.GetEnvironmentVariable("TYPEWHISPER_QWEN_GAIN");
         var gain = gainText is null ? 1f : float.Parse(gainText, CultureInfo.InvariantCulture);
@@ -54,7 +54,17 @@ public sealed class SherpaOnnxQwenLiveTests
         var loaded = loader.DiscoverAndLoad([Environment.GetEnvironmentVariable("TYPEWHISPER_SHERPA_PLUGIN_DIR")!]);
         var plugin = (ITranscriptionEnginePlugin)Assert.Single(
             loaded, p => p.Manifest.Id == "com.typewhisper.sherpa-onnx").Instance;
-        await plugin.ActivateAsync(new SupertonicTtsPluginTests.TestPluginHostServices { PluginDataDirectory = LiveDir });
+        var markerRetries = 0;
+        await plugin.ActivateAsync(new SupertonicTtsPluginTests.TestPluginHostServices
+        {
+            PluginDataDirectory = LiveDir,
+            OnLog = (_, message) =>
+            {
+                if (message.Contains("held only the", StringComparison.Ordinal))
+                    // ReSharper disable once AccessToModifiedClosure -- the per-model loop resets this counter on purpose.
+                    Interlocked.Increment(ref markerRetries);
+            },
+        });
         await plugin.ConfigureComputeBackendAsync(backend);
         foreach (var modelId in models)
         {
@@ -76,6 +86,7 @@ public sealed class SherpaOnnxQwenLiveTests
                 + (modelLanguage is null ? "" : $"-{modelLanguage}")
                 + (backend == "cpu" ? "" : $"-{backend}");
 
+            markerRetries = 0;
             var report = new StringBuilder("recording\tseconds\tdecode\ttimings\twer_edits\twer_words\ttext\n");
             double audioSeconds = 0, decodeSeconds = 0;
             int empty = 0, markers = 0, edits = 0, words = 0, scored = 0;
@@ -117,7 +128,7 @@ public sealed class SherpaOnnxQwenLiveTests
             await Console.Out.WriteLineAsync(string.Create(CultureInfo.InvariantCulture,
                 $"{modelId}{suffix} ({plugin.AccelerationStatus.DisplayText}): download {downloadSeconds:0}s, load {loadSeconds:0.0}s, "
                 + $"{audioSeconds:0} s of audio in {decodeSeconds:0} s (RTF {decodeSeconds / Math.Max(1, audioSeconds):0.000}), "
-                + $"{empty} empty, {markers} with markers, WER {(words == 0 ? double.NaN : 100d * edits / words):0.00}% over {scored} references, "
+                + $"{empty} empty, {markers} with markers, {markerRetries} marker-only windows retried, WER {(words == 0 ? double.NaN : 100d * edits / words):0.00}% over {scored} references, "
                 + $"peak RSS {PeakResidentMegabytes()} MB"));
             Assert.Equal(0, markers);
         }
