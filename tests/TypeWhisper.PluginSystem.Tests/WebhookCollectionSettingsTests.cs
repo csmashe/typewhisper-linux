@@ -540,6 +540,7 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK);
         });
         var service = new WebhookService(host, _tempDir, handler);
+        await service.LoadStoredUrlsAsync();
 
         try
         {
@@ -732,6 +733,196 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
         var items = await plugin.GetItemsAsync("not-a-collection");
         Assert.Empty(items);
     }
+
+    private const string PrivateUrl = "https://hooks.example.test/services/T000/B000/private-token";
+
+    [Fact]
+    public async Task SavedUrl_LivesInTheSecretStoreAndSurvivesRestart()
+    {
+        var host = new TestHost(_tempDir);
+        var plugin = await ActivateAsync(host);
+        var id = Guid.NewGuid();
+
+        Assert.True((await plugin.SetItemsAsync(CollectionKey, [Item("Chat", PrivateUrl, id: id.ToString("D"))])).IsSuccess);
+
+        Assert.DoesNotContain("private-token", await File.ReadAllTextAsync(ConfigPath));
+        var secret = Assert.Single(host.Secrets);
+        Assert.StartsWith($"webhook-url:{id:N}:", secret.Key);
+        Assert.Equal(PrivateUrl, secret.Value);
+        Assert.Equal(PrivateUrl, Assert.Single(await plugin.GetItemsAsync(CollectionKey)).Values["url"]);
+        await plugin.DeactivateAsync();
+
+        string? delivered = null;
+        var restarted = new WebhookPlugin((h, dir) => new WebhookService(h, dir, new CapturingHandler(request =>
+        {
+            delivered = request.RequestUri!.AbsoluteUri;
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        })));
+        restarted.SetDataDirectory(_tempDir);
+        await restarted.ActivateAsync(host);
+
+        Assert.Equal(PrivateUrl, Assert.Single(await restarted.GetItemsAsync(CollectionKey)).Values["url"]);
+        Assert.True((await restarted.ExecuteSettingsActionAsync("test:" + id.ToString("N"), CancellationToken.None)).IsSuccess);
+        Assert.Equal(PrivateUrl, delivered);
+    }
+
+    [Fact]
+    public async Task ChangedOrRemovedUrl_ReplacesItsSecret()
+    {
+        var host = new TestHost(_tempDir);
+        var plugin = await ActivateAsync(host);
+        var id = Guid.NewGuid().ToString("D");
+        await plugin.SetItemsAsync(CollectionKey, [Item("Chat", PrivateUrl, id: id)]);
+        var first = Assert.Single(host.Secrets).Key;
+
+        await plugin.SetItemsAsync(CollectionKey, [Item("Renamed", PrivateUrl, id: id)]);
+        Assert.Equal(first, Assert.Single(host.Secrets).Key);
+
+        await plugin.SetItemsAsync(CollectionKey, [Item("Renamed", "https://hooks.example.test/other", id: id)]);
+        var second = Assert.Single(host.Secrets);
+        Assert.NotEqual(first, second.Key);
+        Assert.Equal("https://hooks.example.test/other", second.Value);
+
+        await plugin.SetItemsAsync(CollectionKey, []);
+        Assert.Empty(host.Secrets);
+    }
+
+    [Fact]
+    public async Task FailedUrlSecretWrite_FailsTheSaveAndKeepsTheSavedUrl()
+    {
+        var host = new TestHost(_tempDir);
+        var plugin = await ActivateAsync(host);
+        var id = Guid.NewGuid().ToString("D");
+        await plugin.SetItemsAsync(CollectionKey, [Item("Chat", PrivateUrl, id: id)]);
+        host.StoreSecretException = new IOException("keyring locked");
+
+        var result = await plugin.SetItemsAsync(CollectionKey, [Item("Chat", "https://hooks.example.test/new-token", id: id)]);
+
+        Assert.False(result.IsSuccess);
+        Assert.DoesNotContain("new-token", await File.ReadAllTextAsync(ConfigPath));
+        Assert.Equal(PrivateUrl, Assert.Single(host.Secrets).Value);
+        Assert.Equal(PrivateUrl, Assert.Single(await plugin.GetItemsAsync(CollectionKey)).Values["url"]);
+    }
+
+    [Fact]
+    public async Task UrlSavedByEarlierVersions_MovesToTheSecretStoreAtActivation()
+    {
+        var id = Guid.NewGuid();
+        await WriteLegacyWebhookAsync(id);
+        var host = new TestHost(_tempDir);
+
+        var plugin = await ActivateAsync(host);
+
+        Assert.DoesNotContain("private-token", await File.ReadAllTextAsync(ConfigPath));
+        Assert.Equal(PrivateUrl, Assert.Single(host.Secrets).Value);
+        var item = Assert.Single(await plugin.GetItemsAsync(CollectionKey));
+        Assert.Equal(PrivateUrl, item.Values["url"]);
+        Assert.Equal("true", item.Values["enabled"]);
+    }
+
+    [Fact]
+    public async Task WithoutTheSecretStore_TheLegacyUrlStaysEditableUntilTheNextStart()
+    {
+        var id = Guid.NewGuid();
+        await WriteLegacyWebhookAsync(id);
+        var before = await File.ReadAllTextAsync(ConfigPath);
+        var host = new TestHost(_tempDir) { StoreSecretException = new IOException("keyring locked") };
+
+        var plugin = await ActivateAsync(host);
+        Assert.Equal(before, await File.ReadAllTextAsync(ConfigPath));
+        Assert.Equal(PrivateUrl, Assert.Single(await plugin.GetItemsAsync(CollectionKey)).Values["url"]);
+
+        Assert.True((await plugin.SetItemsAsync(CollectionKey,
+            [Item("Muted", PrivateUrl, enabled: "false", id: id.ToString("D"))])).IsSuccess);
+        var muted = Assert.Single(await plugin.GetItemsAsync(CollectionKey));
+        Assert.Equal(("Muted", "false"), (muted.Values["name"], muted.Values["enabled"]));
+        Assert.False((await plugin.SetItemsAsync(CollectionKey,
+            [Item("Muted", "https://hooks.example.test/new-token", id: id.ToString("D"))])).IsSuccess);
+        Assert.DoesNotContain("new-token", await File.ReadAllTextAsync(ConfigPath));
+        await plugin.DeactivateAsync();
+
+        host.StoreSecretException = null;
+        var retried = await ActivateAsync(host);
+        Assert.DoesNotContain("private-token", await File.ReadAllTextAsync(ConfigPath));
+        Assert.Equal(PrivateUrl, Assert.Single(await retried.GetItemsAsync(CollectionKey)).Values["url"]);
+    }
+
+    [Fact]
+    public async Task InactivePlugin_ShowsAPlaceholderAndKeepsTheStoredUrl()
+    {
+        var host = new TestHost(_tempDir);
+        var active = await ActivateAsync(host);
+        var id = Guid.NewGuid().ToString("D");
+        await active.SetItemsAsync(CollectionKey, [Item("Chat", PrivateUrl, id: id)]);
+        await active.DeactivateAsync();
+        var reference = Assert.Single(host.Secrets).Key;
+
+        var inactive = new WebhookPlugin();
+        inactive.SetDataDirectory(_tempDir);
+        var item = Assert.Single(await inactive.GetItemsAsync(CollectionKey));
+        Assert.Equal(WebhookPlugin.StoredSecretPlaceholder, item.Values["url"]);
+        var values = item.Values.ToDictionary(pair => pair.Key, pair => pair.Value);
+        values["name"] = "Renamed";
+        Assert.True((await inactive.SetItemsAsync(CollectionKey, [new PluginCollectionItem(values)])).IsSuccess);
+
+        var json = await File.ReadAllTextAsync(ConfigPath);
+        Assert.Contains(reference, json);
+        Assert.DoesNotContain("private-token", json);
+        Assert.Equal(PrivateUrl, Assert.Single(await (await ActivateAsync(host)).GetItemsAsync(CollectionKey)).Values["url"]);
+    }
+
+    [Fact]
+    public async Task InactivePlugin_CanReplaceOrRemoveAWebhookWithAStoredUrl()
+    {
+        var host = new TestHost(_tempDir);
+        var active = await ActivateAsync(host);
+        var keptId = Guid.NewGuid().ToString("D");
+        await active.SetItemsAsync(CollectionKey,
+            [Item("Kept", PrivateUrl, id: keptId), Item("Removed", "https://hooks.example.test/removed")]);
+        await active.DeactivateAsync();
+
+        var inactive = new WebhookPlugin();
+        inactive.SetDataDirectory(_tempDir);
+        var result = await inactive.SetItemsAsync(CollectionKey,
+            [Item("Kept", "https://hooks.example.test/replaced", id: keptId)]);
+
+        Assert.True(result.IsSuccess);
+        var json = await File.ReadAllTextAsync(ConfigPath);
+        Assert.DoesNotContain("Removed", json);
+        Assert.Contains("replaced", json);
+    }
+
+    [Fact]
+    public async Task PlaceholderWithoutAStoredUrl_IsRejected()
+    {
+        var plugin = await ActivateAsync(new TestHost(_tempDir));
+
+        var result = await plugin.SetItemsAsync(CollectionKey, [Item("Chat", WebhookPlugin.StoredSecretPlaceholder)]);
+
+        Assert.False(result.IsSuccess);
+        Assert.False(File.Exists(ConfigPath));
+    }
+
+    [Fact]
+    public async Task InactivePluginSave_KeepsANewUrlUntilActivationMovesIt()
+    {
+        var inactive = new WebhookPlugin();
+        inactive.SetDataDirectory(_tempDir);
+        Assert.True((await inactive.SetItemsAsync(CollectionKey, [Item("Chat", PrivateUrl)])).IsSuccess);
+        Assert.Contains("private-token", await File.ReadAllTextAsync(ConfigPath));
+
+        var host = new TestHost(_tempDir);
+        await ActivateAsync(host);
+
+        Assert.DoesNotContain("private-token", await File.ReadAllTextAsync(ConfigPath));
+        Assert.Equal(PrivateUrl, Assert.Single(host.Secrets).Value);
+    }
+
+    private Task WriteLegacyWebhookAsync(Guid id) =>
+        File.WriteAllTextAsync(
+            ConfigPath,
+            $$"""[{"id":"{{id:D}}","name":"Chat","url":"{{PrivateUrl}}","httpMethod":"POST","isEnabled":true}]"""
+        );
 
     private string ConfigPath => Path.Join(_tempDir, "webhooks.json");
 
