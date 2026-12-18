@@ -30,6 +30,11 @@ public sealed partial class SherpaOnnxPlugin
     private const string ParakeetUltraRepo =
         "https://github.com/csmashe/typewhisper-linux/releases/download/model-parakeet-ultra-int8-v1";
 
+    // Upstream TypeWhisper's int8 quantization of FluidVoice-Labs/fluid-speech-pro-onnx at commit fa588e9f
+    // (a fine-tune of Parakeet v3 and Ultra; its encoder's convolutions stay in float), mirrored unchanged.
+    private const string FluidSpeechProRepo =
+        "https://github.com/csmashe/typewhisper-linux/releases/download/model-fluid-speech-pro-int8-v1";
+
     // Q8_0 GGUFs for the Vulkan path, pinned by size and SHA-256 like the ONNX files. The transcribe.cpp
     // project's conversion of nvidia/parakeet-tdt-0.6b-v3 at commit 90f08245, and upstream TypeWhisper's
     // conversion of the same Parakeet Ultra checkpoint as the ONNX export.
@@ -170,6 +175,43 @@ public sealed partial class SherpaOnnxPlugin
                 739_508_704,
                 "b8752062d51d5d24f6e1355a0b5973d9a47f0d9cd6db8c29385c191ff6f5dcd9"
             )
+        ),
+        // No GGUF of it exists, so it stays on sherpa-onnx.
+        new(
+            "fluid-speech-pro",
+            "Fluid Speech Pro",
+            "~900 MB",
+            900,
+            25,
+            false,
+            false,
+            true,
+            [
+                new ModelFileDefinition(
+                    "encoder.int8.onnx",
+                    $"{FluidSpeechProRepo}/encoder.int8.onnx",
+                    881_939_749,
+                    "44a0312c54cc9b337ec72f78216df26720c107a9f14d41bd6062255fcde35a0a"
+                ),
+                new ModelFileDefinition(
+                    "decoder.int8.onnx",
+                    $"{FluidSpeechProRepo}/decoder.int8.onnx",
+                    11_845_274,
+                    "ce5cb0576d3c072d12188944a29737d7b81f329a29d1c9f636669e9b9d4672bf"
+                ),
+                new ModelFileDefinition(
+                    "joiner.int8.onnx",
+                    $"{FluidSpeechProRepo}/joiner.int8.onnx",
+                    6_355_277,
+                    "231442707e1850d53a7d66dea6a4b5264ae9f38d2468980cfe8ee8b7847097ab"
+                ),
+                new ModelFileDefinition(
+                    "tokens.txt",
+                    $"{FluidSpeechProRepo}/tokens.txt",
+                    93_939,
+                    "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
+                ),
+            ]
         ),
         new(
             "parakeet-tdt-0.6b",
@@ -2004,7 +2046,7 @@ public sealed partial class SherpaOnnxPlugin
             ? new TranscriptionAccelerationStatus(
                 TranscriptionAccelerationBackend.Cpu,
                 "Using CPU",
-                $"Vulkan runs only the Parakeet models; {model.DisplayName} uses the CPU."
+                $"Vulkan has no build of {model.DisplayName}, so it uses the CPU."
             )
         : string.Equals(effectiveProvider, "vulkan", StringComparison.Ordinal) && _gpuSession is not null
             ? new TranscriptionAccelerationStatus(

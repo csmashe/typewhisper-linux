@@ -3,10 +3,11 @@
 The models are downloaded on demand and are not included in this repository. Each file is pinned to an exact size and SHA-256 in `SherpaOnnxPlugin.cs`.
 
 - **Parakeet Ultra 0.6B** — [moondream/parakeet-ultra](https://huggingface.co/moondream/parakeet-ultra) by Moondream, a retrained [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3). Licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The int8 sherpa-onnx export is upstream TypeWhisper's (GitHub `TypeWhisper/typewhisper-win`, release `model-parakeet-ultra-int8-v1`), mirrored unchanged in this repository's release of the same name.
+- **Fluid Speech Pro** — Fluid Speech Pro by FluidVoice ([FluidVoice-Labs/fluid-speech-pro-onnx](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx), revision `fa588e9f87f1b9ad0ca2e2d8f7eaf84dc3803581`), built on NVIDIA's [parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and Moondream's [parakeet-ultra](https://huggingface.co/moondream/parakeet-ultra). Licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Upstream TypeWhisper quantized FluidVoice's float ONNX files to int8 with `eng/quantize_fluid_speech_pro.py`, leaving the encoder's convolutions in float (GitHub `TypeWhisper/typewhisper-win`, release `model-fluid-speech-pro-int8-v1`); mirrored unchanged in this repository's release of the same name.
 - **Parakeet TDT 0.6B** — [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA. Licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The int8 sherpa-onnx export is [csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8).
 - **Canary 180M Flash** — [nvidia/canary-180m-flash](https://huggingface.co/nvidia/canary-180m-flash) by NVIDIA. Licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The int8 sherpa-onnx export is [csukuangfj/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8).
 
-The exports are int8-quantized ONNX conversions of the original NeMo checkpoints.
+The exports are int8-quantized ONNX conversions of the original checkpoints.
 
 ## Vulkan runtime and GGUF models
 
