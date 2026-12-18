@@ -14,7 +14,7 @@ namespace TypeWhisper.Linux.Services.ActiveWindow;
 ///     <c>app_id</c>; XWayland clients fall back to
 ///     <c>window_properties.class</c>.
 /// </summary>
-public sealed class SwayActiveWindowProvider : IActiveWindowProvider
+public sealed class SwayActiveWindowProvider : IActiveWindowProvider, IAppWindowLocator
 {
     private readonly ProviderProcessRunner _processRunner;
 
@@ -128,6 +128,101 @@ public sealed class SwayActiveWindowProvider : IActiveWindowProvider
         {
             await Console.Error.WriteLineAsync($"SwayActiveWindowProvider: {ex.GetType().Name}: {ex.Message}").ConfigureAwait(false);
             return null;
+        }
+    }
+
+    async Task<string?> IAppWindowLocator.TryFindAppWindowAsync(TargetAppMatcher app, CancellationToken ct)
+    {
+        var (exit, output) = await _processRunner
+            .RunAsync("swaymsg", ["-t", "get_tree"], ct)
+            .ConfigureAwait(false);
+        if (exit != 0 || string.IsNullOrWhiteSpace(output))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(output);
+            return FindAppWindow(doc.RootElement, app);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    async Task<bool> IAppWindowLocator.TryActivateAppWindowAsync(string windowId, CancellationToken ct)
+    {
+        if (!long.TryParse(windowId, out var conId))
+        {
+            return false;
+        }
+
+        var (exit, _) = await _processRunner
+            .RunAsync("swaymsg", [$"[con_id={conId}]", "focus"], ct)
+            .ConfigureAwait(false);
+        return exit == 0;
+    }
+
+    // A visible window wins over one on a hidden workspace or in the scratchpad.
+    internal static string? FindAppWindow(JsonElement root, TargetAppMatcher app)
+    {
+        string? hidden = null;
+        foreach (var node in EnumerateNodes(root))
+        {
+            if (!node.TryGetProperty("id", out var idProp) || idProp.ValueKind != JsonValueKind.Number)
+            {
+                continue;
+            }
+
+            int? pid = node.TryGetProperty("pid", out var pidProp)
+                       && pidProp.ValueKind == JsonValueKind.Number
+                       && pidProp.TryGetInt32(out var pidValue)
+                ? pidValue
+                : null;
+            string? xClass = null;
+            if (node.TryGetProperty("window_properties", out var wp) && wp.ValueKind == JsonValueKind.Object)
+            {
+                xClass = TryGetString(wp, "class");
+            }
+
+            if (!app.Matches(pid, TryGetString(node, "app_id"), xClass))
+            {
+                continue;
+            }
+
+            var id = idProp.GetInt64().ToString();
+            if (node.TryGetProperty("visible", out var visible) && visible.ValueKind == JsonValueKind.True)
+            {
+                return id;
+            }
+
+            hidden ??= id;
+        }
+
+        return hidden;
+    }
+
+    private static IEnumerable<JsonElement> EnumerateNodes(JsonElement node)
+    {
+        if (node.ValueKind != JsonValueKind.Object)
+        {
+            yield break;
+        }
+
+        yield return node;
+        foreach (var children in (string[])["nodes", "floating_nodes"])
+        {
+            if (!node.TryGetProperty(children, out var list) || list.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            foreach (var descendant in list.EnumerateArray().SelectMany(EnumerateNodes))
+            {
+                yield return descendant;
+            }
         }
     }
 

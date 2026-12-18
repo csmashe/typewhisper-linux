@@ -870,6 +870,51 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void SaveProfile_PersistsTheTargetApp_AndRefusesAPath()
+    {
+        var service = CreateProfileService();
+        var activeWindow = CreateActiveWindowService();
+        using var pluginManager = CreatePluginManager();
+        var promptActions = new PromptActionService(Path.Join(_tempDir, "prompt-actions.json"));
+        var sut = new ProfilesSectionViewModel(
+            service,
+            activeWindow.Object,
+            pluginManager,
+            promptActions,
+            _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(),
+            new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(),
+            _uiOperations
+        );
+        sut.AddProfileCommand.Execute(null);
+        Assert.False(sut.HasTargetApp);
+
+        sut.EditTargetApp = "/usr/bin/discord";
+        sut.EditTargetAppSubmitWithoutFieldCheck = true;
+        Assert.True(sut.IsTargetAppInvalid);
+        sut.SaveProfileCommand.Execute(null);
+        Assert.Null(Assert.Single(service.Profiles).TargetAppProcessName);
+
+        sut.EditTargetApp = " discord ";
+        Assert.False(sut.IsTargetAppInvalid);
+        sut.SaveProfileCommand.Execute(null);
+        var saved = Assert.Single(service.Profiles);
+        Assert.Equal("discord", saved.TargetAppProcessName);
+        Assert.True(saved.TargetAppSubmitWithoutFieldCheck);
+
+        // Clearing the app drops its Enter opt-in too, so the profile goes back to inserting where you dictate.
+        sut.EditTargetApp = "";
+        sut.SaveProfileCommand.Execute(null);
+        saved = Assert.Single(service.Profiles);
+        Assert.Null(saved.TargetAppProcessName);
+        Assert.False(saved.TargetAppSubmitWithoutFieldCheck);
+
+        sut.SelectedProfile = null;
+        Assert.Equal("", sut.EditTargetApp);
+    }
+
+    [Fact]
     public void SaveProfile_PersistenceFailure_DoesNotEscapeAndResyncsAndPresents()
     {
         var committed = CreateEditableProfile() with { Name = "Committed" };

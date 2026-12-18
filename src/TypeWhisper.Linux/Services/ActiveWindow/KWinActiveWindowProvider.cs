@@ -12,7 +12,7 @@ namespace TypeWhisper.Linux.Services.ActiveWindow;
 ///     requires a writable scripts directory plus a DBus round-trip per query, making
 ///     "install kdotool" the better remediation story.
 /// </summary>
-public sealed class KWinActiveWindowProvider : IActiveWindowProvider, IActiveWindowActivator
+public sealed class KWinActiveWindowProvider : IActiveWindowProvider, IActiveWindowActivator, IAppWindowLocator
 {
     private readonly ProviderProcessRunner _processRunner;
 
@@ -105,6 +105,45 @@ public sealed class KWinActiveWindowProvider : IActiveWindowProvider, IActiveWin
             .RunAsync("kdotool", ["windowactivate", windowId], ct)
             .ConfigureAwait(false);
         return exitCode == 0;
+    }
+
+    Task<bool> IAppWindowLocator.TryActivateAppWindowAsync(string windowId, CancellationToken ct)
+    {
+        return TryActivateWindowAsync(windowId, ct);
+    }
+
+    // The app's processes first, then its window class, which is also the process name profiles match on KDE.
+    async Task<string?> IAppWindowLocator.TryFindAppWindowAsync(TargetAppMatcher app, CancellationToken ct)
+    {
+        var pattern = app.ExactNamePattern();
+        var searches = app.FindProcessIds()
+            // --pid alone adds kdotool's default title and class matches as alternatives, so --all requires both.
+            .Select(pid => (string[])["search", "--all", "--pid", pid.ToString(CultureInfo.InvariantCulture), "--class", ".*"])
+            .Append(["search", "--class", pattern])
+            .Append(["search", "--classname", pattern]);
+        foreach (var search in searches)
+        {
+            var (exit, output) = await _processRunner
+                .RunAsync("kdotool", search, ct)
+                .ConfigureAwait(false);
+            if (exit != 0 || string.IsNullOrWhiteSpace(output))
+            {
+                continue;
+            }
+
+            foreach (var windowId in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var (pidExit, pidOutput) = await _processRunner
+                    .RunAsync("kdotool", ["getwindowpid", windowId], ct)
+                    .ConfigureAwait(false);
+                if (pidExit == 0 && app.IsOwned(ParsePid(pidOutput)))
+                {
+                    return windowId;
+                }
+            }
+        }
+
+        return null;
     }
 
     private static int? ParsePid(string? output)
