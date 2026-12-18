@@ -1,4 +1,6 @@
 // ReSharper disable UnusedAutoPropertyAccessor.Global
+using System.Text.Json.Serialization;
+
 namespace TypeWhisper.Core.Models;
 
 /// <summary>
@@ -43,6 +45,20 @@ public sealed record Profile
     public CleanupLevel? CleanupLevelOverride { get; init; }
     public bool? DeveloperFormattingOverride { get; init; }
     public ProfileAutoEnterMode AutoEnterMode { get; init; } = ProfileAutoEnterMode.SpokenCommand;
+
+    /// <summary>
+    ///     The process name of the app that receives the dictation instead of the window it started in, such as a
+    ///     chat app next to a game. Null inserts where the dictation started.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TargetAppProcessName { get; init; }
+
+    /// <summary>
+    ///     Whether Enter also follows a paste into <see cref="TargetAppProcessName" /> when TypeWhisper could not
+    ///     confirm a text field there, for apps without accessibility support.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool TargetAppSubmitWithoutFieldCheck { get; init; }
 
     // Per-profile overrides for the two global reference-context toggles. Null =
     // inherit the global AppSettings value (same shape as WhisperModeOverride).

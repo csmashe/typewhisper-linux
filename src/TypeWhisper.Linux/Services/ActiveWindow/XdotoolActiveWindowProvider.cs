@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services.Hotkey.DeSetup;
@@ -12,7 +13,7 @@ namespace TypeWhisper.Linux.Services.ActiveWindow;
 ///     This is the last entry in the orchestrator chain — compositor-native
 ///     providers win first under Wayland, xdotool covers everything else.
 /// </summary>
-public sealed class XdotoolActiveWindowProvider : IActiveWindowProvider
+public sealed class XdotoolActiveWindowProvider : IActiveWindowProvider, IAppWindowLocator
 {
     private readonly ProviderProcessRunner _processRunner;
 
@@ -79,6 +80,43 @@ public sealed class XdotoolActiveWindowProvider : IActiveWindowProvider
         {
             return null;
         }
+    }
+
+    async Task<bool> IAppWindowLocator.TryActivateAppWindowAsync(string windowId, CancellationToken ct)
+    {
+        var (exitCode, _) = await _processRunner
+            .RunAsync("xdotool", ["windowactivate", "--sync", windowId], ct)
+            .ConfigureAwait(false);
+        return exitCode == 0;
+    }
+
+    // Searches the app's processes first, then its window class for apps whose process carries another name.
+    async Task<string?> IAppWindowLocator.TryFindAppWindowAsync(TargetAppMatcher app, CancellationToken ct)
+    {
+        var searches = app.FindProcessIds()
+            .Select(pid => (string[])["search", "--onlyvisible", "--pid", pid.ToString(CultureInfo.InvariantCulture)])
+            .Append(["search", "--onlyvisible", "--classname", app.ExactNamePattern()])
+            .Append(["search", "--onlyvisible", "--class", app.ExactNamePattern()]);
+        foreach (var search in searches)
+        {
+            var output = await RunXdotoolAsync(search, ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                continue;
+            }
+
+            // xdotool lists windows bottom to top, so the last one is the front-most.
+            foreach (var windowId in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Reverse())
+            {
+                var pidText = await RunXdotoolAsync(["getwindowpid", windowId], ct).ConfigureAwait(false);
+                if (int.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out var pid) && app.IsOwned(pid))
+                {
+                    return windowId;
+                }
+            }
+        }
+
+        return null;
     }
 
     private async Task<string?> RunXdotoolAsync(

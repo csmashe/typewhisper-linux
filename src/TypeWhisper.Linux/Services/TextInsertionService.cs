@@ -51,7 +51,9 @@ public sealed record TextInsertionRequest(
     string? TargetWindowTitle = null,
     bool AutoEnter = false,
     TextInsertionStrategy Strategy = TextInsertionStrategy.Auto,
-    LockedFocusTarget? LockedFocusTarget = null
+    LockedFocusTarget? LockedFocusTarget = null,
+    // Rechecked right before the keystrokes and again before Enter, for a target this service can't re-activate.
+    Func<Task<bool>>? TargetStillFocused = null
 );
 
 /// <summary>
@@ -377,7 +379,9 @@ public sealed class TextInsertionService
 
         if (string.IsNullOrEmpty(text))
         {
-            return autoEnter ? await SendEnterOnlyAsync(targetWindowId, request.LockedFocusTarget) : InsertionResult.NoText;
+            return autoEnter
+                ? await SendEnterOnlyAsync(targetWindowId, request.LockedFocusTarget, request.TargetStillFocused)
+                : InsertionResult.NoText;
         }
 
         if (strategy is TextInsertionStrategy.CopyOnly)
@@ -432,7 +436,8 @@ public sealed class TextInsertionService
                 targetWindowId,
                 autoEnter,
                 request.LockedFocusTarget,
-                unicodeBackendsOnly
+                unicodeBackendsOnly,
+                request.TargetStillFocused
             );
             if (
                 strategy is TextInsertionStrategy.DirectTyping
@@ -580,6 +585,19 @@ public sealed class TextInsertionService
                 : InsertionResult.CopiedToClipboard;
         }
 
+        if (!await IsStillTargetedAsync(request.TargetStillFocused))
+        {
+            LastFailureReason = InsertionFailureReason.FocusFailed;
+            LogInsertionFallback($"Auto paste fell back to clipboard: focus left the target before {pasteShortcut}.");
+            return requiresSafeTerminalPaste
+                ? await HandleTerminalMultilinePasteFailureAsync(
+                    text,
+                    previousClipboard,
+                    previousClipboardHasNonTextFormats
+                )
+                : InsertionResult.CopiedToClipboard;
+        }
+
         if (s_pasteDiagEnabled)
         {
             var focusKnown = _pasteConfirmation?.HasFocusedElement;
@@ -631,7 +649,11 @@ public sealed class TextInsertionService
                     $"enter gate: {(deliveryConfirmed.Value ? "confirmed" : "floor")} after {stopwatch?.ElapsedMilliseconds ?? 0} ms"
                 );
 
-                if (!await _platform.SendEnterAsync())
+                if (!await IsStillTargetedAsync(request.TargetStillFocused))
+                {
+                    LogInsertionFallback($"Auto paste sent {pasteShortcut}, but Enter was skipped: focus left the target.");
+                }
+                else if (!await _platform.SendEnterAsync())
                 {
                     LogInsertionFallback(
                         $"Auto paste sent {pasteShortcut}, but Enter could not be sent."
@@ -830,6 +852,11 @@ public sealed class TextInsertionService
 
         await _platform.SetClipboardTextAsync(previousClipboard!);
         return string.Equals(afterCopy, sentinel, StringComparison.Ordinal) ? "" : afterCopy;
+    }
+
+    private static async Task<bool> IsStillTargetedAsync(Func<Task<bool>>? targetStillFocused)
+    {
+        return targetStillFocused is null || await targetStillFocused();
     }
 
     private async Task<bool> FocusTargetWindowAsync(string? targetWindowId)
@@ -1195,7 +1222,8 @@ public sealed class TextInsertionService
         string? targetWindowId,
         bool autoEnter,
         LockedFocusTarget? lockedTarget,
-        bool unicodeBackendsOnly = false
+        bool unicodeBackendsOnly = false,
+        Func<Task<bool>>? targetStillFocused = null
     )
     {
         if (!await FocusTargetWindowAsync(targetWindowId))
@@ -1221,6 +1249,20 @@ public sealed class TextInsertionService
                 : InsertionResult.Failed;
         }
 
+        if (!await IsStillTargetedAsync(targetStillFocused))
+        {
+            LastFailureReason = InsertionFailureReason.FocusFailed;
+            LogInsertionFallback("Direct typing fell back to clipboard: focus left the target.");
+            if (!_platform.IsClipboardSetAvailable)
+            {
+                return InsertionResult.MissingClipboardTool;
+            }
+
+            return await _platform.SetClipboardTextAsync(text)
+                ? InsertionResult.CopiedToClipboard
+                : InsertionResult.Failed;
+        }
+
         if (!await _platform.TypeTextAsync(text, unicodeBackendsOnly))
         {
             if (_platform.LastFailureReason != InsertionFailureReason.None)
@@ -1233,7 +1275,16 @@ public sealed class TextInsertionService
             return InsertionResult.Failed;
         }
 
-        if (autoEnter && !await _platform.SendEnterAsync())
+        if (!autoEnter)
+        {
+            return InsertionResult.Typed;
+        }
+
+        if (!await IsStillTargetedAsync(targetStillFocused))
+        {
+            LogInsertionFallback("Direct typing succeeded, but Enter was skipped: focus left the target.");
+        }
+        else if (!await _platform.SendEnterAsync())
         {
             LogInsertionFallback("Direct typing succeeded, but Enter could not be sent.");
         }
@@ -1243,7 +1294,8 @@ public sealed class TextInsertionService
 
     private async Task<InsertionResult> SendEnterOnlyAsync(
         string? targetWindowId,
-        LockedFocusTarget? lockedTarget
+        LockedFocusTarget? lockedTarget,
+        Func<Task<bool>>? targetStillFocused
     )
     {
         if (!_platform.IsPasteAvailable)
@@ -1251,7 +1303,7 @@ public sealed class TextInsertionService
             return InsertionResult.MissingPasteTool;
         }
 
-        if (!await FocusTargetWindowAsync(targetWindowId))
+        if (!await FocusTargetWindowAsync(targetWindowId) || !await IsStillTargetedAsync(targetStillFocused))
         {
             LogInsertionFallback("Enter command failed: target window could not be focused.");
             return InsertionResult.ActionFailed;
