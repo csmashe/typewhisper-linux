@@ -799,6 +799,7 @@
   "History.ExportSelectionMissing": "Some selected entries are no longer available. Refresh the selection and try again.",
   "History.ExportedSelected": "Exported {0} entries.",
   "History.GroupLastWeek": "Last Week",
+  "History.GroupSearchResults": "Search Results",
   "History.GroupThisWeek": "This Week",
   "History.GroupToday": "Today",
   "History.GroupYesterday": "Yesterday",

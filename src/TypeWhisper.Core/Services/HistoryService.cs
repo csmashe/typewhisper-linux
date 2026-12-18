@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services.HistorySearch;
 
 namespace TypeWhisper.Core.Services;
 
@@ -262,13 +263,7 @@ public sealed partial class HistoryService : IHistoryService
             return records.ToArray();
         }
 
-        return records
-            .Where(r =>
-                r.FinalText.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || r.RawText.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || (r.AppName?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
-            )
-            .ToList();
+        return records.Where(r => HistorySearchService.MatchesText(r, query)).ToList();
     }
 
     public void PurgeOldRecords(TimeSpan? retention)

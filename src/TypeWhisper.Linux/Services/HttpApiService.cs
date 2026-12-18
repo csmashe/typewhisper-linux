@@ -17,6 +17,7 @@ using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Ipc;
 using TypeWhisper.Linux.Services.Localization;
@@ -230,6 +231,7 @@ public sealed partial class HttpApiService : IDisposable
     private readonly IDictionaryService _dictionary;
     private readonly ApiDiscoveryFile _discoveryFile;
     private readonly IHistoryService _history;
+    private readonly HistorySearchService? _historySearch;
     private readonly ModelManagerService _models;
     private readonly IPostProcessingPipeline _pipeline;
     private readonly IProfileService _profiles;
@@ -282,6 +284,7 @@ public sealed partial class HttpApiService : IDisposable
         ApiDiscoveryFile discoveryFile,
         IActiveWindowService activeWindow,
         BrowserExtensionContextStore browserContext,
+        HistorySearchService? historySearch = null,
         string? secretProtectionKeyFilePath = null
     )
         : this(
@@ -305,7 +308,8 @@ public sealed partial class HttpApiService : IDisposable
             null,
             null,
             activeWindow,
-            browserContext
+            browserContext,
+            historySearch
         )
     {
     }
@@ -331,10 +335,12 @@ public sealed partial class HttpApiService : IDisposable
         string? apiSocketPath,
         Func<Socket, bool>? validateUnixPeer,
         IActiveWindowService? activeWindow = null,
-        BrowserExtensionContextStore? browserContext = null
+        BrowserExtensionContextStore? browserContext = null,
+        HistorySearchService? historySearch = null
     )
     {
         _activeWindow = activeWindow;
+        _historySearch = historySearch;
         _browserContext = browserContext;
         _models = models;
         _settings = settings;
@@ -2469,7 +2475,9 @@ public sealed partial class HttpApiService : IDisposable
 
         // Failed records exist so the History UI can offer a retry; they carry no usable text, so
         // the API sees only successes — the same rule the exports and TotalRecords follow.
-        var records = (string.IsNullOrWhiteSpace(query) ? _history.Records : _history.Search(query))
+        // A search lists ranked full-text matches first; see HistorySearchService.
+        var records = (string.IsNullOrWhiteSpace(query) ? _history.Records
+                : _historySearch?.Search(_history.Records, query) ?? _history.Search(query))
             .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
             .ToArray();
 

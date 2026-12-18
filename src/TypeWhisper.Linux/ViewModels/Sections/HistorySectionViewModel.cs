@@ -3,9 +3,11 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Globalization;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 
@@ -38,6 +40,7 @@ public partial class HistorySectionViewModel : ObservableObject
     private readonly List<TranscriptionRecord> _filtered = [];
     private readonly IHistoryService _history;
     private readonly Func<string, CancellationToken, Task<TranscriptionRecord>>? _retry;
+    private readonly HistorySearchService? _search;
     private readonly Dictionary<string, HistoryRecordRow> _rows = [];
     private readonly HashSet<string> _selectedIds = new(StringComparer.Ordinal);
     private readonly SessionAudioFileService _sessionAudioFiles;
@@ -81,7 +84,8 @@ public partial class HistorySectionViewModel : ObservableObject
         SessionAudioFileService sessionAudioFiles,
         AudioPlaybackService audioPlayback,
         SpeechFeedbackService speech,
-        DictationOrchestrator? recovery = null
+        DictationOrchestrator? recovery = null,
+        HistorySearchService? search = null
     )
         : this(
             history,
@@ -92,7 +96,8 @@ public partial class HistorySectionViewModel : ObservableObject
             TimeZoneInfo.Local,
             () => DateTime.UtcNow,
             recovery is null ? null : recovery.RetryFromHistoryAsync,
-            speech
+            speech,
+            search: search
         ) { }
 
     internal HistorySectionViewModel(
@@ -105,10 +110,12 @@ public partial class HistorySectionViewModel : ObservableObject
         Func<DateTime> utcNow,
         Func<string, CancellationToken, Task<TranscriptionRecord>>? retry = null,
         SpeechFeedbackService? speech = null,
-        Action<Action>? postToUi = null
+        Action<Action>? postToUi = null,
+        HistorySearchService? search = null
     )
     {
         _history = history;
+        _search = search;
         _speech = speech;
         _postToUi = postToUi ?? (action => Dispatcher.UIThread.Post(action));
         _retry = retry;
@@ -338,7 +345,7 @@ public partial class HistorySectionViewModel : ObservableObject
             return false;
         }
 
-        if (!MatchesSearch(record))
+        if (IsSearching && Search([record]).Count == 0)
         {
             SearchQuery = "";
         }
@@ -663,27 +670,26 @@ public partial class HistorySectionViewModel : ObservableObject
         }
     }
 
-    private IEnumerable<TranscriptionRecord> GetVisibleRecords() => _history.Records
-        .Where(record => MatchesAppFilter(record) && MatchesSearch(record))
-        .OrderByDescending(record => record.Timestamp);
+    /// <summary>A search lists its matches best first, in one group, instead of newest first by date.</summary>
+    internal bool IsSearching => !string.IsNullOrWhiteSpace(SearchQuery);
+
+    private IEnumerable<TranscriptionRecord> GetVisibleRecords()
+    {
+        var records = _history.Records
+            .Where(MatchesAppFilter)
+            .OrderByDescending(record => record.Timestamp)
+            .ToList();
+        return IsSearching ? Search(records) : records;
+    }
+
+    private IReadOnlyList<TranscriptionRecord> Search(IReadOnlyList<TranscriptionRecord> records) =>
+        _search?.Search(records, SearchQuery)
+        ?? records.Where(record => HistorySearchService.MatchesText(record, SearchQuery)).ToList();
 
     private bool MatchesAppFilter(TranscriptionRecord record) =>
         string.IsNullOrWhiteSpace(SelectedAppFilter)
         || string.Equals(SelectedAppFilter, Loc.Instance["History.AllApps"], StringComparison.Ordinal)
         || string.Equals(record.AppProcessName, SelectedAppFilter, StringComparison.OrdinalIgnoreCase);
-
-    private bool MatchesSearch(TranscriptionRecord record)
-    {
-        if (string.IsNullOrWhiteSpace(SearchQuery))
-        {
-            return true;
-        }
-
-        var query = SearchQuery;
-        return record.FinalText.Contains(query, StringComparison.OrdinalIgnoreCase)
-               || record.RawText.Contains(query, StringComparison.OrdinalIgnoreCase)
-               || (record.AppName?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false);
-    }
 
     private void Refresh()
     {
@@ -746,9 +752,13 @@ public partial class HistorySectionViewModel : ObservableObject
             {
                 row.Record = record;
             }
-            var groupName = ComputeDateGroup(row.LocalTimestamp, today);
 
-            // Records are newest-first; each record either extends the last group or starts a new one.
+            row.NotifyTimeLabelChanged();
+            var groupName = IsSearching
+                ? Loc.Instance["History.GroupSearchResults"]
+                : ComputeDateGroup(row.LocalTimestamp, today);
+
+            // Records are newest-first, or a search's single group; each record either extends the last group or starts a new one.
             var group =
                 Groups.Count > 0 && Groups[^1].Name == groupName ? Groups[^1] : null;
             if (group is null)
@@ -809,7 +819,7 @@ public partial class HistorySectionViewModel : ObservableObject
 
         var lastMonday = thisMonday.AddDays(-7);
         return date >= lastMonday ? Loc.Instance["History.GroupLastWeek"] 
-            : timestamp.ToString("MMMM yyyy");
+            : timestamp.ToString("MMMM yyyy", CultureInfo.CurrentCulture);
     }
 }
 
@@ -928,7 +938,10 @@ public partial class HistoryRecordRow : ObservableObject
     public ObservableCollection<CorrectionSuggestionRow> CorrectionSuggestions { get; } = [];
 
     public DateTime LocalTimestamp { get; private set; }
-    public string TimeLabel => LocalTimestamp.ToString("HH:mm");
+    // Search results are not grouped by date, so they carry the date as well.
+    public string TimeLabel => _owner.IsSearching
+        ? $"{LocalTimestamp:d} {LocalTimestamp:HH:mm}"
+        : LocalTimestamp.ToString("HH:mm", CultureInfo.CurrentCulture);
     public string DurationLabel => $"{Record.DurationSeconds:F1}s";
     public bool HasProfileName => !string.IsNullOrWhiteSpace(Record.ProfileName);
     public bool HasAppProcessName => !string.IsNullOrWhiteSpace(Record.AppProcessName);
@@ -1054,6 +1067,8 @@ public partial class HistoryRecordRow : ObservableObject
     }
 
     public bool IsSelecting => _owner.IsSelecting;
+
+    internal void NotifyTimeLabelChanged() => OnPropertyChanged(nameof(TimeLabel));
 
     internal void NotifySelectionChanged()
     {

@@ -799,6 +799,7 @@
   "History.ExportSelectionMissing": "選択したエントリーの一部が利用できなくなりました。選択を更新してから、もう一度お試しください。",
   "History.ExportedSelected": "{0}件のエントリーをエクスポートしました。",
   "History.GroupLastWeek": "先週",
+  "History.GroupSearchResults": "検索結果",
   "History.GroupThisWeek": "今週",
   "History.GroupToday": "今日",
   "History.GroupYesterday": "昨日",

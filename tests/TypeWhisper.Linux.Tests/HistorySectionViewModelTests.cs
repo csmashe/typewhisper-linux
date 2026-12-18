@@ -1,6 +1,7 @@
 using System.Runtime.Serialization;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels.Sections;
@@ -888,6 +889,73 @@ public sealed class HistorySectionViewModelTests : IDisposable
         Assert.Equal("23:30", row.TimeLabel);
     }
 
+    [Fact]
+    public async Task Search_ListsRankedMatchesBestFirstInOneGroupWithTheirDates()
+    {
+        var history = CreateHistoryService();
+        var focused = CreateRecord("Budget, budget, budget.", timestamp: new DateTime(2030, 1, 1, 9, 15, 0, DateTimeKind.Utc));
+        var mention = CreateRecord(
+            "The report mentions the budget once among many other words about rain and wind.",
+            timestamp: new DateTime(2030, 1, 2, 10, 0, 0, DateTimeKind.Utc)
+        );
+        history.AddRecord(focused);
+        history.AddRecord(mention);
+        history.AddRecord(CreateRecord("weather", timestamp: new DateTime(2030, 1, 2, 11, 0, 0, DateTimeKind.Utc)));
+        using var index = new HistorySearchIndex(Path.Join(_tempDir, HistorySearchIndex.DirectoryName));
+        var indexer = new HistorySearchIndexer(history, index, (_, _) => { }, null, TimeSpan.Zero,
+            TimeSpan.FromMilliseconds(20), TimeSpan.Zero);
+        try
+        {
+            indexer.Start();
+            await indexer.WaitForQueuedWorkAsync();
+            var sut = CreateViewModel(
+                history,
+                CreateDictionaryService(),
+                timeZone: TimeZoneInfo.Utc,
+                utcNow: () => new DateTime(2030, 1, 2, 12, 0, 0, DateTimeKind.Utc),
+                search: new HistorySearchService(index, indexer, (_, _) => { })
+            );
+
+            // No entry holds "budget planning" as written, so only the index finds them, the focused entry above the newer one.
+            sut.SearchQuery = "budget planning";
+
+            var group = Assert.Single(sut.Groups);
+            Assert.Equal(Loc.Instance["History.GroupSearchResults"], group.Name);
+            Assert.Equal([focused.Id, mention.Id], group.Entries.Select(row => row.Record.Id));
+            Assert.Equal($"{new DateTime(2030, 1, 1):d} 09:15", group.Entries[0].TimeLabel);
+
+            sut.SearchQuery = "";
+
+            Assert.Equal(
+                [Loc.Instance["History.GroupToday"], Loc.Instance["History.GroupYesterday"]],
+                sut.Groups.Select(dateGroup => dateGroup.Name)
+            );
+            Assert.Equal("09:15", sut.Groups[1].Entries[0].TimeLabel);
+        }
+        finally
+        {
+            await indexer.StopAsync();
+        }
+    }
+
+    [Fact]
+    public void Search_WithoutTheIndexListsPlainMatchesNewestFirst()
+    {
+        var history = CreateHistoryService();
+        var older = CreateRecord("budget older", timestamp: DateTime.UtcNow.AddDays(-10));
+        var newer = CreateRecord("budget newer");
+        history.AddRecord(older);
+        history.AddRecord(newer);
+        history.AddRecord(CreateRecord("weather"));
+        var sut = CreateViewModel(history, CreateDictionaryService());
+
+        sut.SearchQuery = "BUDGET";
+
+        var group = Assert.Single(sut.Groups);
+        Assert.Equal(Loc.Instance["History.GroupSearchResults"], group.Name);
+        Assert.Equal([newer.Id, older.Id], group.Entries.Select(row => row.Record.Id));
+    }
+
     private HistoryService CreateHistoryService()
     {
         return new HistoryService(Path.Join(_tempDir, "history.json"), Path.Join(_tempDir, "audio"));
@@ -924,7 +992,8 @@ public sealed class HistorySectionViewModelTests : IDisposable
         Func<DateTime>? utcNow = null,
         Func<string, CancellationToken, Task<TranscriptionRecord>>? retry = null,
         SpeechFeedbackService? speech = null,
-        Action<Action>? postToUi = null
+        Action<Action>? postToUi = null,
+        HistorySearchService? search = null
     ) =>
         new(
             history,
@@ -941,7 +1010,8 @@ public sealed class HistorySectionViewModelTests : IDisposable
             utcNow ?? (() => DateTime.UtcNow),
             retry,
             speech,
-            postToUi
+            postToUi,
+            search
         );
 #pragma warning restore SYSLIB0050
 
