@@ -48,8 +48,14 @@ public sealed partial class SherpaOnnxPlugin
     private const string Qwen17BRepo =
         "https://huggingface.co/thieunv-asilla/sherpa-onnx-qwen3-asr-1.7B-int8/resolve/69eb686fd94a4a865bb5340a3d6ac0d7f1fec0d5";
 
+    // Reson8's Rumble-2-Flash, a fine-tune of Qwen3-ASR 0.6B with a 14-layer decoder, exported by
+    // upstream TypeWhisper with the 1.7B build's converter.
+    private const string RumbleRepo =
+        "https://huggingface.co/TypeWhisper/Rumble-2-Flash-sherpa-onnx-int8/resolve/a8128305e8e8c4aa5bf6fcd0a8454347ff80d6d1";
+
     internal const string Qwen06BModelId = "qwen3-asr-0.6b";
     internal const string Qwen17BModelId = "qwen3-asr-1.7b";
+    internal const string RumbleModelId = "rumble-2-flash";
 
     private static readonly IReadOnlyList<string> s_canarySupportedLanguages =
     [
@@ -96,7 +102,7 @@ public sealed partial class SherpaOnnxPlugin
 
     private static readonly IReadOnlyList<string> s_qwenSupportedLanguages = [.. s_qwenLanguageNames.Keys];
 
-    // Both Qwen exports share one file layout and tokenizer.
+    // Every Qwen export shares one file layout.
     private static readonly string[] s_qwenFileNames =
     [
         "conv_frontend.onnx",
@@ -286,6 +292,26 @@ public sealed partial class SherpaOnnxPlugin
             // Detecting the language itself, it transcribed some windows of English speech
             // as a single unrelated word ("instrument", "大量"); with the language given, none.
             RequiresExplicitLanguage: true
+        ),
+        new(
+            RumbleModelId,
+            "Rumble-2-Flash",
+            "~660 MB",
+            656,
+            s_qwenLanguageNames.Count,
+            false,
+            false,
+            false,
+            QwenFiles(
+                RumbleRepo,
+                (44_148_280, "00c48c47db2937884636a3d99f23166390088e8c939ff7e9e803e69b8af4c0b5"),
+                (182_491_662, "e6b4847992553dfa57bffda161b8c62d0af79c952c73269e6a2f6dc887f3e5dd"),
+                (426_507_858, "e9be29023d0d52518e75cc4b77abbfc569564c7453ad1f546e50174c9a8b426c"),
+                (1_075_910, "ca57770275b525f8766ed68bf4b2d1d66b85adc41b06d8b5686cc3ca2b808aa9"),
+                (1_961_918, "c5e356c0638515539c196bca5da724fcf35a91fceaf1a2204c2a7193adc21059"),
+                (13_585, "c812aa17410d17b1b8c12f499d5359d6d9bd7395729bc7a7e1742aaa21f2b7df")
+            ),
+            SherpaModelFamily.Qwen3Asr
         ),
     ];
 
@@ -1342,17 +1368,24 @@ public sealed partial class SherpaOnnxPlugin
         if (languageName is null && model.RequiresExplicitLanguage)
             throw new NotSupportedException($"{model.DisplayName} needs the spoken language to be set.");
         var decoded = new SherpaDecodeCoordinator(
-            chunk =>
-            {
-                using var stream = recognizer.CreateStream();
-                if (languageName is not null)
-                    stream.SetOption("language", languageName);
-                stream.AcceptWaveform(SherpaDecodeCoordinator.SampleRate, chunk);
-                ct.ThrowIfCancellationRequested();
-                recognizer.Decode(stream);
-                ct.ThrowIfCancellationRequested();
-                return new SherpaDecodeChunk(StripQwenLanguageMarkers(stream.Result.Text));
-            },
+            chunk => new SherpaDecodeChunk(DecodeQwenWithLanguageRetry(
+                hint =>
+                {
+                    using var stream = recognizer.CreateStream();
+                    if (hint is not null)
+                        stream.SetOption("language", hint);
+                    stream.AcceptWaveform(SherpaDecodeCoordinator.SampleRate, chunk);
+                    ct.ThrowIfCancellationRequested();
+                    recognizer.Decode(stream);
+                    ct.ThrowIfCancellationRequested();
+                    return stream.Result.Text;
+                },
+                languageName,
+                retryLanguage => _host?.Log(
+                    PluginLogLevel.Info,
+                    $"[SherpaOnnx] A window held only the \"language {retryLanguage}\" marker; decoded it again in {retryLanguage}."
+                )
+            )),
             message => _host?.Log(PluginLogLevel.Warning, message)
         ).DecodeQwen(audioSamples, ct);
 
@@ -1374,13 +1407,52 @@ public sealed partial class SherpaOnnxPlugin
             : throw new NotSupportedException($"Qwen3-ASR does not support the language '{language}'.");
     }
 
+    // With no language set, Rumble-2-Flash sometimes stops right after its language marker on
+    // short clips ("language German", "language Chinese。"). Decoding with that language as a
+    // hint is stable, so such a window is decoded once more with it.
+    internal static string DecodeQwenWithLanguageRetry(
+        Func<string?, string> decode,
+        string? languageName,
+        Action<string>? onRetry = null
+    )
+    {
+        var raw = decode(languageName);
+        // The period form needs no language set; with one, a spoken "language English." stays.
+        if (languageName is not null)
+            return QwenLanguageMarker().Replace(raw, "").Trim();
+        if (s_qwenLanguageOnlyMarker.Match(raw) is not { Success: true } tagOnly)
+            return StripQwenLanguageMarkers(raw);
+        var hint = tagOnly.Groups["name"].Value;
+        onRetry?.Invoke(hint);
+        var retried = decode(hint);
+        return s_qwenLanguageOnlyMarker.IsMatch(retried) ? "" : StripQwenLanguageMarkers(retried);
+    }
+
     // sherpa-onnx removes the "language X<asr_text>" prefix the 0.6B model writes, but the 1.7B
-    // export leaves it in some windows, sometimes mid-window.
+    // export leaves it in some windows, sometimes mid-window. Rumble-2-Flash runs without its
+    // control tokens and, with no language set, ends the marker with a period instead
+    // ("language German. Es …", "language Chinese。你好"); that form goes only where a sentence starts.
     internal static string StripQwenLanguageMarkers(string text) =>
-        QwenLanguageMarker().Replace(text, "").Trim();
+        s_qwenSentenceLanguageMarker.Replace(QwenLanguageMarker().Replace(text, ""), "").Trim();
 
     [GeneratedRegex(@"(?:language\s+[A-Za-z]+(?:\s[A-Za-z]+)?\s*)?<asr_text>", RegexOptions.CultureInvariant)]
     private static partial Regex QwenLanguageMarker();
+
+    // Only the names the models report, so "language Python." stays text.
+    private static readonly string s_qwenLanguageNamePattern =
+        string.Join("|", s_qwenLanguageNames.Values.Select(Regex.Escape));
+
+    private static readonly Regex s_qwenSentenceLanguageMarker = new(
+        @"(?<=^\s*|[.!?]\s+|[。！？]\s*)language\s+(?:" + s_qwenLanguageNamePattern + @")[.。]\s*",
+        RegexOptions.CultureInvariant
+    );
+
+    // A window that holds nothing but the marker, which Rumble sometimes repeats
+    // ("language English language English").
+    private static readonly Regex s_qwenLanguageOnlyMarker = new(
+        @"^(?:\s*language\s+(?<name>" + s_qwenLanguageNamePattern + @")\s*(?:[.。]|<asr_text>)?)+\s*$",
+        RegexOptions.CultureInvariant
+    );
 
     public void Dispose()
     {
