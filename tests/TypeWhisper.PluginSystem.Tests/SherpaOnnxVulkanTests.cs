@@ -727,6 +727,27 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         Assert.False(Directory.Exists(ModelDir));
     }
 
+    [Fact]
+    public async Task Load_StartsNoReplacementWhenThePluginWasDeactivatedDuringIt()
+    {
+        var server = new FakeRepository();
+        using var plugin = CreateLoadablePlugin(server);
+        Task? deactivation = null;
+        // The session opens inside the load, so the deactivation lands before the load finishes.
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) =>
+        {
+            // ReSharper disable once AccessToDisposedClosure -- runs only during the load below, before the using disposes the plugin.
+            deactivation = plugin.DeactivateAsync();
+            return new FakeGpuSession();
+        });
+
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        await deactivation!;
+
+        Assert.True(plugin.OlderDownloadReplacementForTests.IsCompleted);
+        Assert.Empty(server.RequestedPaths);
+    }
+
     private string ModelDir => Path.Join(_root, "Models", ModelId);
 
     // A Vulkan load of a model whose GGUF is on disk and whose encoder is an earlier version.

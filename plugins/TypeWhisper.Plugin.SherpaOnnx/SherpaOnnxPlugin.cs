@@ -302,6 +302,9 @@ public sealed partial class SherpaOnnxPlugin
     private readonly Lock _replacementSync = new();
     private (CancellationTokenSource Source, Task Task)? _replacement;
 
+    // Bumped on deactivation, so a load that finishes afterwards starts no replacement.
+    private int _replacementGeneration;
+
     // Drives the model-file downloads and the on-demand CUDA runtime fetches (the
     // ~224 MB sherpa tarball plus CUDA wheels up to ~685 MB). HttpClient.Timeout bounds
     // the WHOLE request including the streamed body, so a short ceiling would cancel these
@@ -468,6 +471,8 @@ public sealed partial class SherpaOnnxPlugin
 
     public async Task DeactivateAsync()
     {
+        lock (_replacementSync)
+            _replacementGeneration++;
         await StopReplacingOlderDownloads().ConfigureAwait(false);
         UnloadRecognizer();
     }
@@ -667,7 +672,7 @@ public sealed partial class SherpaOnnxPlugin
 
     // The older file keeps working until its replacement is verified and moved over it, so this runs
     // after a load instead of making the user wait for it. A failure is retried on the next load.
-    private void StartReplacingOlderDownloads(ModelDefinition model, string dir)
+    private void StartReplacingOlderDownloads(ModelDefinition model, string dir, int generation)
     {
         if (!model.Files.Any(f => IsOlderDownload(Path.Join(dir, f.FileName), f)))
             return;
@@ -675,7 +680,7 @@ public sealed partial class SherpaOnnxPlugin
         var source = new CancellationTokenSource();
         lock (_replacementSync)
         {
-            if (_replacement is not null)
+            if (_replacement is not null || generation != _replacementGeneration)
             {
                 source.Dispose();
                 return;
@@ -836,6 +841,9 @@ public sealed partial class SherpaOnnxPlugin
     {
         var model = GetModelDefinition(modelId);
         var dir = GetModelDirectory(modelId);
+        int generation;
+        lock (_replacementSync)
+            generation = _replacementGeneration;
         // It holds the model's download lock, which the Vulkan download below may need.
         await StopReplacingOlderDownloads().ConfigureAwait(false);
 
@@ -1031,7 +1039,7 @@ public sealed partial class SherpaOnnxPlugin
             throw;
         }
 
-        StartReplacingOlderDownloads(model, dir);
+        StartReplacingOlderDownloads(model, dir, generation);
     }
 
     public async Task EnsureCudaRuntimeReadyAsync(IProgress<double>? progress, CancellationToken ct)
