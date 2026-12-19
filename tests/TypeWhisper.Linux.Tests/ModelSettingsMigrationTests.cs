@@ -1,13 +1,21 @@
 using Moq;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using Xunit;
 
 namespace TypeWhisper.Linux.Tests;
 
-public sealed class ModelSettingsMigrationTests
+public sealed class ModelSettingsMigrationTests : IDisposable
 {
+    private readonly string _tempDir = Path.Join(Path.GetTempPath(), $"tw-model-moves-{Guid.NewGuid():N}");
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, true);
+    }
+
     [Fact]
     public void MigrateSettings_MovesRetiredAssemblyAiProSelectionsToUniversal35Pro()
     {
@@ -139,6 +147,25 @@ public sealed class ModelSettingsMigrationTests
         Assert.Equal(["cohere-transcribe-2"], settings.Object.Current.CompletedModelMigrations);
         Assert.Empty(updated);
         settings.Verify(service => service.Update(It.IsAny<Func<AppSettings, AppSettings>>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("""{"selectedModelId":"plugin:com.typewhisper.cohere:cohere-transcribe-03-2026","completedModelMigrations":null}""")]
+    [InlineData("""{"selectedModelId":"plugin:com.typewhisper.cohere:cohere-transcribe-03-2026"}""")]
+    public void ApplyOneTimeModelMoves_RunsWhenLoadedSettingsHaveNoMigrationList(string json)
+    {
+        Directory.CreateDirectory(_tempDir);
+        var path = Path.Join(_tempDir, "settings.json");
+        File.WriteAllText(path, json);
+        var settings = new SettingsService(path);
+        Assert.Empty(settings.Current.CompletedModelMigrations);
+        var (profiles, _) = CreateProfiles();
+        using var models = new ModelManagerService(TestPluginManagerFactory.Create(), settings);
+
+        models.ApplyOneTimeModelMoves(profiles.Object);
+
+        Assert.Equal(Cohere2, settings.Current.SelectedModelId);
+        Assert.Equal(["cohere-transcribe-2"], settings.Current.CompletedModelMigrations);
     }
 
     private static (Mock<IProfileService> Service, List<Profile> Updated) CreateProfiles(params Profile[] profiles)
