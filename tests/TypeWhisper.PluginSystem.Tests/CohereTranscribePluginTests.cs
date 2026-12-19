@@ -1,0 +1,794 @@
+extern alias CohereTranscribe;
+using System.Diagnostics;
+using System.Formats.Tar;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Text.Json;
+using CohereTranscribe::TypeWhisper.Plugin.CohereTranscribe;
+using Moq;
+using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
+using CudaRuntimeProvisioner = CohereTranscribe::TypeWhisper.Plugins.Shared.Cuda.CudaRuntimeProvisioner;
+
+namespace TypeWhisper.PluginSystem.Tests;
+
+public sealed class CohereTranscribePluginTests : IDisposable
+{
+    private static readonly JsonSerializerOptions s_jsonOptions = new() { PropertyNameCaseInsensitive = true };
+
+    private readonly string _root = Path.Join(Path.GetTempPath(), "cohere-transcribe-tests-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_root))
+            Directory.Delete(_root, recursive: true);
+    }
+
+    [Fact]
+    public void VersionMatchesTheManifest()
+    {
+        var manifest = JsonSerializer.Deserialize<PluginManifest>(File.ReadAllText(SourcePath("manifest.json")), s_jsonOptions)!;
+        using var plugin = new CohereTranscribePlugin();
+
+        Assert.Equal(manifest.Id, plugin.PluginId);
+        Assert.Equal(manifest.Version, plugin.PluginVersion);
+    }
+
+    [Fact]
+    public void OffersTranscribe2AsTheRecommendedModelIn14Languages()
+    {
+        using var plugin = new CohereTranscribePlugin();
+
+        Assert.Equal("cohere-transcribe", plugin.ProviderId);
+        Assert.False(plugin.SupportsTranslation);
+        Assert.True(plugin.SupportsModelDownload);
+        Assert.True(plugin.ProvisionsCudaRuntimeOnDemand);
+        Assert.Equal(
+            [TranscriptionAccelerationBackend.Cpu, TranscriptionAccelerationBackend.NvidiaCuda, TranscriptionAccelerationBackend.Vulkan],
+            plugin.SupportedAccelerationBackends);
+        Assert.Equal(["en", "de", "fr", "it", "es", "pt", "el", "nl", "pl", "vi", "zh", "ar", "ja", "ko"], plugin.SupportedLanguages);
+        Assert.Equal(7, plugin.TranscriptionModels.Count);
+        var recommended = Assert.Single(plugin.TranscriptionModels, model => model.IsRecommended);
+        Assert.Equal(CohereModelCatalog.Transcribe2Q5KModelId, recommended.Id);
+        Assert.Equal("~1.5 GB", recommended.SizeDescription);
+        Assert.Equal("~504 MB", plugin.TranscriptionModels.Single(model => model.Id == CohereModelCatalog.Transcribe2NanoQ8ModelId).SizeDescription);
+        Assert.All(plugin.TranscriptionModels, model => Assert.Equal(14, model.LanguageCount));
+    }
+
+    [Fact]
+    public void EveryDownloadIsPinnedToARevisionAndAHash()
+    {
+        var artifacts = CohereModelCatalog.All.Select(model => model.Weights)
+            .Append(CohereModelCatalog.VadModel)
+            .Append(CohereModelCatalog.LanguageIdModel)
+            .Concat(CrispAsrRuntimeCatalog.All.Select(package => package.Archive));
+
+        Assert.All(artifacts, artifact =>
+        {
+            Assert.Matches("^[0-9a-f]{64}$", artifact.Sha256);
+            Assert.True(artifact.Size > 0);
+            Assert.EndsWith("/" + artifact.FileName, artifact.Url, StringComparison.Ordinal);
+            Assert.Matches(@"^https://(huggingface\.co/[^/]+/[^/]+/resolve/[0-9a-f]{40}/|github\.com/CrispStrobe/CrispASR/releases/download/v0\.8\.57/)",
+                artifact.Url);
+        });
+        Assert.All(CohereModelCatalog.All, model => Assert.Equal(model.Family == CohereModelFamily.Transcribe03_2026, model.UsesAuxiliaryModels));
+    }
+
+    [Fact]
+    public void ProcessorsWithoutAvx2GetTheLegacyCpuBuild()
+    {
+        Assert.Same(CrispAsrRuntimeCatalog.Cpu, CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu, hasAvx2: true));
+        Assert.Same(CrispAsrRuntimeCatalog.CpuLegacy, CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu, hasAvx2: false));
+        Assert.Same(CrispAsrRuntimeCatalog.Cuda, CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cuda, hasAvx2: false));
+        Assert.Same(CrispAsrRuntimeCatalog.Vulkan, CrispAsrRuntimeCatalog.For(CrispAsrBackend.Vulkan, hasAvx2: false));
+    }
+
+    [Fact]
+    public void Transcribe2StartsTheCohereV2BackendInCleanModeWithoutVad()
+    {
+        var arguments = CrispAsrServer.BuildArguments(Launch(CohereModelCatalog.Transcribe2Q5KModelId, CrispAsrBackend.Cpu), 43126, null);
+
+        Assert.Equal(
+            ["--server", "--backend", "cohere_v2", "--model", "/models/weights.gguf", "--host", "127.0.0.1", "--port", "43126",
+                "--language", "auto", "--transcript-mode", "clean", "--threads", "4", "--gpu-backend", "cpu", "--no-gpu"],
+            arguments);
+    }
+
+    [Fact]
+    public void Transcribe03_2026KeepsItsVadAndLanguageIdPipeline()
+    {
+        var arguments = CrispAsrServer.BuildArguments(Launch(CohereModelCatalog.Q5ModelId, CrispAsrBackend.Cuda), 43126, null);
+
+        Assert.Equal(
+            ["--server", "--backend", "cohere", "--model", "/models/weights.gguf", "--host", "127.0.0.1", "--port", "43126",
+                "--language", "auto", "--lid-backend", "ecapa", "--lid-model", "/models/lid.gguf", "--vad", "--vad-model",
+                "/models/vad.bin", "--strict-pipeline", "--require-vad", "--threads", "4", "--gpu-backend", "cuda"],
+            arguments);
+    }
+
+    [Fact]
+    public void OnlyVulkanGetsTheSelectedDevice()
+    {
+        Assert.Equal(["--gpu-backend", "vulkan", "--device", "1"],
+            CrispAsrServer.BuildArguments(Launch(CohereModelCatalog.Transcribe2Q5KModelId, CrispAsrBackend.Vulkan), 1, 1).TakeLast(4));
+        Assert.Equal(["--gpu-backend", "vulkan"],
+            CrispAsrServer.BuildArguments(Launch(CohereModelCatalog.Transcribe2Q5KModelId, CrispAsrBackend.Vulkan), 1, null).TakeLast(2));
+        Assert.DoesNotContain("--device", CrispAsrServer.BuildArguments(Launch(CohereModelCatalog.Transcribe2Q5KModelId, CrispAsrBackend.Cuda), 1, 1));
+        Assert.DoesNotContain("--device", CrispAsrServer.BuildArguments(Launch(CohereModelCatalog.Transcribe2Q5KModelId, CrispAsrBackend.Cpu), 1, 1));
+    }
+
+    [Fact]
+    public void TheRuntimeFolderLeadsTheLibraryPathAndTheKeyStaysOffTheCommandLine()
+    {
+        var launch = Launch(CohereModelCatalog.Transcribe2Q5KModelId, CrispAsrBackend.Cuda) with { CudaLibraryPath = "/cuda/libs:/usr/local/cuda/lib64" };
+
+        var environment = CrispAsrServer.BuildEnvironment(launch, "secret", "/appimage/usr/lib");
+
+        Assert.Equal("/runtime:/cuda/libs:/usr/local/cuda/lib64:/appimage/usr/lib", environment["LD_LIBRARY_PATH"]);
+        Assert.Equal("secret", environment["CRISPASR_API_KEYS"]);
+        Assert.Equal("/cache", environment["CRISPASR_CACHE_DIR"]);
+        Assert.Equal("/runtime", CrispAsrServer.BuildEnvironment(launch with { CudaLibraryPath = null }, "k", null)["LD_LIBRARY_PATH"]);
+        Assert.DoesNotContain("secret", CrispAsrServer.BuildArguments(launch, 1, null));
+    }
+
+    [Theory]
+    [InlineData(null, "auto")]
+    [InlineData("de", "de")]
+    public async Task Transcribe2AlwaysNamesTheLanguageAndAsksForWordTimes(string? language, string expected)
+    {
+        using var request = CrispAsrServer.CreateRequest("http://127.0.0.1:5", "key", "m", CohereModelFamily.Transcribe2, [1, 2], language);
+        var fields = await FormFieldsAsync(request);
+
+        Assert.Equal("http://127.0.0.1:5/v1/audio/transcriptions", request.RequestUri!.ToString());
+        Assert.Equal(new AuthenticationHeaderValue("Bearer", "key"), request.Headers.Authorization);
+        Assert.Equal(expected, fields["language"]);
+        Assert.Equal("word", fields["timestamp_granularities[]"]);
+        Assert.Equal("verbose_json", fields["response_format"]);
+    }
+
+    [Fact]
+    public async Task Transcribe03_2026LeavesAnAutomaticLanguageToItsLanguageIdModel()
+    {
+        using var automatic = CrispAsrServer.CreateRequest("http://h", "k", "m", CohereModelFamily.Transcribe03_2026, [1], null);
+        using var german = CrispAsrServer.CreateRequest("http://h", "k", "m", CohereModelFamily.Transcribe03_2026, [1], "de");
+
+        var automaticFields = await FormFieldsAsync(automatic);
+        Assert.False(automaticFields.ContainsKey("language"));
+        Assert.False(automaticFields.ContainsKey("timestamp_granularities[]"));
+        Assert.Equal("de", (await FormFieldsAsync(german))["language"]);
+    }
+
+    [Fact]
+    public void ParsesTextSegmentsAndWordTimesFromVerboseJson()
+    {
+        // Trimmed from a real CrispASR 0.8.57 answer, plus malformed entries that must be skipped.
+        const string json = """
+            {"task":"transcribe","language":"auto","duration":3.505,"text":"Concord returned to its place.",
+             "segments":[{"id":0,"start":0.55,"end":3.35,"text":" Concord returned to its place.","no_speech_prob":0.0,
+               "words":[{"word":"Concord","start":0.55,"end":1.18},{"word":"returned","start":"1.19","end":"1.64"},
+                        {"word":" ","start":1.6,"end":1.7},{"word":"to","start":2,"end":1},{"start":2,"end":3},"x"]},
+               "broken"]}
+            """;
+
+        var result = CrispAsrServer.ParseResponse(json);
+
+        Assert.Equal("Concord returned to its place.", result.Text);
+        Assert.Null(result.DetectedLanguage);
+        Assert.Equal(3.505, result.DurationSeconds);
+        var segment = Assert.Single(result.Segments);
+        Assert.Equal(("Concord returned to its place.", 0.55, 3.35), (segment.Text, segment.Start, segment.End));
+        Assert.Equal([new VocabularyTokenTiming("Concord", 0.55, 1.18), new VocabularyTokenTiming("returned", 1.19, 1.64)],
+            result.TokenTimings);
+    }
+
+    [Fact]
+    public void ReportsALanguageThatCrispAsrDetected()
+    {
+        Assert.Equal("en", CrispAsrServer.ParseResponse("""{"text":"Hi","language":"en"}""").DetectedLanguage);
+        // ECAPA labeled German speech "lb" on the dev machine; Cohere has no Luxembourgish.
+        Assert.Null(CrispAsrServer.ParseResponse("""{"text":"Hallo","language":"lb"}""").DetectedLanguage);
+        Assert.Throws<InvalidOperationException>(() => CrispAsrServer.ParseResponse("""{"error":"x"}"""));
+    }
+
+    [Theory]
+    // Lines from CrispASR 0.8.57 logs on the dev machine.
+    [InlineData("cohere_v2: encoder 48 x d=1280, decoder 8 x d=1024 (8/4 heads), vocab 16384, 14 languages, backend CUDA0", "Cuda")]
+    [InlineData("cohere_v2: encoder 24 x d=768, decoder 4 x d=1024 (8/4 heads), vocab 16384, 14 languages, backend CPU", "Cpu")]
+    [InlineData("cohere_v2: encoder 48 x d=1280, decoder 8 x d=1024 (8/4 heads), vocab 16384, 14 languages, backend Vulkan0", "Vulkan")]
+    [InlineData("cohere: backend: CPU (CPU-only)", "Cpu")]
+    [InlineData("cohere: backend: CUDA0", "Cuda")]
+    public void ReadsTheDeviceCrispAsrLoadedTheModelOn(string line, string expected) =>
+        Assert.Equal(Enum.Parse<CrispAsrBackend>(expected), CrispAsrServer.ParseReportedBackend(line));
+
+    [Theory]
+    [InlineData("crispasr-server: backend 'cohere_v2' loaded, model '/m.gguf'")]
+    [InlineData("crispasr_init_gpu_backend: using preferred GPU backend: CUDA0")]
+    [InlineData("load_backend: loaded CPU backend from /r/libggml-cpu-alderlake.so")]
+    public void IgnoresOtherBackendLines(string line) => Assert.Null(CrispAsrServer.ParseReportedBackend(line));
+
+    [Fact]
+    public void FindsTheLoopbackListenerInTheTcpTable()
+    {
+        const string table = """
+              sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+               0: 0100007F:A876 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 778899 1 0000000000000000 100 0 0 10 0
+               1: 0100007F:A876 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 112233 1 0000000000000000 20 4 30 10 -1
+               2: 00000000:A877 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 445566 1 0000000000000000 100 0 0 10 0
+            """;
+
+        Assert.Equal(778899, LoopbackListenerOwner.FindListenerInode(0xA876, table));
+        Assert.Null(LoopbackListenerOwner.FindListenerInode(0xA877, table));
+        Assert.Null(LoopbackListenerOwner.FindListenerInode(80, table));
+    }
+
+    [Fact]
+    public void ReadsTheParentEvenWhenTheCommandNameHasSpacesAndParentheses()
+    {
+        Directory.CreateDirectory(_root);
+        var stat = Path.Join(_root, "stat");
+        File.WriteAllText(stat, "4242 (crisp asr) (x)) S 4100 4242 4100 0 -1 4194560 0 0");
+
+        Assert.Equal(4100, LoopbackListenerOwner.ReadParent(stat));
+        Assert.Null(LoopbackListenerOwner.ReadParent(Path.Join(_root, "missing")));
+    }
+
+    [Fact]
+    public void FindsTheListenerOwnerAmongTheLauncherDescendants()
+    {
+        var proc = Path.Join(_root, "proc");
+        FakeProcess(proc, 100, parent: 1);
+        FakeProcess(proc, 200, parent: 100, "socket:[7]");
+        FakeProcess(proc, 300, parent: 1, "socket:[9]");
+
+        Assert.Equal(200, LoopbackListenerOwner.FindOwnerInTree(100, 7, proc));
+        Assert.Null(LoopbackListenerOwner.FindOwnerInTree(100, 9, proc));
+    }
+
+    [Fact]
+    public void FindsTheListenerOfThisProcessThroughTheRealProcFileSystem()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var inode = LoopbackListenerOwner.FindListenerInode(port);
+
+        Assert.NotNull(inode);
+        Assert.Equal(Environment.ProcessId, LoopbackListenerOwner.FindOwnerInTree(Environment.ProcessId, inode.Value));
+        Assert.True(LoopbackListenerOwner.HoldsSocket(Environment.ProcessId, inode.Value));
+    }
+
+    [Fact]
+    public async Task UnpacksPlainFilesOwnerOnlyAndKeepsTheExecutableBit()
+    {
+        var archive = Archive(("rt/", null, TarEntryType.Directory, UnixFileMode.None),
+            ("rt/crispasr", "binary"u8.ToArray(), TarEntryType.RegularFile, (UnixFileMode)0b111_101_101),
+            ("rt/LICENSE", "MIT"u8.ToArray(), TarEntryType.RegularFile, (UnixFileMode)0b110_110_110));
+        var target = Path.Join(_root, "out");
+
+        await CohereLocalAssets.ExtractTarGzAsync(archive, target, CancellationToken.None);
+
+        Assert.Equal("binary", await File.ReadAllTextAsync(Path.Join(target, "rt", "crispasr")));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+            File.GetUnixFileMode(Path.Join(target, "rt", "crispasr")));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Join(target, "rt", "LICENSE")));
+    }
+
+    [Theory]
+    [InlineData("../escape", TarEntryType.RegularFile)]
+    [InlineData("rt/link", TarEntryType.SymbolicLink)]
+    [InlineData("rt/hard", TarEntryType.HardLink)]
+    public async Task RejectsLinksAndPathsThatLeaveTheRuntimeFolder(string name, TarEntryType type)
+    {
+        var archive = Archive((name, type == TarEntryType.RegularFile ? "x"u8.ToArray() : null, type, UnixFileMode.UserRead));
+
+        await Assert.ThrowsAsync<InvalidDataException>(
+            () => CohereLocalAssets.ExtractTarGzAsync(archive, Path.Join(_root, "out"), CancellationToken.None));
+        Assert.False(File.Exists(Path.Join(_root, "escape")));
+    }
+
+    [Fact]
+    public void RejectsADownloadWhoseHashDiffers()
+    {
+        Directory.CreateDirectory(_root);
+        var path = Path.Join(_root, "file");
+        File.WriteAllText(path, "abc");
+        var good = new RemoteArtifact("file", "https://x/file", 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        CohereLocalAssets.Verify(good, path);
+        Assert.Throws<InvalidDataException>(() => CohereLocalAssets.Verify(good with { Sha256 = new string('0', 64) }, path));
+        Assert.Throws<InvalidDataException>(() => CohereLocalAssets.Verify(good with { Size = 4 }, path));
+    }
+
+    [Fact]
+    public void TheLauncherPassesTheExitCodeThrough()
+    {
+        using var launcher = StartLauncher("/bin/sh", "-c", "exit 7");
+
+        Assert.True(launcher.WaitForExit(10_000));
+        Assert.Equal(7, launcher.ExitCode);
+    }
+
+    [Fact]
+    public async Task TheLauncherStopsTheRuntimeWhenItsParentGoesAway()
+    {
+        using var launcher = StartLauncher("/bin/sleep", "300");
+        var sleeper = await WaitForChildAsync(launcher.Id, "sleep");
+
+        // Closing standard input is what the parent's exit does, crash included.
+        launcher.StandardInput.Close();
+
+        Assert.True(launcher.WaitForExit(10_000));
+        Assert.False(IsProcessRunning(sleeper, "sleep"));
+    }
+
+    [Fact]
+    public async Task LoadsOnTheCpuAndReportsIt()
+    {
+        var server = new FakeServer();
+        using var plugin = await ActivatedPluginAsync(server);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Cpu);
+
+        Assert.True(plugin.IsModelDownloaded(CohereModelCatalog.Transcribe2NanoQ8ModelId));
+        await plugin.LoadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+
+        var launch = Assert.Single(server.Launches);
+        Assert.Equal(CrispAsrBackend.Cpu, launch.Backend);
+        Assert.Equal("crispasr", Path.GetFileName(launch.ExecutablePath));
+        Assert.EndsWith("/Models/cohere-transcribe-2-nano-q8_0/cohere-transcribe-2-nano-q8_0.gguf", launch.ModelPaths.Weights);
+        Assert.Null(launch.CudaLibraryPath);
+        Assert.Equal((TranscriptionAccelerationBackend.Cpu, "Using CPU"),
+            (plugin.AccelerationStatus.ActiveBackend, plugin.AccelerationStatus.DisplayText));
+
+        // The same model on the same device is already loaded.
+        await plugin.LoadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+        Assert.Single(server.Launches);
+    }
+
+    [Fact]
+    public async Task AModelIsNotReadyWithoutTheCpuRuntime()
+    {
+        using var plugin = await ActivatedPluginAsync(new FakeServer());
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+
+        Assert.False(plugin.IsModelDownloaded(CohereModelCatalog.Transcribe2NanoQ8ModelId));
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => plugin.LoadModelAsync(CohereModelCatalog.Transcribe2Q5KModelId, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task AVulkanRuntimeThatCannotBeDownloadedFallsBackToTheCpu()
+    {
+        var server = new FakeServer();
+        using var plugin = await ActivatedPluginAsync(server);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+
+        await plugin.LoadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+
+        Assert.Equal(CrispAsrBackend.Cpu, Assert.Single(server.Launches).Backend);
+        Assert.Equal(TranscriptionAccelerationBackend.Cpu, plugin.AccelerationStatus.ActiveBackend);
+        Assert.StartsWith("Vulkan is unavailable, so the CPU is used", plugin.AccelerationStatus.Detail);
+    }
+
+    [Fact]
+    public async Task AVulkanServerThatFailsToStartFallsBackToTheCpu()
+    {
+        var server = new FakeServer { FailBackend = CrispAsrBackend.Vulkan };
+        using var plugin = await ActivatedPluginAsync(server);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.Vulkan);
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+
+        await plugin.LoadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+
+        Assert.Equal([CrispAsrBackend.Vulkan, CrispAsrBackend.Cpu], server.Launches.Select(launch => launch.Backend));
+        Assert.Contains("no Vulkan device", plugin.AccelerationStatus.Detail);
+    }
+
+    [Fact]
+    public async Task ACudaRuntimeThatCannotBePreparedFallsBackToTheCpu()
+    {
+        var server = new FakeServer();
+        using var plugin = await ActivatedPluginAsync(server);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.NvidiaCuda);
+
+        await plugin.LoadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+
+        Assert.Equal(CrispAsrBackend.Cpu, Assert.Single(server.Launches).Backend);
+        Assert.StartsWith("NVIDIA CUDA is unavailable, so the CPU is used", plugin.AccelerationStatus.Detail);
+    }
+
+    [Fact]
+    public async Task SaysSoWhenCrispAsrFoundNoDeviceForTheRequestedGpu()
+    {
+        var server = new FakeServer { Reported = CrispAsrBackend.Cpu };
+        using var plugin = await ActivatedPluginAsync(server);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.Vulkan);
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+
+        await plugin.LoadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+
+        Assert.Equal(CrispAsrBackend.Vulkan, Assert.Single(server.Launches).Backend);
+        Assert.Equal(TranscriptionAccelerationBackend.Cpu, plugin.AccelerationStatus.ActiveBackend);
+        Assert.Equal("Vulkan was requested, but CrispASR found no usable device for it.", plugin.AccelerationStatus.Detail);
+    }
+
+    [Fact]
+    public async Task RestartsAStoppedServerAndRetriesTheTranscriptionOnce()
+    {
+        var server = new FakeServer();
+        using var plugin = await ActivatedPluginAsync(server);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Cpu);
+        plugin.SelectModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        server.CrashOnNextTranscription = true;
+
+        var result = await plugin.TranscribeAsync([1, 2], "en-US", false, null, CancellationToken.None);
+
+        Assert.Equal("hello", result.Text);
+        Assert.Equal(2, server.Launches.Count);
+        Assert.Equal(["en", "en"], server.Languages);
+    }
+
+    [Fact]
+    public async Task DoesNotRetryATranscriptionTheServerTimedOutOn()
+    {
+        var server = new FakeServer();
+        using var plugin = await ActivatedPluginAsync(server);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Cpu);
+        plugin.SelectModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        server.HangOnNextTranscription = true;
+
+        await Assert.ThrowsAsync<TimeoutException>(() => plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None));
+        Assert.Single(server.Launches);
+
+        var result = await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+        Assert.Equal("hello", result.Text);
+        Assert.Equal(2, server.Launches.Count);
+    }
+
+    [Fact]
+    public void GivesATranscriptionTwoMinutesPlusTenTimesItsAudio() =>
+        Assert.Equal(TimeSpan.FromSeconds(220), CrispAsrServer.TranscriptionTimeout(16000 * 2 * 10));
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("auto", null)]
+    [InlineData("pt_BR", "pt")]
+    [InlineData("ZH-hans", "zh")]
+    public void NormalizesLanguages(string? language, string? expected) =>
+        Assert.Equal(expected, CohereTranscribePlugin.NormalizeLanguage(language));
+
+    [Fact]
+    public void RefusesALanguageCohereDoesNotKnow() =>
+        Assert.Throws<NotSupportedException>(() => CohereTranscribePlugin.NormalizeLanguage("ru"));
+
+    [Fact]
+    public async Task RefusesTranslation()
+    {
+        using var plugin = await ActivatedPluginAsync(new FakeServer());
+
+        await Assert.ThrowsAsync<NotSupportedException>(() => plugin.TranscribeAsync([1], null, true, null, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DeletingTheLoadedModelStopsTheServer()
+    {
+        var server = new FakeServer();
+        using var plugin = await ActivatedPluginAsync(server);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Cpu);
+        plugin.SelectModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        await plugin.LoadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+
+        await plugin.DeleteModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+
+        Assert.False(server.IsRunning);
+        Assert.Null(plugin.SelectedModelId);
+        Assert.False(plugin.IsModelDownloaded(CohereModelCatalog.Transcribe2NanoQ8ModelId));
+    }
+
+    [Fact]
+    public async Task DeletingAModelWaitsForAnotherInstancesDownload()
+    {
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        var assets = Assets();
+        var weights = assets.GetModelPaths(CohereModelCatalog.Transcribe2NanoQ8ModelId).Weights;
+        var held = new FileStream(Path.Join(_root, "data", "Models", ".download.lock"), FileMode.OpenOrCreate,
+            FileAccess.ReadWrite, FileShare.None);
+
+        var delete = assets.DeleteModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+        await Task.Delay(500);
+        Assert.False(delete.IsCompleted);
+        Assert.True(File.Exists(weights));
+
+        await held.DisposeAsync();
+        await delete.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(File.Exists(weights));
+    }
+
+    [Fact]
+    public async Task TheShared03_2026FilesGoWithTheLast03_2026Model()
+    {
+        using var plugin = await ActivatedPluginAsync(new FakeServer());
+        InstallModel(CohereModelCatalog.Q4KModelId);
+        InstallModel(CohereModelCatalog.Q8ModelId);
+        var assets = Assets();
+        var vad = assets.GetModelPaths(CohereModelCatalog.Q4KModelId).VadModel;
+
+        await plugin.DeleteModelAsync(CohereModelCatalog.Q4KModelId, CancellationToken.None);
+        Assert.True(File.Exists(vad));
+        Assert.True(assets.IsModelInstalled(CohereModelCatalog.Q8ModelId));
+
+        await plugin.DeleteModelAsync(CohereModelCatalog.Q8ModelId, CancellationToken.None);
+        Assert.False(File.Exists(vad));
+    }
+
+    [Fact]
+    public async Task EachActivationGetsItsOwnServer()
+    {
+        // The host retires an activation's process scope on deactivation, so a server must not outlive it.
+        var servers = new List<(IPluginHostServices Host, FakeServer Server)>();
+        var first = Host(Path.Join(_root, "data")).Object;
+        using var plugin = await ActivatedPluginAsync(host =>
+        {
+            var server = new FakeServer();
+            servers.Add((host, server));
+            return server;
+        }, first);
+
+        await plugin.DeactivateAsync();
+        var second = Host(Path.Join(_root, "data")).Object;
+        await plugin.ActivateAsync(second);
+
+        Assert.Equal([first, second], servers.Select(entry => entry.Host));
+        Assert.True(servers[0].Server.Disposed);
+        Assert.False(servers[1].Server.Disposed);
+    }
+
+    [Fact]
+    public async Task FollowsTheModelStorageFolderWhenItMoves()
+    {
+        var host = Host(Path.Join(_root, "data"));
+        using var plugin = await ActivatedPluginAsync(_ => new FakeServer(), host.Object);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        Assert.True(plugin.IsModelDownloaded(CohereModelCatalog.Transcribe2NanoQ8ModelId));
+
+        host.Setup(h => h.PluginAssetDirectory).Returns(Path.Join(_root, "moved"));
+
+        Assert.False(plugin.IsModelDownloaded(CohereModelCatalog.Transcribe2NanoQ8ModelId));
+    }
+
+    [Fact]
+    public void RecommendsHalfTheLogicalProcessorsUpToTwelve()
+    {
+        Assert.Equal(1, CohereTranscribePlugin.RecommendedThreadCount(1));
+        Assert.Equal(12, CohereTranscribePlugin.RecommendedThreadCount(24));
+        Assert.Equal(12, CohereTranscribePlugin.RecommendedThreadCount(64));
+    }
+
+    private static CrispAsrLaunch Launch(string modelId, CrispAsrBackend backend) =>
+        new(modelId, "/runtime/crispasr", new CohereModelPaths("/models/weights.gguf", "/models/vad.bin", "/models/lid.gguf"),
+            backend, 4, "/cache");
+
+    private static async Task<Dictionary<string, string>> FormFieldsAsync(HttpRequestMessage request)
+    {
+        var fields = new Dictionary<string, string>();
+        foreach (var part in (MultipartFormDataContent)request.Content!)
+        {
+            var name = part.Headers.ContentDisposition!.Name!.Trim('"');
+            if (name != "file")
+                fields[name] = await part.ReadAsStringAsync();
+        }
+
+        return fields;
+    }
+
+    private async Task<CohereTranscribePlugin> ActivatedPluginAsync(FakeServer server) =>
+        await ActivatedPluginAsync(_ => server, Host(Path.Join(_root, "data")).Object);
+
+    private async Task<CohereTranscribePlugin> ActivatedPluginAsync(
+        Func<IPluginHostServices, ICrispAsrServer> createServer,
+        IPluginHostServices host
+    )
+    {
+        // Every download fails, so a test never reaches the network.
+        var http = new HttpClient(new FailingHandler());
+        var plugin = new CohereTranscribePlugin(http, createServer, _ => new CudaRuntimeProvisioner(
+            Path.Join(_root, "cuda"), http, null, Path.Join(_root, "legacy-cuda"), Directory.Move));
+        await plugin.ActivateAsync(host);
+        return plugin;
+    }
+
+    private static Mock<IPluginHostServices> Host(string assetDirectory)
+    {
+        var host = new Mock<IPluginHostServices>();
+        host.Setup(h => h.PluginDataDirectory).Returns(assetDirectory);
+        host.Setup(h => h.PluginAssetDirectory).Returns(assetDirectory);
+        return host;
+    }
+
+    private CohereLocalAssets Assets() => new(Path.Join(_root, "data"), new HttpClient(new FailingHandler()));
+
+    private async Task InstallRuntimeAsync(RuntimePackage package)
+    {
+        var archive = Archive(("crispasr-linux-x86_64/crispasr", "#!/bin/sh"u8.ToArray(), TarEntryType.RegularFile,
+            (UnixFileMode)0b111_101_101));
+        Directory.CreateDirectory(Path.Join(_root, "data", "Runtimes", "CrispASR", CrispAsrRuntimeCatalog.Version));
+        await Assets().InstallRuntimeAsync(package, archive, CancellationToken.None);
+    }
+
+    /// <summary>Sparse files of the pinned sizes stand in for the weights.</summary>
+    private void InstallModel(string modelId)
+    {
+        var model = CohereModelCatalog.Resolve(modelId);
+        var paths = Assets().GetModelPaths(modelId);
+        var files = new List<(string Path, long Size)> { (paths.Weights, model.Weights.Size) };
+        if (model.UsesAuxiliaryModels)
+        {
+            files.Add((paths.VadModel, CohereModelCatalog.VadModel.Size));
+            files.Add((paths.LanguageIdModel, CohereModelCatalog.LanguageIdModel.Size));
+        }
+
+        foreach (var (path, size) in files)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using var stream = File.Create(path);
+            stream.SetLength(size);
+        }
+    }
+
+    private string Archive(params (string Name, byte[]? Data, TarEntryType Type, UnixFileMode Mode)[] entries)
+    {
+        Directory.CreateDirectory(_root);
+        var path = Path.Join(_root, Guid.NewGuid().ToString("N") + ".tar.gz");
+        using var file = File.Create(path);
+        using var gzip = new GZipStream(file, CompressionLevel.Fastest);
+        using var writer = new TarWriter(gzip, TarEntryFormat.Pax);
+        foreach (var (name, data, type, mode) in entries)
+        {
+            var entry = new PaxTarEntry(type, name) { Mode = mode };
+            if (type is TarEntryType.SymbolicLink or TarEntryType.HardLink)
+                entry.LinkName = "/etc/passwd";
+            if (data is not null)
+                entry.DataStream = new MemoryStream(data);
+            writer.WriteEntry(entry);
+        }
+
+        return path;
+    }
+
+    private static void FakeProcess(string proc, int pid, int parent, params string[] sockets)
+    {
+        var directory = Path.Join(proc, pid.ToString());
+        Directory.CreateDirectory(Path.Join(directory, "fd"));
+        File.WriteAllText(Path.Join(directory, "stat"), $"{pid} (crispasr) S {parent} {pid} {pid} 0");
+        for (var index = 0; index < sockets.Length; index++)
+            File.CreateSymbolicLink(Path.Join(directory, "fd", (index + 3).ToString()), sockets[index]);
+    }
+
+    private static Process StartLauncher(string executable, params string[] arguments)
+    {
+        var start = new ProcessStartInfo("/bin/sh") { RedirectStandardInput = true, UseShellExecute = false };
+        foreach (var argument in (string[])["-c", CrispAsrServer.LauncherScript, executable, .. arguments])
+            start.ArgumentList.Add(argument);
+        return Process.Start(start)!;
+    }
+
+    private static bool IsProcessRunning(int pid, string name)
+    {
+        try
+        {
+            return File.ReadAllText($"/proc/{pid}/stat").Contains($"({name})", StringComparison.Ordinal);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    private static async Task<int> WaitForChildAsync(int parent, string name)
+    {
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            foreach (var directory in Directory.GetDirectories("/proc"))
+            {
+                var stat = Path.Join(directory, "stat");
+                if (int.TryParse(Path.GetFileName(directory), out var pid)
+                    && LoopbackListenerOwner.ReadParent(stat) == parent
+                    && (await File.ReadAllTextAsync(stat)).Contains($"({name})", StringComparison.Ordinal))
+                    return pid;
+            }
+
+            await Task.Delay(50);
+        }
+
+        throw new TimeoutException($"No {name} child appeared under {parent}.");
+    }
+
+    private static string SourcePath(string name)
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Join(directory.FullName, "TypeWhisper.slnx")))
+            directory = directory.Parent;
+        return Path.Join(directory!.FullName, "plugins", "TypeWhisper.Plugin.CohereTranscribe", name);
+    }
+
+    private sealed class FailingHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            throw new HttpRequestException("No network in tests.");
+    }
+
+    private sealed class FakeServer : ICrispAsrServer
+    {
+        public List<CrispAsrLaunch> Launches { get; } = [];
+        public List<string?> Languages { get; } = [];
+        public CrispAsrBackend? FailBackend { get; init; }
+        public CrispAsrBackend? Reported { get; init; }
+        public bool CrashOnNextTranscription { get; set; }
+        public bool HangOnNextTranscription { get; set; }
+        public bool IsRunning { get; private set; }
+        public CrispAsrBackend? ActiveBackend => IsRunning ? Reported ?? Launches[^1].Backend : null;
+        public string? ModelId { get; private set; }
+
+        public Task StartAsync(CrispAsrLaunch launch, CancellationToken ct)
+        {
+            Launches.Add(launch);
+            if (launch.Backend == FailBackend)
+                throw new InvalidOperationException($"no {launch.Backend} device");
+            IsRunning = true;
+            ModelId = launch.ModelId;
+            return Task.CompletedTask;
+        }
+
+        public Task<PluginTranscriptionResult> TranscribeAsync(byte[] wavAudio, string? language, CancellationToken ct)
+        {
+            Languages.Add(language);
+            if (CrashOnNextTranscription)
+            {
+                CrashOnNextTranscription = false;
+                IsRunning = false;
+                throw new IOException("connection reset");
+            }
+
+            if (!HangOnNextTranscription)
+                return Task.FromResult(new PluginTranscriptionResult("hello", language, 1, null));
+
+            HangOnNextTranscription = false;
+            IsRunning = false;
+            throw new TimeoutException("no answer");
+        }
+
+        public Task StopAsync()
+        {
+            IsRunning = false;
+            ModelId = null;
+            return Task.CompletedTask;
+        }
+
+        public bool Disposed { get; private set; }
+
+        public void Dispose()
+        {
+            IsRunning = false;
+            Disposed = true;
+        }
+    }
+}

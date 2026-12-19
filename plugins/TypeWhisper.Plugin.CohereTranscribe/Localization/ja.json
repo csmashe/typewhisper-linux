@@ -1,0 +1,5 @@
+{
+  "Provider.DisplayName": "Cohere Transcribe（ローカル）",
+  "Manifest.Name": "Cohere Transcribe（ローカル）",
+  "Manifest.Description": "Cohere Transcribe 2 による 14 言語のオフライン音声認識です。ローカルの CrispASR ランタイムで、CPU、NVIDIA CUDA、Vulkan のいずれかで動作します。"
+}
