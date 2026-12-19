@@ -26,7 +26,7 @@ public sealed class HistorySearchIndex : IDisposable
     public const string FileName = "index.sqlite";
 
     /// <summary>Raise it when the tables or what they hold change. An index with another format is built again.</summary>
-    private const string FormatVersion = "2";
+    private const string FormatVersion = "3";
 
     // A passage's ID is its record's row ID times PassagesPerRecord plus its position, so a record's passages are one
     // range of IDs.

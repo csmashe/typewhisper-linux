@@ -116,8 +116,25 @@ public static class HistoryFullTextQuery
             return word;
         }
 
-        return Composed(string.Concat(decomposed.Where(character =>
-            CharUnicodeInfo.GetUnicodeCategory(character) != UnicodeCategory.NonSpacingMark)));
+        return Composed(string.Concat(decomposed.Where((character, index) =>
+            CharUnicodeInfo.GetUnicodeCategory(character) != UnicodeCategory.NonSpacingMark
+            || FormsLetter(decomposed, index))));
+    }
+
+    // Marks that make another letter rather than an accent, as SQLite keeps them: "が" is not "か", "й" is not "и". A
+    // kana mark that composes with nothing would split the word in SQLite, so it goes.
+    private static bool FormsLetter(string decomposed, int index)
+    {
+        if (index == 0)
+        {
+            return false;
+        }
+
+        var letter = decomposed[index - 1];
+        var mark = decomposed[index];
+        return (mark is '\u3099' or '\u309A' && letter is >= '\u3040' and <= '\u30FF'
+                || mark == '\u0306' && letter is >= '\u0400' and <= '\u04FF')
+            && string.Concat(letter, mark).Normalize(NormalizationForm.FormC).Length == 1;
     }
 
     private static string Composed(string text)

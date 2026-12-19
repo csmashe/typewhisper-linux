@@ -143,6 +143,17 @@ public sealed class HistoryFullTextQueryTests
     }
 
     [Fact]
+    public void MarksThatMakeAnotherLetterStayWhileAccentsGo()
+    {
+        Assert.Equal("\u304c\u3063\u3053\u3046 \u3071\u3093", HistoryFullTextQuery.Folded("\u304b\u3099\u3063\u3053\u3046 \u3071\u3093"));
+        Assert.Equal("\u304c", HistoryFullTextQuery.Folded("\u304c"));
+        Assert.Equal("\u30ab\u30ca", HistoryFullTextQuery.Folded("\u30ab\u309a\u30ca"));
+        Assert.Equal("мой Й ў", HistoryFullTextQuery.Folded("мои\u0306 Й ў"));
+        Assert.Equal("cafe καφε кофе", HistoryFullTextQuery.Folded("café καφέ ко\u0301фе"));
+        Assert.Equal("еж", HistoryFullTextQuery.Folded("ёж"));
+    }
+
+    [Fact]
     public void NothingToSearchForGivesNoQueryAndLongSearchesAreCapped()
     {
         Assert.Null(HistoryFullTextQuery.Expression(["...", "  ", "-"]));
@@ -309,6 +320,17 @@ public sealed class HistorySearchIndexTests : IDisposable
         Assert.Equal(["greek"], Found("ΚΑΦΈ"));
         Assert.Equal(["greek"], Found("ενας"));
         Assert.Equal(["russian"], Found("кофе"));
+    }
+
+    [Fact]
+    public void LettersMadeWithMarksAreNotTheirBareLetters()
+    {
+        _index.Upsert([Indexed("voiced", "\u304c\u3063\u3053\u3046"), Indexed("plain", "\u304b\u3063\u3053\u3046"), Indexed("mine", "мой дом")]);
+
+        Assert.Equal(["voiced"], Found("\u304c\u3063\u3053\u3046"));
+        Assert.Equal(["plain"], Found("\u304b\u3063\u3053\u3046"));
+        Assert.Equal(["mine"], Found("МОЙ"));
+        Assert.Empty(Found("мои"));
     }
 
     [Fact]
