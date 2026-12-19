@@ -1336,10 +1336,8 @@ public sealed class WebhookPlugin
                     }
                     else
                     {
-                        reference = GetHeaderSecretReference(
-                            parsedItem.Config.Id,
-                            header.Key
-                        );
+                        // A fresh name per write, so a failed save never changes a saved header's secret.
+                        reference = NewHeaderSecretReference(parsedItem.Config.Id, header.Key);
                         pendingSecretWrites.Add((reference, header.Value));
                     }
 
@@ -1379,12 +1377,15 @@ public sealed class WebhookPlugin
                 );
             }
 
-            foreach (var (reference, value) in pendingSecretWrites)
-                await host!.StoreSecretAsync(reference, value);
-
-            var stagedUrls = new List<string>();
+            var staged = new List<string>();
             try
             {
+                foreach (var (reference, value) in pendingSecretWrites)
+                {
+                    await host!.StoreSecretAsync(reference, value);
+                    staged.Add(reference);
+                }
+
                 foreach (var write in pendingUrlWrites)
                 {
                     try
@@ -1392,7 +1393,7 @@ public sealed class WebhookPlugin
                         if (host is null)
                             throw new InvalidOperationException("The secret store is unavailable.");
                         await host.StoreSecretAsync(write.Reference, write.Url);
-                        stagedUrls.Add(write.Reference);
+                        staged.Add(write.Reference);
                     }
                     catch (Exception ex) when ((write.KeepsPlaintext || host is null) && ex is not OperationCanceledException)
                     {
@@ -1409,7 +1410,7 @@ public sealed class WebhookPlugin
             }
             catch
             {
-                foreach (var reference in stagedUrls)
+                foreach (var reference in staged)
                     await WebhookService.TryDeleteSecretAsync(host!, reference);
                 throw;
             }
@@ -1585,6 +1586,9 @@ public sealed class WebhookPlugin
 
     internal static string GetHeaderSecretReference(Guid webhookId, string headerName) =>
         $"webhook-header:{webhookId:N}:{NormalizeHeaderName(headerName)}";
+
+    internal static string NewHeaderSecretReference(Guid webhookId, string headerName) =>
+        $"{GetHeaderSecretReference(webhookId, headerName)}:{Guid.NewGuid():N}";
 
     private static string NormalizeHeaderName(string headerName) =>
         headerName.Trim().ToLowerInvariant();

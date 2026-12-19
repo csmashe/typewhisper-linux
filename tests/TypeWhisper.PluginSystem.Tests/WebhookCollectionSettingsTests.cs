@@ -219,19 +219,18 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
 
         var items = await plugin.GetItemsAsync(CollectionKey);
         var roundTripped = items[0].Values["headers"] ?? "";
-        var webhookId = Guid.Parse(items[0].Values["__id"]!);
 
         var lines = roundTripped.Split('\n');
         Assert.Contains("Authorization: <stored securely>", lines);
         Assert.Contains("X-Url: <stored securely>", lines);
         Assert.Equal(
             "Bearer abc123",
-            host.Secrets[WebhookPlugin.GetHeaderSecretReference(webhookId, "Authorization")]
+            host.Secrets[StoredHeaderReference("Authorization")]
         );
         // Splitting on the first colon keeps the colon inside the stored value.
         Assert.Equal(
             "https://a.b/c",
-            host.Secrets[WebhookPlugin.GetHeaderSecretReference(webhookId, "X-Url")]
+            host.Secrets[StoredHeaderReference("X-Url")]
         );
     }
 
@@ -282,11 +281,11 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
         }
         Assert.Equal(
             "Bearer top-secret",
-            host.Secrets[WebhookPlugin.GetHeaderSecretReference(id, "authorization")]
+            host.Secrets[StoredHeaderReference("authorization")]
         );
         Assert.Equal(
             "trace-secret",
-            host.Secrets[WebhookPlugin.GetHeaderSecretReference(id, "x-trace")]
+            host.Secrets[StoredHeaderReference("x-trace")]
         );
     }
 
@@ -327,7 +326,7 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
                 ),
             ]
         );
-        var reference = WebhookPlugin.GetHeaderSecretReference(id, "Authorization");
+        var reference = StoredHeaderReference("Authorization");
         host.StoreCalls.Clear();
 
         var item = Assert.Single(await plugin.GetItemsAsync(CollectionKey));
@@ -354,7 +353,7 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
             CollectionKey,
             [Item("Secure", headers: "X-Key: old-value", id: id.ToString("D"))]
         );
-        var reference = WebhookPlugin.GetHeaderSecretReference(id, "X-Key");
+        var oldReference = StoredHeaderReference("X-Key");
         host.StoreCalls.Clear();
 
         var result = await plugin.SetItemsAsync(
@@ -363,9 +362,12 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
         );
 
         Assert.True(result.IsSuccess);
+        var reference = StoredHeaderReference("X-Key");
+        Assert.NotEqual(oldReference, reference);
         Assert.Equal(new[] { (reference, "new:value") }, host.StoreCalls);
         Assert.Equal("new:value", host.Secrets[reference]);
-        Assert.Contains(reference, await File.ReadAllTextAsync(ConfigPath));
+        Assert.Equal([oldReference], host.DeleteCalls);
+        Assert.DoesNotContain(oldReference, host.Secrets.Keys);
     }
 
     [Fact]
@@ -378,7 +380,7 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
             CollectionKey,
             [Item("Secure", headers: "Authorization: old-value", id: id.ToString("D"))]
         );
-        var reference = WebhookPlugin.GetHeaderSecretReference(id, "Authorization");
+        var reference = StoredHeaderReference("Authorization");
         var configWasCommittedBeforeDelete = false;
         host.BeforeDelete = deletedReference =>
         {
@@ -410,7 +412,7 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
             CollectionKey,
             [Item("Secure", headers: "Authorization: old-value", id: id.ToString("D"))]
         );
-        var reference = WebhookPlugin.GetHeaderSecretReference(id, "Authorization");
+        var reference = StoredHeaderReference("Authorization");
         host.DeleteSecretException = new IOException("delete failed");
 
         var result = await plugin.SetItemsAsync(
@@ -444,10 +446,7 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
         );
 
         Assert.False(result.IsSuccess);
-        Assert.DoesNotContain(
-            WebhookPlugin.GetHeaderSecretReference(id, "X-Literal"),
-            host.Secrets.Keys
-        );
+        Assert.Empty(host.Secrets);
         Assert.False(File.Exists(ConfigPath));
     }
 
@@ -497,7 +496,9 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
             CollectionKey,
             [Item("Secure", headers: "Authorization: old-value", id: id.ToString("D"))]
         );
-        var reference = WebhookPlugin.GetHeaderSecretReference(id, "Authorization");
+        var reference = StoredHeaderReference("Authorization");
+        var savedSecrets = new Dictionary<string, string>(host.Secrets);
+        host.StoreCalls.Clear();
         var backupPath = Path.Join(_tempDir, "webhooks.backup.json");
         File.Move(ConfigPath, backupPath);
         Directory.CreateDirectory(ConfigPath);
@@ -514,11 +515,75 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
         );
 
         Assert.False(result.IsSuccess);
-        Assert.Equal("replacement-value", host.Secrets[reference]);
-        Assert.Empty(host.DeleteCalls);
+        Assert.Equal("old-value", host.Secrets[reference]);
+        Assert.Equal(savedSecrets, host.Secrets);
+        Assert.Equal(host.StoreCalls.Select(call => call.Reference), host.DeleteCalls);
+        Assert.Contains(reference, await File.ReadAllTextAsync(backupPath));
         Assert.DoesNotContain("replacement-value", await File.ReadAllTextAsync(backupPath));
         Assert.Empty(Directory.EnumerateFiles(_tempDir, "*.tmp"));
         Assert.Equal("Secure", plugin.Service!.SnapshotWebhooks().Single().Name);
+    }
+
+    // The URL write follows the header writes, so the new header value is already stored when it fails.
+    [Fact]
+    public async Task SetItems_FailedUrlWriteKeepsTheSavedHeaderSecret()
+    {
+        var host = new TestHost(_tempDir);
+        var plugin = await ActivateAsync(host);
+        var id = Guid.NewGuid().ToString("D");
+        await plugin.SetItemsAsync(CollectionKey,
+            [Item("Secure", PrivateUrl, headers: "Authorization: old-value", id: id)]);
+        var reference = StoredHeaderReference("Authorization");
+        var savedSecrets = new Dictionary<string, string>(host.Secrets);
+        var savedConfig = await File.ReadAllBytesAsync(ConfigPath);
+        host.StoreCalls.Clear();
+        const string newUrl = "https://hooks.example.test/new-token";
+        host.BeforeStore = (_, value) =>
+        {
+            if (value == newUrl)
+                throw new IOException("keyring locked");
+        };
+
+        var result = await plugin.SetItemsAsync(CollectionKey,
+            [Item("Secure", newUrl, headers: "Authorization: new-value", id: id)]);
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(savedConfig, await File.ReadAllBytesAsync(ConfigPath));
+        Assert.Equal("old-value", host.Secrets[reference]);
+        Assert.Equal(savedSecrets, host.Secrets);
+        var staged = Assert.Single(host.StoreCalls);
+        Assert.Equal("new-value", staged.Value);
+        Assert.Equal([staged.Reference], host.DeleteCalls);
+    }
+
+    [Fact]
+    public async Task SetItems_FailedLaterHeaderWriteDeletesTheEarlierStagedHeaders()
+    {
+        var host = new TestHost(_tempDir);
+        var plugin = await ActivateAsync(host);
+        var id = Guid.NewGuid().ToString("D");
+        await plugin.SetItemsAsync(CollectionKey,
+            [Item("Secure", headers: "Authorization: old-a\nX-Key: old-b", id: id)]);
+        var savedSecrets = new Dictionary<string, string>(host.Secrets);
+        var savedConfig = await File.ReadAllBytesAsync(ConfigPath);
+        host.StoreCalls.Clear();
+        host.BeforeStore = (_, value) =>
+        {
+            if (value == "new-b")
+                throw new IOException("keyring locked");
+        };
+
+        var result = await plugin.SetItemsAsync(CollectionKey,
+            [Item("Secure", headers: "Authorization: new-a\nX-Key: new-b", id: id)]);
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(savedConfig, await File.ReadAllBytesAsync(ConfigPath));
+        Assert.Equal("old-a", host.Secrets[StoredHeaderReference("Authorization")]);
+        Assert.Equal("old-b", host.Secrets[StoredHeaderReference("X-Key")]);
+        Assert.Equal(savedSecrets, host.Secrets);
+        var staged = Assert.Single(host.StoreCalls);
+        Assert.Equal("new-a", staged.Value);
+        Assert.Equal([staged.Reference], host.DeleteCalls);
     }
 
     [Fact]
@@ -926,6 +991,16 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
 
     private string ConfigPath => Path.Join(_tempDir, "webhooks.json");
 
+    private string StoredHeaderReference(string headerName)
+    {
+        using var document = JsonDocument.Parse(File.ReadAllText(ConfigPath));
+        return Assert.Single(document.RootElement.EnumerateArray())
+            .GetProperty("headerSecretReferences")
+            .EnumerateObject()
+            .Single(header => header.Name.Equals(headerName, StringComparison.OrdinalIgnoreCase))
+            .Value.GetString()!;
+    }
+
     private async Task<WebhookPlugin> ActivateAsync(TestHost host)
     {
         var plugin = new WebhookPlugin();
@@ -993,7 +1068,7 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
         public List<string> DeleteCalls { get; } = [];
         public Exception? StoreSecretException { get; set; }
         public Exception? DeleteSecretException { get; set; }
-        public Action<string, string>? BeforeStore { get; init; }
+        public Action<string, string>? BeforeStore { get; set; }
         public Action<string>? BeforeDelete { get; set; }
 
         public Task StoreSecretAsync(string key, string value)
