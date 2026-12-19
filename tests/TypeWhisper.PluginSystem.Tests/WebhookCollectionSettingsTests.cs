@@ -983,6 +983,53 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
         Assert.Equal(PrivateUrl, Assert.Single(host.Secrets).Value);
     }
 
+    [Fact]
+    public async Task SettingsSave_WhileActivationMovesAUrl_IsKept()
+    {
+        var id = Guid.NewGuid();
+        await WriteLegacyWebhookAsync(id);
+        var moveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMove = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gated = 0;
+        var host = new TestHost(_tempDir)
+        {
+            StoreGate = async () =>
+            {
+                if (Interlocked.Exchange(ref gated, 1) != 0)
+                    return;
+                moveStarted.SetResult();
+                await releaseMove.Task;
+            },
+        };
+        var plugin = new WebhookPlugin();
+        plugin.SetDataDirectory(_tempDir);
+
+        var activation = plugin.ActivateAsync(host);
+        Task<PluginSettingsValidationResult> save;
+        try
+        {
+            await moveStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            save = plugin.SetItemsAsync(CollectionKey,
+                [Item("Renamed", PrivateUrl, id: id.ToString("D")), Item("Added", "https://hooks.example.test/added")]);
+            await Task.Delay(100);
+            Assert.False(save.IsCompleted);
+        }
+        finally
+        {
+            releaseMove.TrySetResult();
+        }
+        await activation;
+
+        Assert.True((await save).IsSuccess);
+        Assert.Equal(["Added", "Renamed"],
+            (await plugin.GetItemsAsync(CollectionKey)).Select(item => item.Values["name"]).Order());
+        var json = await File.ReadAllTextAsync(ConfigPath);
+        Assert.Contains("Renamed", json);
+        Assert.Contains("Added", json);
+        Assert.DoesNotContain("private-token", json);
+        Assert.Equal(["https://hooks.example.test/added", PrivateUrl], host.Secrets.Values.Order());
+    }
+
     private Task WriteLegacyWebhookAsync(Guid id) =>
         File.WriteAllTextAsync(
             ConfigPath,
@@ -1070,16 +1117,18 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
         public Exception? DeleteSecretException { get; set; }
         public Action<string, string>? BeforeStore { get; set; }
         public Action<string>? BeforeDelete { get; set; }
+        public Func<Task>? StoreGate { get; init; }
 
-        public Task StoreSecretAsync(string key, string value)
+        public async Task StoreSecretAsync(string key, string value)
         {
             BeforeStore?.Invoke(key, value);
+            if (StoreGate is not null)
+                await StoreGate();
             if (StoreSecretException is not null)
                 throw StoreSecretException;
 
             StoreCalls.Add((key, value));
             Secrets[key] = value;
-            return Task.CompletedTask;
         }
 
         public Task<string?> LoadSecretAsync(string key) =>

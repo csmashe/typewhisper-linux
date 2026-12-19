@@ -266,6 +266,9 @@ public sealed class WebhookService : IDisposable
     // thread A would write its older snapshot last and clobber B's state on
     // disk while memory still reflects B's mutation.
     private readonly Lock _saveLock = new();
+    // URL secret references whose failed read was already logged, so a locked
+    // secret store doesn't log on every delivery.
+    private readonly HashSet<string> _unreadableUrlReferences = new(StringComparer.Ordinal);
     private bool _loadSucceeded;
 
     public ObservableCollection<WebhookConfig> Webhooks { get; } = [];
@@ -511,7 +514,9 @@ public sealed class WebhookService : IDisposable
         );
 
     private static bool IsSameDestination(WebhookConfig current, WebhookConfig original) =>
-        current.Url == original.Url
+        // A URL read again from the secret store keeps its reference.
+        (current.Url == original.Url
+            || (current.UrlSecretReference is not null && current.UrlSecretReference == original.UrlSecretReference))
         && current.HttpMethod == original.HttpMethod
         && current.HeaderSecretReferences.Count == original.HeaderSecretReferences.Count
         && current.HeaderSecretReferences.All(pair =>
@@ -547,6 +552,16 @@ public sealed class WebhookService : IDisposable
             bool retryable;
             try
             {
+                // The URL could not be read from the secret store at activation.
+                if (current is { Url.Length: 0, UrlSecretReference: { } urlReference })
+                {
+                    await RecoverUrlAsync(current.Id, urlReference, deadline);
+                    // Settings may have changed while the secret was read.
+                    current = SnapshotWebhooks().FirstOrDefault(candidate => candidate.Id == webhook.Id);
+                    if (current is null || !stillWanted(current))
+                        return null;
+                }
+
                 (outcome, statusCode, retryable) = await SendOnceAsync(current, json, deadline);
             }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested)
@@ -771,7 +786,7 @@ public sealed class WebhookService : IDisposable
         {
             resolved.Add(
                 config.UrlSecretReference is { } reference
-                    ? config with { Url = await LoadUrlAsync(reference) }
+                    ? config with { Url = await LoadUrlAsync(reference, CancellationToken.None) }
                     : config
             );
         }
@@ -784,25 +799,53 @@ public sealed class WebhookService : IDisposable
         }
     }
 
-    private async Task<string> LoadUrlAsync(string reference)
+    /// <summary>
+    /// Reads a URL that could not be read at activation and keeps it for
+    /// later deliveries.
+    /// </summary>
+    private async Task RecoverUrlAsync(Guid id, string reference, CancellationToken ct)
     {
+        var url = await LoadUrlAsync(reference, ct);
+        if (url.Length == 0)
+            return;
+
+        lock (_webhooksLock)
+        {
+            for (var i = 0; i < Webhooks.Count; i++)
+            {
+                if (Webhooks[i] is not { Url.Length: 0 } current || current.Id != id || current.UrlSecretReference != reference)
+                    continue;
+
+                Webhooks[i] = current with { Url = url };
+                break;
+            }
+        }
+    }
+
+    private async Task<string> LoadUrlAsync(string reference, CancellationToken ct)
+    {
+        string problem;
         try
         {
-            if (await _host.LoadSecretAsync(reference) is { Length: > 0 } url)
+            if (await _host.LoadSecretAsync(reference).WaitAsync(ct) is { Length: > 0 } url)
+            {
+                lock (_unreadableUrlReferences)
+                    _unreadableUrlReferences.Remove(reference);
                 return url;
+            }
 
-            _host.Log(
-                PluginLogLevel.Warning,
-                "A webhook destination URL is missing from the secret store. Enter it again."
-            );
+            problem = "A webhook destination URL is missing from the secret store. Enter it again.";
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            _host.Log(
-                PluginLogLevel.Warning,
-                $"A webhook destination URL could not be read from the secret store: {ex.Message}"
-            );
+            problem = $"A webhook destination URL could not be read from the secret store: {ex.Message}";
         }
+
+        bool firstFailure;
+        lock (_unreadableUrlReferences)
+            firstFailure = _unreadableUrlReferences.Add(reference);
+        if (firstFailure)
+            _host.Log(PluginLogLevel.Warning, problem);
 
         return "";
     }
@@ -973,30 +1016,40 @@ public sealed class WebhookPlugin
 
     public async Task ActivateAsync(IPluginHostServices host)
     {
-        Host = host;
-        // Single canonical data dir: prefer the one set via SetDataDirectory
-        // (called by the loader before ActivateAsync); fall back to the host's
-        // value for hosts that don't drive IPluginDataLocationAware. Threading
-        // the same string through WebhookService and ResolveDataDir() keeps
-        // the live service and any on-disk fallback path reading/writing the
-        // same webhooks.json.
-        _dataDirectory ??= host.PluginDataDirectory;
-        var service = _createService(host, _dataDirectory);
+        // The migrations below rewrite the whole webhook list after awaiting the
+        // secret store, so a settings save must wait until they are done.
+        await _settingsSaveLock.WaitAsync();
         try
         {
-            await service.MigrateLegacyHeadersAsync();
-            await service.LoadStoredUrlsAsync();
-            await service.EncryptPlaintextUrlsAsync();
-            Service = service;
-            _subscription = host.EventBus.Subscribe<TranscriptionCompletedEvent>(
-                OnTranscriptionCompleted
-            );
+            Host = host;
+            // Single canonical data dir: prefer the one set via SetDataDirectory
+            // (called by the loader before ActivateAsync); fall back to the host's
+            // value for hosts that don't drive IPluginDataLocationAware. Threading
+            // the same string through WebhookService and ResolveDataDir() keeps
+            // the live service and any on-disk fallback path reading/writing the
+            // same webhooks.json.
+            _dataDirectory ??= host.PluginDataDirectory;
+            var service = _createService(host, _dataDirectory);
+            try
+            {
+                await service.MigrateLegacyHeadersAsync();
+                await service.LoadStoredUrlsAsync();
+                await service.EncryptPlaintextUrlsAsync();
+                Service = service;
+                _subscription = host.EventBus.Subscribe<TranscriptionCompletedEvent>(
+                    OnTranscriptionCompleted
+                );
+            }
+            catch
+            {
+                service.Dispose();
+                Host = null;
+                throw;
+            }
         }
-        catch
+        finally
         {
-            service.Dispose();
-            Host = null;
-            throw;
+            _settingsSaveLock.Release();
         }
     }
 
