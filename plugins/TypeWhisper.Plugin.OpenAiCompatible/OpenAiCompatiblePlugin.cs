@@ -5,6 +5,7 @@
 // and JSON settings binding; the analyzer cannot see those consumers, so these .Global inspections misfire.
 
 using System.Globalization;
+using System.Net;
 using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
@@ -231,7 +232,7 @@ public sealed class OpenAiCompatiblePlugin
         return await RunNonLlmRequestAsync(token => OpenAiTranscriptionHelper.TranscribeAsync(
             ClientFor(BaseUrl),
             BaseUrl!,
-            ApiKey ?? "",
+            "",
             SelectedModelId!,
             wavAudio,
             hints.Count > 0 ? hints[0] : null,
@@ -348,7 +349,7 @@ public sealed class OpenAiCompatiblePlugin
             return await OpenAiChatHelper.SendChatCompletionAsync(
                 ClientFor(BaseUrl),
                 BaseUrl!,
-                ApiKey ?? "",
+                "",
                 modelId,
                 systemPrompt,
                 userText,
@@ -386,7 +387,7 @@ public sealed class OpenAiCompatiblePlugin
         var source = OpenAiChatHelper.SendChatCompletionStreamingAsync(
             ClientFor(BaseUrl),
             BaseUrl!,
-            ApiKey ?? "",
+            "",
             modelId,
             systemPrompt,
             userText,
@@ -866,10 +867,19 @@ public sealed class OpenAiCompatiblePlugin
         return RequestUri(baseUrl, apiVersion, $"/deployments/{Uri.EscapeDataString(modelId)}/audio/{route}");
     }
 
+    // The key goes only over TLS or to this computer; a plain-HTTP server elsewhere gets requests without it.
+    internal static bool SendsApiKeyTo(Uri uri) =>
+        uri.Scheme is "https" or "wss" || (uri.Scheme is "http" or "ws" && uri.IsLoopback);
+
+    internal static bool WithholdsApiKey(Uri uri, string? key) =>
+        !string.IsNullOrWhiteSpace(key) && !SendsApiKeyTo(uri);
+
+    // The shared helpers get an empty key: they add "Bearer <key>" whenever these headers carry no
+    // Authorization, which would send a withheld key anyway.
     internal static IReadOnlyDictionary<string, string> AuthenticationHeaders(Uri uri, string? key)
     {
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(key))
+        if (string.IsNullOrWhiteSpace(key) || !SendsApiKeyTo(uri))
             return headers;
         headers["Authorization"] = $"Bearer {key}";
         if (uri.Host.EndsWith(".openai.azure.com", StringComparison.OrdinalIgnoreCase)
@@ -1050,7 +1060,11 @@ public sealed class OpenAiCompatiblePlugin
         if (connection.BatchEndpoint == "deployment-scoped" && !IsDatedApiVersion(connection.ApiVersion))
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiVersionRequired"));
 
-        var models = await FetchModelsForAsync(connection.BaseUrl, connection.ApiKey, connection.ApiVersion, ct);
+        HttpStatusCode? failureStatus = null;
+        var models = await FetchModelsForAsync(
+            connection.BaseUrl, connection.ApiKey, connection.ApiVersion, ct, status => failureStatus = status);
+        var keyWithheld = EndpointUri(connection.BaseUrl) is { } endpoint
+            && WithholdsApiKey(endpoint, connection.ApiKey);
         var isCurrent = TryApplyDefaultCatalog(
             connection,
             models,
@@ -1058,14 +1072,18 @@ public sealed class OpenAiCompatiblePlugin
             out var applied
         );
         if (!isCurrent || models is null)
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.CouldNotConnect"));
+            return new PluginSettingsValidationResult(
+                false,
+                keyWithheld && failureStatus is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                    ? Loc.L("Settings.ApiKeyWithheldRejected")
+                    : Loc.L("Settings.CouldNotConnect"));
 
         if (applied)
             _host?.NotifyCapabilitiesChanged();
 
         return new PluginSettingsValidationResult(
             true,
-            Loc.L("Settings.ConnectionOk", models.Count)
+            Loc.L(keyWithheld ? "Settings.ConnectionOkWithoutKey" : "Settings.ConnectionOk", models.Count)
         );
     }
 
@@ -1640,7 +1658,7 @@ public sealed class OpenAiCompatiblePlugin
         return await RunNonLlmRequestAsync(token => OpenAiTranscriptionHelper.TranscribeAsync(
             ClientFor(profile.BaseUrl),
             profile.BaseUrl,
-            GetProfileApiKey(id) ?? "",
+            "",
             profile.SelectedModelId!,
             wavAudio,
             hints.Count > 0 ? hints[0] : null,
@@ -1680,7 +1698,7 @@ public sealed class OpenAiCompatiblePlugin
             return await OpenAiChatHelper.SendChatCompletionAsync(
                 ClientFor(profile.BaseUrl),
                 profile.BaseUrl,
-                GetProfileApiKey(id) ?? "",
+                "",
                 modelId,
                 systemPrompt,
                 userText,
@@ -1724,7 +1742,7 @@ public sealed class OpenAiCompatiblePlugin
         var source = OpenAiChatHelper.SendChatCompletionStreamingAsync(
             ClientFor(profile.BaseUrl),
             profile.BaseUrl,
-            GetProfileApiKey(id) ?? "",
+            "",
             modelId,
             systemPrompt,
             userText,
@@ -1955,7 +1973,8 @@ public sealed class OpenAiCompatiblePlugin
         string? baseUrl,
         string? apiKey,
         string apiVersion,
-        CancellationToken ct
+        CancellationToken ct,
+        Action<HttpStatusCode>? onFailureStatus = null
     )
     {
         if (string.IsNullOrEmpty(baseUrl))
@@ -1972,7 +1991,10 @@ public sealed class OpenAiCompatiblePlugin
 
             using var response = await ClientFor(baseUrl).SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode)
+            {
+                onFailureStatus?.Invoke(response.StatusCode);
                 return null;
+            }
 
             var json = await response.Content.ReadAsStringAsync(timeout.Token);
             using var doc = JsonDocument.Parse(json);
@@ -1986,7 +2008,7 @@ public sealed class OpenAiCompatiblePlugin
                     e.TryGetProperty("owned_by", out var ob) ? ob.GetString() : null
                 ))
                 .Where(m => !string.IsNullOrEmpty(m.Id))
-                .OrderBy(m => m.Id)
+                .OrderBy(m => m.Id, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
