@@ -51,7 +51,7 @@ internal static partial class UnknownTokens
     private static partial Regex BetweenCapitals();
 
     // Lowercase Greek and Greek Extended, then the end of the word.
-    [GeneratedRegex(@"(?<=[\u03AC-\u03CE\u1F00-\u1FFF])<unk>(?![\p{L}\p{N}])", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<=(?=\p{Ll})[\u03AC-\u03CE\u1F00-\u1FFF])<unk>(?![\p{L}\p{N}])", RegexOptions.CultureInvariant)]
     private static partial Regex AfterGreekWord();
 
     [GeneratedRegex(@"(?<=[\p{L}\p{N}])<unk>(?=\p{Lu})", RegexOptions.CultureInvariant)]

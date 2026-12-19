@@ -27,6 +27,8 @@ public sealed class SherpaOnnxUnknownTokensTests
     [InlineData("Η δέκα τη καταιγίδα τη<unk> εποχή<unk> των Ατλαντικών", "Η δέκα τη καταιγίδα της εποχής των Ατλαντικών")]
     [InlineData("Επίση<unk>, μετά την επανάσταση", "Επίσης, μετά την επανάσταση")]
     [InlineData("εναντίον του<unk>.", "εναντίον τους.")]
+    [InlineData("τοῖ<unk> λόγοι<unk>.", "τοῖς λόγοις.")]
+    [InlineData("\u1F08<unk>.", "\u1F08.")]
     [InlineData("Se avete visto il film<unk>Il mistero dei Templari<unk>, potreste", "Se avete visto il film Il mistero dei Templari, potreste")]
     [InlineData("Se avete visto il film,<unk>Il mistero dei Templari<unk>, potreste", "Se avete visto il film, Il mistero dei Templari, potreste")]
     [InlineData("hakati nimetama<unk>Kopersiooniks Dragoon.", "hakati nimetama Kopersiooniks Dragoon.")]
