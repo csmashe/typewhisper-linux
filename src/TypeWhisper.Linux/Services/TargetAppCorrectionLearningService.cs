@@ -97,6 +97,10 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
     private ArmedState? _armed;
 
+    // The state a final commit took from _armed; its text changes count until that commit ends.
+    // Guarded by _gate.
+    private ArmedState? _finalizing;
+
     // Incremented per arm. Timer callbacks capture the generation live at creation and are
     // ignored if they fire after a re-arm/disarm (a disposed timer's callback can still be
     // queued), so a stale idle/timeout can never commit or disarm a newer armed session.
@@ -211,6 +215,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         {
             StopTimers();
             DropArmed();
+            ReleaseFinalizing();
         }
     }
 
@@ -806,6 +811,11 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     {
         lock (_gate)
         {
+            if (_finalizing is { } finalizing && finalizing.Element.Equals(element))
+            {
+                finalizing.TextChanges++;
+            }
+
             if (_armed is null || !_armed.Element.Equals(element))
             {
                 return;
@@ -938,12 +948,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
     // The last snapshot's text, if only the emptying change came after that read started; edits in
     // between (finishing a word, undoing the fix) are unknown, so a stale snapshot is dropped.
-    // Changes stop being counted once tracking ends, so the count proves nothing then.
+    // Changes are counted until the final commit ends; once released, the count proves nothing.
     private string? TextBeforeEmptied(ArmedState state)
     {
         lock (_gate)
         {
-            return ReferenceEquals(_armed, state) && state.TextChanges - state.LastTextChanges <= 1
+            return (ReferenceEquals(_armed, state) || ReferenceEquals(_finalizing, state))
+                   && state.TextChanges - state.LastTextChanges <= 1
                 ? state.LastText
                 : null;
         }
@@ -1030,11 +1041,12 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             if (final)
             {
                 // Final commits disarm and stop timers up front; the ArmedState snapshot is then
-                // touched only inside the serialized commit chain below. DropArmed releases the
-                // text-events lease — the tracking window is over and CommitAsync does a one-shot
-                // read, not event-driven tracking; the captured `state` local keeps the snapshot
-                // alive for that read.
-                DropArmed();
+                // touched only inside the serialized commit chain below. The state keeps its
+                // text-events lease and change count until the commit ends (CommitFinalAsync), so
+                // a field emptied just before the switch still matches its last snapshot.
+                ReleaseFinalizing();
+                _finalizing = state;
+                _armed = null;
                 StopTimers();
             }
 
@@ -1043,9 +1055,30 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             // guarantees the previous commit or snapshot finishes first, so awaiting
             // LastCommitTask covers every scheduled commit.
             _readChain = _readChain
-                .ContinueWith(_ => CommitAndFinishAsync(state), TaskScheduler.Default)
+                .ContinueWith(
+                    _ => final ? CommitFinalAsync(state) : CommitAndFinishAsync(state),
+                    TaskScheduler.Default
+                )
                 .Unwrap();
             LastCommitTask = _readChain;
+        }
+    }
+
+    private async Task CommitFinalAsync(ArmedState state)
+    {
+        try
+        {
+            await CommitAndFinishAsync(state).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_finalizing, state))
+                {
+                    ReleaseFinalizing();
+                }
+            }
         }
     }
 
@@ -1349,6 +1382,18 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         CommitInBackground(final: false);
     }
 
+    // Test seam: runs the text snapshot now, as its timer would, so a test controls its order.
+    internal void RunSnapshotForTest()
+    {
+        lock (_gate)
+        {
+            if (_armed is not null)
+            {
+                OnSnapshotDue(_armed.Generation);
+            }
+        }
+    }
+
     // Isolates each handler so one throwing subscriber can't break the others or the commit.
     private void RaiseCorrectionsLearned(LearnedCorrectionsBatch batch)
     {
@@ -1375,6 +1420,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         lock (_gate)
         {
             DropArmed();
+            ReleaseFinalizing();
             StopTimers();
         }
     }
@@ -1400,12 +1446,20 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
     // Clears _armed and disposes the state it held (releasing its text-changed lease so the
     // AT-SPI registration drops once nothing is armed). The single choke point for discarding an
-    // armed state: every path that drops _armed routes through here so the lease can never leak
-    // and silently reinstate the permanent text-event flood. Caller must hold _gate.
+    // armed state: every path that drops _armed routes through here (a final commit instead hands
+    // it to _finalizing, released by ReleaseFinalizing) so the lease can never leak and silently
+    // reinstate the permanent text-event flood. Caller must hold _gate.
     private void DropArmed()
     {
         _armed?.Dispose();
         _armed = null;
+    }
+
+    // Same as DropArmed, for the state a final commit holds. Caller must hold _gate.
+    private void ReleaseFinalizing()
+    {
+        _finalizing?.Dispose();
+        _finalizing = null;
     }
 
     // Caller must hold _gate.
@@ -1450,7 +1504,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     {
         // Lease keeping AT-SPI text-changed events registered while this window is armed. It is
         // released (deregistering the event with the registry when this was the last holder) when
-        // the armed state is dropped — see DropArmed, which disposes every state it discards.
+        // the armed state is dropped — see DropArmed and ReleaseFinalizing.
         // ReSharper disable once ReplaceWithPrimaryConstructorParameter -- keep an explicit named
         // field: it documents the held lease and matches how this record projects its other ctor
         // params into named members (Element/Baseline/... below).

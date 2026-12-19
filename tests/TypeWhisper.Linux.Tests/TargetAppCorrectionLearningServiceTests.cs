@@ -1239,7 +1239,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
     public async Task ChatField_EditFinishedAndSentBeforeNextSnapshot_LearnsNothing()
     {
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
-        using var service = CreateChatFieldService(client, TimeSpan.FromMilliseconds(200));
+        using var service = CreateChatFieldService(client);
 
         client.TextToReturn = "I deployed to kubernets today";
         await service.ArmAsync("I deployed to kubernets today");
@@ -1248,13 +1248,16 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         client.TextToReturn = "I deployed to Kubernete today";
         await RaiseTextAndAwaitSnapshot(client, service);
 
-        // The user finishes it and sends before the next snapshot runs.
-        client.TextToReturn = "I deployed to Kubernetes today";
-        var previous = service.LastSnapshotTask;
+        // The user finishes it and sends before the next snapshot reads the field.
+        var read = new ReadGate();
+        client.NextReadGate = read;
         client.RaiseText(s_field);
+        await read.Reached.WaitAsync(TimeSpan.FromSeconds(5));
+        var held = service.LastSnapshotTask;
         client.TextToReturn = "";
         client.RaiseText(s_field);
-        await AwaitSnapshot(service, previous);
+        read.Release("");
+        await AwaitSnapshot(service, held);
 
         Assert.Empty(_dictionary.GetCorrections());
     }
@@ -1285,7 +1288,31 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task ChatField_EmptiedAfterTrackingEnded_DoesNotLearnUncountedSnapshot()
+    public async Task ChatField_EmptiedThenAppSwitched_LearnsFromLastText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client, Timeout.InfiniteTimeSpan);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernetes today";
+        client.RaiseText(s_field);
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Enter sends the message and the user switches app before another snapshot runs.
+        client.TextToReturn = "";
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+        Assert.Equal(0, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task ChatField_EditedAndSentDuringFinalRead_LearnsNothing()
     {
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
         using var service = CreateChatFieldService(client);
@@ -1296,7 +1323,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         client.TextToReturn = "I deployed to Kubernete today";
         await RaiseTextAndAwaitSnapshot(client, service);
 
-        // Tracking ends, and the word is finished and sent before the final commit reads the field.
+        // Tracking ends, and the word is finished and sent while the final commit reads the field.
         client.TextProvider = _ =>
         {
             client.RaiseText(s_field);
@@ -1411,7 +1438,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
     public async Task TextChangeBurst_TakesOneSnapshot()
     {
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
-        using var service = CreateChatFieldService(client, TimeSpan.FromMilliseconds(200));
+        using var service = CreateChatFieldService(client, Timeout.InfiniteTimeSpan);
 
         client.TextToReturn = "I deployed to kubernets today";
         await service.ArmAsync("I deployed to kubernets today");
@@ -1423,7 +1450,9 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             client.RaiseText(s_field);
         }
 
-        await AwaitSnapshot(service, previous: null);
+        Assert.Null(service.LastSnapshotTask);
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Equal(2, client.TextReadCalls);
     }
@@ -1460,7 +1489,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         using var service = CreateService(
             client,
             settings,
-            textSnapshotDelay: TimeSpan.FromMilliseconds(100)
+            textSnapshotDelay: Timeout.InfiniteTimeSpan
         );
 
         client.TextToReturn = "I deployed to kubernets today";
@@ -1469,7 +1498,8 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         client.TextToReturn = "I deployed to Kubernetes today";
         client.RaiseText(s_field);
         settings.Save(AppSettings.Default with { TargetAppCorrectionLearningEnabled = false });
-        await AwaitSnapshot(service, previous: null);
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Equal(1, client.TextReadCalls);
     }
