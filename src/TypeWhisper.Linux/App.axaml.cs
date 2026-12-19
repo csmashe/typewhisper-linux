@@ -1292,20 +1292,6 @@ public class App : Application
 
         try
         {
-            // A batch in progress finishes first; SQLite waits at most a few seconds for its file.
-            var historySearch = services.GetService<HistorySearchIndexer>();
-            if (historySearch is not null)
-            {
-                await historySearch.StopAsync().WaitAsync(s_historySearchStopBudget).ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[App] History search shutdown failed: {ex.GetType().Name}");
-        }
-
-        try
-        {
             var tray = services.GetService<TrayIconService>();
             tray?.Dispose();
         }
@@ -1364,6 +1350,22 @@ public class App : Application
         {
             httpApiDrained = false;
             Debug.WriteLine($"[App] HTTP API quiesce failed: {ex.Message}");
+        }
+
+        try
+        {
+            // After the recorder and HTTP API drains, so the last sweep also removes what an admitted
+            // DELETE /v1/history dropped. A drain that failed still gets it, within its own budget.
+            // A batch in progress finishes first; SQLite waits at most a few seconds for its file.
+            var historySearch = services.GetService<HistorySearchIndexer>();
+            if (historySearch is not null)
+            {
+                await historySearch.StopAsync().WaitAsync(s_historySearchStopBudget).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[App] History search shutdown failed: {ex.GetType().Name}");
         }
 
         // After the HTTP quiesce: an admitted PUT /v1/profiles/toggle handler calls

@@ -26,7 +26,7 @@ public sealed class HistorySearchIndex : IDisposable
     public const string FileName = "index.sqlite";
 
     /// <summary>Raise it when the tables or what they hold change. An index with another format is built again.</summary>
-    private const string FormatVersion = "1";
+    private const string FormatVersion = "2";
 
     // A passage's ID is its record's row ID times PassagesPerRecord plus its position, so a record's passages are one
     // range of IDs.
@@ -142,7 +142,7 @@ public sealed class HistorySearchIndex : IDisposable
                         Run(connection, "INSERT INTO passages(id, record_row, kind, text) VALUES(@id, @row, @kind, @text)",
                             ("@id", rowId * PassagesPerRecord + ordinal), ("@row", rowId),
                             ("@kind", passage.Kind == HistoryPassageKind.Result ? "result" : "transcript"),
-                            ("@text", passage.Text));
+                            ("@text", HistoryFullTextQuery.Indexed(passage.Text)));
                         ordinal++;
                     }
                 }

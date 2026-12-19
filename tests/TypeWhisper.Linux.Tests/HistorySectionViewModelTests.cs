@@ -795,6 +795,44 @@ public sealed class HistorySectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task RevealRecord_ClearsASearchThatRanksTheEntryPastWhatTheTimelineShows()
+    {
+        var history = CreateHistoryService();
+        var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        // Equal matches rank newest first, so the oldest of more than a search ranks is left out.
+        var target = CreateRecord("Köln", timestamp: start);
+        history.AddRecord(target);
+        for (var i = 1; i <= 1000; i++)
+        {
+            history.AddRecord(CreateRecord("Köln", timestamp: start.AddMinutes(i)));
+        }
+
+        using var index = new HistorySearchIndex(Path.Join(_tempDir, HistorySearchIndex.DirectoryName));
+        var indexer = new HistorySearchIndexer(history, index, (_, _) => { }, null, TimeSpan.Zero,
+            TimeSpan.FromMilliseconds(20), TimeSpan.Zero);
+        try
+        {
+            indexer.Start();
+            await indexer.WaitForQueuedWorkAsync();
+            var sut = CreateViewModel(history, CreateDictionaryService(),
+                search: new HistorySearchService(index, indexer, (_, _) => { }));
+            // Only the index finds "Köln" by this spelling.
+            sut.SearchQuery = "koeln";
+            sut.BuildExportContent(".txt", null, out var shown);
+            Assert.Equal(1000, shown);
+
+            Assert.True(sut.RevealRecord(target.Id));
+
+            Assert.Equal("", sut.SearchQuery);
+            Assert.True(Assert.Single(sut.Groups.SelectMany(group => group.Entries), row => row.Record.Id == target.Id).IsExpanded);
+        }
+        finally
+        {
+            await indexer.StopAsync();
+        }
+    }
+
+    [Fact]
     public void RevealRecord_KeepsTheOpenEntrysUnsavedEdit()
     {
         var history = CreateHistoryService();

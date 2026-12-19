@@ -22,7 +22,7 @@ public static class HistoryPassageChunker
     ///     Stored with every indexed record. Raise it when an unchanged record would get other passages, so the index
     ///     is built again.
     /// </summary>
-    public const int Version = 1;
+    public const int Version = 2;
 
     /// <summary>Full-text ranking prefers short passages, so a last passage shorter than this takes text from the one before it.</summary>
     private const int MinimumLength = 500;
@@ -82,17 +82,17 @@ public static class HistoryPassageChunker
             }
             else if (SentenceEnds.Contains(character))
             {
+                // A run of sentence ends and closers ends a sentence as a whole or not at all, so it is read once.
                 var after = index + 1;
+                var immediate = ImmediateSentenceEnds.Contains(character);
                 while (after < text.Length && (SentenceEnds.Contains(text[after]) || Closers.Contains(text[after])))
                 {
+                    immediate |= ImmediateSentenceEnds.Contains(text[after]);
                     after++;
                 }
 
-                if (ImmediateSentenceEnds.Contains(character) || after == text.Length || char.IsWhiteSpace(text[after]))
-                {
-                    index = after - 1;
-                    ends = true;
-                }
+                ends = immediate || after == text.Length || char.IsWhiteSpace(text[after]);
+                index = after - 1;
             }
 
             index++;

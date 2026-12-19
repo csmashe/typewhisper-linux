@@ -55,37 +55,54 @@ public static class HistoryFullTextQuery
     }
 
     /// <summary>
-    ///     The other spelling of a German word: "mueller" for "müller", "strasse" for "straße", and back. The index
-    ///     folds "ü" to "u", which "ue" does not match. Null when the word has no other spelling.
+    ///     The German spelling of a word written with an umlaut or "ß": "mueller" for "müller", "strasse" for
+    ///     "straße". Null for other words.
     /// </summary>
-    public static string? Variant(string word)
+    public static string? GermanSpelling(string word)
     {
-        var variant = word;
-        var hasUmlaut = s_germanSpellings.Any(pair => word.Contains(pair.Letter, StringComparison.Ordinal));
-        foreach (var (letter, spelling) in s_germanSpellings)
+        var spelling = word;
+        foreach (var (letter, replacement) in s_germanSpellings)
         {
-            variant = hasUmlaut
-                ? variant.Replace(letter, spelling, StringComparison.Ordinal)
-                : variant.Replace(spelling, letter, StringComparison.Ordinal);
+            spelling = spelling.Replace(letter, replacement, StringComparison.Ordinal);
         }
 
-        return variant == word ? null : variant;
+        return spelling == word ? null : spelling;
     }
 
-    /// <summary>The query for passages that hold any of the words. Null when there is nothing to search for.</summary>
+    /// <summary>
+    ///     The text the index stores for a passage: without accents, then the German spelling of each word that has
+    ///     one. Without accents "Müller" reads "muller", so "mueller" finds it through that spelling alone, and a
+    ///     search for "poems" never finds "POMS".
+    /// </summary>
+    public static string Indexed(string text)
+    {
+        var spellings = Words(text).Select(GermanSpelling).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
+        return Folded(spellings.Length == 0 ? text : text + "\n" + string.Join(' ', spellings));
+    }
+
+    /// <summary>
+    ///     The query for passages that hold any of the words. A word long enough to be a prefix makes its German
+    ///     spelling one too. Null when there is nothing to search for.
+    /// </summary>
     public static string? Expression(IEnumerable<string> words)
     {
         var terms = words
             .SelectMany(Words)
             .Take(MaximumWords)
-            .SelectMany(Forms)
-            .Select(form => '"' + form + '"' + (new StringInfo(form).LengthInTextElements >= PrefixLength ? "*" : ""))
+            .SelectMany(word =>
+            {
+                var prefix = new StringInfo(word).LengthInTextElements >= PrefixLength ? "*" : "";
+                return Forms(word).Select(form => '"' + form + '"' + prefix);
+            })
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         return terms.Length == 0 ? null : string.Join(" OR ", terms);
     }
 
-    /// <summary>A word as the index stores it: lowercased, without accents.</summary>
+    /// <summary>
+    ///     A word or text as the index stores it: without accents, in every script. SQLite alone would remove them from
+    ///     Latin letters only.
+    /// </summary>
     public static string Folded(string word)
     {
         string decomposed;
@@ -119,5 +136,6 @@ public static class HistoryFullTextQuery
     private static bool IsMark(Rune rune) => Rune.GetUnicodeCategory(rune)
         is UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark;
 
-    private static IEnumerable<string> Forms(string word) => Variant(word) is { } variant ? [word, variant] : [word];
+    private static IEnumerable<string> Forms(string word) =>
+        GermanSpelling(word) is { } spelling ? [Folded(word), Folded(spelling)] : [Folded(word)];
 }

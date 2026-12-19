@@ -17,6 +17,7 @@ public sealed partial class HistoryService : IHistoryService
 
     private readonly string? _audioDirectory;
     private readonly AtomicJsonStore<ImmutableArray<TranscriptionRecord>> _store;
+    private long _clearCount;
 
     public HistoryService(string filePath, string? audioDirectory = null)
     {
@@ -57,6 +58,8 @@ public sealed partial class HistoryService : IHistoryService
     }
 
     public event Action? RecordsChanged;
+
+    public long ClearCount => Interlocked.Read(ref _clearCount);
 
     public int TotalRecords => ReadRecords().Count(r => r.Status == TranscriptionRecordStatus.Succeeded);
     public int TotalWords => ReadRecords().Where(r => r.Status == TranscriptionRecordStatus.Succeeded).Sum(r => r.WordCount);
@@ -222,6 +225,7 @@ public sealed partial class HistoryService : IHistoryService
     {
         List<string?> audioFiles = [];
         var changed = false;
+        var emptied = false;
         _store.Update(
             current =>
             {
@@ -242,6 +246,7 @@ public sealed partial class HistoryService : IHistoryService
                     .Where(name => !string.IsNullOrWhiteSpace(name) && !references.Contains(name))
                     .ToList();
                 changed = true;
+                emptied = remaining.IsEmpty;
                 return remaining;
             }
         );
@@ -249,6 +254,11 @@ public sealed partial class HistoryService : IHistoryService
         if (!changed)
         {
             return;
+        }
+
+        if (emptied)
+        {
+            Interlocked.Increment(ref _clearCount);
         }
 
         DeleteAudioFiles(audioFiles);

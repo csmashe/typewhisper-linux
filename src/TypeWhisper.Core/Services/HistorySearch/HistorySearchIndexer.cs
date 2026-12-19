@@ -62,6 +62,12 @@ public sealed class HistorySearchIndexer
     private int _deletionFailures;
     private int _rebuilds;
 
+    // Worker only: whether the running pass gave up, which its waiters learn. Unlike _stalled, no change clears it.
+    private bool _passFailed;
+
+    // Worker only: the History clear the index last followed. Starts at none, so a clear before the first pass counts.
+    private long _clears;
+
     // Set by the worker when it gives up until the next change; cleared by that change or a waiter.
     private volatile bool _stalled;
 
@@ -229,7 +235,7 @@ public sealed class HistorySearchIndexer
     {
         try
         {
-            if (_deletionPending)
+            if (_deletionPending || _history.ClearCount != _clears)
             {
                 Destroy();
                 return;
@@ -338,6 +344,7 @@ public sealed class HistorySearchIndexer
                 pass = ++_passes;
             }
 
+            _passFailed = false;
             try
             {
                 again = await PassAsync().ConfigureAwait(false);
@@ -346,8 +353,7 @@ public sealed class HistorySearchIndexer
             {
                 // Unexpected: wait for the next change instead of spinning.
                 _report("history-search.pass-failed", ex);
-                _stalled = true;
-                again = false;
+                again = Stall();
             }
 
             // Idle: nothing due, the index is off, a deletion waits for its next try, or the indexer gave up until the
@@ -383,7 +389,7 @@ public sealed class HistorySearchIndexer
             _deletionFailures = 0;
         }
 
-        if (!_enabled || _stalled)
+        if (!_enabled)
         {
             return false;
         }
@@ -409,18 +415,29 @@ public sealed class HistorySearchIndexer
         {
             // Without History the index cannot tell removed records from unread ones, so it waits.
             _report("history-search.history-unavailable", ex);
-            _stalled = true;
-            return false;
+            return Stall();
         }
 
-        // Taken before History is read: a change after it ends the batches below, so the next pass sees it.
+        // Taken before History is read: a change after it ends the batches below, so the next pass sees it. A clear
+        // after it is left for the next pass, which deletes the index built from the records read here.
         var changedAt = Interlocked.Read(ref _lastChange);
+        var clears = _history.ClearCount;
         if (!_history.TryGetRecords(out var records))
         {
             // An unreadable History reads as empty; taking that as "cleared" would throw the index away.
             _report("history-search.history-unavailable", new IOException("History could not be read."));
-            _stalled = true;
-            return false;
+            return Stall();
+        }
+
+        // Clearing History leaves no text of it in the index's file, also when records were added since.
+        if (clears != _clears)
+        {
+            _clears = clears;
+            if (_index.Exists)
+            {
+                RequestDeletion();
+                return true;
+            }
         }
 
         if (_known is null)
@@ -503,6 +520,13 @@ public sealed class HistorySearchIndexer
             return false;
         }
 
+        // Removals above run even after a failed write; the rest waits for the next change, which clears _stalled.
+        if (_stalled)
+        {
+            _passFailed = true;
+            return false;
+        }
+
         // Changed records wait until History has been quiet for a moment, unless someone waits for them.
         var flushing = Volatile.Read(ref _flushes) > 0;
         var quiet = Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastChange));
@@ -552,8 +576,7 @@ public sealed class HistorySearchIndexer
                 if (++_failures > UpsertRetries)
                 {
                     _failures = 0;
-                    _stalled = true;
-                    return false;
+                    return Stall();
                 }
 
                 await SleepAsync(_retryDelay).ConfigureAwait(false);
@@ -564,6 +587,14 @@ public sealed class HistorySearchIndexer
         return true;
     }
 
+    // Gives up until the next change, and fails the running pass's waiters.
+    private bool Stall()
+    {
+        _stalled = true;
+        _passFailed = true;
+        return false;
+    }
+
     // Deletes the index file on the next pass, which then starts an empty one that later passes fill from History.
     private void RequestDeletion()
     {
@@ -571,11 +602,12 @@ public sealed class HistorySearchIndexer
         _deletionPending = true;
     }
 
-    // What the waiters of a pass after which the indexer rests learn: nothing when the work is done.
+    // What the waiters of a pass after which the indexer rests learn: nothing when the work is done. Only the worker
+    // writes what it reads, so a History change during the pass cannot turn its failure into success.
     private InvalidOperationException? Failure() =>
         _deletionPending && _deletionFailures > 0
             ? new InvalidOperationException("The History search index could not be deleted.")
-            : _stalled
+            : _passFailed
                 ? new InvalidOperationException("The History search index could not catch up with History.")
                 : null;
 

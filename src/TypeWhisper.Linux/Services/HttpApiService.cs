@@ -2475,7 +2475,9 @@ public sealed partial class HttpApiService : IDisposable
 
         // Failed records exist so the History UI can offer a retry; they carry no usable text, so
         // the API sees only successes — the same rule the exports and TotalRecords follow.
-        // A search lists ranked full-text matches first; see HistorySearchService.
+        // A search lists ranked full-text matches first; see HistorySearchService. Offset paging over a search is
+        // best-effort: the ranking shifts while the index catches up, even with History unchanged, so pages can
+        // repeat or skip an entry.
         var records = (string.IsNullOrWhiteSpace(query) ? _history.Records
                 : _historySearch?.Search(_history.Records, query) ?? _history.Search(query))
             .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)

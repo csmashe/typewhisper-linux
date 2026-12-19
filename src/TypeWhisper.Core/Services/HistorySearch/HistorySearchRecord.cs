@@ -87,9 +87,23 @@ public sealed record HistorySearchRecord(
             return true;
         }
 
+        // Each word of the final text matches one spoken word at most: "go go go" keeps one word of "Go to Berlin".
+        var left = HistoryFullTextQuery.Words(visible).CountBy(word => word, StringComparer.Ordinal)
+            .ToDictionary(StringComparer.Ordinal);
         var spokenWords = HistoryFullTextQuery.Words(spoken);
-        var visibleWords = HistoryFullTextQuery.Words(visible).ToHashSet(StringComparer.Ordinal);
-        return spokenWords.Count(visibleWords.Contains) >= SameTextWordShare * spokenWords.Count;
+        var kept = 0;
+        foreach (var word in spokenWords)
+        {
+            if (left.GetValueOrDefault(word) <= 0)
+            {
+                continue;
+            }
+
+            left[word]--;
+            kept++;
+        }
+
+        return kept >= SameTextWordShare * spokenWords.Count;
     }
 }
 

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Text;
 using Microsoft.Data.Sqlite;
@@ -61,6 +62,27 @@ public sealed class HistoryPassageChunkerTests
     }
 
     [Fact]
+    public void ARunOfSentenceEndsEndsASentenceWhenAnyOfItEndsOneAtOnce()
+    {
+        var first = string.Join(' ', Enumerable.Repeat("word", 120)) + ".。";
+        var second = string.Join(' ', Enumerable.Repeat("next", 120)) + "!";
+
+        Assert.Equal([first, second], HistoryPassageChunker.Passages(first + second).Select(passage => passage.Text));
+    }
+
+    [Fact]
+    public void ALongRunOfPeriodsIsReadOnce()
+    {
+        var text = new string('.', 100_000) + "x";
+        var watch = Stopwatch.StartNew();
+
+        var passages = HistoryPassageChunker.Passages(text);
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"Took {watch.Elapsed}.");
+        Assert.Equal(text, string.Concat(passages.Select(passage => passage.Text)));
+    }
+
+    [Fact]
     public void LineBreaksEndSentences()
     {
         var text = string.Join('\n', Enumerable.Range(1, 30).Select(number => $"Line {number:00} has no full stop but ends here"));
@@ -90,16 +112,34 @@ public sealed class HistoryFullTextQueryTests
     public void LongWordsAlsoFindLongerWordsAndGermanSpellingsFindEachOther()
     {
         Assert.Equal("\"the\" OR \"budget\"*", HistoryFullTextQuery.Expression(["the budget"]));
-        Assert.Equal("\"müller\"* OR \"mueller\"*", HistoryFullTextQuery.Expression(["Müller"]));
-        Assert.Equal("straße", HistoryFullTextQuery.Variant("strasse"));
-        Assert.Null(HistoryFullTextQuery.Variant("budget"));
+        Assert.Equal("\"muller\"* OR \"mueller\"*", HistoryFullTextQuery.Expression(["Müller"]));
+        Assert.Equal("strasse", HistoryFullTextQuery.GermanSpelling("straße"));
+        Assert.Null(HistoryFullTextQuery.GermanSpelling("strasse"));
+        Assert.Null(HistoryFullTextQuery.GermanSpelling("budget"));
+    }
+
+    [Fact]
+    public void TheTypedWordDecidesWhetherItsGermanSpellingIsAPrefix()
+    {
+        // "bär" is too short to be a prefix, so "baer" is not one either, although it is long enough.
+        Assert.Equal("\"bar\" OR \"baer\"", HistoryFullTextQuery.Expression(["Bär"]));
+        Assert.Equal("\"baer\"*", HistoryFullTextQuery.Expression(["baer"]));
+        // A plain spelling is searched as typed: the index holds the German spelling beside the umlaut word.
+        Assert.Equal("\"poems\"*", HistoryFullTextQuery.Expression(["poems"]));
+    }
+
+    [Fact]
+    public void TheIndexedTextHasNoAccentsInAnyScriptAndEndsWithTheGermanSpellings()
+    {
+        Assert.Equal("Herr Muller trinkt καφε. Muller!\nmueller", HistoryFullTextQuery.Indexed("Herr Müller trinkt καφέ. Müller!"));
+        Assert.Equal("Plain text.", HistoryFullTextQuery.Indexed("Plain text."));
     }
 
     [Fact]
     public void AccentsWrittenAsSeparateMarksStayInTheirWord()
     {
         Assert.Equal(["na\u00efve", "caf\u00e9"], HistoryFullTextQuery.Words("nai\u0308ve, cafe\u0301!"));
-        Assert.Equal("\"na\u00efve\"*", HistoryFullTextQuery.Expression(["NAI\u0308VE"]));
+        Assert.Equal("\"naive\"*", HistoryFullTextQuery.Expression(["NAI\u0308VE"]));
     }
 
     [Fact]
@@ -138,6 +178,16 @@ public sealed class HistorySearchRecordTests
         var indexed = HistorySearchRecord.From(record)!;
 
         Assert.Equal(["The quarterly budget review is on Monday morning."], indexed.Passages.Select(passage => passage.Text));
+    }
+
+    [Fact]
+    public void AWordOfTheFinalTextMatchesOneSpokenWordOnly()
+    {
+        var record = HistorySearchTestData.Record("a", "go go go go Köln") with { FinalText = "Go to Berlin." };
+
+        var indexed = HistorySearchRecord.From(record)!;
+
+        Assert.Equal([HistoryPassageKind.Transcript, HistoryPassageKind.Result], indexed.Passages.Select(passage => passage.Kind));
     }
 
     [Fact]
@@ -211,6 +261,13 @@ public sealed class HistorySearchIndexTests : IDisposable
 
         Assert.Equal(["short", "long"], Found("budget"));
         Assert.Equal(["newer", "older"], Found("money"));
+
+        // Many weak passages do not add up to beat one strong passage.
+        var several = Indexed("several", string.Join(' ', Enumerable.Range(1, 4).Select(number =>
+            $"Part {number} mentions the budget once among " + string.Join(' ', Enumerable.Repeat("rain wind sunshine weekend", 40)) + ".")));
+        Assert.True(several.Passages.Count >= 4);
+        _index.Upsert([several]);
+        Assert.Equal(["short", "long", "several"], Found("budget"));
         Assert.Equal(["short"], _index.Search("budget", 1).Select(match => match.RecordId));
     }
 
@@ -241,6 +298,34 @@ public sealed class HistorySearchIndexTests : IDisposable
         Assert.Equal(["a"], Found("nai\u0308ve"));
         Assert.Equal(["b"], Found("uberweisung"));
         Assert.Equal(["b"], Found("kinderzahnarzt"));
+    }
+
+    [Fact]
+    public void AccentsAreIgnoredInEveryScript()
+    {
+        _index.Upsert([Indexed("greek", "Ένας καφέ, παρακαλώ."), Indexed("russian", "Чашка ко\u0301фе.")]);
+
+        Assert.Equal(["greek"], Found("καφε"));
+        Assert.Equal(["greek"], Found("ΚΑΦΈ"));
+        Assert.Equal(["greek"], Found("ενας"));
+        Assert.Equal(["russian"], Found("кофе"));
+    }
+
+    [Fact]
+    public void GermanSpellingsFindUmlautWordsButNotPlainWords()
+    {
+        _index.Upsert(
+        [
+            Indexed("bears", "Die Bären schlafen."),
+            Indexed("plain", "The POMS report and Muller's notes."),
+            Indexed("written", "Herr Mueller kommt."),
+        ]);
+
+        Assert.Equal(["bears"], Found("baer"));
+        Assert.Equal(["bears"], Found("Bären"));
+        Assert.Empty(Found("poems"));
+        Assert.Equal(["written"], Found("mueller"));
+        Assert.Equal(["plain", "written"], Found("Müller").Order(StringComparer.Ordinal));
     }
 
     [Fact]
@@ -410,6 +495,30 @@ public sealed class HistorySearchIndexerTests : IDisposable
         }
     }
 
+    // The indexer deletes the old file before it creates the new one, so the file can be missing for a moment.
+    private static bool IsReadable(string file)
+    {
+        try
+        {
+            return (File.GetUnixFileMode(file) & UnixFileMode.UserRead) != 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    // A record the index file refuses to take, while every other write still works.
+    private void RefuseToIndex(string id)
+    {
+        using var connection = new SqliteConnection($"Data Source={Path.Join(_directory, HistorySearchIndex.FileName)};Pooling=False");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText =
+            $"CREATE TRIGGER refuse BEFORE INSERT ON records WHEN new.record_id = '{id}' BEGIN SELECT RAISE(ABORT, 'refused'); END";
+        command.ExecuteNonQuery();
+    }
+
     [Fact]
     public async Task StartingIndexesHistoryAndChangesFollow()
     {
@@ -462,6 +571,49 @@ public sealed class HistorySearchIndexerTests : IDisposable
         Assert.Equal((0, 0), _index.Counts());
         _index.Close();
         Assert.Equal(-1, (await File.ReadAllBytesAsync(Path.Join(_directory, HistorySearchIndex.FileName))).AsSpan().IndexOf("yxwvutsrq"u8));
+    }
+
+    [Fact]
+    public async Task ClearingHistoryDeletesTheIndexFileAlsoWhenARecordFollowsAtOnce()
+    {
+        _history.Replace(HistorySearchTestData.Record("a", "Zyxwvutsrq budget"));
+        var indexer = Started();
+        await indexer.WaitForQueuedWorkAsync();
+        // Only deleting the folder removes this file; removing rows from the index leaves it.
+        var marker = Path.Join(_directory, "marker");
+        await File.WriteAllTextAsync(marker, "");
+
+        _history.ClearThenReplace(HistorySearchTestData.Record("b", "weather"));
+        await indexer.WaitForQueuedWorkAsync();
+
+        Assert.False(File.Exists(marker));
+        Assert.Equal(["b"], Indexed());
+    }
+
+    [Fact]
+    public async Task RemovalsStillFollowHistoryAfterTheIndexerGaveUpOnAWrite()
+    {
+        var gone = HistorySearchTestData.Record("gone", "budget");
+        var refused = HistorySearchTestData.Record("refused", "weather");
+        _index.Upsert([HistorySearchRecord.From(gone)!]);
+        _index.Close();
+        RefuseToIndex("refused");
+        _history.Replace(gone, refused);
+        var checks = 0;
+
+        // History drops "gone" during the last write the indexer tries before it gives up.
+        Started(isBusy: () =>
+        {
+            if (Interlocked.Increment(ref checks) == 4)
+            {
+                _history.Replace(refused);
+            }
+
+            return false;
+        });
+
+        await Eventually(() => Failures("history-search.update-failed") == 4);
+        await Eventually(() => Indexed().Count == 0);
     }
 
     [Fact]
@@ -545,7 +697,7 @@ public sealed class HistorySearchIndexerTests : IDisposable
 
         var indexer = Started();
 
-        await Eventually(() => (File.GetUnixFileMode(file) & UnixFileMode.UserRead) != 0);
+        await Eventually(() => IsReadable(file));
         await indexer.WaitForQueuedWorkAsync();
         Assert.Equal((0, 0), _index.Counts());
         _index.Close();
@@ -588,6 +740,19 @@ public sealed class HistorySearchIndexerTests : IDisposable
         // History cleared on close, before the indexer got to it.
         _index.Upsert([HistorySearchRecord.From(HistorySearchTestData.Record("a", "budget"))!]);
         _index.Close();
+        var indexer = Started(startupDelay: TimeSpan.FromHours(1));
+
+        await indexer.StopAsync();
+
+        Assert.False(Directory.Exists(_directory));
+    }
+
+    [Fact]
+    public async Task StoppingRightAfterHistoryIsClearedAndARecordAddedDeletesTheIndex()
+    {
+        _index.Upsert([HistorySearchRecord.From(HistorySearchTestData.Record("a", "budget"))!]);
+        _index.Close();
+        _history.ClearThenReplace(HistorySearchTestData.Record("b", "weather"));
         var indexer = Started(startupDelay: TimeSpan.FromHours(1));
 
         await indexer.StopAsync();
@@ -671,6 +836,8 @@ public sealed class HistorySearchServiceTests : IDisposable
         try
         {
             Assert.Equal(["a"], Found("budg"));
+            // Only the index finds this spelling, so finding nothing shows the plain search ran.
+            Assert.Empty(Found("BÜDGET"));
         }
         finally
         {
@@ -737,6 +904,8 @@ internal static class HistorySearchTestData
     {
         private volatile TranscriptionRecord[] _records = [];
 
+        private long _clearCount;
+
         public volatile bool Readable = true;
 
         public IReadOnlyList<TranscriptionRecord> Records => [.. _records];
@@ -751,10 +920,19 @@ internal static class HistorySearchTestData
             return Readable;
         }
 
+        public long ClearCount => Interlocked.Read(ref _clearCount);
+
         public void Replace(params TranscriptionRecord[] records)
         {
             _records = records;
             RecordsChanged?.Invoke();
+        }
+
+        // History cleared and the records added before anyone reads it.
+        public void ClearThenReplace(params TranscriptionRecord[] records)
+        {
+            Interlocked.Increment(ref _clearCount);
+            Replace(records);
         }
 
         public Task EnsureLoadedAsync() => Task.CompletedTask;

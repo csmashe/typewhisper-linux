@@ -65,8 +65,9 @@ public sealed class HistorySearchService
         {
             var matches = _index.Search(query, RankedLimit);
             var ranked = Current(matches, current);
-            // Records left out of `records`, such as other apps', can fill the limit, so a cut-off search runs again in full.
-            if (matches.Count == RankedLimit && ranked.Count < RankedLimit)
+            // Records left out of `records`, such as other apps', can fill the limit, so a cut-off search runs again in
+            // full, unless every record it can return already matched.
+            if (matches.Count == RankedLimit && ranked.Count < RankedLimit && ranked.Count < current.Count)
             {
                 ranked = Current(_index.Search(query, int.MaxValue), current).Take(RankedLimit).ToList();
             }

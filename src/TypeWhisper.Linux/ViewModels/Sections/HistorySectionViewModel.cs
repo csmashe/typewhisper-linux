@@ -345,14 +345,15 @@ public partial class HistorySectionViewModel : ObservableObject
             return false;
         }
 
-        if (IsSearching && Search([record]).Count == 0)
-        {
-            SearchQuery = "";
-        }
-
         if (!MatchesAppFilter(record))
         {
             SelectedAppFilter = Loc.Instance["History.AllApps"];
+        }
+
+        // A search ranks a limited number of entries, so one that matches on its own can still be missing.
+        if (IsSearching && GetVisibleRecords().All(candidate => candidate.Id != id))
+        {
+            SearchQuery = "";
         }
 
         var index = _filtered.FindIndex(candidate => candidate.Id == id);
