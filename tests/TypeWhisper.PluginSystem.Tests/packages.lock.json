@@ -716,6 +716,13 @@
           "TypeWhisper.PluginSDK": "[0.19.0, )"
         }
       },
+      "typewhisper.plugin.nemotrondiarization": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.ML.OnnxRuntime": "[1.24.1, )",
+          "TypeWhisper.PluginSDK": "[0.19.0, )"
+        }
+      },
       "typewhisper.plugin.obsidian": {
         "type": "Project",
         "dependencies": {

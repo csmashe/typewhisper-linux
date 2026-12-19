@@ -1,0 +1,23 @@
+{
+  "Manifest.Name": "NVIDIA Nemotron Diarization",
+  "Manifest.Description": "NVIDIA Nemotron 3 Diarization によるローカルの話者分離：録音の中で誰がいつ話したかを、最大 8 人まで判別します。ONNX Runtime で CPU 上で動作し、音声がコンピューターの外に出ることはありません。",
+  "Diarization.ModelMissing": "先に「プラグイン」でこのプラグインの設定から Nemotron 話者分離モデルをダウンロードしてください。",
+  "Diarization.Failed": "話者分離に失敗しました: {0}",
+  "Diarization.Inactive": "Nemotron 話者分離プラグインが有効ではありません。",
+  "Settings.Context": "コンテキスト",
+  "Settings.ContextDescription": "モデルが 1 ステップで読む音声の長さです。長いコンテキストはメモリを多く使い、話者の交代が少ない長い録音に向いています。",
+  "Settings.ContextFast": "高速 · 2.9 秒ステップ",
+  "Settings.ContextLong": "長いコンテキスト · 30 秒ステップ",
+  "Settings.Ready": "話者分離モデルはダウンロード済みで使用できます。",
+  "Settings.DownloadAction": "モデルをダウンロード",
+  "Settings.DownloadActionDescription": "NVIDIA Nemotron 3 Diarization モデル ({0} MB) をダウンロードして検証します。中断したダウンロードは再開されます。",
+  "Settings.Downloading": "ダウンロード中...",
+  "Settings.DownloadComplete": "ダウンロードが完了しました。話者を表示できます。",
+  "Settings.DownloadCancelled": "ダウンロードをキャンセルしました。",
+  "Settings.RemoveAction": "モデルを削除",
+  "Settings.RemoveActionDescription": "ダウンロードしたモデルを削除します。設定は残ります。",
+  "Settings.RemoveConfirmation": "Nemotron 話者分離モデルを削除しますか？再度ダウンロードするまで話者を表示できません。",
+  "Settings.Removed": "モデルを削除しました。",
+  "Settings.RemoveCancelled": "削除をキャンセルしました。",
+  "Settings.Error": "エラー: {0}"
+}

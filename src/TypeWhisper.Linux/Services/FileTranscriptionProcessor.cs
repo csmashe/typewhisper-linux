@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.Linux.Services.Vocabulary;
 using TypeWhisper.PluginSDK;
@@ -23,7 +25,8 @@ public sealed record FileTranscriptionProcessOptions(
     string? ModelId = null,
     string? Language = null,
     TranscriptionTask? Task = null,
-    IReadOnlyList<string>? LanguageHints = null
+    IReadOnlyList<string>? LanguageHints = null,
+    bool LabelSpeakers = false
 );
 
 public sealed record FileTranscriptionProcessProgress(
@@ -95,6 +98,9 @@ public sealed class FileTranscriptionProcessor(
         {
             throw new InvalidOperationException(rejection);
         }
+
+        // Checked before the transcription so a missing model does not cost a whole run.
+        var diarizer = options?.LabelSpeakers == true ? RequireDiarizer() : null;
 
         // Decode audio before acquiring the lease — ffmpeg shells out and must
         // not monopolize the global model lock while no transcription runs.
@@ -168,6 +174,7 @@ public sealed class FileTranscriptionProcessor(
             engineModelId
         );
         string? rescoredText = null;
+        IReadOnlyList<VocabularyReplacement> rescoreReplacements = [];
         if (rescoreEligible)
         {
             var refined = await vocabularyRescoring.RefineAsync(
@@ -183,6 +190,7 @@ public sealed class FileTranscriptionProcessor(
                 cancellationToken
             );
             rescoredText = refined.Text;
+            rescoreReplacements = refined.Replacements;
             // The service re-checks eligibility; a model or settings change in between
             // must not leave the text booster disabled as well.
             rescoreEligible = refined.Eligible;
@@ -211,28 +219,146 @@ public sealed class FileTranscriptionProcessor(
         result = EnglishOutputNormalizationService.NormalizeResult(result, currentSettings.EnglishOutputVariant, effectiveTask, configuredLanguage, configuredLanguageCandidates: languageHints);
         result = GermanOutputNormalizationService.NormalizeResult(result, currentSettings.GermanOutputVariant, effectiveTask, configuredLanguage, configuredLanguageCandidates: languageHints);
 
+        var pipelineOptions = new PipelineOptions
+        {
+            VocabularyBooster = !rescoreEligible && currentSettings.VocabularyBoostingEnabled
+                ? vocabularyBoosting.Apply
+                : null,
+            DictionaryCorrector = dictionary.ApplyCorrections,
+            TranscriptionTask = effectiveTask,
+            DetectedLanguage = result.DetectedLanguage,
+            ConfiguredLanguage = configuredLanguage,
+            ConfiguredLanguageCandidates = languageHints,
+            TranscriptionNumberNormalizationEnabled =
+                currentSettings.TranscriptionNumberNormalizationEnabled,
+            EnglishOutputVariant = currentSettings.EnglishOutputVariant,
+            GermanOutputVariant = currentSettings.GermanOutputVariant,
+            ShortUtterancePunctuationEnabled = currentSettings.ShortUtterancePunctuationEnabled,
+        };
+
+        if (diarizer is not null)
+        {
+            // Engines without segments, such as Parakeet, still time their tokens; words carry the labels then.
+            var timed = result.Segments.Count > 0
+                ? result.Segments
+                : SpeakerAttribution.Words(
+                    pluginResult.TokenTimings.Select(token => new TranscriptionSegment(token.Text, token.StartSeconds, token.EndSeconds)).ToArray()
+                );
+            // Acoustic rescoring refines the engine text; its replacements move onto the words, else
+            // the text booster stands in for it.
+            var timedRefined = rescoreEligible && result.Segments.Count == 0
+                ? SpeakerAttribution.Replace(
+                    timed,
+                    pluginResult.Text,
+                    rescoreReplacements.Select(replacement => (replacement.Start, replacement.Length, replacement.Term)).ToArray()
+                )
+                : null;
+            if (timed.Count == 0)
+            {
+                Trace.WriteLine("[FileTranscription] No speaker labels: the engine reported no segment or token timing.");
+            }
+            else if (!SpeakerAttribution.Covers(timed, result.Segments.Count > 0 ? result.Text : pluginResult.Text))
+            {
+                Trace.WriteLine("[FileTranscription] No speaker labels: the engine's timing leaves part of the text untimed.");
+            }
+            else
+            {
+                onProgress(
+                    new FileTranscriptionProcessProgress(
+                        FileTranscriptionQueueItemStatus.Transcribing,
+                        Loc.Instance["FileTranscription.LabellingSpeakers"]
+                    )
+                );
+                IReadOnlyList<TranscriptionSegment>? labelled = null;
+                try
+                {
+                    labelled = await LabelSpeakersAsync(diarizer, timedRefined ?? timed, result.DetectedLanguage, wav, cancellationToken);
+                }
+                // A failed diarization must not throw away the finished transcription.
+                catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    Trace.WriteLine($"[FileTranscription] No speaker labels: diarization failed: {ex.Message}");
+                }
+
+                // Without any speech turn there is nothing to label; the regular transcript stays.
+                if (labelled is not null && labelled.Any(segment => segment.Speaker is not null))
+                {
+                    if (result.Segments.Count > 0)
+                    {
+                        result = result with { Segments = labelled };
+                    }
+
+                    var speakerOptions = timedRefined is not null
+                        ? pipelineOptions
+                        : pipelineOptions with
+                        {
+                            VocabularyBooster = currentSettings.VocabularyBoostingEnabled ? vocabularyBoosting.Apply : null,
+                        };
+                    return new FileTranscriptionProcessResult(
+                        result,
+                        await SpeakerTranscriptAsync(labelled, speakerOptions, cancellationToken)
+                    );
+                }
+            }
+        }
+
         var pipelineResult = await pipeline.ProcessAsync(
             rescoredText ?? result.Text,
-            new PipelineOptions
-            {
-                VocabularyBooster = !rescoreEligible && currentSettings.VocabularyBoostingEnabled
-                    ? vocabularyBoosting.Apply
-                    : null,
-                DictionaryCorrector = dictionary.ApplyCorrections,
-                TranscriptionTask = effectiveTask,
-                DetectedLanguage = result.DetectedLanguage,
-                ConfiguredLanguage = configuredLanguage,
-                ConfiguredLanguageCandidates = languageHints,
-                TranscriptionNumberNormalizationEnabled =
-                    currentSettings.TranscriptionNumberNormalizationEnabled,
-                EnglishOutputVariant = currentSettings.EnglishOutputVariant,
-                GermanOutputVariant = currentSettings.GermanOutputVariant,
-                ShortUtterancePunctuationEnabled = currentSettings.ShortUtterancePunctuationEnabled,
-            },
+            pipelineOptions,
             cancellationToken
         );
 
         return new FileTranscriptionProcessResult(result, pipelineResult.Text);
+    }
+
+    // Runs after the transcription lease ends, so a dictation can load its model meanwhile.
+    private static async Task<IReadOnlyList<TranscriptionSegment>> LabelSpeakersAsync(
+        IAudioDiarizationProvider diarizer,
+        IReadOnlyList<TranscriptionSegment> timed,
+        string? language,
+        byte[] wav,
+        CancellationToken cancellationToken
+    )
+    {
+        // Off the UI thread: decoding and labelling scale with the recording's length.
+        var samples = await Task.Run(() => PcmWav.ToMonoSamples16K(wav), cancellationToken);
+        var diarization = await diarizer.DiarizeAsync(
+            new PluginDiarizationRequest(samples) { Language = language },
+            null,
+            cancellationToken
+        );
+        var turns = diarization
+            .Turns.Select(turn => new SpeakerTurn(turn.SpeakerLabel, turn.Start, turn.End))
+            .ToArray();
+        return await Task.Run(
+            () => SpeakerAttribution.Label(timed, turns, number => Loc.Instance.GetString("FileTranscription.SpeakerLabel", number)),
+            cancellationToken
+        );
+    }
+
+    private IAudioDiarizationProvider RequireDiarizer() =>
+        modelManager.PluginManager.DiarizationProviders.FirstOrDefault(candidate =>
+            candidate.AreDiarizationModelsInstalled
+        ) ?? throw new InvalidOperationException(Loc.Instance["FileTranscription.SpeakerModelMissing"]);
+
+    // Built from the timed text, so each speaker's paragraph goes through the pipeline on its own.
+    private async Task<string> SpeakerTranscriptAsync(
+        IReadOnlyList<TranscriptionSegment> segments,
+        PipelineOptions pipelineOptions,
+        CancellationToken cancellationToken
+    )
+    {
+        var paragraphs = new List<string>();
+        foreach (var paragraph in SpeakerAttribution.Paragraphs(segments))
+        {
+            var text = (await pipeline.ProcessAsync(paragraph.Text, pipelineOptions, cancellationToken)).Text.Trim();
+            if (text.Length > 0)
+            {
+                paragraphs.Add(paragraph.Speaker is null ? text : $"{paragraph.Speaker}: {text}");
+            }
+        }
+
+        return string.Join("\n\n", paragraphs);
     }
 
     private string? ResolveModelId(FileTranscriptionProcessOptions? options)

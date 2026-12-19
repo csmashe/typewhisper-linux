@@ -1,0 +1,23 @@
+{
+  "Manifest.Name": "NVIDIA Nemotron Diarization",
+  "Manifest.Description": "Lokale Sprecherdiarisierung mit NVIDIA Nemotron 3 Diarization: erkennt, wer in einer Aufnahme wann gesprochen hat, für bis zu 8 Sprecher. Läuft mit ONNX Runtime auf der CPU; das Audio verlässt deinen Computer nicht.",
+  "Diarization.ModelMissing": "Lade zuerst das Nemotron-Diarisierungsmodell in den Einstellungen dieses Plugins unter Plugins herunter.",
+  "Diarization.Failed": "Sprecherdiarisierung fehlgeschlagen: {0}",
+  "Diarization.Inactive": "Das Nemotron-Diarisierungs-Plugin ist nicht aktiv.",
+  "Settings.Context": "Kontext",
+  "Settings.ContextDescription": "Wie viel Audio das Modell pro Schritt liest. Langer Kontext braucht mehr Speicher und passt zu langen Aufnahmen mit wenigen Sprecherwechseln.",
+  "Settings.ContextFast": "Schnell · 2,9-s-Schritte",
+  "Settings.ContextLong": "Langer Kontext · 30-s-Schritte",
+  "Settings.Ready": "Das Diarisierungsmodell ist heruntergeladen und bereit.",
+  "Settings.DownloadAction": "Modell herunterladen",
+  "Settings.DownloadActionDescription": "Lädt das Modell NVIDIA Nemotron 3 Diarization ({0} MB) herunter und prüft es. Ein unterbrochener Download wird fortgesetzt.",
+  "Settings.Downloading": "Wird heruntergeladen...",
+  "Settings.DownloadComplete": "Download abgeschlossen. Sprecher können gekennzeichnet werden.",
+  "Settings.DownloadCancelled": "Download abgebrochen.",
+  "Settings.RemoveAction": "Modell entfernen",
+  "Settings.RemoveActionDescription": "Löscht das heruntergeladene Modell. Die Einstellungen bleiben erhalten.",
+  "Settings.RemoveConfirmation": "Nemotron-Diarisierungsmodell entfernen? Sprecher kennzeichnen braucht es, bis du es erneut herunterlädst.",
+  "Settings.Removed": "Modell entfernt.",
+  "Settings.RemoveCancelled": "Entfernen abgebrochen.",
+  "Settings.Error": "Fehler: {0}"
+}

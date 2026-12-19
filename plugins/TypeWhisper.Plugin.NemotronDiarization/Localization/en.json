@@ -1,0 +1,23 @@
+{
+  "Manifest.Name": "NVIDIA Nemotron Diarization",
+  "Manifest.Description": "Local speaker diarization with NVIDIA Nemotron 3 Diarization: tells who spoke when in a recording, for up to 8 speakers. Runs on the CPU with ONNX Runtime; the audio never leaves your computer.",
+  "Diarization.ModelMissing": "Download the Nemotron diarization model first, in this plugin's settings under Plugins.",
+  "Diarization.Failed": "Speaker diarization failed: {0}",
+  "Diarization.Inactive": "The Nemotron diarization plugin is not active.",
+  "Settings.Context": "Context",
+  "Settings.ContextDescription": "How much audio the model reads per step. Long context takes more memory and suits long recordings with few speaker changes.",
+  "Settings.ContextFast": "Fast · 2.9 s steps",
+  "Settings.ContextLong": "Long context · 30 s steps",
+  "Settings.Ready": "The diarization model is downloaded and ready.",
+  "Settings.DownloadAction": "Download model",
+  "Settings.DownloadActionDescription": "Downloads and checks the NVIDIA Nemotron 3 Diarization model ({0} MB). An interrupted download resumes.",
+  "Settings.Downloading": "Downloading...",
+  "Settings.DownloadComplete": "Download complete. Speaker labels are ready.",
+  "Settings.DownloadCancelled": "Download cancelled.",
+  "Settings.RemoveAction": "Remove model",
+  "Settings.RemoveActionDescription": "Deletes the downloaded model. The settings stay.",
+  "Settings.RemoveConfirmation": "Remove the Nemotron diarization model? Speaker labels need it again until you download it.",
+  "Settings.Removed": "Model removed.",
+  "Settings.RemoveCancelled": "Removal cancelled.",
+  "Settings.Error": "Error: {0}"
+}

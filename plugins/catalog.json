@@ -172,6 +172,15 @@
       "sdkAbi": "net10.0"
     },
     {
+      "id": "com.typewhisper.nemotron-diarization",
+      "projectPath": "plugins/TypeWhisper.Plugin.NemotronDiarization/TypeWhisper.Plugin.NemotronDiarization.csproj",
+      "releaseSlug": "nemotron-diarization",
+      "platforms": ["linux"],
+      "rids": ["linux-x64"],
+      "nativeRuntimes": ["linux-x64"],
+      "sdkAbi": "net10.0"
+    },
+    {
       "id": "com.typewhisper.obsidian",
       "projectPath": "plugins/TypeWhisper.Plugin.Obsidian/TypeWhisper.Plugin.Obsidian.csproj",
       "releaseSlug": "obsidian",

@@ -60,6 +60,7 @@ public sealed class PluginManager : IDisposable
     private List<IPostProcessorPlugin> _postProcessors = [];
     private List<ITranscriptionEngineRole> _transcriptionEngines = [];
     private List<ITtsProviderPlugin> _ttsProviders = [];
+    private List<IAudioDiarizationProvider> _diarizationProviders = [];
     private List<IVocabularyRescorerPlugin> _vocabularyRescorers = [];
 
     public PluginManager(
@@ -199,6 +200,17 @@ public sealed class PluginManager : IDisposable
         }
     }
 
+    public IReadOnlyList<IAudioDiarizationProvider> DiarizationProviders
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return [.. _diarizationProviders];
+            }
+        }
+    }
+
     public IReadOnlyList<PluginLoadFailure> LoadFailures => _loader.LastLoadFailures;
 
     public PluginEventBus EventBus { get; }
@@ -257,6 +269,7 @@ public sealed class PluginManager : IDisposable
             _postProcessors.Clear();
             _actionPlugins.Clear();
             _ttsProviders.Clear();
+            _diarizationProviders.Clear();
             _vocabularyRescorers.Clear();
         }
     }
@@ -1060,6 +1073,7 @@ public sealed class PluginManager : IDisposable
                 .ToList();
             _actionPlugins = activePlugins.OfType<IActionPlugin>().ToList();
             _ttsProviders = activePlugins.OfType<ITtsProviderPlugin>().ToList();
+            _diarizationProviders = activePlugins.OfType<IAudioDiarizationProvider>().ToList();
             _vocabularyRescorers = activePlugins.OfType<IVocabularyRescorerPlugin>().ToList();
         }
 

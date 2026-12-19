@@ -149,4 +149,21 @@ public sealed class SubtitleExporterTests
 
         Assert.Contains("01:01:01.250 --> 01:01:02.250", vtt);
     }
+
+    [Fact]
+    public void Export_PutsTheSpeakerInFrontOfTheCueText()
+    {
+        var segments = new List<TranscriptionSegment>
+        {
+            new(" Hello there.", 0, 1) { Speaker = "Speaker 1" },
+            new(" No speaker.", 1, 2),
+        };
+
+        var srt = SubtitleExporter.ToSrt(segments);
+        var vtt = SubtitleExporter.ToWebVtt(segments);
+
+        Assert.Contains("\nSpeaker 1: Hello there.\n", srt.ReplaceLineEndings("\n"));
+        Assert.Contains("\n No speaker.\n", srt.ReplaceLineEndings("\n"));
+        Assert.Contains("\n<v Speaker 1>Hello there.\n", vtt.ReplaceLineEndings("\n"));
+    }
 }

@@ -160,14 +160,18 @@ public sealed class VocabularyRescoringService : IVocabularyRescoringService
             linked.Token.ThrowIfCancellationRequested();
             if (!ReferenceEquals(plugin, _pluginManager.VocabularyRescorer) || !plugin.IsReady)
                 return Discard();
+            var canonical = Canonicalize(result, outputs);
             var refined = VocabularyRescoreResultValidator.Apply(
                 request with
                 {
                     Terms = trustedTerms,
                 },
-                Canonicalize(result, outputs)
+                canonical
             );
-            return new VocabularyRescoringOutcome(refined, true, refined != input.Text, null);
+            return new VocabularyRescoringOutcome(refined, true, refined != input.Text, null)
+            {
+                Replacements = canonical.Replacements,
+            };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

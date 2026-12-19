@@ -1,0 +1,23 @@
+{
+  "Manifest.Name": "NVIDIA Nemotron Diarization",
+  "Manifest.Description": "Diarización local de hablantes con NVIDIA Nemotron 3 Diarization: indica quién habló y cuándo en una grabación, hasta 8 hablantes. Se ejecuta en la CPU con ONNX Runtime; el audio nunca sale de tu equipo.",
+  "Diarization.ModelMissing": "Primero descarga el modelo de diarización Nemotron en la configuración de este plugin, en Plugins.",
+  "Diarization.Failed": "La diarización de hablantes falló: {0}",
+  "Diarization.Inactive": "El plugin de diarización Nemotron no está activo.",
+  "Settings.Context": "Contexto",
+  "Settings.ContextDescription": "Cuánto audio lee el modelo en cada paso. El contexto largo usa más memoria y conviene en grabaciones largas con pocos cambios de hablante.",
+  "Settings.ContextFast": "Rápido · pasos de 2,9 s",
+  "Settings.ContextLong": "Contexto largo · pasos de 30 s",
+  "Settings.Ready": "El modelo de diarización está descargado y listo.",
+  "Settings.DownloadAction": "Descargar modelo",
+  "Settings.DownloadActionDescription": "Descarga y verifica el modelo NVIDIA Nemotron 3 Diarization ({0} MB). Una descarga interrumpida se reanuda.",
+  "Settings.Downloading": "Descargando...",
+  "Settings.DownloadComplete": "Descarga completa. Ya se pueden identificar hablantes.",
+  "Settings.DownloadCancelled": "Descarga cancelada.",
+  "Settings.RemoveAction": "Quitar modelo",
+  "Settings.RemoveActionDescription": "Elimina el modelo descargado. La configuración se conserva.",
+  "Settings.RemoveConfirmation": "¿Quitar el modelo de diarización Nemotron? Identificar hablantes lo necesitará hasta que lo vuelvas a descargar.",
+  "Settings.Removed": "Modelo eliminado.",
+  "Settings.RemoveCancelled": "Eliminación cancelada.",
+  "Settings.Error": "Error: {0}"
+}

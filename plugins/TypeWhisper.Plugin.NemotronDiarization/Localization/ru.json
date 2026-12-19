@@ -1,0 +1,23 @@
+{
+  "Manifest.Name": "NVIDIA Nemotron Diarization",
+  "Manifest.Description": "Локальная диаризация говорящих с NVIDIA Nemotron 3 Diarization: определяет, кто и когда говорил в записи, до 8 говорящих. Работает на CPU через ONNX Runtime; звук не покидает ваш компьютер.",
+  "Diarization.ModelMissing": "Сначала скачайте модель диаризации Nemotron в настройках этого плагина в разделе «Плагины».",
+  "Diarization.Failed": "Ошибка диаризации говорящих: {0}",
+  "Diarization.Inactive": "Плагин диаризации Nemotron не активен.",
+  "Settings.Context": "Контекст",
+  "Settings.ContextDescription": "Сколько звука модель читает за шаг. Длинный контекст требует больше памяти и подходит для длинных записей с редкой сменой говорящих.",
+  "Settings.ContextFast": "Быстро · шаги по 2,9 с",
+  "Settings.ContextLong": "Длинный контекст · шаги по 30 с",
+  "Settings.Ready": "Модель диаризации скачана и готова.",
+  "Settings.DownloadAction": "Скачать модель",
+  "Settings.DownloadActionDescription": "Скачивает и проверяет модель NVIDIA Nemotron 3 Diarization ({0} МБ). Прерванная загрузка продолжится.",
+  "Settings.Downloading": "Загрузка...",
+  "Settings.DownloadComplete": "Загрузка завершена. Метки говорящих готовы.",
+  "Settings.DownloadCancelled": "Загрузка отменена.",
+  "Settings.RemoveAction": "Удалить модель",
+  "Settings.RemoveActionDescription": "Удаляет скачанную модель. Настройки сохраняются.",
+  "Settings.RemoveConfirmation": "Удалить модель диаризации Nemotron? Метки говорящих не будут работать, пока вы не скачаете её снова.",
+  "Settings.Removed": "Модель удалена.",
+  "Settings.RemoveCancelled": "Удаление отменено.",
+  "Settings.Error": "Ошибка: {0}"
+}
