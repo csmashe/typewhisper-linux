@@ -1091,7 +1091,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             new FakeSettingsService(
                 AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
             ),
-            idleCommitDelay: TimeSpan.FromMilliseconds(50),
+            idleCommitDelay: Timeout.InfiniteTimeSpan,
             textSnapshotDelay: TimeSpan.FromMilliseconds(10)
         );
 
@@ -1103,11 +1103,12 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         client.TextToReturn = "";
         await RaiseTextAndAwaitSnapshot(client, service);
 
-        // The next message starts with a similar, half-typed word, then the user pauses.
+        // The next message starts with a similar, half-typed word. Tracking ended at the send,
+        // so this arms no idle commit that could overwrite the correction.
         client.TextToReturn = "Kubernete";
         client.RaiseText(s_field);
-        await Task.Delay(300);
 
+        Assert.Equal(0, client.ActiveAcquisitions);
         Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
     }
 
@@ -1120,7 +1121,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             new FakeSettingsService(
                 AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
             ),
-            idleCommitDelay: TimeSpan.FromMilliseconds(50),
+            idleCommitDelay: Timeout.InfiniteTimeSpan,
             textSnapshotDelay: TimeSpan.FromMilliseconds(10)
         );
 
@@ -1130,16 +1131,18 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         // The user fixes the word and pauses, so the idle commit learns it before the send.
         client.TextToReturn = "Kubernetes";
         await RaiseTextAndAwaitSnapshot(client, service);
-        await AwaitScheduledCommit(service);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+
         client.TextToReturn = "";
         await RaiseTextAndAwaitSnapshot(client, service);
 
         client.TextToReturn = "Kubernete";
         client.RaiseText(s_field);
-        await Task.Delay(300);
 
-        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
         Assert.Equal(0, client.ActiveAcquisitions);
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
     }
 
     [Fact]
@@ -1151,7 +1154,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             new FakeSettingsService(
                 AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
             ),
-            idleCommitDelay: TimeSpan.FromMilliseconds(50),
+            idleCommitDelay: Timeout.InfiniteTimeSpan,
             textSnapshotDelay: TimeSpan.FromMilliseconds(10)
         );
 
@@ -1161,19 +1164,19 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         client.TextToReturn = "Kubernetes";
         await RaiseTextAndAwaitSnapshot(client, service);
 
-        // Enter empties the field while the idle commit reads it; the next draft starts at once.
-        client.TextProvider = _ =>
-        {
-            client.TextProvider = null;
-            client.TextToReturn = "Kubernete";
-            client.RaiseText(s_field);
-            return "";
-        };
-        await AwaitScheduledCommit(service);
-        await Task.Delay(300);
+        var idleRead = new ReadGate();
+        client.NextReadGate = idleRead;
+        service.RunIdleCommitForTest();
+        await idleRead.Reached.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+        // Enter empties the field while the idle commit reads it; the next draft starts at once.
+        client.TextToReturn = "Kubernete";
+        client.RaiseText(s_field);
+        idleRead.Release("");
+        await AwaitCommit(service);
+
         Assert.Equal(0, client.ActiveAcquisitions);
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
     }
 
     [Fact]
@@ -2088,6 +2091,26 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         return new CompositorWindowFrame(new AtSpiScreenRect(x, y, width, height), new AtSpiScreenRect(0, 0, 2560, 800));
     }
 
+    private sealed class ReadGate
+    {
+        private readonly TaskCompletionSource _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<string?> _release =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Reached => _reached.Task;
+
+        public Task<string?> HoldAsync()
+        {
+            _reached.SetResult();
+            return _release.Task;
+        }
+
+        public void Release(string? text)
+        {
+            _release.SetResult(text);
+        }
+    }
+
     private sealed class FakeWindowFrameLocator : IWindowFrameLocator
     {
         public string? FocusedHandle { get; set; }
@@ -2150,6 +2173,9 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         // Per-element text for candidate-fallback tests; when null, TextToReturn is used
         // for every element.
         public Func<AtSpiElementRef, string?>? TextProvider { get; set; }
+
+        // When set, the next read signals this gate and returns the text the test releases.
+        public ReadGate? NextReadGate { get; set; }
 
         // Per-element password verdict for candidate-fallback tests; when null, PasswordResult
         // is used for every element.
@@ -2248,7 +2274,13 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         public Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength)
         {
             TextReadCalls++;
-            return Task.FromResult(TextProvider is not null ? TextProvider(element) : TextToReturn);
+            if (NextReadGate is not { } gate)
+            {
+                return Task.FromResult(TextProvider is not null ? TextProvider(element) : TextToReturn);
+            }
+
+            NextReadGate = null;
+            return gate.HoldAsync();
         }
 
         public event Action? RunningChanged

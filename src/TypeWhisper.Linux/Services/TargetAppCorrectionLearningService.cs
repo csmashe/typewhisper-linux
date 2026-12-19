@@ -1343,6 +1343,12 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         RaiseCorrectionsLearned(new LearnedCorrectionsBatch(learned, SourceExtents: null));
     }
 
+    // Test seam: runs the idle commit now, as its timer would, so a test can hold its read.
+    internal void RunIdleCommitForTest()
+    {
+        CommitInBackground(final: false);
+    }
+
     // Isolates each handler so one throwing subscriber can't break the others or the commit.
     private void RaiseCorrectionsLearned(LearnedCorrectionsBatch batch)
     {
