@@ -1340,20 +1340,22 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
     public async Task ChatField_EditUndoneAndSentBeforeNextSnapshot_LearnsNothing()
     {
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
-        using var service = CreateChatFieldService(client, TimeSpan.FromMilliseconds(200));
+        using var service = CreateChatFieldService(client, Timeout.InfiniteTimeSpan);
 
         client.TextToReturn = "I deployed to kubernets today";
         await service.ArmAsync("I deployed to kubernets today");
 
         client.TextToReturn = "I deployed to Kubernetes today";
-        await RaiseTextAndAwaitSnapshot(client, service);
+        client.RaiseText(s_field);
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
 
         client.TextToReturn = "I deployed to kubernets today";
-        var previous = service.LastSnapshotTask;
         client.RaiseText(s_field);
         client.TextToReturn = "";
         client.RaiseText(s_field);
-        await AwaitSnapshot(service, previous);
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Empty(_dictionary.GetCorrections());
     }
