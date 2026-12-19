@@ -41,11 +41,44 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
         var models = plugin.TranscriptionModels;
 
         Assert.Equal(
-            ["parakeet-ultra-0.6b", "parakeet-tdt-0.6b", "canary-180m-flash", "qwen3-asr-0.6b", "qwen3-asr-1.7b"],
+            [
+                "parakeet-ultra-0.6b",
+                "fluid-speech-pro",
+                "parakeet-tdt-0.6b",
+                "canary-180m-flash",
+                "qwen3-asr-0.6b",
+                "qwen3-asr-1.7b",
+            ],
             models.Select(m => m.Id)
         );
         Assert.Equal("parakeet-ultra-0.6b", Assert.Single(models, m => m.IsRecommended).Id);
-        Assert.Equal(models[1].LanguageCount, models[0].LanguageCount);
+        Assert.Equal(models[2].LanguageCount, models[0].LanguageCount);
+        Assert.Equal(models[2].LanguageCount, models[1].LanguageCount);
+    }
+
+    [Fact]
+    public void Catalog_FluidSpeechProIsATdtModelFromItsOwnMirrorWithNoGpuBuild()
+    {
+        var catalog = SherpaOnnxPlugin.DefaultModelsForTests;
+        var fluid = catalog.Single(m => m.Id == "fluid-speech-pro");
+        var tdt = catalog.Single(m => m.Id == "parakeet-tdt-0.6b");
+
+        Assert.Null(fluid.GpuFile);
+        Assert.True(fluid.RequiresBlankToken);
+        Assert.False(fluid.SupportsTranslation);
+        Assert.Equal(tdt.Files.Select(f => f.FileName), fluid.Files.Select(f => f.FileName));
+        Assert.All(
+            fluid.Files,
+            file => Assert.StartsWith(
+                "https://github.com/csmashe/typewhisper-linux/releases/download/model-fluid-speech-pro-int8-v1/",
+                file.DownloadUrl
+            )
+        );
+        // FluidVoice's vocabulary is Parakeet v3's, byte for byte.
+        Assert.Equal(
+            tdt.Files.Single(f => f.FileName == "tokens.txt").Sha256,
+            fluid.Files.Single(f => f.FileName == "tokens.txt").Sha256
+        );
     }
 
     [Fact]
