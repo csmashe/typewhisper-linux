@@ -4,6 +4,7 @@ using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Core.Services.SpokenFormatting;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Vocabulary;
@@ -246,6 +247,7 @@ internal static class ServiceRegistrations
         services.AddSingleton<DictionaryAliasSuggestionService>();
         services.AddSingleton<BundledPluginDeployer>();
         services.AddSingleton<HistoryRetentionCoordinator>();
+        RegisterHistorySearch(services);
         services.AddSingleton<LinuxPreferencesService>();
         services.AddSingleton<UpdateCheckService>();
         services.AddSingleton<UpdateNotificationService>();
@@ -337,4 +339,29 @@ internal static class ServiceRegistrations
         return history.RecordsAvailable ? records : null;
     }
 
+    // Derived data at the top of the data folder, outside Data/, so settings backups and exports leave it out.
+    private static void RegisterHistorySearch(IServiceCollection services)
+    {
+        services.AddSingleton(_ => new HistorySearchIndex(
+            Path.Join(TypeWhisperEnvironment.BasePath, HistorySearchIndex.DirectoryName)));
+        services.AddSingleton(sp =>
+        {
+            var diagnostics = sp.GetRequiredService<IDiagnosticsReporter>();
+            return new HistorySearchIndexer(
+                sp.GetRequiredService<IHistoryService>(),
+                sp.GetRequiredService<HistorySearchIndex>(),
+                (stage, ex) => diagnostics.CaptureException(ex, stage),
+                // Resolved per check: the orchestrator is built later than the indexer may be.
+                () => sp.GetRequiredService<DictationOrchestrator>().HasDictationInFlight
+                      || sp.GetRequiredService<AudioRecordingService>().IsRecording);
+        });
+        services.AddSingleton(sp =>
+        {
+            var diagnostics = sp.GetRequiredService<IDiagnosticsReporter>();
+            return new HistorySearchService(
+                sp.GetRequiredService<HistorySearchIndex>(),
+                sp.GetRequiredService<HistorySearchIndexer>(),
+                (stage, ex) => diagnostics.CaptureException(ex, stage));
+        });
+    }
 }

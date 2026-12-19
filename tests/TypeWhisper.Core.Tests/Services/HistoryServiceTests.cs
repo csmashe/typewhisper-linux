@@ -361,6 +361,24 @@ public sealed class HistoryServiceTests : IDisposable
     }
 
     [Fact]
+    public void ClearCount_CountsEveryRemovalThatEmptiesHistoryBeforeItsChangeIsRaised()
+    {
+        _sut.AddRecord(CreateRecord("one", DateTime.UtcNow));
+        _sut.AddRecord(CreateRecord("two", DateTime.UtcNow));
+        var seen = new List<long>();
+        _sut.RecordsChanged += () => seen.Add(_sut.ClearCount);
+
+        _sut.DeleteRecord("one");
+        _sut.DeleteRecord("two");
+        _sut.AddRecord(CreateRecord("three", DateTime.UtcNow));
+        _sut.ClearAll();
+        _sut.ClearAll();
+
+        Assert.Equal([0L, 1L, 1L, 2L], seen);
+        Assert.Equal(2, _sut.ClearCount);
+    }
+
+    [Fact]
     public void TryDeleteRecords_DeletesOnlyGivenIdsAndRaisesOnce()
     {
         _sut.AddRecord(CreateRecord("one", DateTime.UtcNow));

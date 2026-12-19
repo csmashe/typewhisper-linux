@@ -1,6 +1,8 @@
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels.Sections;
@@ -613,6 +615,61 @@ public sealed class RecorderSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task TearDownAsync_StopsTheHistoryIndexAfterTheRecorderDrains()
+    {
+        var transcriptionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancellationObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTranscription = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var history = new HistoryService(Path.Join(_tempDir, "history.json"));
+        var gone = new TranscriptionRecord { Id = "gone", Timestamp = DateTime.UtcNow, RawText = "budget", FinalText = "budget" };
+        var kept = new TranscriptionRecord { Id = "kept", Timestamp = DateTime.UtcNow, RawText = "weather", FinalText = "weather" };
+        history.AddRecord(gone);
+        history.AddRecord(kept);
+        using var index = new HistorySearchIndex(Path.Join(_tempDir, HistorySearchIndex.DirectoryName));
+        index.Upsert([HistorySearchRecord.From(gone)!, HistorySearchRecord.From(kept)!]);
+        var indexer = new HistorySearchIndexer(history, index, (_, _) => { }, startupDelay: TimeSpan.FromHours(1));
+        indexer.Start();
+        using var audio = CreateAudioService();
+        var sut = CreateViewModel(
+            audio,
+            _tempDir,
+            async (_, cancellationToken) =>
+            {
+                transcriptionStarted.TrySetResult();
+                await using var registration = cancellationToken.Register(cancellationObserved.SetResult);
+                await releaseTranscription.Task;
+                cancellationToken.ThrowIfCancellationRequested();
+                return "shutdown should sacrifice this transcript";
+            }
+        );
+        await StartRecordingWithFramesAsync(sut, audio);
+
+        var stopTask = sut.ToggleRecordingCommand.ExecuteAsync(null);
+        await transcriptionStarted.Task.WaitAsync(s_testGuard);
+        Task? tearDownTask = null;
+        try
+        {
+            tearDownTask = App.TearDownAsync(new TearDownServiceProvider(sut, audio, historySearch: indexer));
+            await cancellationObserved.Task.WaitAsync(s_testGuard);
+            // Removed while the recorder drains, as an admitted DELETE /v1/history would.
+            history.DeleteRecord(gone.Id);
+        }
+        finally
+        {
+            releaseTranscription.TrySetResult();
+            await stopTask.WaitAsync(s_testGuard);
+            if (tearDownTask is not null)
+            {
+                await tearDownTask.WaitAsync(s_testGuard);
+            }
+
+            App.ResetShutdownDisposalDecisionForTests();
+        }
+
+        Assert.Equal([kept.Id], index.ContentHashes().Keys);
+    }
+
+    [Fact]
     public async Task TearDownAsync_WhenRecorderDrainFails_RestoresAudioAndMediaButSkipsAudioDispose()
     {
         using var audio = CreateAudioService();
@@ -1062,7 +1119,8 @@ public sealed class RecorderSectionViewModelTests : IDisposable
     private sealed class TearDownServiceProvider(
         RecorderSectionViewModel recorder,
         AudioRecordingService audio,
-        ShutdownSystemAudio? systemAudio = null
+        ShutdownSystemAudio? systemAudio = null,
+        HistorySearchIndexer? historySearch = null
     ) : IServiceProvider
     {
         public object? GetService(Type serviceType)
@@ -1070,6 +1128,11 @@ public sealed class RecorderSectionViewModelTests : IDisposable
             if (serviceType == typeof(RecorderSectionViewModel))
             {
                 return recorder;
+            }
+
+            if (serviceType == typeof(HistorySearchIndexer))
+            {
+                return historySearch;
             }
 
             if (serviceType == typeof(IAudioDuckingService) || serviceType == typeof(IMediaPauseService))

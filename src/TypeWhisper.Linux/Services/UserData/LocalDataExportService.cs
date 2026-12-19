@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
@@ -309,6 +310,7 @@ public sealed class LocalDataExportService
             LocalDataCategory.Runtimes => "downloaded GPU runtimes",
             LocalDataCategory.InstalledPlugins => "installed plugins",
             LocalDataCategory.CommandLineTool => "the installed command line tool",
+            LocalDataCategory.SearchIndex => "the History search index, which TypeWhisper builds again from your history",
             LocalDataCategory.Internal => "sockets, locks and temporary files",
             LocalDataCategory.Unrecognized => "files and folders TypeWhisper did not create",
             _ => throw new ArgumentOutOfRangeException(nameof(category), category, null),
@@ -873,7 +875,7 @@ public sealed class LocalDataExportService
         {
             var text = new StringBuilder()
                 .Append("TypeWhisper data export\n")
-                .Append("Created ").Append(DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm zzz")).Append("\n\n");
+                .Append("Created ").Append(DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm zzz", CultureInfo.InvariantCulture)).Append("\n\n");
             if (result.IncludesSettingsBackup)
             {
                 text.Append(SettingsBackupEntryName)

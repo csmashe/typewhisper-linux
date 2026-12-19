@@ -516,6 +516,7 @@ public sealed class LocalDataResetServiceTests : IDisposable
         Write("Plugins/com.example/manifest.json", "plugin");
         Write("Cli/typewhisper-cli", "cli");
         Write("Runtime/control.sock", "socket");
+        Write("HistorySearch/index.sqlite", "history text");
         Write("ManagedArtifacts/journal.json", "journal");
         Write("secret-protection.key", "key");
         Write("retired-provider-secrets.quarantine.json", "quarantine");
