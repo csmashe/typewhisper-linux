@@ -179,16 +179,17 @@ public sealed partial class ZoomPlugin
     }
 
     /// <summary>
-    ///     The transcript of a Fast response: <c>result.text_display</c>, or the segment texts. <c>result.language</c>
+    ///     The transcript of a Fast response: a nonblank <c>result.text_display</c>, or the segment texts. <c>result.language</c>
     ///     or the segments' language is the detected language; a request with a fixed language reports none.
     /// </summary>
     internal static PluginTranscriptionResult ParseFastResult(JsonElement root, ZoomRequest transcription)
     {
         // Without either transcript form, a split recording would silently lose this piece.
         if (!root.TryGetProperty("result", out var result)
-            || result.ValueKind != JsonValueKind.Object
-            || (OptionalString(result, "text_display") is null
-                && !(result.TryGetProperty("segments", out var segmentList) && segmentList.ValueKind == JsonValueKind.Array)))
+            || result.ValueKind != JsonValueKind.Object)
+            throw InvalidResponse();
+        var display = OptionalString(result, "text_display");
+        if (display is null && !(result.TryGetProperty("segments", out var segmentList) && segmentList.ValueKind == JsonValueKind.Array))
             throw InvalidResponse();
 
         var segments = new List<PluginTranscriptionSegment>();
@@ -216,7 +217,11 @@ public sealed partial class ZoomPlugin
             }
         }
 
-        var transcript = OptionalString(result, "text_display") ?? ZoomText.Join(texts);
+        // Segments without any text and no display text are not silence: silence is an empty transcript.
+        if (display is null && texts.Count == 0 && list.GetArrayLength() > 0)
+            throw InvalidResponse();
+
+        var transcript = NonEmpty(display) ?? ZoomText.Join(texts);
         var language = NonEmpty(OptionalString(result, "language")) ?? segmentLanguage;
         var duration = Number(root, "duration_sec") ?? (segments.Count > 0 ? segments.Max(static s => s.End) : 0);
         return new PluginTranscriptionResult(
@@ -392,14 +397,18 @@ public sealed partial class ZoomPlugin
         if (key is not null && (key.Length > 1024 || key.Any(char.IsControl)))
             throw new ArgumentException("Invalid API key format.", nameof(apiKey));
 
+        // A failed save or delete keeps the previous key active.
+        var host = _host;
+        if (host is not null)
+        {
+            if (key is null)
+                await host.DeleteSecretAsync("api-key");
+            else
+                await host.StoreSecretAsync("api-key", key);
+        }
+
         ApiKey = key;
-        if (_host is null)
-            return;
-        if (key is null)
-            await _host.DeleteSecretAsync("api-key");
-        else
-            await _host.StoreSecretAsync("api-key", key);
-        _host.NotifyCapabilitiesChanged();
+        host?.NotifyCapabilitiesChanged();
     }
 
     public IReadOnlyList<PluginSettingDefinition> GetSettingDefinitions() =>

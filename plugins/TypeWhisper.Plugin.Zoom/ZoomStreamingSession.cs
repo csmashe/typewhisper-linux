@@ -83,6 +83,7 @@ internal sealed class ZoomWebSocketAdapter(string apiKey, ZoomRequest request, T
     private readonly List<string> _order = [];
     private readonly Dictionary<string, (string Text, bool Completed)> _items = [];
     private string? _detectedLanguage;
+    private bool _languagesConflict;
     private string _previewText = "";
 
     public string ProviderName => "Zoom Scribe";
@@ -186,11 +187,11 @@ internal sealed class ZoomWebSocketAdapter(string apiKey, ZoomRequest request, T
                         ? Update(deltaId, ZoomPlugin.OptionalString(root, "delta"), completed: false)
                         : WebSocketInboundResult.Empty;
                 case "transcription.completed":
-                    if (ItemId(root) is not { } itemId)
-                        return WebSocketInboundResult.Empty;
-                    if (ZoomPlugin.OptionalString(root, "language") is { Length: > 0 } language)
-                        _detectedLanguage = ZoomModels.LanguageCode(language);
-                    return Update(itemId, ZoomPlugin.OptionalString(root, "transcript"), completed: true);
+                    // An empty transcript is a finished item; a missing one would drop the item's text without a fault.
+                    if (ItemId(root) is not { } itemId || ZoomPlugin.OptionalString(root, "transcript") is not { } transcript)
+                        return Fault("Zoom Scribe sent an incomplete live transcript.");
+                    ReportLanguage(ZoomModels.LanguageCode(ZoomPlugin.OptionalString(root, "language")));
+                    return Update(itemId, transcript, completed: true);
                 case "session.closed":
                     return Volatile.Read(ref _closeSent) == 0
                         ? Fault("Zoom Scribe closed the live session before the dictation ended.")
@@ -209,6 +210,15 @@ internal sealed class ZoomWebSocketAdapter(string apiKey, ZoomRequest request, T
 
     /// <summary>The final text of every finished item and the partial text of the others.</summary>
     internal string CurrentText => ZoomText.Join(_order.Select(id => _items[id].Text));
+
+    // Items that name different languages leave the transcript's language unknown.
+    private void ReportLanguage(string? language)
+    {
+        if (language is null || _languagesConflict || language == _detectedLanguage)
+            return;
+        _languagesConflict = _detectedLanguage is not null;
+        _detectedLanguage = _languagesConflict ? null : language;
+    }
 
     private WebSocketInboundResult Update(string itemId, string? text, bool completed)
     {
@@ -230,7 +240,7 @@ internal sealed class ZoomWebSocketAdapter(string apiKey, ZoomRequest request, T
         var text = CurrentText;
         IReadOnlyList<StreamingTranscriptEvent> transcripts = text.Length == 0
             ? []
-            : [new StreamingTranscriptEvent(text, true) { DetectedLanguage = _detectedLanguage ?? request.LanguageCode }];
+            : [new StreamingTranscriptEvent(text, true) { DetectedLanguage = _languagesConflict ? null : _detectedLanguage ?? request.LanguageCode }];
         return new WebSocketInboundResult(transcripts, WebSocketSessionSignal.Terminal);
     }
 

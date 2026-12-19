@@ -185,7 +185,28 @@ public sealed class ZoomPluginTests
         using var silence = JsonDocument.Parse("""{"result":{"text_display":"","segments":[]}}""");
         Assert.Equal("", ZoomPlugin.ParseFastResult(silence.RootElement, ZoomRequest.For(ZoomModels.Multilingual, null, null)).Text);
 
-        foreach (var json in new[] { """{"text":"no result"}""", """{"result":{}}""", """{"result":{"segments":{}}}""" })
+        // Blank display text falls back to the segments; explicit silence stays empty.
+        using var blankDisplay = JsonDocument.Parse("""{"result":{"text_display":" ","segments":[{"start":0,"end":1,"text":"Hola"}]}}""");
+        Assert.Equal("Hola", ZoomPlugin.ParseFastResult(blankDisplay.RootElement, ZoomRequest.For(ZoomModels.Multilingual, null, null)).Text);
+        foreach (var json in new[]
+                 {
+                     """{"result":{"segments":[]}}""",
+                     """{"result":{"text_display":" ","segments":[]}}""",
+                     """{"result":{"text_display":"","segments":[{"start":0,"end":1}]}}""",
+                 })
+        {
+            using var empty = JsonDocument.Parse(json);
+            Assert.Equal("", ZoomPlugin.ParseFastResult(empty.RootElement, ZoomRequest.For(ZoomModels.Multilingual, null, null)).Text);
+        }
+
+        foreach (var json in new[]
+                 {
+                     """{"text":"no result"}""",
+                     """{"result":{}}""",
+                     """{"result":{"segments":{}}}""",
+                     """{"result":{"segments":[{"start":0,"end":1}]}}""",
+                     """{"result":{"segments":[{"start":0,"end":1,"text":" "}]}}""",
+                 })
         {
             using var broken = JsonDocument.Parse(json);
             var failure = Assert.Throws<PluginRequestException>(
@@ -325,6 +346,22 @@ public sealed class ZoomPluginTests
             () => plugin.TranscribeAsync(Wav(0.1), "en", false, null, CancellationToken.None)
         );
         Assert.Equal(PluginRequestFailureKind.Configuration, missing.FailureKind);
+    }
+
+    [Fact]
+    public async Task Settings_KeepThePreviousKeyWhenTheSecretStoreFails()
+    {
+        var host = CreateHost(new Dictionary<string, object?>());
+        host.Setup(h => h.StoreSecretAsync("api-key", It.IsAny<string>())).ThrowsAsync(new IOException("store failed"));
+        host.Setup(h => h.DeleteSecretAsync("api-key")).ThrowsAsync(new IOException("delete failed"));
+        using var plugin = Offline();
+        await plugin.ActivateAsync(host.Object);
+
+        await Assert.ThrowsAsync<IOException>(() => plugin.SetSettingValueAsync("api-key", "new-key"));
+        Assert.Equal("zoom-key", await plugin.GetSettingValueAsync("api-key"));
+        await Assert.ThrowsAsync<IOException>(() => plugin.SetSettingValueAsync("api-key", ""));
+        Assert.Equal("zoom-key", await plugin.GetSettingValueAsync("api-key"));
+        host.Verify(h => h.NotifyCapabilitiesChanged(), Times.Never);
     }
 
     [Fact]
@@ -473,6 +510,72 @@ public sealed class ZoomPluginTests
     }
 
     [Fact]
+    public async Task LiveSession_FinalLeavesTheLanguageUnsetWhenItemsDisagree()
+    {
+        var transport = new ScriptedWebSocketTransport();
+        await using var pump = await StartLiveAsync(transport, ZoomRequest.For(ZoomModels.Multilingual, "fr", null));
+        var final = new TaskCompletionSource<StreamingTranscriptEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+        pump.TranscriptReceived += transcript =>
+        {
+            if (transcript.IsFinal)
+                final.TrySetResult(transcript);
+        };
+
+        transport.EnqueueText("""{"type":"transcription.completed","item_id":"a","transcript":"Hallo.","language":"de-DE"}""");
+        transport.EnqueueText("""{"type":"transcription.completed","item_id":"b","transcript":"Hello.","language":"en"}""");
+        transport.EnqueueText("""{"type":"transcription.completed","item_id":"c","transcript":"Hallo.","language":"de"}""");
+        var finalize = pump.FinalizeAsync(CancellationToken.None);
+        await transport.NextSentAsync();
+        transport.EnqueueText("""{"type":"session.closed"}""");
+        await finalize.WaitAsync(s_timeout);
+
+        Assert.Equal(new StreamingTranscriptEvent("Hallo. Hello. Hallo.", true), await final.Task.WaitAsync(s_timeout));
+    }
+
+    [Fact]
+    public async Task LiveSession_SameLanguageInDifferentFormsStillAgrees()
+    {
+        var adapter = new ZoomWebSocketAdapter("key", ZoomRequest.For(ZoomModels.Multilingual, null, null));
+        Handle(adapter, """{"type":"transcription.completed","item_id":"a","transcript":"Hallo.","language":"de-DE"}""");
+        Handle(adapter, """{"type":"transcription.completed","item_id":"b","transcript":"Tschüss.","language":"DE"}""");
+        await BeginCloseAsync(adapter);
+
+        var final = Assert.Single(Handle(adapter, """{"type":"session.closed"}""").Transcripts);
+        Assert.Equal("de", final.DetectedLanguage);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"transcription.completed","item_id":"b"}""")]
+    [InlineData("""{"type":"transcription.completed","item_id":"b","transcript":null}""")]
+    [InlineData("""{"type":"transcription.completed","item_id":"b","transcript":7}""")]
+    [InlineData("""{"type":"transcription.completed","transcript":"den Entwurf."}""")]
+    [InlineData("""{"type":"transcription.completed","item_id":"","transcript":"den Entwurf."}""")]
+    public void LiveSession_FailsOnAnIncompleteCompletedItem(string completed)
+    {
+        var adapter = new ZoomWebSocketAdapter("key", ZoomRequest.For(ZoomModels.Multilingual, null, null));
+        Handle(adapter, """{"type":"transcription.completed","item_id":"a","transcript":"Bitte schick mir"}""");
+        Handle(adapter, """{"type":"transcription.delta","item_id":"b","delta":"den"}""");
+
+        var result = Handle(adapter, completed);
+
+        Assert.Contains("incomplete live transcript", Assert.IsType<InvalidOperationException>(result.Fault).Message);
+        Assert.Empty(result.Transcripts);
+        Assert.Equal("Bitte schick mir den", adapter.CurrentText);
+    }
+
+    [Fact]
+    public async Task LiveSession_AcceptsAnEmptyCompletedItem()
+    {
+        var adapter = new ZoomWebSocketAdapter("key", ZoomRequest.For(ZoomModels.Multilingual, null, null));
+        Handle(adapter, """{"type":"transcription.completed","item_id":"a","transcript":"Done."}""");
+        Handle(adapter, """{"type":"transcription.delta","item_id":"b","delta":"um"}""");
+
+        Assert.Null(Handle(adapter, """{"type":"transcription.completed","item_id":"b","transcript":""}""").Fault);
+        await BeginCloseAsync(adapter);
+        Assert.Equal("Done.", Assert.Single(Handle(adapter, """{"type":"session.closed"}""").Transcripts).Text);
+    }
+
+    [Fact]
     public async Task LiveSession_SilenceEndsWithoutAFinal()
     {
         var transport = new ScriptedWebSocketTransport();
@@ -583,8 +686,11 @@ public sealed class ZoomPluginTests
         await pump.FinalizeAsync(CancellationToken.None).WaitAsync(s_timeout);
     }
 
-    private static void Handle(ZoomWebSocketAdapter adapter, string json) =>
+    private static WebSocketInboundResult Handle(ZoomWebSocketAdapter adapter, string json) =>
         adapter.HandleMessage(WebSocketMessageType.Text, Encoding.UTF8.GetBytes(json));
+
+    private static async Task BeginCloseAsync(ZoomWebSocketAdapter adapter) =>
+        await adapter.BeginFinalizeAsync(CancellationToken.None);
 
     private static ZoomPlugin Plugin(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond,
