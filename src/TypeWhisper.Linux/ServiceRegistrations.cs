@@ -172,6 +172,7 @@ internal static class ServiceRegistrations
             )
         );
         services.AddSingleton<AudioFileService>();
+        services.AddSingleton<ISpeakerLabelingService, SpeakerLabelingService>();
         services.AddSingleton<IFileTranscriptionProcessor, FileTranscriptionProcessor>();
         services.AddSingleton<AudioPlaybackService>();
         services.AddSingleton<RecorderService>();

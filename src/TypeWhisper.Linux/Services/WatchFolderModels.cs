@@ -30,7 +30,10 @@ public sealed record WatchFolderTranscriptionResult(
     double ProcessingTime,
     IReadOnlyList<TranscriptionSegment> Segments,
     string? EngineId,
-    string? ModelId
+    string? ModelId,
+    // Shown with the successful history entry, such as why speaker labels are missing. The
+    // source is then kept even with DeleteSource, so the file can be transcribed again.
+    string? Warning = null
 );
 
 public sealed record WatchFolderExportArtifact(string FileExtension, string Content);

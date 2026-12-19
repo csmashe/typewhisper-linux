@@ -12,4 +12,7 @@ public sealed record TranscriptionSegment(string Text, double Start, double End)
     // ReSharper disable once UnusedAutoPropertyAccessor.Global -- carried for parity with the
     // plugin segment; exporters do not read it yet.
     public float? NoSpeechProbability { get; init; }
+
+    /// <summary>Who spoke this segment, such as "Speaker 1", or null when speakers were not labelled.</summary>
+    public string? Speaker { get; init; }
 }

@@ -104,6 +104,8 @@ public record AppSettings
     // Manual file transcription
     public string? FileTranscriptionEngineOverride { get; init; }
     public string? FileTranscriptionModelOverride { get; init; }
+    // Labels speakers in file and watch-folder transcriptions when a diarization plugin is ready.
+    public bool FileTranscriptionLabelSpeakers { get; init; }
 
     // Cloud Provider API Keys
     public string? GroqApiKey { get; init; }

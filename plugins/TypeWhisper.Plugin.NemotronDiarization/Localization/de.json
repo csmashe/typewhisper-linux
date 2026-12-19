@@ -1,0 +1,19 @@
+{
+  "Settings.Context": "Kontext",
+  "Settings.ContextDescription": "Wie viel Audio das Modell pro Schritt liest. Langer Kontext braucht mehr Speicher und passt zu langen Aufnahmen mit wenigen Sprecherwechseln.",
+  "Settings.ContextFast": "Schnell · 2,9-s-Schritte",
+  "Settings.ContextLong": "Langer Kontext · 30-s-Schritte",
+  "Settings.ModelReady": "Das Modell ist heruntergeladen und bereit.",
+  "Settings.ModelMissing": "Das Modell ist noch nicht heruntergeladen. Nutze „Modell herunterladen“.",
+  "Settings.ModelDeleted": "Das Modell wurde gelöscht.",
+  "Settings.DownloadAction": "Modell herunterladen",
+  "Settings.DownloadActionDescription": "Lädt NVIDIA Nemotron 3 Diarization (etwa {0} MB) von Hugging Face herunter und prüft es. Ein unterbrochener Download wird fortgesetzt.",
+  "Settings.Downloading": "Das Diarisierungsmodell wird heruntergeladen...",
+  "Settings.DownloadCancelled": "Download abgebrochen.",
+  "Settings.DownloadFailed": "Das Modell konnte nicht heruntergeladen werden: {0}",
+  "Settings.DeleteAction": "Modell löschen",
+  "Settings.DeleteActionDescription": "Entfernt das heruntergeladene Modell von diesem Computer.",
+  "Settings.DeleteConfirmation": "Das heruntergeladene Diarisierungsmodell löschen?",
+  "Manifest.Name": "NVIDIA Nemotron Diarization",
+  "Manifest.Description": "Lokale Sprecherdiarisierung mit NVIDIA Nemotron 3 Diarization: erkennt, wer in einer Aufnahme wann gesprochen hat, für bis zu 8 Sprecher. Kennzeichnet Sprecher in Untertiteln der Dateitranskription. Läuft auf der CPU; das Audio verlässt deinen Computer nicht."
+}

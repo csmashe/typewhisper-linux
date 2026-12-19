@@ -22,4 +22,8 @@ public enum PluginCategory
     ///     Bundled manifests must not declare this value.
     /// </summary>
     Unknown,
+
+    // After Unknown so the earlier values keep their numbers.
+    /// <summary>Speaker diarization: tells who spoke when in a recording.</summary>
+    Diarization,
 }

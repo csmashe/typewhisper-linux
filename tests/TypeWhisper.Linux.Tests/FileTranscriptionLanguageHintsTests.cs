@@ -91,11 +91,64 @@ public sealed class FileTranscriptionLanguageHintsTests
         }
     }
 
+    [Fact]
+    public async Task LabelSpeakers_On_LabelsTheSegmentsOfTheDecodedFile()
+    {
+        var labels = new Mock<ISpeakerLabelingService>();
+        labels.SetupGet(l => l.IsAvailable).Returns(true);
+        labels
+            .Setup(l => l.LabelAsync(It.IsAny<byte[]>(), It.IsAny<IReadOnlyList<TranscriptionSegment>>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((byte[] _, IReadOnlyList<TranscriptionSegment> segments, string? _, string? _, CancellationToken _) =>
+                segments.Select((segment, index) => segment with { Speaker = "Speaker " + (index + 1) }).ToArray());
+        var progress = new List<string>();
+
+        var (result, _) = await ProcessAsync("hello there", EnglishOutputVariant.AsTranscribed, new FakeVocabularyRescorerPlugin(), SegmentedEngine(), labels.Object, labelSpeakers: true, progress);
+
+        Assert.Equal(["Speaker 1", "Speaker 2"], result.RawResult.Segments.Select(segment => segment.Speaker));
+        Assert.Null(result.SpeakerLabelError);
+        Assert.Contains("Labelling speakers...", progress);
+        labels.Verify(l => l.LabelAsync(It.Is<byte[]>(wav => wav.Length > 44), It.IsAny<IReadOnlyList<TranscriptionSegment>>(), It.Is<string?>(path => path!.Contains("vocabulary-file.wav")), "en", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task LabelSpeakers_Off_LeavesTheSegmentsUnlabelled()
+    {
+        var labels = new Mock<ISpeakerLabelingService>();
+        labels.SetupGet(l => l.IsAvailable).Returns(true);
+
+        var (result, _) = await ProcessAsync("hello there", EnglishOutputVariant.AsTranscribed, new FakeVocabularyRescorerPlugin(), SegmentedEngine(), labels.Object, labelSpeakers: false);
+
+        Assert.All(result.RawResult.Segments, segment => Assert.Null(segment.Speaker));
+        labels.Verify(l => l.LabelAsync(It.IsAny<byte[]>(), It.IsAny<IReadOnlyList<TranscriptionSegment>>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task LabelSpeakers_Failure_KeepsTheTranscriptAndReportsWhy()
+    {
+        var labels = new Mock<ISpeakerLabelingService>();
+        labels.SetupGet(l => l.IsAvailable).Returns(true);
+        labels
+            .Setup(l => l.LabelAsync(It.IsAny<byte[]>(), It.IsAny<IReadOnlyList<TranscriptionSegment>>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new PluginDiarizationException("The model failed.", PluginDiarizationFailureKind.ProcessingFailed));
+
+        var (result, _) = await ProcessAsync("hello there", EnglishOutputVariant.AsTranscribed, new FakeVocabularyRescorerPlugin(), SegmentedEngine(), labels.Object, labelSpeakers: true);
+
+        Assert.Equal("hello there", result.RawResult.Text);
+        Assert.Equal(2, result.RawResult.Segments.Count);
+        Assert.Equal("The model failed.", result.SpeakerLabelError);
+    }
+
+    private static TimedTranscriptionEngine SegmentedEngine() =>
+        new("hello there") { Segments = [new PluginTranscriptionSegment("hello", 0, 0.5), new PluginTranscriptionSegment("there", 0.5, 1)] };
+
     private static async Task<(FileTranscriptionProcessResult Result, Mock<IPostProcessingPipeline> Pipeline)> ProcessAsync(
         string engineText,
         EnglishOutputVariant englishOutputVariant,
         FakeVocabularyRescorerPlugin rescorer,
-        TimedTranscriptionEngine? engine = null
+        TimedTranscriptionEngine? engine = null,
+        ISpeakerLabelingService? speakerLabels = null,
+        bool labelSpeakers = false,
+        List<string>? progress = null
     )
     {
         using var plugins = TestPluginManagerFactory.Create(transcriptionEngines: [engine ?? new TimedTranscriptionEngine(engineText)]);
@@ -109,6 +162,7 @@ public sealed class FileTranscriptionLanguageHintsTests
                 ),
                 VocabularyBoostingEnabled = true,
                 EnglishOutputVariant = englishOutputVariant,
+                FileTranscriptionLabelSpeakers = labelSpeakers,
             }
         );
         var dictionary = new Mock<IDictionaryService>();
@@ -157,13 +211,14 @@ public sealed class FileTranscriptionLanguageHintsTests
             dictionary.Object,
             Mock.Of<IVocabularyBoostingService>(),
             new VocabularyRescoringService(plugins, settings.Object, dictionary.Object, models),
-            pipeline.Object
+            pipeline.Object,
+            speakerLabels
         );
         var path = TestPaths.NewTempPath("vocabulary-file.wav");
         try
         {
             await File.WriteAllBytesAsync(path, [0]);
-            var result = await processor.ProcessAsync(path, _ => { }, null, CancellationToken.None);
+            var result = await processor.ProcessAsync(path, update => progress?.Add(update.StatusText), null, CancellationToken.None);
             return (result, pipeline);
         }
         finally
@@ -183,6 +238,7 @@ public sealed class FileTranscriptionLanguageHintsTests
         public string SelectedModelId => "parakeet-tdt-0.6b";
         public bool SupportsTranslation => false;
         public bool Structured { get; init; }
+        public IReadOnlyList<PluginTranscriptionSegment> Segments { get; init; } = [];
         public bool SupportsStructuredDictionaryTerms => Structured;
         public string? LastPrompt { get; private set; }
 
@@ -195,6 +251,7 @@ public sealed class FileTranscriptionLanguageHintsTests
             return Task.FromResult(new PluginTranscriptionResult(text, "en", 1)
             {
                 TokenTimings = [new VocabularyTokenTiming(text, 0, 1)],
+                Segments = Segments,
             });
         }
     }

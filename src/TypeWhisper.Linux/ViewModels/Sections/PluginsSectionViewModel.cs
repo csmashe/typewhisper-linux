@@ -2411,10 +2411,15 @@ internal static class PluginCategories
                 Loc.Instance["Plugins.CategoryUtility"],
                 7
             ),
+            PluginCategory.Diarization => new PluginCategoryInfo(
+                "diarization",
+                Loc.Instance["Plugins.CategoryDiarization"],
+                8
+            ),
             _ => new PluginCategoryInfo(
                 "unknown",
                 Loc.Instance["Plugins.CategoryUnknown"],
-                8
+                9
             ),
         };
     }

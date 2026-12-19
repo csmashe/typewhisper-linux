@@ -12,13 +12,13 @@ public static class SubtitleExporter
     {
         var sb = new StringBuilder();
         var number = 1;
-        foreach (var (start, end, text) in Cues(segments))
+        foreach (var (start, end, text, speaker) in Cues(segments))
         {
             sb.AppendLine(number++.ToString());
             sb.Append(FormatSrtTime(start));
             sb.Append(" --> ");
             sb.AppendLine(FormatSrtTime(end));
-            sb.AppendLine(text);
+            sb.AppendLine(speaker is null ? text : $"{speaker}: {text}");
             sb.AppendLine();
         }
 
@@ -31,12 +31,13 @@ public static class SubtitleExporter
         sb.AppendLine("WEBVTT");
         sb.AppendLine();
 
-        foreach (var (start, end, text) in Cues(segments))
+        foreach (var (start, end, text, speaker) in Cues(segments))
         {
             sb.Append(FormatVttTime(start));
             sb.Append(" --> ");
             sb.AppendLine(FormatVttTime(end));
-            sb.AppendLine(text);
+            // A WebVTT voice span; players show the name or style the cue by it.
+            sb.AppendLine(speaker is null ? text : $"<v {EscapeVoice(speaker)}>{text}");
             sb.AppendLine();
         }
 
@@ -45,16 +46,20 @@ public static class SubtitleExporter
 
     // Remote providers can return segments out of order; players expect cues sorted by start.
     // OrderBy is stable, so cues sharing a start keep the provider's order.
-    private static IEnumerable<(TimeSpan Start, TimeSpan End, string Text)> Cues(
+    private static IEnumerable<(TimeSpan Start, TimeSpan End, string Text, string? Speaker)> Cues(
         IReadOnlyList<TranscriptionSegment> segments
     ) =>
         segments
             .Select(segment =>
             {
                 var (start, end) = CueTimes(segment);
-                return (start, end, segment.Text);
+                return (start, end, segment.Text, segment.Speaker);
             })
             .OrderBy(cue => cue.start);
+
+    // The voice annotation ends at '>' and may not hold '&' or '<' unescaped.
+    private static string EscapeVoice(string speaker) =>
+        speaker.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
 
     // Remote providers can return negative or reversed times. Clamped after rounding so the
     // end always lands at least 1 ms after the start; players drop zero-length cues.

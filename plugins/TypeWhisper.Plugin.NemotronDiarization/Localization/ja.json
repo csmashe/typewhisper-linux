@@ -1,0 +1,19 @@
+{
+  "Settings.Context": "コンテキスト",
+  "Settings.ContextDescription": "モデルが 1 ステップで読む音声の長さです。長いコンテキストはより多くのメモリを使い、話者の交代が少ない長い録音に向いています。",
+  "Settings.ContextFast": "高速 · 2.9 秒ステップ",
+  "Settings.ContextLong": "長いコンテキスト · 30 秒ステップ",
+  "Settings.ModelReady": "モデルはダウンロード済みで使用できます。",
+  "Settings.ModelMissing": "モデルはまだダウンロードされていません。「モデルをダウンロード」を使ってください。",
+  "Settings.ModelDeleted": "モデルを削除しました。",
+  "Settings.DownloadAction": "モデルをダウンロード",
+  "Settings.DownloadActionDescription": "NVIDIA Nemotron 3 Diarization (約 {0} MB) を Hugging Face からダウンロードして検証します。中断したダウンロードは再開されます。",
+  "Settings.Downloading": "ダイアライゼーションモデルをダウンロードしています...",
+  "Settings.DownloadCancelled": "ダウンロードをキャンセルしました。",
+  "Settings.DownloadFailed": "モデルをダウンロードできませんでした: {0}",
+  "Settings.DeleteAction": "モデルを削除",
+  "Settings.DeleteActionDescription": "ダウンロードしたモデルをこのコンピューターから削除します。",
+  "Settings.DeleteConfirmation": "ダウンロードしたダイアライゼーションモデルを削除しますか?",
+  "Manifest.Name": "NVIDIA Nemotron Diarization",
+  "Manifest.Description": "NVIDIA Nemotron 3 Diarization によるローカルの話者ダイアライゼーション: 録音の中で誰がいつ話したかを最大 8 人まで判別します。ファイル文字起こしの字幕に話者を表示します。CPU で動作し、音声がコンピューターの外に出ることはありません。"
+}

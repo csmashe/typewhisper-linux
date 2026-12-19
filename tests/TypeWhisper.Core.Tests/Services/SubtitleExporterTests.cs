@@ -149,4 +149,33 @@ public sealed class SubtitleExporterTests
 
         Assert.Contains("01:01:01.250 --> 01:01:02.250", vtt);
     }
+
+    [Fact]
+    public void Export_LabelledSegments_NameTheSpeakerInEachCue()
+    {
+        var segments = new List<TranscriptionSegment>
+        {
+            new("Hello there.", 0, 1) { Speaker = "Speaker 1" },
+            new("Hi.", 1, 2) { Speaker = "Speaker 2" },
+            new("Unlabelled.", 2, 3),
+        };
+
+        var srt = SubtitleExporter.ToSrt(segments);
+        var vtt = SubtitleExporter.ToWebVtt(segments);
+
+        Assert.Contains("Speaker 1: Hello there.", srt);
+        Assert.Contains("Speaker 2: Hi.", srt);
+        Assert.Contains("\nUnlabelled.", srt.ReplaceLineEndings("\n"));
+        Assert.Contains("<v Speaker 1>Hello there.", vtt);
+        Assert.Contains("<v Speaker 2>Hi.", vtt);
+        Assert.DoesNotContain("<v>", vtt);
+    }
+
+    [Fact]
+    public void ToWebVtt_SpeakerName_IsEscapedInsideTheVoiceTag()
+    {
+        var segments = new List<TranscriptionSegment> { new("text", 0, 1) { Speaker = "A&B <C>" } };
+
+        Assert.Contains("<v A&amp;B &lt;C&gt;>text", SubtitleExporter.ToWebVtt(segments));
+    }
 }

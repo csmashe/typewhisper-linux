@@ -31,9 +31,11 @@ public sealed record FileTranscriptionProcessProgress(
     string StatusText
 );
 
+/// <param name="SpeakerLabelError">Why speaker labelling failed, or null when it succeeded or did not run.</param>
 public sealed record FileTranscriptionProcessResult(
     TranscriptionResult RawResult,
-    string ProcessedText
+    string ProcessedText,
+    string? SpeakerLabelError = null
 );
 
 public sealed class FileTranscriptionProcessor(
@@ -43,7 +45,8 @@ public sealed class FileTranscriptionProcessor(
     IDictionaryService dictionary,
     IVocabularyBoostingService vocabularyBoosting,
     IVocabularyRescoringService vocabularyRescoring,
-    IPostProcessingPipeline pipeline
+    IPostProcessingPipeline pipeline,
+    ISpeakerLabelingService? speakerLabels = null
 ) : IFileTranscriptionProcessor
 {
     // An explicit language wins; a supplied list is the caller's snapshot even when empty (that
@@ -211,6 +214,39 @@ public sealed class FileTranscriptionProcessor(
         result = EnglishOutputNormalizationService.NormalizeResult(result, currentSettings.EnglishOutputVariant, effectiveTask, configuredLanguage, configuredLanguageCandidates: languageHints);
         result = GermanOutputNormalizationService.NormalizeResult(result, currentSettings.GermanOutputVariant, effectiveTask, configuredLanguage, configuredLanguageCandidates: languageHints);
 
+        string? speakerLabelError = null;
+        if (
+            currentSettings.FileTranscriptionLabelSpeakers
+            && result.Segments.Count > 0
+            && speakerLabels is { IsAvailable: true }
+        )
+        {
+            onProgress(
+                new FileTranscriptionProcessProgress(
+                    FileTranscriptionQueueItemStatus.Transcribing,
+                    "Labelling speakers..."
+                )
+            );
+            try
+            {
+                result = result with
+                {
+                    Segments = await speakerLabels.LabelAsync(
+                        wav,
+                        result.Segments,
+                        filePath,
+                        result.DetectedLanguage ?? configuredLanguage,
+                        cancellationToken
+                    ),
+                };
+            }
+            // The transcript stands without labels; the caller reports why they are missing.
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                speakerLabelError = ex.Message;
+            }
+        }
+
         var pipelineResult = await pipeline.ProcessAsync(
             rescoredText ?? result.Text,
             new PipelineOptions
@@ -232,7 +268,7 @@ public sealed class FileTranscriptionProcessor(
             cancellationToken
         );
 
-        return new FileTranscriptionProcessResult(result, pipelineResult.Text);
+        return new FileTranscriptionProcessResult(result, pipelineResult.Text, speakerLabelError);
     }
 
     private string? ResolveModelId(FileTranscriptionProcessOptions? options)

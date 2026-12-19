@@ -38,6 +38,8 @@
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Linear\TypeWhisper.Plugin.Linear.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Meta\TypeWhisper.Plugin.Meta.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.MicrosoftAi\TypeWhisper.Plugin.MicrosoftAi.csproj"/>
+        <!-- Aliased: its linked plugins/Shared copies would otherwise clash with ParakeetCtc's. -->
+        <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.NemotronDiarization\TypeWhisper.Plugin.NemotronDiarization.csproj" Aliases="Nemotron"/>
         <!-- Select each plugin's copy of the file-linked OpenAI helpers in its tests. -->
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.OpenAi\TypeWhisper.Plugin.OpenAi.csproj" Aliases="global,OpenAi"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.OpenAiCompatible\TypeWhisper.Plugin.OpenAiCompatible.csproj" Aliases="global,OpenAiCompatible"/>

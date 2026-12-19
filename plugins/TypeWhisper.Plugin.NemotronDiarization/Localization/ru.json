@@ -1,0 +1,19 @@
+{
+  "Settings.Context": "Контекст",
+  "Settings.ContextDescription": "Сколько аудио модель читает за один шаг. Длинный контекст требует больше памяти и подходит для длинных записей с редкой сменой говорящих.",
+  "Settings.ContextFast": "Быстро · шаги по 2,9 с",
+  "Settings.ContextLong": "Длинный контекст · шаги по 30 с",
+  "Settings.ModelReady": "Модель загружена и готова.",
+  "Settings.ModelMissing": "Модель ещё не загружена. Используйте «Загрузить модель».",
+  "Settings.ModelDeleted": "Модель удалена.",
+  "Settings.DownloadAction": "Загрузить модель",
+  "Settings.DownloadActionDescription": "Загружает NVIDIA Nemotron 3 Diarization (около {0} МБ) с Hugging Face и проверяет её. Прерванная загрузка продолжается.",
+  "Settings.Downloading": "Загрузка модели диаризации...",
+  "Settings.DownloadCancelled": "Загрузка отменена.",
+  "Settings.DownloadFailed": "Не удалось загрузить модель: {0}",
+  "Settings.DeleteAction": "Удалить модель",
+  "Settings.DeleteActionDescription": "Удаляет загруженную модель с этого компьютера.",
+  "Settings.DeleteConfirmation": "Удалить загруженную модель диаризации?",
+  "Manifest.Name": "NVIDIA Nemotron Diarization",
+  "Manifest.Description": "Локальная диаризация говорящих с NVIDIA Nemotron 3 Diarization: определяет, кто и когда говорил в записи, до 8 говорящих. Отмечает говорящих в субтитрах транскрипции файлов. Работает на CPU; аудио не покидает ваш компьютер."
+}

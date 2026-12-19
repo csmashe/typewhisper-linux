@@ -1,0 +1,19 @@
+{
+  "Settings.Context": "Context",
+  "Settings.ContextDescription": "How much audio the model reads per step. Long context takes more memory and suits long recordings with few speaker changes.",
+  "Settings.ContextFast": "Fast · 2.9 s steps",
+  "Settings.ContextLong": "Long context · 30 s steps",
+  "Settings.ModelReady": "The model is downloaded and ready.",
+  "Settings.ModelMissing": "The model is not downloaded yet. Use Download model.",
+  "Settings.ModelDeleted": "The model was deleted.",
+  "Settings.DownloadAction": "Download model",
+  "Settings.DownloadActionDescription": "Downloads NVIDIA Nemotron 3 Diarization (about {0} MB) from Hugging Face and verifies it. An interrupted download resumes.",
+  "Settings.Downloading": "Downloading the diarization model...",
+  "Settings.DownloadCancelled": "Download cancelled.",
+  "Settings.DownloadFailed": "The model could not be downloaded: {0}",
+  "Settings.DeleteAction": "Delete model",
+  "Settings.DeleteActionDescription": "Removes the downloaded model from this computer.",
+  "Settings.DeleteConfirmation": "Delete the downloaded diarization model?",
+  "Manifest.Name": "NVIDIA Nemotron Diarization",
+  "Manifest.Description": "Local speaker diarization with NVIDIA Nemotron 3 Diarization: tells who spoke when in a recording, for up to 8 speakers. Labels speakers in file transcription subtitles. Runs on the CPU; the audio never leaves your computer."
+}

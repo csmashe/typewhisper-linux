@@ -38,6 +38,7 @@
         <Project Path="plugins/TypeWhisper.Plugin.Linear/TypeWhisper.Plugin.Linear.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.Meta/TypeWhisper.Plugin.Meta.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.MicrosoftAi/TypeWhisper.Plugin.MicrosoftAi.csproj"/>
+        <Project Path="plugins/TypeWhisper.Plugin.NemotronDiarization/TypeWhisper.Plugin.NemotronDiarization.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.Obsidian/TypeWhisper.Plugin.Obsidian.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.OpenAi/TypeWhisper.Plugin.OpenAi.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.OpenAiCompatible/TypeWhisper.Plugin.OpenAiCompatible.csproj"/>

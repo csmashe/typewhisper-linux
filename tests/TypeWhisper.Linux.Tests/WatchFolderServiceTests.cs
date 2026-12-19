@@ -28,6 +28,47 @@ public sealed class WatchFolderServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ResultWarning_IsShownWithTheSuccessfulHistoryEntryAndKeepsTheSource()
+    {
+        var watchPath = Path.Join(_tempDir, "warning-watch");
+        var outputPath = Path.Join(_tempDir, "warning-output");
+        Directory.CreateDirectory(watchPath);
+        var processed = new TaskCompletionSource<WatchFolderHistoryItem>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var service = new WatchFolderService(Path.Join(_tempDir, "warning-data"));
+        service.FileProcessed += (_, item) => processed.TrySetResult(item);
+        var sourcePath = Path.Join(watchPath, "meeting.wav");
+        File.WriteAllBytes(sourcePath, [1, 2, 3]);
+
+        try
+        {
+            service.Start(
+                CreateOptions(watchPath, outputPath, deleteSource: true),
+                (request, _) =>
+                    Task.FromResult(CreateResult(request) with { Warning = "Speaker labels failed." })
+            );
+
+            var item = await processed.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.True(item.Success);
+            Assert.True(item.ShowsWarning);
+            Assert.Equal("Speaker labels failed.", item.ErrorMessage);
+            Assert.True(File.Exists(sourcePath));
+        }
+        finally
+        {
+            if (service.CurrentRun is { } run)
+            {
+                await service.StopAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                await run.WorkerCompletion.WaitAsync(TimeSpan.FromSeconds(15));
+            }
+
+            await service.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public void Construction_WhenHistoryIsUnreadable_DegradesToEmptyWithoutClobberingIt()
     {
         if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
