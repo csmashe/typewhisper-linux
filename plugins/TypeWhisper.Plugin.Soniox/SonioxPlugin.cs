@@ -775,8 +775,12 @@ public sealed class SonioxPlugin
     // Model catalog
 
     /// <summary>Loads the selected region's model list and caches it for that region.</summary>
-    internal Task<SonioxCatalog> RefreshCatalogAsync(CancellationToken ct) =>
-        RefreshCatalogAsync(automatic: false, ct);
+    internal Task<SonioxCatalog> RefreshCatalogAsync(CancellationToken ct)
+    {
+        // A background refresh still running would otherwise save its older list over this one.
+        _catalogRefresh.Cancel();
+        return RefreshCatalogAsync(automatic: false, ct);
+    }
 
     private async Task<SonioxCatalog> RefreshCatalogAsync(bool automatic, CancellationToken ct)
     {

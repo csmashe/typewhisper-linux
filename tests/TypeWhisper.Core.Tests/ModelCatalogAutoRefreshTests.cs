@@ -26,13 +26,15 @@ public sealed class ModelCatalogAutoRefreshTests
     public async Task Start_WhenDisabled_RunsNothing()
     {
         var ran = false;
-        using var refresh = new ModelCatalogAutoRefresh(enabled: false);
+        var clock = new ManualClock(s_now);
+        using var refresh = new ModelCatalogAutoRefresh(enabled: false, clock);
 
         Assert.False(refresh.Start(_ => { ran = true; return Task.CompletedTask; }, _ => { }));
         refresh.StartRechecks(() => ran = true);
         await refresh.Current;
 
         Assert.False(ran);
+        Assert.Equal(0, clock.TimerCount);
     }
 
     [Fact]

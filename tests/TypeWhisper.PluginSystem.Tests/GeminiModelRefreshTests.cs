@@ -242,6 +242,30 @@ public class GeminiModelRefreshTests
         Assert.True(disabled);
     }
 
+    [Fact]
+    public void PublicConstructor_BuildsAPluginWithTheRefreshOff()
+    {
+        using var sut = new GeminiPlugin();
+
+        Assert.False(sut.RefreshesModelsAutomatically);
+    }
+
+    [Fact]
+    public async Task Validation_WhenTheDateCannotBeSaved_StillSucceedsAndKeepsTheLists()
+    {
+        var handler = new CatalogHandler();
+        var host = new RefreshTestHost { Secrets = { ["api-key"] = "key-a" }, FailingSettingKey = FetchedAtSetting };
+        using var sut = CreatePlugin(handler, new SteppingClock(s_start), refreshAutomatically: false);
+        await sut.ActivateAsync(host);
+
+        var result = await sut.ValidateAsync();
+
+        Assert.True(result?.IsSuccess);
+        Assert.Equal("gemini-a-flash", Assert.Single(sut.FetchedLlmModels).Id);
+        Assert.Equal("gemini-3.6-transcribe", Assert.Single(sut.FetchedTranscriptionModels).Id);
+        Assert.Null(sut.ModelCatalogFetchedAt);
+    }
+
     private static GeminiPlugin CreatePlugin(
         CatalogHandler handler, SteppingClock clock, bool refreshAutomatically = true) =>
         new(new HttpClient(handler), refreshModelsAutomatically: refreshAutomatically, clock: clock);
@@ -316,6 +340,7 @@ public class GeminiModelRefreshTests
         private readonly Dictionary<string, JsonElement> _settings = [];
 
         public Dictionary<string, string?> Secrets { get; } = [];
+        public string? FailingSettingKey { get; init; }
 
         public Task StoreSecretAsync(string key, string value)
         {
@@ -345,6 +370,9 @@ public class GeminiModelRefreshTests
 
         public void SetSetting<T>(string key, T value)
         {
+            if (key == FailingSettingKey)
+                throw new IOException("The settings file could not be written.");
+
             lock (_gate)
                 _settings[key] = JsonSerializer.SerializeToElement(value, s_jsonOptions);
         }

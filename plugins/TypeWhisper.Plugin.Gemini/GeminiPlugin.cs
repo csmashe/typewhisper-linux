@@ -949,7 +949,19 @@ public sealed class GeminiPlugin
                 return;
 
             var fetchedAt = _modelRefresh.UtcNow;
-            _host?.SetSetting<DateTimeOffset?>(ModelCatalogFetchedAtSettingName, fetchedAt);
+            try
+            {
+                _host?.SetSetting<DateTimeOffset?>(ModelCatalogFetchedAtSettingName, fetchedAt);
+            }
+            catch (Exception ex)
+            {
+                // The lists are saved; without a date the hourly check loads them again.
+                _host?.Log(
+                    PluginLogLevel.Warning,
+                    $"Gemini model list date could not be saved ({ex.GetType().Name}). The hourly check will reload the lists.");
+                return;
+            }
+
             ModelCatalogFetchedAt = fetchedAt;
         }
         finally
@@ -1020,6 +1032,8 @@ public sealed class GeminiPlugin
 
     /// <summary>The running or last background model list refresh. Tests await it.</summary>
     internal Task ModelCatalogRefreshTask => _modelRefresh.Current;
+
+    internal bool RefreshesModelsAutomatically => _modelRefresh.Enabled;
 
     internal async Task<bool> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
     {
@@ -1573,11 +1587,23 @@ public sealed class GeminiPlugin
         if (string.IsNullOrWhiteSpace(apiKey))
             return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterApiKey"));
 
-        if (!await ValidateApiKeyAsync(apiKey, ct)
-            || Interlocked.Read(ref _connectionRevision) != revision)
+        if (!await ValidateApiKeyAsync(apiKey, ct))
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
 
-        _modelRefresh.Cancel();
+        // Under the gate, so a key saved meanwhile keeps the refresh it started.
+        await _configurationGate.WaitAsync(ct);
+        try
+        {
+            if (Interlocked.Read(ref _connectionRevision) != revision)
+                return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
+
+            _modelRefresh.Cancel();
+        }
+        finally
+        {
+            _configurationGate.Release();
+        }
+
         var (llmCount, transcriptionCount) = await RefreshCatalogAsync(ct, revision);
         if (Interlocked.Read(ref _connectionRevision) != revision)
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
