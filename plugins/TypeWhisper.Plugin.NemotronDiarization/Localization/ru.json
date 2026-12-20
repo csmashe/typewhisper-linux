@@ -6,6 +6,7 @@
   "Settings.ModelReady": "Модель загружена и готова.",
   "Settings.ModelMissing": "Модель ещё не загружена. Используйте «Загрузить модель».",
   "Settings.ModelDeleted": "Модель удалена.",
+  "Settings.DeleteBusy": "Другой запущенный экземпляр TypeWhisper сейчас загружает модель. Повторите попытку, когда загрузка завершится.",
   "Settings.DownloadAction": "Загрузить модель",
   "Settings.DownloadActionDescription": "Загружает NVIDIA Nemotron 3 Diarization (около {0} МБ) с Hugging Face и проверяет её. Прерванная загрузка продолжается.",
   "Settings.Downloading": "Загрузка модели диаризации...",

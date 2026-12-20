@@ -156,8 +156,24 @@ public sealed class NemotronStreamingDiarizerTests
             CancellationToken.None
         );
 
-        Assert.Equal(MelFrontend.FrameCount(audio.Length) * Speakers, probabilities.Length);
+        Assert.Equal(MelFrontend.ValidFrameCount(audio.Length) * Speakers, probabilities.Length);
         Assert.All(probabilities, p => Assert.InRange(p, 0f, 1f));
+    }
+
+    // 3040 samples carry 19 frames (0.19 s), too short for a turn, plus the zero frame; 3200 carry 20.
+    [Theory]
+    [InlineData(3040, 0)]
+    [InlineData(3200, 1)]
+    public void TheZeroFrameNeverLengthensATurn(int samples, int turns)
+    {
+        var probabilities = new NemotronStreamingDiarizer(new SpeakingStep(0), NemotronProfile.Fast32).Run(
+            new float[samples],
+            null,
+            CancellationToken.None
+        );
+
+        Assert.Equal(MelFrontend.ValidFrameCount(samples) * Speakers, probabilities.Length);
+        Assert.Equal(turns, SpeakerTurns.FromProbabilities(probabilities).Count);
     }
 
     [Fact]
@@ -271,6 +287,29 @@ public sealed class NemotronStreamingDiarizerTests
         // Speaker s follows the energy of mel band 16 s. Mel frames past the input count as zero, as the encoder pads them.
         private static float Feature(float[] features, int melFrame, int melFrames, int speaker) =>
             ((melFrame < melFrames ? features[melFrame * MelFrontend.Mels + speaker * 16] : 0) + 6) / 2;
+    }
+
+    // One speaker speaks in every frame, padding included.
+    private sealed class SpeakingStep(int speaker) : INemotronStep
+    {
+        public NemotronStepOutput Run(
+            float[] features,
+            int melFrames,
+            float[] cached,
+            int cachedFrames,
+            long[] mask,
+            CancellationToken cancellationToken
+        )
+        {
+            var step = (melFrames + 7) / 8;
+            var logits = new float[(cachedFrames + step) * 8 * Speakers];
+            for (var row = 0; row < logits.Length / Speakers; row++)
+            {
+                logits[row * Speakers + speaker] = 6f;
+            }
+
+            return new NemotronStepOutput(logits, new float[step * Hidden], new float[Hidden]);
+        }
     }
 
     private sealed class Recorder(List<double> reports) : IProgress<double>

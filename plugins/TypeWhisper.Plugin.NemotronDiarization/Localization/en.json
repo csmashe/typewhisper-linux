@@ -6,6 +6,7 @@
   "Settings.ModelReady": "The model is downloaded and ready.",
   "Settings.ModelMissing": "The model is not downloaded yet. Use Download model.",
   "Settings.ModelDeleted": "The model was deleted.",
+  "Settings.DeleteBusy": "Another running copy of TypeWhisper is downloading the model. Try again when it finishes.",
   "Settings.DownloadAction": "Download model",
   "Settings.DownloadActionDescription": "Downloads NVIDIA Nemotron 3 Diarization (about {0} MB) from Hugging Face and verifies it. An interrupted download resumes.",
   "Settings.Downloading": "Downloading the diarization model...",

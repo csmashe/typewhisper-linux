@@ -1,4 +1,5 @@
 extern alias Nemotron;
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Runtime.CompilerServices;
@@ -93,8 +94,49 @@ public sealed class NemotronDiarizationPluginTests(ITestOutputHelper output) : I
 
         Assert.True(deleted.IsSuccess);
         Assert.False(plugin.AreDiarizationModelsInstalled);
-        Assert.False(Directory.Exists(ModelDirectory()));
+        // The lock file stays: unlinking it would let a second lock holder in.
+        Assert.Equal([".download.lock"], Directory.EnumerateFileSystemEntries(ModelDirectory()).Select(Path.GetFileName));
+        Assert.Equal([true, false], plugin.GetSettingsActions().Select(action => action.IsEnabled));
         host.Verify(h => h.NotifyCapabilitiesChanged(), Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task DeleteLeavesTheFilesWhileAnotherInstanceDownloads()
+    {
+        using var plugin = Plugin(new FileServer(ModelBytes()), _ => new ScriptedStep(Silent()));
+        var host = Host();
+        await plugin.ActivateAsync(host.Object);
+        await plugin.ExecuteSettingsActionAsync(NemotronDiarizationPlugin.DownloadActionId, CancellationToken.None);
+        var partial = Path.Join(ModelDirectory(), "model.onnx_data.partial");
+        await File.WriteAllBytesAsync(partial, [1]);
+
+        PluginSettingsValidationResult busy;
+        await using (
+            new FileStream(
+                Path.Join(ModelDirectory(), ".download.lock"),
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None
+            )
+        )
+        {
+            // A Delete that waited for the lease would hang while the test holds it.
+            busy = await plugin
+                .ExecuteSettingsActionAsync(NemotronDiarizationPlugin.DeleteActionId, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        Assert.False(busy.IsSuccess);
+        Assert.True(plugin.AreDiarizationModelsInstalled);
+        Assert.True(File.Exists(partial));
+        host.Verify(h => h.NotifyCapabilitiesChanged(), Times.Once);
+
+        var deleted = await plugin.ExecuteSettingsActionAsync(
+            NemotronDiarizationPlugin.DeleteActionId,
+            CancellationToken.None
+        );
+        Assert.True(deleted.IsSuccess);
+        Assert.False(File.Exists(partial));
     }
 
     [Fact]
@@ -192,6 +234,10 @@ public sealed class NemotronDiarizationPluginTests(ITestOutputHelper output) : I
             plugin.SetSettingValueAsync(NemotronDiarizationPlugin.ProfileSetting, "turbo")
         );
         Assert.Equal("fast32", await plugin.GetSettingValueAsync(NemotronDiarizationPlugin.ProfileSetting));
+
+        await plugin.SetSettingValueAsync(NemotronDiarizationPlugin.ProfileSetting, "offline");
+        await plugin.SetSettingValueAsync(NemotronDiarizationPlugin.ProfileSetting, null);
+        Assert.Equal("fast32", await plugin.GetSettingValueAsync(NemotronDiarizationPlugin.ProfileSetting));
     }
 
     [Fact]
@@ -238,6 +284,29 @@ public sealed class NemotronDiarizationPluginTests(ITestOutputHelper output) : I
 
         Assert.False(plugin.IsLoaded);
         Assert.False(plugin.AreDiarizationModelsInstalled);
+    }
+
+    [Fact]
+    public void ReadWavDecodesOnlyTheDataChunk()
+    {
+        // An odd-sized LIST chunk holding the bytes "data" and its pad byte, the samples, then trailing metadata.
+        var list = Chunk("LIST", "INFOdata!"u8.ToArray());
+        var data = Chunk("data", [0x00, 0x40, 0x00, 0xC0]);
+        var trailer = Chunk("LIST", "INFOtrailing"u8.ToArray());
+        byte[] riff =
+        [
+            .. "RIFF"u8.ToArray(),
+            .. BitConverter.GetBytes(4 + list.Length + data.Length + trailer.Length),
+            .. "WAVE"u8.ToArray(),
+            .. list,
+            .. data,
+            .. trailer,
+        ];
+        var path = Path.Join(_root, "tagged.wav");
+        Directory.CreateDirectory(_root);
+        File.WriteAllBytes(path, riff);
+
+        Assert.Equal([0.5f, -0.5f], ReadWav(path));
     }
 
     /// <summary>
@@ -333,19 +402,45 @@ public sealed class NemotronDiarizationPluginTests(ITestOutputHelper output) : I
             ))
             .ToArray();
 
+    // Walks the RIFF chunks (each padded to an even length) and decodes only the data chunk.
     private static float[] ReadWav(string path)
     {
         var bytes = File.ReadAllBytes(path);
-        var data = bytes.AsSpan().IndexOf("data"u8);
-        Assert.True(data > 0, "No data chunk.");
-        var samples = new float[(bytes.Length - data - 8) / 2];
-        for (var i = 0; i < samples.Length; i++)
+        Assert.True(
+            bytes.Length >= 12 && "RIFF"u8.SequenceEqual(bytes.AsSpan(0, 4)) && "WAVE"u8.SequenceEqual(bytes.AsSpan(8, 4)),
+            "Not a RIFF WAVE file."
+        );
+        long offset = 12;
+        while (offset + 8 <= bytes.Length)
         {
-            samples[i] = BitConverter.ToInt16(bytes, data + 8 + 2 * i) / 32768f;
+            var body = (int)offset + 8;
+            long size = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan((int)offset + 4));
+            if ("data"u8.SequenceEqual(bytes.AsSpan((int)offset, 4)))
+            {
+                Assert.True(size <= bytes.Length - body, "The data chunk is cut short.");
+                var samples = new float[size / 2];
+                for (var i = 0; i < samples.Length; i++)
+                {
+                    samples[i] = BinaryPrimitives.ReadInt16LittleEndian(bytes.AsSpan(body + 2 * i)) / 32768f;
+                }
+
+                return samples;
+            }
+
+            offset = body + size + (size & 1);
         }
 
-        return samples;
+        Assert.Fail("No data chunk.");
+        return [];
     }
+
+    private static byte[] Chunk(string id, byte[] body) =>
+        [
+            .. System.Text.Encoding.ASCII.GetBytes(id),
+            .. BitConverter.GetBytes(body.Length),
+            .. body,
+            .. body.Length % 2 == 1 ? new byte[1] : [],
+        ];
 
     // Two synthetic voices taking turns; enough for the model to report speech, not a quality measure.
     private static float[] TwoVoices(int seconds) =>

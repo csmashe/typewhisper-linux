@@ -6,6 +6,7 @@
   "Settings.ModelReady": "模型已下载，可以使用。",
   "Settings.ModelMissing": "模型尚未下载。请使用“下载模型”。",
   "Settings.ModelDeleted": "模型已删除。",
+  "Settings.DeleteBusy": "另一个正在运行的 TypeWhisper 正在下载模型。请在下载完成后重试。",
   "Settings.DownloadAction": "下载模型",
   "Settings.DownloadActionDescription": "从 Hugging Face 下载 NVIDIA Nemotron 3 Diarization（约 {0} MB）并进行校验。中断的下载会继续。",
   "Settings.Downloading": "正在下载说话人分离模型...",

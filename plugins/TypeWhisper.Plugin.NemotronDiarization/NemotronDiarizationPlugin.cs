@@ -217,7 +217,8 @@ public sealed class NemotronDiarizationPlugin
         }
 
         var host = _host ?? throw new InvalidOperationException("The plugin is not active.");
-        if (NemotronProfile.Find(value) is null)
+        // Null clears the saved choice.
+        if (value is not null && NemotronProfile.Find(value) is null)
         {
             throw new ArgumentException($"Unknown context: {value}", nameof(value));
         }
@@ -252,7 +253,7 @@ public sealed class NemotronDiarizationPlugin
                 Loc.L("Settings.DeleteAction"),
                 Loc.L("Settings.DeleteActionDescription"),
                 // A cancelled download leaves partial files that Delete also removes.
-                IsEnabled: installed || (_host is not null && Directory.Exists(ModelDirectory)),
+                IsEnabled: installed || (_host is not null && NemotronModelAssets.HasFiles(ModelDirectory)),
                 ConfirmationMessage: Loc.L("Settings.DeleteConfirmation")
             ),
         ];
@@ -339,9 +340,9 @@ public sealed class NemotronDiarizationPlugin
         {
             EnsureActive();
             Release();
-            if (Directory.Exists(ModelDirectory))
+            if (Directory.Exists(ModelDirectory) && !NemotronModelAssets.TryDelete(ModelDirectory))
             {
-                Directory.Delete(ModelDirectory, recursive: true);
+                return new PluginSettingsValidationResult(false, Loc.L("Settings.DeleteBusy"));
             }
         }
         finally

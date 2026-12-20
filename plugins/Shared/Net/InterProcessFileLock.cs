@@ -39,21 +39,37 @@ internal static class InterProcessFileLock
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            try
+            if (TryAcquire(lockPath) is { } stream)
             {
-                return new FileStream(
-                    lockPath,
-                    FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite,
-                    FileShare.None
-                );
+                return stream;
             }
-            catch (IOException ex) when (IsContention(ex))
-            {
-                // Another holder owns the lock; the work it guards (a large download +
-                // extraction) is the long pole, so a coarse poll interval is fine.
-                await Task.Delay(s_pollInterval, ct).ConfigureAwait(false);
-            }
+
+            // Another holder owns the lock; the work it guards (a large download +
+            // extraction) is the long pole, so a coarse poll interval is fine.
+            await Task.Delay(s_pollInterval, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    ///     Acquires the lock at <paramref name="lockPath" /> without waiting, or returns null
+    ///     while another holder owns it. Dispose the returned stream to release.
+    /// </summary>
+    // Callers live in some of the assemblies this file is linked into, not all of them.
+    // ReSharper disable once MemberCanBePrivate.Global
+    public static FileStream? TryAcquire(string lockPath)
+    {
+        try
+        {
+            return new FileStream(
+                lockPath,
+                FileMode.OpenOrCreate,
+                FileAccess.ReadWrite,
+                FileShare.None
+            );
+        }
+        catch (IOException ex) when (IsContention(ex))
+        {
+            return null;
         }
     }
 

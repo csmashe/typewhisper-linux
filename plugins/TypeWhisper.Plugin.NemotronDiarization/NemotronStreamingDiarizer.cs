@@ -151,8 +151,8 @@ internal sealed class NemotronStreamingDiarizer(INemotronStep step, NemotronProf
             progress?.Report(end / (double)embedCount);
         }
 
-        // Without look-ahead the last encoder frame may cover the padding added by feature stacking.
-        return output.AsSpan(0, Math.Min(written, frames * Speakers)).ToArray();
+        // The model also reads the zero frame and the stacking padding; only frames with audio become turns.
+        return output.AsSpan(0, Math.Min(written, validFrames * Speakers)).ToArray();
     }
 
     private static float Sigmoid(float x) => 1f / (1f + MathF.Exp(-x));

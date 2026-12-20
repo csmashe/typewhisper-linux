@@ -6,6 +6,7 @@
   "Settings.ModelReady": "モデルはダウンロード済みで使用できます。",
   "Settings.ModelMissing": "モデルはまだダウンロードされていません。「モデルをダウンロード」を使ってください。",
   "Settings.ModelDeleted": "モデルを削除しました。",
+  "Settings.DeleteBusy": "実行中の別の TypeWhisper がモデルをダウンロードしています。完了してからもう一度お試しください。",
   "Settings.DownloadAction": "モデルをダウンロード",
   "Settings.DownloadActionDescription": "NVIDIA Nemotron 3 Diarization (約 {0} MB) を Hugging Face からダウンロードして検証します。中断したダウンロードは再開されます。",
   "Settings.Downloading": "ダイアライゼーションモデルをダウンロードしています...",

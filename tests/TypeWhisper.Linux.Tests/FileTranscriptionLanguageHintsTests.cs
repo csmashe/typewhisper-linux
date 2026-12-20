@@ -138,6 +138,21 @@ public sealed class FileTranscriptionLanguageHintsTests
         Assert.Equal("The model failed.", result.SpeakerLabelError);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LabelSpeakers_NoProviderReady_ReportsWhy(bool hasService)
+    {
+        var labels = new Mock<ISpeakerLabelingService>();
+        labels.SetupGet(l => l.IsAvailable).Returns(false);
+
+        var (result, _) = await ProcessAsync("hello there", EnglishOutputVariant.AsTranscribed, new FakeVocabularyRescorerPlugin(), SegmentedEngine(), hasService ? labels.Object : null, labelSpeakers: true);
+
+        Assert.Equal("hello there", result.RawResult.Text);
+        Assert.False(string.IsNullOrWhiteSpace(result.SpeakerLabelError));
+        labels.Verify(l => l.LabelAsync(It.IsAny<byte[]>(), It.IsAny<IReadOnlyList<TranscriptionSegment>>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     private static TimedTranscriptionEngine SegmentedEngine() =>
         new("hello there") { Segments = [new PluginTranscriptionSegment("hello", 0, 0.5), new PluginTranscriptionSegment("there", 0.5, 1)] };
 

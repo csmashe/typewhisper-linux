@@ -22,6 +22,7 @@ internal sealed class NemotronModelAssets(
     // A commit, not main: main can serve different bytes at the same URL.
     internal const string Revision = "353b6f8ad2cac3580e982d7fbdf0a010786b0406";
     internal const string ModelFileName = "model.onnx";
+    private const string LockFileName = ".download.lock";
     internal const string DefaultBaseUrl = "https://huggingface.co/" + Repository + "/resolve/" + Revision + "/onnx";
 
     internal static IReadOnlyList<NemotronModelFile> DefaultFiles { get; } =
@@ -45,7 +46,7 @@ internal sealed class NemotronModelAssets(
         Directory.CreateDirectory(directory);
         // Two app instances share this directory.
         await using var lease = await InterProcessFileLock
-            .AcquireAsync(Path.Join(directory, ".download.lock"), ct)
+            .AcquireAsync(Path.Join(directory, LockFileName), ct)
             .ConfigureAwait(false);
 
         var missing = files.Where(file => !IsPresent(directory, file)).ToList();
@@ -95,6 +96,43 @@ internal sealed class NemotronModelAssets(
             completed += file.Size;
             progress?.Report(completed / total);
         }
+    }
+
+    /// <summary>Whether <paramref name="directory" /> holds anything besides the lock file.</summary>
+    internal static bool HasFiles(string directory) =>
+        Directory.Exists(directory)
+        && Directory.EnumerateFileSystemEntries(directory).Any(entry => Path.GetFileName(entry) != LockFileName);
+
+    /// <summary>
+    ///     Deletes everything in <paramref name="directory" /> but the lock file, which must never be
+    ///     unlinked. Returns false, deleting nothing, while another app instance downloads into it.
+    /// </summary>
+    internal static bool TryDelete(string directory)
+    {
+        using var lease = InterProcessFileLock.TryAcquire(Path.Join(directory, LockFileName));
+        if (lease is null)
+        {
+            return false;
+        }
+
+        foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
+        {
+            if (entry.Name == LockFileName)
+            {
+                continue;
+            }
+
+            if (entry is DirectoryInfo folder)
+            {
+                folder.Delete(recursive: true);
+            }
+            else
+            {
+                entry.Delete();
+            }
+        }
+
+        return true;
     }
 
     private static bool IsPresent(string directory, NemotronModelFile file) =>

@@ -2,6 +2,7 @@ using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.ViewModels.Sections;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Vocabulary;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
@@ -215,11 +216,9 @@ public sealed class FileTranscriptionProcessor(
         result = GermanOutputNormalizationService.NormalizeResult(result, currentSettings.GermanOutputVariant, effectiveTask, configuredLanguage, configuredLanguageCandidates: languageHints);
 
         string? speakerLabelError = null;
-        if (
-            currentSettings.FileTranscriptionLabelSpeakers
-            && result.Segments.Count > 0
-            && speakerLabels is { IsAvailable: true }
-        )
+        var labelsRequested = currentSettings.FileTranscriptionLabelSpeakers && result.Segments.Count > 0;
+        // ReSharper disable once ConvertIfStatementToSwitchStatement -- a switch on a bool with a when-guard reads worse than if/else.
+        if (labelsRequested && speakerLabels is { IsAvailable: true })
         {
             onProgress(
                 new FileTranscriptionProcessProgress(
@@ -245,6 +244,11 @@ public sealed class FileTranscriptionProcessor(
             {
                 speakerLabelError = ex.Message;
             }
+        }
+        else if (labelsRequested)
+        {
+            // Reported like a failure, so a watch folder keeps the source of an unlabelled transcript.
+            speakerLabelError = Loc.Instance["FileTranscription.LabelSpeakersUnavailable"];
         }
 
         var pipelineResult = await pipeline.ProcessAsync(
