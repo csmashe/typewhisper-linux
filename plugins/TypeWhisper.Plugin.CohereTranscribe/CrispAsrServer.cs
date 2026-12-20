@@ -91,10 +91,7 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
         _processes = processes;
         _log = log;
         _vulkanDevices = new VulkanDeviceSelector(RunDiagnosticsAsync, log);
-        _http = new HttpClient(new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false })
-        {
-            Timeout = Timeout.InfiniteTimeSpan,
-        };
+        _http = new HttpClient(CreateHandler(IsListenerOurs)) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
     public bool IsRunning => _session is { Completion.IsCompleted: false } && _baseUrl is not null;
@@ -142,16 +139,20 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
             BuildEnvironment(launch, apiKey, Environment.GetEnvironmentVariable("LD_LIBRARY_PATH")),
             Path.GetDirectoryName(launch.ExecutablePath));
 
-        lock (_outputLock)
-            _outputTail.Clear();
-        Volatile.Write(ref _reportedBackend, -1);
         var started = _processes().StartSession(command, new ProcessSessionOptions(
             RedirectStandardInput: true,
             StandardOutput: ProcessSessionOutputMode.Lines,
             StandardError: ProcessSessionOutputMode.Lines));
         var session = started.Session
                       ?? throw new InvalidOperationException($"CrispASR did not start: {started.StartError}");
-        _session = session;
+        // Under the lock the pump checks against, so a stopped session's late lines never reach this one.
+        lock (_outputLock)
+        {
+            _session = session;
+            _outputTail.Clear();
+            Volatile.Write(ref _reportedBackend, -1);
+        }
+
         _ = PumpOutputAsync(session);
         _baseUrl = $"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}";
         _apiKey = apiKey;
@@ -194,9 +195,6 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
         deadline.CancelAfter(timeout);
         try
         {
-            if (!IsListenerOurs())
-                throw new IOException("The CrispASR port no longer belongs to the server the plugin started.");
-
             using var request = CreateRequest(_baseUrl, _apiKey, ModelId!, _family, wavAudio, language);
             using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_http, request, deadline.Token)
                 .ConfigureAwait(false);
@@ -478,14 +476,11 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
                 attempt.CancelAfter(TimeSpan.FromSeconds(2));
                 if (LoopbackListenerOwner.FindListenerInode(_port) is { } inode)
                 {
-                    if (LoopbackListenerOwner.FindOwnerInTree(session.ProcessId, inode) is not { } owner)
-                        throw new PortCollisionException();
+                    _serverPid = LoopbackListenerOwner.FindOwnerInTree(session.ProcessId, inode)
+                                 ?? throw new PortCollisionException();
                     using var response = await _http.GetAsync($"{_baseUrl}/health", attempt.Token).ConfigureAwait(false);
                     if (response.StatusCode == HttpStatusCode.OK && !session.Completion.IsCompleted)
-                    {
-                        _serverPid = owner;
                         return;
-                    }
                 }
             }
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException && !ct.IsCancellationRequested)
@@ -496,6 +491,36 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
             await Task.Delay(250, ct).ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    ///     A handler that checks, once connected and before any byte is sent, that the port's listener is still the
+    ///     server's, so the audio and the key never reach a program that took the port after CrispASR exited. Every
+    ///     request opens its own connection, so the check runs for each one.
+    /// </summary>
+    internal static SocketsHttpHandler CreateHandler(Func<bool> isListenerOurs) => new()
+    {
+        UseProxy = false,
+        AllowAutoRedirect = false,
+        PooledConnectionLifetime = TimeSpan.Zero,
+        ConnectCallback = async (context, ct) =>
+        {
+            var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                await socket.ConnectAsync(context.DnsEndPoint, ct).ConfigureAwait(false);
+                // Checked after connecting: the server never binds the port again once it lets go, so a listener it
+                // holds now is the one this connection reached.
+                return isListenerOurs()
+                    ? new NetworkStream(socket, ownsSocket: true)
+                    : throw new IOException("The CrispASR port no longer belongs to the server the plugin started.");
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        },
+    };
 
     private bool IsListenerOurs() =>
         _serverPid is { } pid
@@ -510,10 +535,12 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
             {
                 if (string.IsNullOrWhiteSpace(line.Text))
                     continue;
-                if (ParseReportedBackend(line.Text) is { } backend)
-                    Volatile.Write(ref _reportedBackend, (int)backend);
                 lock (_outputLock)
                 {
+                    if (!ReferenceEquals(_session, session))
+                        return;
+                    if (ParseReportedBackend(line.Text) is { } backend)
+                        Volatile.Write(ref _reportedBackend, (int)backend);
                     _outputTail.Enqueue(line.Text.Trim());
                     while (_outputTail.Count > 40)
                         _outputTail.Dequeue();

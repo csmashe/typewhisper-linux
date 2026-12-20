@@ -5,11 +5,15 @@ using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using CohereTranscribe::TypeWhisper.Plugin.CohereTranscribe;
 using Moq;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.PluginSDK.Processes;
 using CudaRuntimeProvisioner = CohereTranscribe::TypeWhisper.Plugins.Shared.Cuda.CudaRuntimeProvisioner;
 
 namespace TypeWhisper.PluginSystem.Tests;
@@ -258,6 +262,90 @@ public sealed class CohereTranscribePluginTests : IDisposable
         Assert.NotNull(inode);
         Assert.Equal(Environment.ProcessId, LoopbackListenerOwner.FindOwnerInTree(Environment.ProcessId, inode.Value));
         Assert.True(LoopbackListenerOwner.HoldsSocket(Environment.ProcessId, inode.Value));
+    }
+
+    [Fact]
+    public async Task ChecksTheListenerBeforeEveryRequest()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var connections = 0;
+        var serving = ServeHealthAsync(listener, () => Interlocked.Increment(ref connections));
+        var checks = 0;
+        // ReSharper disable once ShortLivedHttpClient -- the test needs a client on the handler under test.
+        using var http = new HttpClient(CrispAsrServer.CreateHandler(() => Interlocked.Increment(ref checks) > 0));
+
+        for (var request = 0; request < 2; request++)
+        {
+            using var response = await http.GetAsync($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/health");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        }
+
+        // The server answers with keep-alive, so a pooled connection would skip the second check.
+        Assert.Equal(2, checks);
+        Assert.Equal(2, connections);
+        listener.Stop();
+        await serving;
+    }
+
+    [Fact]
+    public async Task SendsNoAudioToAProgramThatTookTheServersPort()
+    {
+        var (server, sessions) = CrispAsrServerWithFakeSessions();
+        using (server)
+        {
+            await server.StartAsync(FakeSessionLaunch(), CancellationToken.None);
+            var port = sessions[0].ReleasePort();
+            // Another process: the fake session runs in this one, so a listener here would count as the server's.
+            var start = new ProcessStartInfo("python3") { RedirectStandardOutput = true, UseShellExecute = false };
+            foreach (var argument in (string[])["-c", IntruderScript, port.ToString()])
+                start.ArgumentList.Add(argument);
+            using var intruder = Process.Start(start)!;
+            try
+            {
+                Assert.Equal("listening", await intruder.StandardOutput.ReadLineAsync());
+
+                await Assert.ThrowsAsync<PluginRequestException>(
+                    () => server.TranscribeAsync([1, 2, 3], null, CancellationToken.None));
+
+                Assert.Equal("received 0",
+                    await intruder.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15)));
+            }
+            finally
+            {
+                intruder.Kill();
+            }
+        }
+    }
+
+    private const string IntruderScript = """
+        import socket, sys
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", int(sys.argv[1])))
+        listener.listen(1)
+        print("listening", flush=True)
+        connection, _ = listener.accept()
+        connection.settimeout(10)
+        print("received", len(connection.recv(65536)), flush=True)
+        """;
+
+    [Fact]
+    public async Task OutputFromAStoppedSessionDoesNotReachTheNextOne()
+    {
+        var (server, sessions) = CrispAsrServerWithFakeSessions();
+        using (server)
+        {
+            await server.StartAsync(FakeSessionLaunch(), CancellationToken.None);
+            await server.StartAsync(FakeSessionLaunch(), CancellationToken.None);
+
+            // A line the first session wrote before it stopped, read only now.
+            sessions[0].Output.Writer.TryWrite(new ProcessOutputLine(ProcessStream.StandardError, "cohere: backend: CUDA0"));
+            sessions[0].Output.Writer.Complete();
+            await sessions[0].ReadEnded.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(CrispAsrBackend.Cpu, server.ActiveBackend);
+        }
     }
 
     [Fact]
@@ -587,6 +675,82 @@ public sealed class CohereTranscribePluginTests : IDisposable
         new(modelId, "/runtime/crispasr", new CohereModelPaths("/models/weights.gguf", "/models/vad.bin", "/models/lid.gguf"),
             backend, 4, "/cache");
 
+    private CrispAsrLaunch FakeSessionLaunch()
+    {
+        Directory.CreateDirectory(_root);
+        var executable = Path.Join(_root, "crispasr");
+        File.WriteAllText(executable, "");
+        return Launch(CohereModelCatalog.Transcribe2Q5KModelId, CrispAsrBackend.Cpu) with
+        {
+            ExecutablePath = executable,
+            CacheDirectory = Path.Join(_root, "cache"),
+        };
+    }
+
+    private static (CrispAsrServer Server, List<FakeSession> Sessions) CrispAsrServerWithFakeSessions()
+    {
+        var sessions = new List<FakeSession>();
+        var processes = new Mock<IPluginProcessSupervisor>();
+        processes.Setup(p => p.StartSession(It.IsAny<ProcessCommand>(), It.IsAny<ProcessSessionOptions>()))
+            .Returns((ProcessCommand command, ProcessSessionOptions _) =>
+            {
+                var session = new FakeSession(command);
+                sessions.Add(session);
+                return new ProcessSessionStartOutcome(session, null);
+            });
+        return (new CrispAsrServer(() => processes.Object, (_, _) => { }), sessions);
+    }
+
+    /// <summary>Answers every request with 200 and keeps the connection open, until the listener stops.</summary>
+    private static async Task ServeHealthAsync(TcpListener listener, Action onConnection)
+    {
+        var clients = new List<TcpClient>();
+        try
+        {
+            while (true)
+            {
+                var client = await listener.AcceptTcpClientAsync();
+                onConnection();
+                clients.Add(client);
+                _ = AnswerAsync(client.GetStream());
+            }
+        }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        {
+            // The listener stopped.
+        }
+        finally
+        {
+            foreach (var client in clients)
+                client.Dispose();
+        }
+
+        return;
+
+        static async Task AnswerAsync(NetworkStream stream)
+        {
+            var buffer = new byte[4096];
+            var received = "";
+            try
+            {
+                while (await stream.ReadAsync(buffer) is var read and > 0)
+                {
+                    received += Encoding.ASCII.GetString(buffer, 0, read);
+                    for (var end = received.IndexOf("\r\n\r\n", StringComparison.Ordinal); end >= 0;
+                         end = received.IndexOf("\r\n\r\n", StringComparison.Ordinal))
+                    {
+                        received = received[(end + 4)..];
+                        await stream.WriteAsync("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"u8.ToArray());
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                // The connection closed.
+            }
+        }
+    }
+
     private static async Task<Dictionary<string, string>> FormFieldsAsync(HttpRequestMessage request)
     {
         var fields = new Dictionary<string, string>();
@@ -734,6 +898,70 @@ public sealed class CohereTranscribePluginTests : IDisposable
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
             throw new HttpRequestException("No network in tests.");
+    }
+
+    /// <summary>A CrispASR session run by this test process, which answers the health check on its port.</summary>
+    private sealed class FakeSession : IPluginProcessSession
+    {
+        private readonly TcpListener _listener;
+        private readonly Task _serving;
+        private readonly TaskCompletionSource<ProcessExitOutcome> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public FakeSession(ProcessCommand command)
+        {
+            var port = int.Parse(command.Arguments[command.Arguments.ToList().IndexOf("--port") + 1]);
+            _listener = new TcpListener(IPAddress.Loopback, port);
+            _listener.Start();
+            _serving = ServeHealthAsync(_listener, () => { });
+        }
+
+        public Channel<ProcessOutputLine> Output { get; } = Channel.CreateUnbounded<ProcessOutputLine>();
+        public TaskCompletionSource ReadEnded { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int ProcessId => Environment.ProcessId;
+        public bool IsRunning => !_exit.Task.IsCompleted;
+        public Task<ProcessExitOutcome> Completion => _exit.Task;
+
+        /// <summary>Closes the listener but keeps the session running, as if CrispASR let go of its port.</summary>
+        public int ReleasePort()
+        {
+            var port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _listener.Stop();
+            _serving.Wait(TimeSpan.FromSeconds(10));
+            return port;
+        }
+
+        public async IAsyncEnumerable<ProcessOutputLine> ReadOutputAsync(
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                await foreach (var line in Output.Reader.ReadAllAsync(cancellationToken))
+                    yield return line;
+            }
+            finally
+            {
+                ReadEnded.TrySetResult();
+            }
+        }
+
+        public ValueTask WriteStandardInputAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
+            ValueTask.CompletedTask;
+
+        public ValueTask CompleteStandardInputAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+
+        public void Terminate()
+        {
+            _listener.Stop();
+            _exit.TrySetResult(new ProcessExitOutcome(ProcessExitReason.Terminated, null));
+        }
+
+        public void Dispose() => Terminate();
+
+        public ValueTask DisposeAsync()
+        {
+            Terminate();
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed class FakeServer : ICrispAsrServer
