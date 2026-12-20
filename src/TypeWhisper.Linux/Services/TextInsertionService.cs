@@ -52,7 +52,7 @@ public sealed record TextInsertionRequest(
     bool AutoEnter = false,
     TextInsertionStrategy Strategy = TextInsertionStrategy.Auto,
     LockedFocusTarget? LockedFocusTarget = null,
-    // Rechecked right before the keystrokes and again before Enter, for a target this service can't re-activate.
+    // Rechecked right before the keystrokes, before each paste retry and before Enter.
     Func<Task<bool>>? TargetStillFocused = null
 );
 
@@ -338,10 +338,13 @@ public sealed class TextInsertionService
 
         try
         {
-            // The caller verified focus before queueing. Without a window id to re-activate, focus
-            // may have moved to another window while this waited, so only copy the text.
+            // The caller verified focus before queueing. With neither a window id to re-activate nor a focus
+            // check before the keystrokes, focus may have moved while this waited, so only copy the text.
             // ReSharper disable once InvertIf -- inverting would duplicate the single insertion call below.
-            if (queued && string.IsNullOrEmpty(request.TargetWindowId) && (request.AutoPaste || request.AutoEnter))
+            if (queued
+                && string.IsNullOrEmpty(request.TargetWindowId)
+                && request.TargetStillFocused is null
+                && (request.AutoPaste || request.AutoEnter))
             {
                 LogInsertionFallback("Auto paste fell back to clipboard: the insertion waited for another and its target cannot be re-activated.");
                 request = request with { AutoPaste = false, AutoEnter = false };
@@ -585,17 +588,12 @@ public sealed class TextInsertionService
                 : InsertionResult.CopiedToClipboard;
         }
 
+        // A target the user left keeps the dictation on the clipboard, multiline terminal text included.
         if (!await IsStillTargetedAsync(request.TargetStillFocused))
         {
             LastFailureReason = InsertionFailureReason.FocusFailed;
             LogInsertionFallback($"Auto paste fell back to clipboard: focus left the target before {pasteShortcut}.");
-            return requiresSafeTerminalPaste
-                ? await HandleTerminalMultilinePasteFailureAsync(
-                    text,
-                    previousClipboard,
-                    previousClipboardHasNonTextFormats
-                )
-                : InsertionResult.CopiedToClipboard;
+            return InsertionResult.CopiedToClipboard;
         }
 
         if (s_pasteDiagEnabled)
@@ -616,13 +614,19 @@ public sealed class TextInsertionService
         var watchHandedOff = false;
         try
         {
-            if (!await TrySendPasteAsync(targetIsTerminal))
+            if (!await TrySendPasteAsync(targetIsTerminal, request.TargetStillFocused))
             {
-                // Prefer the platform's diagnostic (e.g. "compositor unsupported")
-                // over the generic retries-exhausted reason.
-                if (LastFailureReason == InsertionFailureReason.None)
+                // ReSharper disable once SwitchStatementMissingSomeEnumCasesNoDefault -- a platform's specific reason stays as it is.
+                switch (LastFailureReason)
                 {
-                    LastFailureReason = InsertionFailureReason.PasteRetriesExhausted;
+                    case InsertionFailureReason.FocusFailed:
+                        LogInsertionFallback($"Auto paste fell back to clipboard: focus left the target before a {pasteShortcut} retry.");
+                        return InsertionResult.CopiedToClipboard;
+                    // Prefer the platform's diagnostic (e.g. "compositor unsupported")
+                    // over the generic retries-exhausted reason.
+                    case InsertionFailureReason.None:
+                        LastFailureReason = InsertionFailureReason.PasteRetriesExhausted;
+                        break;
                 }
 
                 LogInsertionFallback(
@@ -1173,10 +1177,20 @@ public sealed class TextInsertionService
         return confirmed;
     }
 
-    private async Task<bool> TrySendPasteAsync(bool useTerminalShortcut)
+    private async Task<bool> TrySendPasteAsync(bool useTerminalShortcut, Func<Task<bool>>? targetStillFocused)
     {
         for (var attempt = 1; attempt <= PasteAttemptCount; attempt++)
         {
+            if (attempt > 1)
+            {
+                await _platform.DelayAsync(s_pasteRetryDelay);
+                if (!await IsStillTargetedAsync(targetStillFocused))
+                {
+                    LastFailureReason = InsertionFailureReason.FocusFailed;
+                    return false;
+                }
+            }
+
             if (await _platform.SendPasteAsync(useTerminalShortcut))
             {
                 return true;
@@ -1189,29 +1203,26 @@ public sealed class TextInsertionService
             var platformReason = _platform.LastFailureReason;
             if (
                 platformReason
-                is InsertionFailureReason.WtypeCompositorUnsupported
+                is not (InsertionFailureReason.WtypeCompositorUnsupported
                 or InsertionFailureReason.YdotoolSocketUnreachable
                 or InsertionFailureReason.NoWaylandTypingTool
                 or InsertionFailureReason.WtypeXWaylandTarget
-                or InsertionFailureReason.WtypeGtk3PasteTarget
+                or InsertionFailureReason.WtypeGtk3PasteTarget)
             )
             {
-                // First-failing structural reason within this request wins — a later,
-                // more generic reason from this fallback's own chain walk must not
-                // downgrade an earlier specific one (e.g. "ydotool socket unreachable"
-                // is a more useful hint than the generic "no typing tool").
-                if (LastFailureReason == InsertionFailureReason.None)
-                {
-                    LastFailureReason = platformReason;
-                }
-
-                return false;
+                continue;
             }
 
-            if (attempt < PasteAttemptCount)
+            // First-failing structural reason within this request wins — a later,
+            // more generic reason from this fallback's own chain walk must not
+            // downgrade an earlier specific one (e.g. "ydotool socket unreachable"
+            // is a more useful hint than the generic "no typing tool").
+            if (LastFailureReason == InsertionFailureReason.None)
             {
-                await _platform.DelayAsync(s_pasteRetryDelay);
+                LastFailureReason = platformReason;
             }
+
+            return false;
         }
 
         return false;

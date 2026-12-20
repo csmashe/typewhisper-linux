@@ -894,6 +894,7 @@
   "Overlay.TargetAppUnsupported": "Dieser Desktop kann {0} nicht nach vorne holen, daher wurde nichts eingefügt. Der Text liegt in der Zwischenablage.",
   "Overlay.TargetAppActivationFailed": "{0} kam nicht nach vorne, daher wurde nichts eingefügt. Der Text liegt in der Zwischenablage.",
   "Overlay.TargetAppPasswordField": "In {0} ist ein Passwortfeld fokussiert, daher wurde nichts eingefügt. Der Text liegt in der Zwischenablage.",
+  "Overlay.TargetAppFieldUnchecked": "TypeWhisper konnte das fokussierte Feld in {0} nicht prüfen, daher wurde nichts eingefügt. Der Text liegt in der Zwischenablage.",
   "Overlay.TargetAppEnterSkipped": "In {0} eingefügt. Eingabetaste nicht gesendet: Dort wurde kein Textfeld bestätigt.",
   "Overlay.HotkeyDisabled": "Globaler Hotkey deaktiviert.",
   "Overlay.HotkeyDisabledDetail": "Globaler Hotkey deaktiviert. Prüfen Sie die Berechtigungen für libuiohook/X11.",

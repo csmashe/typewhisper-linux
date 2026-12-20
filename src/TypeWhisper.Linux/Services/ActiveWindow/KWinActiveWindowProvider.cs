@@ -112,9 +112,16 @@ public sealed class KWinActiveWindowProvider : IActiveWindowProvider, IActiveWin
         return TryActivateWindowAsync(windowId, ct);
     }
 
-    // The app's processes first, then its window class, which is also the process name profiles match on KDE.
+    // The active window when it is the app's, since kdotool's searches don't say which window is in front; then the
+    // app's processes, then its window class, which is also the process name profiles match on KDE.
     async Task<string?> IAppWindowLocator.TryFindAppWindowAsync(TargetAppMatcher app, CancellationToken ct)
     {
+        if (await TryGetActiveWindowAsync(ct).ConfigureAwait(false) is { WindowId: { } activeId } active
+            && app.Matches(active.ProcessId, active.AppId))
+        {
+            return activeId;
+        }
+
         var pattern = app.ExactNamePattern();
         var searches = app.FindProcessIds()
             // --pid alone adds kdotool's default title and class matches as alternatives, so --all requires both.

@@ -894,6 +894,7 @@
   "Overlay.TargetAppUnsupported": "Este escritorio no puede traer {0} al frente, así que no se insertó nada. El texto está en el portapapeles.",
   "Overlay.TargetAppActivationFailed": "{0} no pasó al frente, así que no se insertó nada. El texto está en el portapapeles.",
   "Overlay.TargetAppPasswordField": "{0} tiene un campo de contraseña enfocado, así que no se insertó nada. El texto está en el portapapeles.",
+  "Overlay.TargetAppFieldUnchecked": "TypeWhisper no pudo comprobar el campo enfocado en {0}, así que no se insertó nada. El texto está en el portapapeles.",
   "Overlay.TargetAppEnterSkipped": "Insertado en {0}. No se envió Intro: no se confirmó ningún campo de texto allí.",
   "Overlay.HotkeyDisabled": "Atajo global desactivado.",
   "Overlay.HotkeyDisabledDetail": "Atajo global desactivado. Revisa los permisos de libuiohook/X11.",

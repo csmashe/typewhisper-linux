@@ -288,7 +288,18 @@ public sealed partial class DictationOrchestrator : IDisposable
         _usageStatistics = usageStatistics;
         _settings = settings;
         _activeWindow = activeWindow;
-        _targetApps = new TargetAppSwitcher(activeWindow.GetTargetAppBackend, () => _atSpiClient, () => audio.IsRecording);
+        _targetApps = new TargetAppSwitcher(
+            activeWindow.GetTargetAppBackend,
+            () => _atSpiClient,
+            () => audio.IsRecording,
+            recordingSession: () =>
+            {
+                lock (_recordingSessionLock)
+                {
+                    return _recordingSession;
+                }
+            }
+        );
         _profiles = profiles;
         _promptActions = promptActions;
         _dictionary = dictionary;

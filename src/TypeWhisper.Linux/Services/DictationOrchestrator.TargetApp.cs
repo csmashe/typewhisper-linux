@@ -45,11 +45,12 @@ public sealed partial class DictationOrchestrator
                 return (copied, TargetAppNotice(activation with { Outcome = TargetAppOutcome.ActivationFailed }), false);
             }
 
+            // No window ID: re-activating the target would pull it back after the user switched away.
             var insertion = await _textInsertion.InsertTextAsync(
                 new TextInsertionRequest(
                     text,
                     AutoPaste: true,
-                    activation.X11WindowId,
+                    TargetWindowId: null,
                     app,
                     TargetWindowTitle: null,
                     autoEnter,
@@ -73,6 +74,7 @@ public sealed partial class DictationOrchestrator
             TargetAppOutcome.Unsupported => "Overlay.TargetAppUnsupported",
             TargetAppOutcome.ActivationFailed => "Overlay.TargetAppActivationFailed",
             TargetAppOutcome.PasswordField => "Overlay.TargetAppPasswordField",
+            TargetAppOutcome.FieldUnchecked => "Overlay.TargetAppFieldUnchecked",
             _ => null,
         };
         return key is null ? null : Localization.Loc.Instance.GetString(key, activation.App);

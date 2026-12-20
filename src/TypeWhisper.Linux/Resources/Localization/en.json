@@ -894,6 +894,7 @@
   "Overlay.TargetAppUnsupported": "This desktop can't bring {0} to the front, so nothing was inserted. The text is on the clipboard.",
   "Overlay.TargetAppActivationFailed": "{0} didn't come to the front, so nothing was inserted. The text is on the clipboard.",
   "Overlay.TargetAppPasswordField": "{0} has a password field focused, so nothing was inserted. The text is on the clipboard.",
+  "Overlay.TargetAppFieldUnchecked": "TypeWhisper couldn't check the focused field in {0}, so nothing was inserted. The text is on the clipboard.",
   "Overlay.TargetAppEnterSkipped": "Inserted in {0}. Enter not sent: no text field was confirmed there.",
   "Overlay.HotkeyDisabled": "Global hotkey disabled.",
   "Overlay.HotkeyDisabledDetail": "Global hotkey disabled. Check libuiohook/X11 permissions.",

@@ -78,6 +78,22 @@ public sealed class DictationOrchestratorTargetAppTests
     }
 
     [Fact]
+    public async Task UserSwitchingAwayDuringClipboardPreparation_IsNotPulledBackToTheTarget()
+    {
+        var windows = new Windows { Active = "game", AppWindow = "chat" };
+        var (sut, platform) = Create(windows);
+        platform.OnClipboardRead = () => windows.Active = "browser";
+
+        var (insertion, _, _) = await DeliverAsync(sut, Profile(), "gg ", pressEnter: false);
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, insertion);
+        Assert.Empty(platform.WindowActivations);
+        Assert.Equal(0, platform.Pastes);
+        Assert.Equal("gg ", platform.Clipboard);
+        Assert.Equal("browser", windows.Active);
+    }
+
+    [Fact]
     public async Task UserSwitchingAwayBeforeEnter_GetsNoEnter()
     {
         var windows = new Windows { Active = "game", AppWindow = "chat" };
@@ -112,7 +128,7 @@ public sealed class DictationOrchestratorTargetAppTests
     public void Notice_NamesTheAppForEachRefusal()
     {
         foreach (var outcome in (TargetAppOutcome[])[TargetAppOutcome.NotOpen, TargetAppOutcome.Unsupported,
-                     TargetAppOutcome.ActivationFailed, TargetAppOutcome.PasswordField])
+                     TargetAppOutcome.ActivationFailed, TargetAppOutcome.PasswordField, TargetAppOutcome.FieldUnchecked])
         {
             Assert.Contains("discord", DictationOrchestrator.TargetAppNotice(new TargetAppActivation(outcome, "discord")));
         }
@@ -210,8 +226,11 @@ public sealed class DictationOrchestratorTargetAppTests
         public InsertionFailureReason LastFailureReason => InsertionFailureReason.None;
         public bool LastTypingDeliveredPartialText => false;
 
+        public Action? OnClipboardRead { get; set; }
+
         public Task<string?> TryGetClipboardTextAsync(int maxChars, CancellationToken ct = default)
         {
+            OnClipboardRead?.Invoke();
             return Task.FromResult(Clipboard);
         }
 
@@ -223,8 +242,15 @@ public sealed class DictationOrchestratorTargetAppTests
 
         public Task<bool> ClipboardHasNonTextFormatsAsync() => Task.FromResult(false);
         public Task DelayAsync(TimeSpan delay) => Task.CompletedTask;
-        public string? GetActiveWindowId() => null;
-        public Task<bool> ActivateWindowAsync(string windowId) => Task.FromResult(true);
+        public List<string> WindowActivations { get; } = [];
+        public string? GetActiveWindowId() => windows.Active;
+
+        public Task<bool> ActivateWindowAsync(string windowId)
+        {
+            WindowActivations.Add(windowId);
+            windows.Active = windowId;
+            return Task.FromResult(true);
+        }
 
         public Action? AfterPaste { get; set; }
 

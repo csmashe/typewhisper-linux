@@ -894,6 +894,7 @@
   "Overlay.TargetAppUnsupported": "此桌面无法将 {0} 切换到前台，因此未插入任何内容。文本已在剪贴板中。",
   "Overlay.TargetAppActivationFailed": "{0} 未切换到前台，因此未插入任何内容。文本已在剪贴板中。",
   "Overlay.TargetAppPasswordField": "{0} 中聚焦的是密码框，因此未插入任何内容。文本已在剪贴板中。",
+  "Overlay.TargetAppFieldUnchecked": "TypeWhisper 无法检查 {0} 中聚焦的输入框，因此未插入任何内容。文本已在剪贴板中。",
   "Overlay.TargetAppEnterSkipped": "已插入到 {0}。未发送回车：未能确认那里的文本框。",
   "Overlay.HotkeyDisabled": "全局快捷键已停用。",
   "Overlay.HotkeyDisabledDetail": "全局快捷键已停用。请检查 libuiohook/X11 权限。",

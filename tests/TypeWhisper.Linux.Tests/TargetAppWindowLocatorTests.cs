@@ -16,6 +16,7 @@ public sealed class TargetAppWindowLocatorTests : IDisposable
     private const int DiscordPid = 100;
     private const int RootDiscordPid = 200;
     private const int ElectronPid = 300;
+    private const int SecondDiscordPid = 101;
     private readonly string _proc = TestPaths.CreateTempDirectory("TypeWhisper.TargetAppWindowLocatorTests");
 
     public TargetAppWindowLocatorTests()
@@ -135,8 +136,38 @@ public sealed class TargetAppWindowLocatorTests : IDisposable
         IAppWindowLocator kwin = new KWinActiveWindowProvider(runner);
 
         Assert.Equal("{mine}", await kwin.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
-        Assert.Equal(["search", "--all", "--pid", DiscordPid.ToString(), "--class", ".*"], runner.Invocations[0].Args);
+        Assert.Equal(["search", "--all", "--pid", DiscordPid.ToString(), "--class", ".*"], runner.Invocations.First(call => call.Args[0] == "search").Args);
         Assert.Contains(runner.Invocations, call => call.Args.SequenceEqual(["search", "--class", @"^(.*\..*\.)?[dD][iI][sS][cC][oO][rR][dD]$"]));
+    }
+
+    [Fact]
+    public async Task KWin_PrefersTheAppsActiveWindowOverAnotherProcesssWindow()
+    {
+        AddProcess(SecondDiscordPid.ToString(), 1000, "discord");
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((_, args) => args is ["getactivewindow"], "{front}");
+        runner.RespondWith((_, args) => args is ["getwindowclassname", "{front}"], "discord");
+        runner.RespondWith((_, args) => args is ["getwindowpid", "{front}"], SecondDiscordPid.ToString());
+        runner.RespondWith((_, args) => args[0] == "search", "{back}");
+        runner.RespondWith((_, args) => args is ["getwindowpid", "{back}"], DiscordPid.ToString());
+        IAppWindowLocator kwin = new KWinActiveWindowProvider(runner);
+
+        Assert.Equal("{front}", await kwin.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
+        Assert.DoesNotContain(runner.Invocations, call => call.Args[0] == "search");
+    }
+
+    [Fact]
+    public async Task KWin_SearchesWhenAnotherAppIsActive()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((_, args) => args is ["getactivewindow"], "{game}");
+        runner.RespondWith((_, args) => args is ["getwindowclassname", "{game}"], "game");
+        runner.RespondWith((_, args) => args is ["getwindowpid", "{game}"], ElectronPid.ToString());
+        runner.RespondWith((_, args) => args[0] == "search" && args[1] == "--all", "{chat}");
+        runner.RespondWith((_, args) => args is ["getwindowpid", "{chat}"], DiscordPid.ToString());
+        IAppWindowLocator kwin = new KWinActiveWindowProvider(runner);
+
+        Assert.Equal("{chat}", await kwin.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
     }
 
     [Fact]

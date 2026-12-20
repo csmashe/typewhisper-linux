@@ -894,6 +894,7 @@
   "Overlay.TargetAppUnsupported": "このデスクトップでは {0} を前面に出せないため、何も挿入しませんでした。テキストはクリップボードにあります。",
   "Overlay.TargetAppActivationFailed": "{0} が前面に来なかったため、何も挿入しませんでした。テキストはクリップボードにあります。",
   "Overlay.TargetAppPasswordField": "{0} でパスワード欄にフォーカスがあるため、何も挿入しませんでした。テキストはクリップボードにあります。",
+  "Overlay.TargetAppFieldUnchecked": "TypeWhisper は {0} でフォーカスされている欄を確認できなかったため、何も挿入しませんでした。テキストはクリップボードにあります。",
   "Overlay.TargetAppEnterSkipped": "{0} に挿入しました。テキスト欄を確認できなかったため、Enter は送信していません。",
   "Overlay.HotkeyDisabled": "グローバルショートカットが無効になりました。",
   "Overlay.HotkeyDisabledDetail": "グローバルショートカットが無効になりました。libuiohook/X11の権限を確認してください。",

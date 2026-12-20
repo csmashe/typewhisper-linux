@@ -117,6 +117,22 @@ public sealed class TargetAppSwitcherTests
     }
 
     [Fact]
+    public async Task NewerDictationThatAlreadyFinished_KeepsTheFocusOnReturn()
+    {
+        var windows = new FakeWindows { Active = "game", AppWindow = "chat" };
+        var session = 4;
+        // ReSharper disable once AccessToModifiedClosure -- the test starts and stops a newer dictation after activation on purpose.
+        var sut = new TargetAppSwitcher(() => new TargetAppBackend(windows, windows), () => null, () => false, Matcher, NoDelay, () => session);
+        var activation = await sut.ActivateAsync("discord", CancellationToken.None);
+
+        session += 2;
+        await sut.ReturnAsync(activation);
+
+        Assert.Equal("chat", windows.Active);
+        Assert.Equal(["chat"], windows.Activations);
+    }
+
+    [Fact]
     public async Task EditableFieldTakingTheFocus_IsConfirmed()
     {
         var windows = new FakeWindows { Active = "game", AppWindow = "chat" };
@@ -141,15 +157,29 @@ public sealed class TargetAppSwitcherTests
     }
 
     [Fact]
-    public async Task UnreadableRole_DoesNotConfirmTheField()
+    public async Task UnreadableRole_RefusesAndReturns()
     {
         var windows = new FakeWindows { Active = "game", AppWindow = "chat" };
         var atSpi = AtSpi(windows, s_chatField, password: null, editable: true);
 
         var activation = await Create(windows, atSpi).ActivateAsync("discord", CancellationToken.None);
 
-        Assert.Equal(TargetAppOutcome.Activated, activation.Outcome);
-        Assert.False(activation.FieldConfirmed);
+        Assert.Equal(TargetAppOutcome.FieldUnchecked, activation.Outcome);
+        Assert.False(activation.CanInsert);
+        Assert.Equal("game", windows.Active);
+    }
+
+    [Fact]
+    public async Task RoleCheckThatThrows_RefusesAndReturns()
+    {
+        var windows = new FakeWindows { Active = "game", AppWindow = "chat" };
+        var atSpi = Mock.Get(AtSpi(windows, s_chatField, password: false, editable: true));
+        atSpi.Setup(client => client.IsPasswordFieldAsync(It.IsAny<AtSpiElementRef>())).ThrowsAsync(new InvalidOperationException());
+
+        var activation = await Create(windows, atSpi.Object).ActivateAsync("discord", CancellationToken.None);
+
+        Assert.Equal(TargetAppOutcome.FieldUnchecked, activation.Outcome);
+        Assert.Equal("game", windows.Active);
     }
 
     [Fact]
@@ -187,16 +217,6 @@ public sealed class TargetAppSwitcherTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             Create(windows, atSpi.Object).ActivateAsync("discord", cts.Token));
         Assert.Equal("game", windows.Active);
-    }
-
-    [Fact]
-    public void X11WindowId_IsOnlyForXdotool()
-    {
-        var xdotool = new XdotoolActiveWindowProvider(new FakeProcessRunner());
-        var compositor = new FakeWindows();
-
-        Assert.Equal("42", new TargetAppActivation(TargetAppOutcome.Activated, "discord", new TargetAppBackend(xdotool, xdotool), "42").X11WindowId);
-        Assert.Null(new TargetAppActivation(TargetAppOutcome.Activated, "discord", new TargetAppBackend(compositor, compositor), "42").X11WindowId);
     }
 
     private static TargetAppSwitcher Create(FakeWindows windows, IAtSpiEventClient? atSpi = null, bool recording = false)

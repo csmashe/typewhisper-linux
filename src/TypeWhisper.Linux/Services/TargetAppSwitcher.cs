@@ -21,6 +21,8 @@ internal enum TargetAppOutcome
     ActivationFailed,
     /// <summary>The app's focused field is a password field, which never receives dictation.</summary>
     PasswordField,
+    /// <summary>AT-SPI couldn't read the focused field's role, so it may be a password field.</summary>
+    FieldUnchecked,
 }
 
 /// <param name="WindowId">The target window, as the backend's snapshots report it.</param>
@@ -37,8 +39,8 @@ internal sealed record TargetAppActivation(
 {
     public bool CanInsert => Outcome is TargetAppOutcome.Activated or TargetAppOutcome.AlreadyInFront;
 
-    /// <summary>The xdotool window ID, which TextInsertionService re-activates before pasting on X11; null elsewhere.</summary>
-    public string? X11WindowId => Backend?.Provider is XdotoolActiveWindowProvider ? WindowId : null;
+    /// <summary>The dictation generation at delivery start; a later one means a newer dictation began.</summary>
+    public int Session { get; init; }
 }
 
 /// <summary>
@@ -51,7 +53,8 @@ internal sealed class TargetAppSwitcher(
     Func<IAtSpiEventClient?> atSpiClient,
     Func<bool> isAnotherSessionRecording,
     Func<string, TargetAppMatcher>? matcherFactory = null,
-    Func<TimeSpan, CancellationToken, Task>? delay = null
+    Func<TimeSpan, CancellationToken, Task>? delay = null,
+    Func<int>? recordingSession = null
 )
 {
     private static readonly TimeSpan s_lookupBudget = TimeSpan.FromSeconds(2);
@@ -64,9 +67,11 @@ internal sealed class TargetAppSwitcher(
 
     private readonly Func<string, TargetAppMatcher> _matcherFactory = matcherFactory ?? (static app => new TargetAppMatcher(app));
     private readonly Func<TimeSpan, CancellationToken, Task> _delay = delay ?? Task.Delay;
+    private readonly Func<int> _recordingSession = recordingSession ?? (static () => 0);
 
     public async Task<TargetAppActivation> ActivateAsync(string app, CancellationToken ct)
     {
+        var session = _recordingSession();
         if (backend() is not { } windows)
         {
             Trace.WriteLine($"[TargetApp] No backend can bring '{app}' to the front on this desktop.");
@@ -109,7 +114,10 @@ internal sealed class TargetAppSwitcher(
             ).ConfigureAwait(false);
         }
 
-        var activation = new TargetAppActivation(TargetAppOutcome.Activated, app, windows, windowId, front);
+        var activation = new TargetAppActivation(TargetAppOutcome.Activated, app, windows, windowId, front)
+        {
+            Session = session,
+        };
         var focusBefore = atSpi?.CurrentFocusedElement;
         try
         {
@@ -121,7 +129,7 @@ internal sealed class TargetAppSwitcher(
             }
 
             var checkedActivation = await CheckFieldAsync(activation, atSpi, focusBefore, ct).ConfigureAwait(false);
-            if (checkedActivation.Outcome is TargetAppOutcome.PasswordField)
+            if (!checkedActivation.CanInsert)
             {
                 await ReturnAsync(checkedActivation).ConfigureAwait(false);
             }
@@ -144,7 +152,7 @@ internal sealed class TargetAppSwitcher(
                && !isAnotherSessionRecording();
     }
 
-    /// <summary>Returns to the window the user came from, unless they moved on meanwhile. Never throws.</summary>
+    /// <summary>Returns to the window the user came from, unless they moved on or started another dictation meanwhile. Never throws.</summary>
     public async Task ReturnAsync(TargetAppActivation activation)
     {
         if (activation is not { Backend: { } windows, WindowId: { } target, ReturnToWindowId: { } returnTo })
@@ -156,9 +164,10 @@ internal sealed class TargetAppSwitcher(
         {
             await _delay(s_returnDelay, CancellationToken.None).ConfigureAwait(false);
             if (await ActiveWindowIdAsync(windows, CancellationToken.None).ConfigureAwait(false) != target
-                || isAnotherSessionRecording())
+                || isAnotherSessionRecording()
+                || _recordingSession() != activation.Session)
             {
-                Trace.WriteLine("[TargetApp] Focus moved on or a new dictation records; not returning.");
+                Trace.WriteLine("[TargetApp] Focus moved on or a new dictation started; not returning.");
                 return;
             }
 
@@ -201,7 +210,8 @@ internal sealed class TargetAppSwitcher(
     }
 
     // Waits briefly for a focus change into the target, then confirms an editable field that is not a password
-    // field. Without AT-SPI nothing is confirmed, so the caller presses Enter only where the profile allows it.
+    // field. A focused field whose role can't be read is refused, since it may be a password field. Without AT-SPI
+    // or a focused field nothing is confirmed, so the caller presses Enter only where the profile allows it.
     private async Task<TargetAppActivation> CheckFieldAsync(
         TargetAppActivation activation,
         IAtSpiEventClient? atSpi,
@@ -228,18 +238,30 @@ internal sealed class TargetAppSwitcher(
             return activation;
         }
 
+        bool? password;
         try
         {
-            var password = await atSpi.IsPasswordFieldAsync(focused).ConfigureAwait(false);
-            if (password == true)
-            {
+            password = await atSpi.IsPasswordFieldAsync(focused).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Trace.WriteLine($"[TargetApp] Role check failed: {ex.GetType().Name}");
+            password = null;
+        }
+
+        switch (password)
+        {
+            case true:
                 Trace.WriteLine($"[TargetApp] '{activation.App}' has a password field focused.");
                 return activation with { Outcome = TargetAppOutcome.PasswordField };
-            }
+            case null:
+                Trace.WriteLine($"[TargetApp] '{activation.App}' has a focused field whose role can't be read.");
+                return activation with { Outcome = TargetAppOutcome.FieldUnchecked };
+        }
 
-            // An unreadable role confirms nothing, since it may hide a password field.
-            var confirmed = password == false
-                            && await atSpi.IsElementFocusedAsync(focused).ConfigureAwait(false) == true
+        try
+        {
+            var confirmed = await atSpi.IsElementFocusedAsync(focused).ConfigureAwait(false) == true
                             && await atSpi.IsElementEditableAsync(focused).ConfigureAwait(false) == true;
             return activation with { FieldConfirmed = confirmed };
         }
