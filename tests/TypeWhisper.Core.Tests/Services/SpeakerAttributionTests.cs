@@ -154,4 +154,19 @@ public sealed class SpeakerAttributionTests
 
         Assert.Equal([("TypeWhisper", 0.6, 1.2, "Speaker 1")], replaced!.Select(word => (word.Text, word.Start, word.End, word.Speaker)));
     }
+
+    [Fact]
+    public void Replace_TakingASpeakersOnlyWords_RenumbersTheSpeakersLeft()
+    {
+        TranscriptionSegment[] words =
+        [
+            new("type", 0.6, 0.8) { Speaker = "Speaker 1" },
+            new("whisper", 0.8, 1.2) { Speaker = "Speaker 2" },
+            new("now.", 1.5, 2) { Speaker = "Speaker 3" },
+        ];
+
+        var replaced = SpeakerAttribution.Replace(words, "type whisper now.", [(0, 12, "TypeWhisper")]);
+
+        Assert.Equal([("TypeWhisper", "Speaker 1"), ("now.", "Speaker 2")], replaced!.Select(word => (word.Text, word.Speaker)));
+    }
 }

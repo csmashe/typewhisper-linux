@@ -141,7 +141,7 @@ public static class SpeakerAttribution
     /// <summary>
     ///     Applies text replacements, given in <paramref name="text" /> coordinates, to the timed
     ///     words of that text. A replacement takes the time of the words it covers and the first
-    ///     covered word's speaker. Returns null
+    ///     covered word's speaker; the speakers left are renumbered without gaps. Returns null
     ///     when the words cannot be found in order in the text.
     /// </summary>
     public static IReadOnlyList<TranscriptionSegment>? Replace(
@@ -185,7 +185,26 @@ public static class SpeakerAttribution
             starts.Insert(first, start - head.Length);
         }
 
-        return result;
+        var labels = FirstSpeakers(words);
+        var renumbered = FirstSpeakers(result)
+            .Select((speaker, index) => (Speaker: speaker, Label: labels[index]))
+            .ToDictionary(pair => pair.Speaker, pair => pair.Label, StringComparer.Ordinal);
+        return result.Select(word => word.Speaker is null ? word : word with { Speaker = renumbered[word.Speaker] }).ToArray();
+    }
+
+    // Speakers in the order they first speak.
+    private static List<string> FirstSpeakers(IEnumerable<TranscriptionSegment> segments)
+    {
+        var speakers = new List<string>();
+        foreach (var segment in segments.OrderBy(segment => segment.Start))
+        {
+            if (segment.Speaker is not null && !speakers.Contains(segment.Speaker))
+            {
+                speakers.Add(segment.Speaker);
+            }
+        }
+
+        return speakers;
     }
 
     private static string VoiceOf(TranscriptionSegment segment, SpeakerTurn[] turns)
