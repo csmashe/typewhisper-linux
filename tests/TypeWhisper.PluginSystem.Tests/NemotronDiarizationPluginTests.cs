@@ -51,6 +51,56 @@ public sealed class NemotronDiarizationPluginTests : IDisposable
     }
 
     [Fact]
+    public async Task RemoveWaitsForADownloadInAnotherInstance()
+    {
+        using var plugin = Plugin(new FileServer(ModelBytes()), out _);
+        await plugin.ActivateAsync(Host().Object);
+        await plugin.ExecuteSettingsActionAsync(NemotronDiarizationPlugin.DownloadActionId, CancellationToken.None);
+        var lockPath = Path.Join(
+            Path.GetDirectoryName(plugin.ModelDirectory),
+            "." + Path.GetFileName(plugin.ModelDirectory) + ".download.lock"
+        );
+
+        Task<PluginSettingsValidationResult> removal;
+        // Another instance's download holds the lock.
+        await using (new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            removal = plugin.ExecuteSettingsActionAsync(NemotronDiarizationPlugin.RemoveActionId, CancellationToken.None);
+            await Task.Delay(TimeSpan.FromMilliseconds(600));
+            Assert.False(removal.IsCompleted);
+            Assert.True(plugin.AreDiarizationModelsInstalled);
+        }
+
+        var removed = await removal;
+
+        Assert.True(removed.IsSuccess, removed.Message);
+        Assert.False(Directory.Exists(plugin.ModelDirectory));
+        Assert.True(File.Exists(lockPath));
+    }
+
+    [Fact]
+    public async Task DeactivatingWhileRemovalWaitsCancelsTheRemoval()
+    {
+        using var plugin = Plugin(new FileServer(ModelBytes()), out _);
+        await plugin.ActivateAsync(Host().Object);
+        await plugin.ExecuteSettingsActionAsync(NemotronDiarizationPlugin.DownloadActionId, CancellationToken.None);
+        var modelDirectory = plugin.ModelDirectory;
+        var lockPath = Path.Join(Path.GetDirectoryName(modelDirectory), "." + Path.GetFileName(modelDirectory) + ".download.lock");
+
+        await using (new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var removal = plugin.ExecuteSettingsActionAsync(NemotronDiarizationPlugin.RemoveActionId, CancellationToken.None);
+            await plugin.DeactivateAsync();
+            var result = await removal;
+
+            Assert.False(result.IsSuccess);
+            Assert.Equal("Settings.RemoveCancelled", result.Message);
+        }
+
+        Assert.True(Directory.Exists(modelDirectory));
+    }
+
+    [Fact]
     public async Task ADownloadWithTheWrongBytesIsNotInstalled()
     {
         var bytes = ModelBytes();
@@ -145,6 +195,18 @@ public sealed class NemotronDiarizationPluginTests : IDisposable
             ["fast32", "offline"],
             plugin.GetSettingDefinitions().Single().Options!.Select(option => option.Value)
         );
+    }
+
+    [Fact]
+    public async Task ClearingTheContextSettingClearsTheSavedProfile()
+    {
+        using var plugin = Plugin(new FileServer(ModelBytes()), out _);
+        var host = Host();
+        await plugin.ActivateAsync(host.Object);
+
+        await plugin.SetSettingValueAsync(NemotronDiarizationPlugin.ProfileSetting, null);
+
+        host.Verify(services => services.SetSetting<string?>(NemotronDiarizationPlugin.ProfileSetting, null), Times.Once);
     }
 
     private static NemotronDiarizationPlugin Plugin(

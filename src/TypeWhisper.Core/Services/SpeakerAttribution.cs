@@ -140,7 +140,8 @@ public static class SpeakerAttribution
 
     /// <summary>
     ///     Applies text replacements, given in <paramref name="text" /> coordinates, to the timed
-    ///     words of that text. A replacement takes the time of the words it covers. Returns null
+    ///     words of that text. A replacement takes the time of the words it covers and the first
+    ///     covered word's speaker. Returns null
     ///     when the words cannot be found in order in the text.
     /// </summary>
     public static IReadOnlyList<TranscriptionSegment>? Replace(
@@ -177,7 +178,7 @@ public static class SpeakerAttribution
 
             var head = result[first].Text[..Math.Max(0, start - starts[first])];
             var tail = result[last].Text[Math.Min(result[last].Text.Length, start + length - starts[last])..];
-            var merged = new TranscriptionSegment(head + term + tail, result[first].Start, result[last].End);
+            var merged = result[first] with { Text = head + term + tail, End = result[last].End };
             result.RemoveRange(first, last - first + 1);
             starts.RemoveRange(first, last - first + 1);
             result.Insert(first, merged);

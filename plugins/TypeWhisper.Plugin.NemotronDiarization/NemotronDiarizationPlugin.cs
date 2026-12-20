@@ -205,7 +205,16 @@ public sealed class NemotronDiarizationPlugin
 
     public Task SetSettingValueAsync(string key, string? value, CancellationToken ct = default)
     {
-        if (key == ProfileSetting && NemotronProfile.Find(value) is { } profile)
+        if (key != ProfileSetting)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (value is null)
+        {
+            _host?.SetSetting<string?>(ProfileSetting, null);
+        }
+        else if (NemotronProfile.Find(value) is { } profile)
         {
             _host?.SetSetting(ProfileSetting, profile.Id);
         }
@@ -306,12 +315,9 @@ public sealed class NemotronDiarizationPlugin
             await _gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                EnsureActive();
+                using var removal = CancellationTokenSource.CreateLinkedTokenSource(ct, EnsureActive());
                 ReleaseStep();
-                if (Directory.Exists(ModelDirectory))
-                {
-                    Directory.Delete(ModelDirectory, recursive: true);
-                }
+                await NemotronModelAssets.RemoveAsync(ModelDirectory, removal.Token).ConfigureAwait(false);
             }
             finally
             {
@@ -321,7 +327,8 @@ public sealed class NemotronDiarizationPlugin
             _host?.NotifyCapabilitiesChanged();
             return new PluginSettingsValidationResult(true, L("Settings.Removed"));
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        // Deactivation can cancel the wait for the lock before the host cancels its own token.
+        catch (OperationCanceledException ex) when (ct.IsCancellationRequested || ex.CancellationToken.IsCancellationRequested)
         {
             return new PluginSettingsValidationResult(false, L("Settings.RemoveCancelled"));
         }
@@ -384,9 +391,9 @@ public sealed class NemotronDiarizationPlugin
             }
 
             SettingsProgress = progress;
+            // Under the lock, so completion's null comes last; subscribers must not take this lock.
+            SettingsActivityChanged?.Invoke(message);
         }
-
-        SettingsActivityChanged?.Invoke(message);
     }
 
     private void CompleteActivity()
@@ -395,9 +402,8 @@ public sealed class NemotronDiarizationPlugin
         {
             _activityDone = true;
             SettingsProgress = null;
+            SettingsActivityChanged?.Invoke(null);
         }
-
-        SettingsActivityChanged?.Invoke(null);
     }
 
     private string L(string key) => Loc?.GetString(key) ?? key;

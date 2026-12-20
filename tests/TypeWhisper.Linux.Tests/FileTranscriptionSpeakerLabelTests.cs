@@ -99,6 +99,26 @@ public sealed class FileTranscriptionSpeakerLabelTests
     }
 
     [Fact]
+    public async Task LabelSpeakers_RescoringAcrossASpeakerChange_KeepsTheFirstSpeaker()
+    {
+        // "type" is Speaker 1's, "whis per" mostly Speaker 2's.
+        var diarizer = new FakeDiarizer([new PluginSpeakerTurn("S1", 0, 0.8), new PluginSpeakerTurn("S2", 0.8, 2.1)]);
+        VocabularyTokenTiming[] tokens =
+        [
+            new("\u2581Ask", 0, 0.5), new("\u2581type", 0.6, 0.8), new("\u2581whis", 0.8, 1), new("per", 1, 1.2), new("\u2581now.", 1.5, 2),
+        ];
+        var rescorer = new FakeVocabularyRescorerPlugin
+        {
+            Handler = (request, _) =>
+                Task.FromResult(new VocabularyRescoreResult(request.RecordingId, [new VocabularyReplacement(4, 12, "TypeWhisper", 1)])),
+        };
+
+        var (result, _, _) = await ProcessAsync([], diarizer, labelSpeakers: true, tokens, "Ask type whisper now.", rescorer);
+
+        Assert.Equal("Speaker 1: Ask TypeWhisper\n\nSpeaker 2: now.", result.ProcessedText);
+    }
+
+    [Fact]
     public async Task LabelSpeakers_WithoutSpeechTurns_KeepsTheRegularTranscript()
     {
         var (result, _, pipeline) = await ProcessAsync(s_conversation, new FakeDiarizer([]), labelSpeakers: true);

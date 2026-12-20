@@ -45,11 +45,8 @@ internal sealed class NemotronModelAssets(
 
     internal async Task DownloadAsync(string directory, IProgress<double>? progress, CancellationToken ct)
     {
+        await using var lease = await LockAsync(directory, ct).ConfigureAwait(false);
         Directory.CreateDirectory(directory);
-        // Two app instances share this directory.
-        await using var lease = await InterProcessFileLock
-            .AcquireAsync(Path.Join(directory, ".download.lock"), ct)
-            .ConfigureAwait(false);
 
         var missing = files.Where(file => !IsPresent(directory, file)).ToList();
         // ReSharper disable once ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator -- the loop deletes files; a LINQ projection would hide that side effect.
@@ -103,6 +100,27 @@ internal sealed class NemotronModelAssets(
             completed += file.Size;
             progress?.Report(completed / total);
         }
+    }
+
+    /// <summary>Deletes the model directory once no other app instance is downloading into it.</summary>
+    internal static async Task RemoveAsync(string directory, CancellationToken ct)
+    {
+        await using var lease = await LockAsync(directory, ct).ConfigureAwait(false);
+        if (Directory.Exists(directory))
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    // Two app instances share the directory. The lock sits beside it, not in it, so removing the
+    // directory never unlinks a lock another instance holds or waits for.
+    private static async Task<FileStream> LockAsync(string directory, CancellationToken ct)
+    {
+        var parent = Path.GetDirectoryName(directory)!;
+        Directory.CreateDirectory(parent);
+        return await InterProcessFileLock
+            .AcquireAsync(Path.Join(parent, "." + Path.GetFileName(directory) + ".download.lock"), ct)
+            .ConfigureAwait(false);
     }
 
     private static bool IsPresent(string directory, NemotronModelFile file) =>

@@ -5,7 +5,7 @@ The full license texts are in `Licenses/`.
 ## Bundled
 
 - ONNX Runtime 1.24.1 (NuGet `Microsoft.ML.OnnxRuntime`): Microsoft Corporation, MIT. https://github.com/microsoft/onnxruntime. License: `Licenses/ONNXRuntime-LICENSE.txt`.
-- The log-mel front end ports Transformers' `NemotronAsrStreamingFeatureExtractor`, and the streaming speaker cache ports `Nemotron3DiarizationSpeakerCache` (https://github.com/huggingface/transformers, Apache License 2.0), by way of upstream TypeWhisper (typewhisper-win #793).
+- The log-mel front end ports Transformers' `NemotronAsrStreamingFeatureExtractor`, and the streaming speaker cache ports `Nemotron3DiarizationSpeakerCache` (https://github.com/huggingface/transformers, Apache License 2.0), by way of upstream TypeWhisper (typewhisper-win #793). License: `Licenses/Apache-2.0.txt`.
 
 ## Downloaded on first use
 

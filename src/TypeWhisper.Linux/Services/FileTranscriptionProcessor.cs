@@ -244,15 +244,6 @@ public sealed class FileTranscriptionProcessor(
                 : SpeakerAttribution.Words(
                     pluginResult.TokenTimings.Select(token => new TranscriptionSegment(token.Text, token.StartSeconds, token.EndSeconds)).ToArray()
                 );
-            // Acoustic rescoring refines the engine text; its replacements move onto the words, else
-            // the text booster stands in for it.
-            var timedRefined = rescoreEligible && result.Segments.Count == 0
-                ? SpeakerAttribution.Replace(
-                    timed,
-                    pluginResult.Text,
-                    rescoreReplacements.Select(replacement => (replacement.Start, replacement.Length, replacement.Term)).ToArray()
-                )
-                : null;
             if (timed.Count == 0)
             {
                 Trace.WriteLine("[FileTranscription] No speaker labels: the engine reported no segment or token timing.");
@@ -272,7 +263,7 @@ public sealed class FileTranscriptionProcessor(
                 IReadOnlyList<TranscriptionSegment>? labelled = null;
                 try
                 {
-                    labelled = await LabelSpeakersAsync(diarizer, timedRefined ?? timed, result.DetectedLanguage, wav, cancellationToken);
+                    labelled = await LabelSpeakersAsync(diarizer, timed, result.DetectedLanguage, wav, cancellationToken);
                 }
                 // A failed diarization must not throw away the finished transcription.
                 catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -283,12 +274,21 @@ public sealed class FileTranscriptionProcessor(
                 // Without any speech turn there is nothing to label; the regular transcript stays.
                 if (labelled is not null && labelled.Any(segment => segment.Speaker is not null))
                 {
+                    // Acoustic rescoring refines the engine text; its replacements move onto the labelled
+                    // words, else the text booster stands in for it.
+                    var refined = rescoreEligible && result.Segments.Count == 0
+                        ? SpeakerAttribution.Replace(
+                            labelled,
+                            pluginResult.Text,
+                            rescoreReplacements.Select(replacement => (replacement.Start, replacement.Length, replacement.Term)).ToArray()
+                        )
+                        : null;
                     if (result.Segments.Count > 0)
                     {
                         result = result with { Segments = labelled };
                     }
 
-                    var speakerOptions = timedRefined is not null
+                    var speakerOptions = refined is not null
                         ? pipelineOptions
                         : pipelineOptions with
                         {
@@ -296,7 +296,7 @@ public sealed class FileTranscriptionProcessor(
                         };
                     return new FileTranscriptionProcessResult(
                         result,
-                        await SpeakerTranscriptAsync(labelled, speakerOptions, cancellationToken)
+                        await SpeakerTranscriptAsync(refined ?? labelled, speakerOptions, cancellationToken)
                     );
                 }
             }
