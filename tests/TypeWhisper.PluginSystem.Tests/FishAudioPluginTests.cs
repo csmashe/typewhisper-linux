@@ -369,6 +369,15 @@ public class FishAudioPluginTests
     }
 
     [Fact]
+    public void TermsWithInvisibleFormattingCharactersAreLeftOutAndTheOthersKept() =>
+        // Fish Audio refuses a zero-width space and other formatting characters, but takes the zero-width non-joiner and joiner.
+        Assert.Equal(
+            ["TypeWhisper", "Zero\u200CNon-Joiner", "Zero\u200DJoiner"],
+            FishAudioKeyterms.Terms(Terms(
+                "Acme\u200BCloud", "TypeWhisper", "Soft\u00ADHyphen", "Word\u2060Joiner", "Tag\U000E0041",
+                "Zero\u200CNon-Joiner", "Zero\u200DJoiner")));
+
+    [Fact]
     public async Task SettingsSaveTheModeAndKey()
     {
         using var plugin = Offline();
@@ -401,6 +410,23 @@ public class FishAudioPluginTests
         await restarted.SetSettingValueAsync(FishAudioPlugin.ApiKeySettingKey, "");
         Assert.Empty(host.Secrets);
         Assert.False(restarted.IsConfigured);
+    }
+
+    [Fact]
+    public async Task ClearingTheModeRestoresLive()
+    {
+        using var plugin = Offline();
+        var host = Host();
+        await plugin.ActivateAsync(host);
+        await plugin.SetSettingValueAsync(FishAudioPlugin.ModeSettingKey, "batch");
+
+        await plugin.SetSettingValueAsync(FishAudioPlugin.ModeSettingKey, null);
+
+        Assert.Equal(FishAudioModes.Live, plugin.Mode);
+        Assert.True(plugin.SupportsStreaming);
+        using var restarted = Offline();
+        await restarted.ActivateAsync(host);
+        Assert.Equal(FishAudioModes.Live, restarted.Mode);
     }
 
     [Fact]

@@ -312,7 +312,7 @@ public sealed class FishAudioPlugin
             using var response = await _httpClient.SendAsync(request, deadline.Token);
             var json = await response.Content.ReadAsStringAsync(deadline.Token);
             if (!response.IsSuccessStatusCode)
-                throw Rejected((int)response.StatusCode, json, retryAfter: response.Headers.RetryAfter?.Delta);
+                throw Rejected((int)response.StatusCode, ErrorCode(json), retryAfter: response.Headers.RetryAfter?.Delta);
 
             var document = JsonDocument.Parse(json);
             if (document.RootElement.ValueKind == JsonValueKind.Object)
@@ -340,10 +340,9 @@ public sealed class FishAudioPlugin
     /// <c>invalid_parameter</c>, which the message includes; Fish Audio's free-text message is left out, so no request
     /// content reaches logs. 402 means the account has no API credit left and is not retried.
     /// </summary>
-    internal static PluginRequestException Rejected(int status, string body, bool live = false, TimeSpan? retryAfter = null)
+    internal static PluginRequestException Rejected(int status, string? code, bool live = false, TimeSpan? retryAfter = null)
     {
         var what = live ? "the live session" : "the request";
-        var code = ErrorCode(body);
         var failure = status switch
         {
             401 => new PluginRequestException("Fish Audio rejected the API key.", PluginRequestFailureKind.Authentication, status),
@@ -470,7 +469,9 @@ public sealed class FishAudioPlugin
 
     internal void SetMode(string? mode)
     {
-        if (mode is null || !FishAudioModes.All.Contains(mode))
+        // Null clears the setting: the default, as for a missing saved mode.
+        mode ??= FishAudioModes.Live;
+        if (!FishAudioModes.All.Contains(mode))
             throw new ArgumentException($"Unknown Fish Audio transcription mode: {mode}", nameof(mode));
         if (mode == Mode)
             return;

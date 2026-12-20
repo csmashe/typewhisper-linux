@@ -156,6 +156,44 @@ public class FishAudioStreamingSessionTests
         Assert.Empty(events);
     }
 
+    [Fact]
+    public async Task AnEmptyCommitClearsTheDraftsPreview()
+    {
+        var transport = new ScriptedWebSocketTransport();
+        var (session, _) = await StartedAsync(transport);
+        await using var owned = session;
+        var events = new ConcurrentQueue<StreamingTranscriptEvent>();
+        session.TranscriptReceived += events.Enqueue;
+
+        var finish = session.FinalizeAsync(CancellationToken.None);
+        await transport.NextSentAsync();
+        Server(transport, Map(("type", "draft"), ("turn_index", 0L), ("text", "Hm")));
+        Server(transport, Map(("type", "committed"), ("turn_index", 0L), ("text", "")));
+        Server(transport, Map(("type", "session_done")));
+        await finish.WaitAsync(s_timeout);
+
+        // The provider took the draft back, so the preview empties and no final text follows.
+        Assert.Equal(["Hm", ""], events.Select(e => e.Text));
+        Assert.All(events, e => Assert.False(e.IsFinal));
+    }
+
+    [Theory]
+    [InlineData("insufficient_scope", "insufficient_scope")]
+    [InlineData("not an identifier", null)]
+    [InlineData(null, null)]
+    public void ARefusedUpgradeKeepsFishAudiosErrorCode(string? header, string? expected)
+    {
+        IReadOnlyDictionary<string, IEnumerable<string>> headers = header is null
+            ? new Dictionary<string, IEnumerable<string>>()
+            : new Dictionary<string, IEnumerable<string>> { ["X-Fish-Error-Code"] = [header] };
+
+        var code = FishAudioStreamingSession.UpgradeErrorCode(headers);
+        var failure = FishAudioPlugin.Rejected(403, code, live: true);
+
+        Assert.Equal(expected, failure.Data[FishAudioPlugin.ErrorCodeKey]);
+        Assert.Equal(PluginRequestFailureKind.Permission, failure.FailureKind);
+    }
+
     [Theory]
     [InlineData("invalid_config", true)]
     [InlineData("unsupported_audio", false)]

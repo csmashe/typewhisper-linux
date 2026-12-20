@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Text;
 using TypeWhisper.PluginSDK.Models;
 
@@ -112,19 +113,24 @@ internal static class FishAudioKeyterms
     /// <summary>
     /// The dictionary terms in <paramref name="prompt"/> that Transcribe 2 Pro takes, within its limits. Fish Audio refuses
     /// the whole request for one bad term, so terms it would refuse are left out: commas, <c>\ &lt; &gt; [ ] { }</c>,
-    /// control characters, reserved prefixes, and repeats that differ only in case or width. Free prompt text is not
-    /// sent: Fish Audio has no prompt field.
+    /// control and invisible formatting characters, reserved prefixes, and repeats that differ only in case or width. Free
+    /// prompt text is not sent: Fish Audio has no prompt field.
     /// </summary>
     internal static IReadOnlyList<string> Terms(string? prompt)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var accepted = PluginTranscriptionPrompt.Parse(prompt).DictionaryTerms.Where(term =>
             !term.AsSpan().ContainsAny(s_forbiddenCharacters)
-            && !term.Any(char.IsControl)
+            && !term.EnumerateRunes().Any(IsRefusedCharacter)
             && !s_reservedPrefixes.Any(prefix => term.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             && seen.Add(term.Normalize(NormalizationForm.FormKC).ToUpperInvariant()));
         return PluginDictionaryTerms.Clip(accepted, Budget);
     }
+
+    /// <summary>Control and invisible formatting characters such as a zero-width space; Fish Audio takes only the zero-width non-joiner and joiner.</summary>
+    private static bool IsRefusedCharacter(Rune rune) =>
+        Rune.IsControl(rune)
+        || (Rune.GetUnicodeCategory(rune) == UnicodeCategory.Format && rune.Value is not (0x200C or 0x200D));
 
     /// <summary>Whether a live session takes all <paramref name="terms"/>: at most 100, each of up to 32 characters.</summary>
     internal static bool FitLiveSession(IReadOnlyList<string> terms) =>

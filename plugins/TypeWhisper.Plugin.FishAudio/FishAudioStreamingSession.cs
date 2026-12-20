@@ -56,9 +56,10 @@ internal sealed class FishAudioStreamingSession : IStreamingSession, IStreamingS
             catch (WebSocketException ex) when (!deadline.IsCancellationRequested)
             {
                 var status = (int)socket.HttpStatusCode;
+                var code = UpgradeErrorCode(socket.HttpResponseHeaders);
                 socket.Dispose();
                 if (status >= 400)
-                    throw FishAudioPlugin.Rejected(status, "", live: true);
+                    throw FishAudioPlugin.Rejected(status, code, live: true);
                 throw new PluginRequestException(
                     "Could not open the Fish Audio live session.", PluginRequestFailureKind.Network, innerException: ex);
             }
@@ -76,6 +77,13 @@ internal sealed class FishAudioStreamingSession : IStreamingSession, IStreamingS
             throw new TimeoutException("Fish Audio did not start the live session.");
         }
     }
+
+    /// <summary>The <c>x-fish-error-code</c> of a refused upgrade, such as <c>insufficient_scope</c>, when it is an identifier.</summary>
+    internal static string? UpgradeErrorCode(IReadOnlyDictionary<string, IEnumerable<string>>? headers) =>
+        headers?.FirstOrDefault(h => h.Key.Equals("x-fish-error-code", StringComparison.OrdinalIgnoreCase)).Value?
+            .FirstOrDefault() is { } code && FishAudioWebSocketAdapter.SafeIdentifier().IsMatch(code)
+            ? code
+            : null;
 
     internal static async Task<FishAudioStreamingSession> StartAsync(
         FishAudioWebSocketAdapter adapter,
@@ -268,7 +276,8 @@ internal sealed partial class FishAudioWebSocketAdapter(string apiKey, FishAudio
     {
         _turns[turn] = ((text ?? "").Trim(), committed);
         var preview = CurrentText;
-        if (preview.Length == 0 || preview == _previewText)
+        // An empty preview is sent too when the text so far is gone, such as after an empty commit.
+        if (preview == _previewText)
             return WebSocketInboundResult.Empty;
 
         _previewText = preview;
