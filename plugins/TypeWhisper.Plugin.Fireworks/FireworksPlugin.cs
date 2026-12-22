@@ -11,6 +11,7 @@ using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.Fireworks;
 
@@ -66,6 +67,7 @@ public sealed class FireworksPlugin
     private readonly HttpClient _httpClient;
     private readonly Lock _catalogLock = new();
     private readonly SemaphoreSlim _apiKeyWriteLock = new(1, 1);
+    private readonly ModelCatalogAutoRefresh _catalogRefresh;
     private IPluginHostServices? _host;
     private string? _apiKey;
     private bool _streamResponses = true;
@@ -76,13 +78,17 @@ public sealed class FireworksPlugin
     private long _catalogGeneration;
 
     public FireworksPlugin()
-        : this(new HttpClient { Timeout = TimeSpan.FromSeconds(30) })
+        : this(
+            new HttpClient { Timeout = TimeSpan.FromSeconds(30) },
+            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
-    internal FireworksPlugin(HttpClient httpClient)
+    // Tests keep the background refresh off unless they opt in, so they never reach Fireworks.
+    internal FireworksPlugin(HttpClient httpClient, bool refreshModelsAutomatically = false, TimeProvider? clock = null)
     {
         _httpClient = httpClient;
+        _catalogRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
     }
 
     public string PluginId => "com.typewhisper.fireworks";
@@ -98,15 +104,23 @@ public sealed class FireworksPlugin
         _temperature = host.GetSetting<double?>(TemperatureSettingKey) is { } saved && IsTemperature(saved)
             ? saved
             : DefaultTemperature;
-        lock (_catalogLock)
-            SetCatalog(LoadSavedCatalog(host, _apiKey));
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsAvailable})");
+        lock (_catalogLock)
+        {
+            RestoreCatalog(host, _apiKey);
+            StartCatalogRefreshIfStale();
+        }
+
+        // The app often runs for days without activating plugins again.
+        _catalogRefresh.StartRechecks(RecheckCatalog);
     }
 
     public Task DeactivateAsync()
     {
         lock (_catalogLock)
         {
+            _catalogRefresh.StopRechecks();
+            _catalogRefresh.Cancel();
             _catalogGeneration++;
             _host = null;
         }
@@ -233,7 +247,10 @@ public sealed class FireworksPlugin
                 {
                     _catalogGeneration++;
                     _apiKey = normalized;
-                    SetCatalog(host is null ? [] : LoadSavedCatalog(host, normalized));
+                    // A refresh still loading the previous key's list must not apply it.
+                    _catalogRefresh.Cancel();
+                    RestoreCatalog(host, normalized);
+                    StartCatalogRefreshIfStale();
                 }
             }
         }
@@ -245,11 +262,53 @@ public sealed class FireworksPlugin
         host?.NotifyCapabilitiesChanged();
     }
 
-    // A catalog saved for a different key is ignored.
-    private static List<string> LoadSavedCatalog(IPluginHostServices host, string? apiKey) =>
-        host.GetSetting<FireworksModelCatalog>(FetchedModelsSettingKey) is { } saved && saved.Owner == Fingerprint(apiKey)
-            ? NormalizeModels(saved.Models ?? [])
-            : [];
+    // Caller holds _catalogLock. A catalog saved for a different key is ignored, and its date with it.
+    private void RestoreCatalog(IPluginHostServices? host, string? apiKey)
+    {
+        var saved = host?.GetSetting<FireworksModelCatalog>(FetchedModelsSettingKey);
+        var models = saved?.Owner == Fingerprint(apiKey) ? NormalizeModels(saved.Models ?? []) : [];
+        SetCatalog(models);
+        CatalogFetchedAt = models.Count > 0 ? saved?.FetchedAt : null;
+    }
+
+    /// <summary>When the current catalog was fetched; null without one, or for one saved before 1.2.0.</summary>
+    internal DateTimeOffset? CatalogFetchedAt { get; private set; }
+
+    /// <summary>The running or last background refresh. Tests await it.</summary>
+    internal Task CatalogRefreshTask => _catalogRefresh.Current;
+
+    internal bool RefreshesModelsAutomatically => _catalogRefresh.Enabled;
+
+    // Caller holds _catalogLock, under which deactivation and a key change cancel the refresh.
+    private void StartCatalogRefreshIfStale()
+    {
+        if (_host is not { } host || _apiKey is not { Length: > 0 } apiKey || !_catalogRefresh.IsStale(CatalogFetchedAt))
+            return;
+
+        var generation = _catalogGeneration;
+        _catalogRefresh.Start(
+            async ct => TryCommitCatalog(await FetchModelsAsync(apiKey, ct), generation, apiKey, ct),
+            ex => host.Log(
+                PluginLogLevel.Warning,
+                $"Fireworks model list refresh failed ({DescribeFailure(ex)}). Keeping the current model list."));
+    }
+
+    // The hourly check, on a timer thread.
+    private void RecheckCatalog()
+    {
+        lock (_catalogLock)
+        {
+            // A key change can start a refresh after the helper checked for one; that refresh keeps running.
+            if (_catalogRefresh.Current.IsCompleted)
+                StartCatalogRefreshIfStale();
+        }
+    }
+
+    // Kind and status only: a provider's error message can repeat the response body.
+    private static string DescribeFailure(Exception ex) =>
+        ex is PluginRequestException request
+            ? $"{request.FailureKind}{(request.HttpStatusCode is { } status ? $", HTTP {status}" : "")}"
+            : ex.GetType().Name;
 
     internal static string Fingerprint(string? apiKey) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"TypeWhisper.Fireworks.catalog/1\n{apiKey}")));
@@ -376,12 +435,15 @@ public sealed class FireworksPlugin
         new(Loc.L("Errors.ModelCatalogInvalid"),
             PluginRequestFailureKind.OutputIncomplete, isTransient: false);
 
-    // Commits only when no key change or deactivation happened since the refresh began.
-    private bool TryCommitCatalog(List<string> models, long generation, string apiKey)
+    // Commits only when no key change or deactivation happened since the refresh began. Throws for a
+    // background refresh cancelled in favour of a manual one.
+    private bool TryCommitCatalog(List<string> models, long generation, string apiKey, CancellationToken ct)
     {
         IPluginHostServices host;
+        bool changed;
         lock (_catalogLock)
         {
+            ct.ThrowIfCancellationRequested();
             if (_host is null
                 || generation != _catalogGeneration
                 || !string.Equals(_apiKey, apiKey, StringComparison.Ordinal))
@@ -391,11 +453,16 @@ public sealed class FireworksPlugin
 
             host = _host;
             // Persist first so a failed write leaves the live catalog untouched.
-            host.SetSetting(FetchedModelsSettingKey, new FireworksModelCatalog(Fingerprint(apiKey), models));
+            var fetchedAt = _catalogRefresh.UtcNow;
+            host.SetSetting(FetchedModelsSettingKey, new FireworksModelCatalog(Fingerprint(apiKey), models, fetchedAt));
+            var previous = SupportedModels;
             SetCatalog(models);
+            CatalogFetchedAt = fetchedAt;
+            changed = !previous.SequenceEqual(SupportedModels);
         }
 
-        host.NotifyCapabilitiesChanged();
+        if (changed)
+            host.NotifyCapabilitiesChanged();
         return true;
     }
 
@@ -532,7 +599,13 @@ public sealed class FireworksPlugin
 
         long generation;
         lock (_catalogLock)
+        {
             generation = _catalogGeneration;
+            // This loads the same list, and an older background result must not replace it. A key saved
+            // since the check above keeps the refresh it started.
+            if (string.Equals(_apiKey, apiKey, StringComparison.Ordinal))
+                _catalogRefresh.Cancel();
+        }
 
         List<string> models;
         try
@@ -549,16 +622,17 @@ public sealed class FireworksPlugin
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ModelRefreshFailed", ex.Message));
         }
 
-        return TryCommitCatalog(models, generation, apiKey)
+        return TryCommitCatalog(models, generation, apiKey, ct)
             ? new PluginSettingsValidationResult(true, Loc.L("Settings.ApiKeyValidFetchedModels", models.Count))
             : new PluginSettingsValidationResult(false, Loc.L("Settings.ModelRefreshStale"));
     }
 
     public void Dispose()
     {
+        _catalogRefresh.Dispose();
         _httpClient.Dispose();
         _apiKeyWriteLock.Dispose();
     }
 }
 
-internal sealed record FireworksModelCatalog(string? Owner, List<string>? Models);
+internal sealed record FireworksModelCatalog(string? Owner, List<string>? Models, DateTimeOffset? FetchedAt = null);

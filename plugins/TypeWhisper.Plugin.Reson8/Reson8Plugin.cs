@@ -11,6 +11,7 @@ using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.Reson8;
 
@@ -57,13 +58,18 @@ public sealed partial class Reson8Plugin
 
     // A redirect would forward a custom auth header to the new host, so none are followed.
     public Reson8Plugin()
-        : this(new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(120) })
+        : this(
+            new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(120) },
+            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
-    internal Reson8Plugin(HttpClient httpClient)
+    // Tests keep the background refresh off unless they opt in, so they never reach Reson8.
+    internal Reson8Plugin(HttpClient httpClient, bool refreshModelsAutomatically = false, TimeProvider? clock = null)
     {
         _httpClient = httpClient;
+        _clock = clock ?? TimeProvider.System;
+        _modelRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
     }
 
     public string PluginId => "com.typewhisper.reson8";
@@ -81,11 +87,22 @@ public sealed partial class Reson8Plugin
         FillerMode = Reson8FillerModes.Normalize(host.GetSetting<string>(FillerModeSettingName));
         BiasStrength = ParseBiasStrength(host.GetSetting<string>(BiasStrengthSettingName));
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured})");
+        lock (_catalogLock)
+            StartModelRefreshIfStale();
+
+        // The app often runs for days without activating plugins again.
+        _modelRefresh.StartRechecks(RecheckModels);
     }
 
     public Task DeactivateAsync()
     {
-        _host = null;
+        lock (_catalogLock)
+        {
+            _modelRefresh.StopRechecks();
+            _modelRefresh.Cancel();
+            _host = null;
+        }
+
         return Task.CompletedTask;
     }
 
@@ -116,7 +133,7 @@ public sealed partial class Reson8Plugin
         new(id, name) { LanguageCount = languages.Count };
 
     // ReSharper disable once ReturnTypeCanBeNotNullable -- matches the interface contract, which declares this member nullable.
-    public string? SelectedModelId => _selectedModelId;
+    public string? SelectedModelId => EffectiveModelId;
     public bool SupportsTranslation => false;
     // Rumble-2-Flash transcribes recordings only; an unlisted model is assumed to stream.
     public bool SupportsStreaming => CaptureConnection().Model?.Streams ?? true;
@@ -860,6 +877,7 @@ public sealed partial class Reson8Plugin
 
     public void Dispose()
     {
+        _modelRefresh.Dispose();
         _httpClient.Dispose();
         _apiKeyWriteLock.Dispose();
     }

@@ -13,6 +13,7 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
 {
     private const string SpeechEndpoint = $"{BaseUrl}/waves/v1/tts";
     private const string SpeechVoicesSettingName = "speechVoices";
+    private const string SpeechVoicesFetchedAtSettingName = "speechVoicesFetchedAtUtc";
     private const string SpeechVoiceSettingName = "speechVoice";
     private const string SpeechSpeedSettingName = "speechSpeed";
     private const string RefreshVoicesActionId = "refresh-voices";
@@ -32,6 +33,8 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
     internal TimeSpan SpeechResponseDeadline { get; set; } = TimeSpan.FromSeconds(120);
 
     private static readonly double[] s_speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+
+    private static readonly string[] s_voicePools = [StandardModel, ProModel];
 
     private static readonly SmallestAiVoice s_defaultVoice = new("magnus", "Magnus", StandardModel, "en");
 
@@ -153,17 +156,6 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
             ?? voices[0];
     }
 
-    /// <summary>Drops a refreshed catalog and selection, which belong to the previous key's account.</summary>
-    private bool ResetVoiceCatalog()
-    {
-        var hadCatalog = !(Voices is [var only] && only == s_defaultVoice);
-        Volatile.Write(ref _voices, [s_defaultVoice]);
-        _selectedVoiceId = null;
-        _host?.SetSetting<SmallestAiVoice[]?>(SpeechVoicesSettingName, null);
-        _host?.SetSetting<string?>(SpeechVoiceSettingName, null);
-        return hadCatalog;
-    }
-
     internal static string SpeechLanguage(string? language, string model)
     {
         var code = NormalizeLanguage(language)?.Split('-', '_')[0].ToLowerInvariant();
@@ -222,31 +214,175 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
         var cached = host.GetSetting<List<SmallestAiVoice>>(SpeechVoicesSettingName);
         var voices = NormalizeVoices(cached ?? []);
         Volatile.Write(ref _voices, voices.Length > 0 ? voices : [s_defaultVoice]);
+        VoicesFetchedAt = voices.Length > 0 ? LoadVoicesFetchedAt(host) : null;
         _selectedVoiceId = host.GetSetting<string>(SpeechVoiceSettingName);
         var speed = host.GetSetting<double?>(SpeechSpeedSettingName);
         SpeechSpeed = speed is { } value && s_speeds.Contains(value) ? value : 1;
     }
 
+    private static DateTimeOffset? LoadVoicesFetchedAt(IPluginHostServices host)
+    {
+        try
+        {
+            return host.GetSetting<DateTimeOffset?>(SpeechVoicesFetchedAtSettingName);
+        }
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException)
+        {
+            // A damaged value only means the voices load again.
+            return null;
+        }
+    }
+
+    /// <summary>When the cached voices were fetched; null without any, or for ones saved before 1.2.0.</summary>
+    internal DateTimeOffset? VoicesFetchedAt { get; private set; }
+
+    /// <summary>The running or last background refresh. Tests await it.</summary>
+    internal Task VoiceRefreshTask => _voiceRefresh.Current;
+
+    internal bool RefreshesVoicesAutomatically => _voiceRefresh.Enabled;
+
+    // Caller holds _apiKeyWriteLock, under which deactivation and a key change cancel the refresh.
+    private void StartVoiceRefreshIfStale()
+    {
+        if (_host is not { } host || ApiKey is not { } apiKey || !_voiceRefresh.IsStale(VoicesFetchedAt))
+            return;
+
+        _voiceRefresh.Start(
+            ct => RefreshVoicesInBackgroundAsync(host, apiKey, ct),
+            ex => host.Log(
+                PluginLogLevel.Warning,
+                $"Smallest AI voice list refresh failed ({DescribeFailure(ex)}). Keeping the current voices."));
+    }
+
+    // The hourly check, on a timer thread. While a key is being saved it is skipped until the next hour.
+    private void RecheckVoices()
+    {
+        if (!_apiKeyWriteLock.Wait(0))
+            return;
+
+        try
+        {
+            // A key change can start a refresh after the helper checked for one; that refresh keeps running.
+            if (_voiceRefresh.Current.IsCompleted)
+                StartVoiceRefreshIfStale();
+        }
+        finally
+        {
+            _apiKeyWriteLock.Release();
+        }
+    }
+
+    private async Task RefreshVoicesInBackgroundAsync(IPluginHostServices host, string apiKey, CancellationToken ct)
+    {
+        var voices = await FetchVoicesAsync(apiKey, ct);
+        // A pool that comes back empty is a provider fault. Saving it would silence spoken feedback that
+        // uses one of its voices; only the button accepts it.
+        if (s_voicePools.Except(voices.Select(voice => voice.Model)).Any())
+            throw new InvalidDataException("Smallest AI listed no voices for a voice pool.");
+
+        await TryCommitVoicesAsync(host, apiKey, voices, ct);
+    }
+
+    // Kind and status only: a provider's error message can repeat the response body.
+    private static string DescribeFailure(Exception ex) =>
+        ex is PluginRequestException request
+            ? $"{request.FailureKind}{(request.HttpStatusCode is { } status ? $", HTTP {status}" : "")}"
+            : ex.GetType().Name;
+
+    // A pool that fails fails the whole fetch, so no partial catalog is saved.
+    private async Task<SmallestAiVoice[]> FetchVoicesAsync(string apiKey, CancellationToken ct)
+    {
+        var voices = new List<SmallestAiVoice>();
+        foreach (var model in s_voicePools)
+        {
+            // The catalog path spells the model with hyphens; synthesis uses underscores.
+            using var request = new HttpRequestMessage(
+                HttpMethod.Get, $"{BaseUrl}/waves/v1/{model.Replace('_', '-')}/get_voices");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_httpClient, request, ct);
+            voices.AddRange(ParseVoices(await response.Content.ReadAsStringAsync(ct), model));
+        }
+
+        return NormalizeVoices(voices);
+    }
+
+    // False when the key changed or the plugin was reactivated since the fetch began; the voices are then
+    // discarded. Throws for a background refresh cancelled in favour of a manual one.
+    private async Task<bool> TryCommitVoicesAsync(
+        IPluginHostServices host,
+        string apiKey,
+        SmallestAiVoice[] voices,
+        CancellationToken ct)
+    {
+        bool changed;
+        // Under the key-write lock, so a key change can't land between the check and the commit.
+        await _apiKeyWriteLock.WaitAsync(ct);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(host, _host)
+                || !string.Equals(apiKey, ApiKey, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            host.SetSetting(SpeechVoicesSettingName, voices);
+            changed = !Voices.SequenceEqual(voices);
+            Volatile.Write(ref _voices, voices);
+            RecordVoicesFetched(host);
+        }
+        finally
+        {
+            _apiKeyWriteLock.Release();
+        }
+
+        if (changed)
+            host.NotifyCapabilitiesChanged();
+        return true;
+    }
+
+    private void RecordVoicesFetched(IPluginHostServices host)
+    {
+        var fetchedAt = _voiceRefresh.UtcNow;
+        try
+        {
+            host.SetSetting<DateTimeOffset?>(SpeechVoicesFetchedAtSettingName, fetchedAt);
+            VoicesFetchedAt = fetchedAt;
+        }
+        catch (Exception ex)
+        {
+            // The voices are saved; with the old date the hourly check loads them again.
+            host.Log(
+                PluginLogLevel.Warning,
+                $"Smallest AI voice list date could not be saved ({ex.GetType().Name}). The hourly check will reload the voices.");
+        }
+    }
+
     /// <summary>Fetches both voice pools; a failed refresh keeps the previous catalog.</summary>
     internal async Task<PluginSettingsValidationResult> RefreshVoicesAsync(CancellationToken ct)
     {
-        var host = _host;
-        var apiKey = ApiKey;
+        IPluginHostServices? host;
+        string? apiKey;
+        await _apiKeyWriteLock.WaitAsync(ct);
+        try
+        {
+            host = _host;
+            apiKey = ApiKey;
+            // This loads the same voices, and an older background result must not replace them.
+            _voiceRefresh.Cancel();
+        }
+        finally
+        {
+            _apiKeyWriteLock.Release();
+        }
+
         if (host is null || string.IsNullOrEmpty(apiKey))
             return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterApiKey"));
 
-        var voices = new List<SmallestAiVoice>();
+        SmallestAiVoice[] voices;
         try
         {
-            foreach (var model in new[] { StandardModel, ProModel })
-            {
-                // The catalog path spells the model with hyphens; synthesis uses underscores.
-                using var request = new HttpRequestMessage(
-                    HttpMethod.Get, $"{BaseUrl}/waves/v1/{model.Replace('_', '-')}/get_voices");
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-                using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_httpClient, request, ct);
-                voices.AddRange(ParseVoices(await response.Content.ReadAsStringAsync(ct), model));
-            }
+            voices = await FetchVoicesAsync(apiKey, ct);
         }
         catch (PluginRequestException ex)
         {
@@ -257,28 +393,12 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
             return new PluginSettingsValidationResult(false, Loc.L("Speech.InvalidVoiceCatalog"));
         }
 
-        var normalized = NormalizeVoices(voices);
-        if (normalized.Length == 0)
+        if (voices.Length == 0)
             return new PluginSettingsValidationResult(false, Loc.L("Speech.NoVoices"));
 
-        // Under the key-write lock, so a key change can't land between the check and the commit.
-        await _apiKeyWriteLock.WaitAsync(ct);
-        try
-        {
-            // A key saved or a plugin reactivated mid-refresh would otherwise get the old account's voices.
-            if (!ReferenceEquals(host, _host) || !string.Equals(apiKey, ApiKey, StringComparison.Ordinal))
-                return new PluginSettingsValidationResult(false, Loc.L("Speech.ConnectionChanged"));
-
-            host.SetSetting(SpeechVoicesSettingName, normalized);
-            Volatile.Write(ref _voices, normalized);
-        }
-        finally
-        {
-            _apiKeyWriteLock.Release();
-        }
-
-        host.NotifyCapabilitiesChanged();
-        return new PluginSettingsValidationResult(true, Loc.L("Speech.VoicesRefreshed", normalized.Length));
+        return await TryCommitVoicesAsync(host, apiKey, voices, ct)
+            ? new PluginSettingsValidationResult(true, Loc.L("Speech.VoicesRefreshed", voices.Length))
+            : new PluginSettingsValidationResult(false, Loc.L("Speech.ConnectionChanged"));
     }
 
     private static List<SmallestAiVoice> ParseVoices(string json, string model)

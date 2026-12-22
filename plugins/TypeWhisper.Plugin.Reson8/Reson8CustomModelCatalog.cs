@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.Reson8;
 
@@ -18,7 +19,14 @@ public sealed partial class Reson8Plugin
     private const int MaxModelTextLength = 512;
     private static readonly TimeSpan s_validationRequestTimeout = TimeSpan.FromSeconds(30);
 
+
+    // The settings pane saves the key, URL and header one after another. Waiting for the last one keeps
+    // a new key from being sent to the previous server. The host gives up on a write after 5 seconds.
+    internal static readonly TimeSpan s_connectionSettleDelay = TimeSpan.FromSeconds(10);
+
     private readonly Lock _catalogLock = new();
+    private readonly TimeProvider _clock;
+    private readonly ModelCatalogAutoRefresh _modelRefresh;
     private Reson8CustomModelCatalog? _catalog;
 
     // Custom models belong to the account and server they were loaded from, so a catalog
@@ -30,6 +38,31 @@ public sealed partial class Reson8Plugin
 
     private Reson8CustomModelCatalog? VisibleCatalog =>
         _catalog is { } catalog && catalog.Owner == Fingerprint(CustomBaseUrl, CustomAuthHeader, ApiKey) ? catalog : null;
+
+    /// <summary>When both lists last loaded for this connection; null while either hasn't.</summary>
+    internal DateTimeOffset? ModelListsFetchedAt => VisibleCatalog?.FetchedAt;
+
+    /// <summary>The running or last background refresh. Tests await it.</summary>
+    internal Task ModelRefreshTask => _modelRefresh.Current;
+
+    internal bool RefreshesModelsAutomatically => _modelRefresh.Enabled;
+
+    // The saved model stays saved while this connection's lists lack it: the default runs meanwhile, and
+    // the saved one applies again once a list offers it. Without lists, requests report it as unavailable.
+    private string EffectiveModelId
+    {
+        get
+        {
+            lock (_catalogLock)
+            {
+                return VisibleCatalog is not { } catalog
+                    || catalog.Models.Any(m => m.Id == _selectedModelId)
+                    || NonDefaultListedModels(catalog.ListedModels).Any(m => m.Id == _selectedModelId)
+                        ? _selectedModelId
+                        : DefaultModelId;
+            }
+        }
+    }
 
     private static Reson8Model? DefaultListedModel(IReadOnlyList<Reson8Model> listed) =>
         listed.FirstOrDefault(m => m.IsDefault == true);
@@ -43,12 +76,13 @@ public sealed partial class Reson8Plugin
         lock (_catalogLock)
         {
             var listed = FetchedListedModels;
-            var listedModel = NonDefaultListedModels(listed).FirstOrDefault(m => m.Id == _selectedModelId);
+            var modelId = EffectiveModelId;
+            var listedModel = NonDefaultListedModels(listed).FirstOrDefault(m => m.Id == modelId);
             return new Reson8Connection(
                 ApiKey ?? "",
                 CustomBaseUrl,
                 CustomAuthHeader,
-                _selectedModelId,
+                modelId,
                 Fingerprint(CustomBaseUrl, CustomAuthHeader, ApiKey),
                 FetchedCustomModels.Select(m => m.Id)
                     .Concat(NonDefaultListedModels(listed).Select(m => m.Id))
@@ -145,12 +179,21 @@ public sealed partial class Reson8Plugin
     internal void SetFetchedListedModels(IReadOnlyList<Reson8Model> models) =>
         CommitCatalog(CaptureConnection().Owner, customModels: null, models);
 
-    // A null list keeps the current one. False when the connection changed after the load started;
-    // the catalog is then discarded.
-    private bool CommitCatalog(string owner, IReadOnlyList<Reson8CustomModel>? customModels, IReadOnlyList<Reson8Model>? listedModels)
+    // A null list keeps the current one, and only a complete load renews the date, so the hourly check
+    // retries a partial one. False when the connection changed after the load started; the catalog is then
+    // discarded. Throws for a background refresh cancelled in favour of a manual one.
+    private bool CommitCatalog(
+        string owner,
+        IReadOnlyList<Reson8CustomModel>? customModels,
+        IReadOnlyList<Reson8Model>? listedModels,
+        bool complete = false,
+        CancellationToken ct = default)
     {
+        IPluginHostServices? host;
+        bool changed;
         lock (_catalogLock)
         {
+            ct.ThrowIfCancellationRequested();
             if (owner != Fingerprint(CustomBaseUrl, CustomAuthHeader, ApiKey))
                 return false;
 
@@ -159,31 +202,76 @@ public sealed partial class Reson8Plugin
                 Owner = owner,
                 Models = (customModels ?? FetchedCustomModels).ToList(),
                 ListedModels = Reson8Models.Sanitize(listedModels ?? FetchedListedModels),
+                FetchedAt = complete ? _modelRefresh.UtcNow : ModelListsFetchedAt,
             };
 
-            // Saved first and restored if the catalog write fails, so the two never disagree.
-            var dropSelection = _selectedModelId != DefaultModelId
-                && catalog.Models.All(m => m.Id != _selectedModelId)
-                && NonDefaultListedModels(catalog.ListedModels).All(m => m.Id != _selectedModelId);
-            if (dropSelection)
-                _host?.SetSetting(SelectedModelSettingName, DefaultModelId);
-            try
-            {
-                _host?.SetSetting(CatalogSettingName, JsonSerializer.Serialize(catalog, s_jsonOptions));
-            }
-            catch when (dropSelection)
-            {
-                _host?.SetSetting(SelectedModelSettingName, _selectedModelId);
-                throw;
-            }
-
+            host = _host;
+            host?.SetSetting(CatalogSettingName, JsonSerializer.Serialize(catalog, s_jsonOptions));
+            changed = !SameModels(VisibleCatalog, catalog);
             _catalog = catalog;
-            if (dropSelection)
-                _selectedModelId = DefaultModelId;
         }
 
-        _host?.NotifyCapabilitiesChanged();
+        if (changed)
+            host?.NotifyCapabilitiesChanged();
         return true;
+    }
+
+    // As JSON, because records compare the lists inside listed models by reference.
+    private static bool SameModels(Reson8CustomModelCatalog? before, Reson8CustomModelCatalog after) =>
+        before is not null
+        && JsonSerializer.Serialize(before with { FetchedAt = null }, s_jsonOptions)
+            == JsonSerializer.Serialize(after with { FetchedAt = null }, s_jsonOptions);
+
+    // Caller holds _catalogLock, under which deactivation and a connection change cancel the refresh.
+    private void StartModelRefreshIfStale(TimeSpan delay = default)
+    {
+        if (_host is not { } host || !IsConfigured || !_modelRefresh.IsStale(ModelListsFetchedAt))
+            return;
+
+        var connection = CaptureConnection();
+        if (ConnectionProblem(connection) is not null)
+            return;
+
+        _modelRefresh.Start(
+            ct => RefreshModelsInBackgroundAsync(host, connection, delay, ct),
+            ex => host.Log(
+                PluginLogLevel.Warning,
+                $"Reson8 model list refresh failed ({ex.GetType().Name}). Keeping the current model lists."));
+    }
+
+    // The hourly check, on a timer thread.
+    private void RecheckModels()
+    {
+        lock (_catalogLock)
+        {
+            // A connection change can start a refresh after the helper checked for one; that refresh keeps running.
+            if (_modelRefresh.Current.IsCompleted)
+                StartModelRefreshIfStale();
+        }
+    }
+
+    private async Task RefreshModelsInBackgroundAsync(
+        IPluginHostServices host, Reson8Connection connection, TimeSpan delay, CancellationToken ct)
+    {
+        if (delay > TimeSpan.Zero)
+            await Task.Delay(delay, _clock, ct);
+
+        var (_, failure) = await LoadModelListsAsync(connection, ct);
+        if (failure is not null)
+            host.Log(PluginLogLevel.Warning, $"Reson8 model lists couldn't be fully refreshed ({failure}). Keeping the previous entries.");
+    }
+
+    // Loads and saves both lists; one that couldn't be loaded keeps its previous entries.
+    private async Task<(int? CustomModelCount, string? Failure)> LoadModelListsAsync(
+        Reson8Connection connection, CancellationToken ct)
+    {
+        var fetch = await FetchCustomModelsAsync(connection, ct);
+        var listedFetch = await FetchListedModelsAsync(connection, ct);
+        var failure = fetch.FailureReason ?? listedFetch.FailureReason;
+        var nothingLoaded = fetch.Models is null && listedFetch.Models is null;
+        return nothingLoaded || CommitCatalog(connection.Owner, fetch.Models, listedFetch.Models, failure is null, ct)
+            ? (fetch.Models?.Count ?? 0, failure)
+            : (null, failure);
     }
 
     // The visible catalog follows the connection; true when the change hid or revealed models.
@@ -191,8 +279,15 @@ public sealed partial class Reson8Plugin
     {
         lock (_catalogLock)
         {
+            var owner = Fingerprint(CustomBaseUrl, CustomAuthHeader, ApiKey);
             var before = VisibleCatalog is { } shown && (shown.Models.Count > 0 || shown.ListedModels.Count > 0);
             change();
+            if (owner != Fingerprint(CustomBaseUrl, CustomAuthHeader, ApiKey))
+            {
+                _modelRefresh.Cancel();
+                StartModelRefreshIfStale(s_connectionSettleDelay);
+            }
+
             var after = VisibleCatalog is { } visible && (visible.Models.Count > 0 || visible.ListedModels.Count > 0);
             return before != after;
         }
@@ -217,23 +312,25 @@ public sealed partial class Reson8Plugin
         if (keyProblem is not null)
             return new PluginSettingsValidationResult(false, Loc.L(keyProblem));
 
-        var fetch = await FetchCustomModelsAsync(connection, ct);
-        var listedFetch = await FetchListedModelsAsync(connection, ct);
-
-        // A list that couldn't be loaded keeps its previous entries.
-        if ((fetch.Models is not null || listedFetch.Models is not null)
-            && !CommitCatalog(connection.Owner, fetch.Models, listedFetch.Models))
+        lock (_catalogLock)
         {
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.SettingsChangedDuringValidation"));
+            // This loads the same lists, and an older background result must not replace them. A connection
+            // saved during the key check keeps the refresh it started.
+            if (connection.Owner == Fingerprint(CustomBaseUrl, CustomAuthHeader, ApiKey))
+                _modelRefresh.Cancel();
         }
 
-        if ((fetch.FailureReason ?? listedFetch.FailureReason) is { } failure)
+        var (customModelCount, failure) = await LoadModelListsAsync(connection, ct);
+        if (customModelCount is not { } count)
+            return new PluginSettingsValidationResult(false, Loc.L("Settings.SettingsChangedDuringValidation"));
+
+        if (failure is not null)
             return new PluginSettingsValidationResult(true, Loc.L("Settings.CustomModelsRefreshFailed", failure));
 
         return new PluginSettingsValidationResult(
             true,
-            fetch.Models!.Count > 0
-                ? Loc.L("Settings.ApiKeyValidWithModels", fetch.Models.Count)
+            count > 0
+                ? Loc.L("Settings.ApiKeyValidWithModels", count)
                 : Loc.L("Settings.ApiKeyValidShort"));
     }
 
@@ -468,4 +565,5 @@ public sealed record Reson8CustomModelCatalog
     public string Owner { get; init; } = "";
     public List<Reson8CustomModel> Models { get; init; } = [];
     public List<Reson8Model> ListedModels { get; init; } = [];
+    public DateTimeOffset? FetchedAt { get; init; }
 }

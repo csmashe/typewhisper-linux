@@ -405,7 +405,7 @@ public partial class SmallestAiPluginTests
     }
 
     [Fact]
-    public async Task SetApiKeyAsync_DropsThePreviousAccountsVoicesAndSelection()
+    public async Task SetApiKeyAsync_KeepsThePublicVoicesAndTheSelection()
     {
         var handler = new CapturingHandler((request, _) =>
             JsonResponse(request.RequestUri!.AbsolutePath.Contains("-pro") ? ProVoices : StandardVoices));
@@ -416,16 +416,10 @@ public partial class SmallestAiPluginTests
 
         await sut.SetApiKeyAsync("other-key");
 
-        Assert.Equal("lightning_v3.1:magnus", Assert.Single(sut.AvailableVoices).Id);
-        Assert.Null(sut.SelectedVoiceId);
-        Assert.Null(host.GetSetting<List<SmallestAiVoice>>("speechVoices"));
-        Assert.Null(host.GetSetting<string>("speechVoice"));
-        Assert.Equal(notifications + 1, host.NotifyCapabilitiesChangedCount);
-
-        // Saving the same key again keeps the refreshed catalog.
-        await sut.RefreshVoicesAsync(CancellationToken.None);
-        await sut.SetApiKeyAsync(" other-key ");
         Assert.Equal(4, sut.AvailableVoices.Count);
+        Assert.Equal("lightning_v3.1_pro:ben", sut.SelectedVoiceId);
+        Assert.Equal("lightning_v3.1_pro:ben", host.GetSetting<string>("speechVoice"));
+        Assert.Equal(notifications, host.NotifyCapabilitiesChangedCount);
     }
 
     [Fact]
@@ -465,16 +459,18 @@ public partial class SmallestAiPluginTests
     [Fact]
     public void WavParse_SkipsPaddedChunksAndKeepsWholeFramesOfAnOversizedDataChunk()
     {
-        var wav = new List<byte>();
-        wav.AddRange("RIFF"u8.ToArray());
-        wav.AddRange(new byte[4]);
-        wav.AddRange("WAVE"u8.ToArray());
-        wav.AddRange(Chunk("fmt ", FmtBody(16_000, 1, 16)));
-        // ReSharper disable once UseUtf8StringLiteral -- arbitrary filler bytes, not text.
-        wav.AddRange(Chunk("LIST", [9, 9, 9])); // odd size, padded
-        wav.AddRange("data"u8.ToArray());
-        wav.AddRange(BitConverter.GetBytes(uint.MaxValue)); // streamed: unknown length
-        wav.AddRange([1, 0, 2, 0, 3]); // trailing half sample
+        List<byte> wav =
+        [
+            .. "RIFF"u8,
+            .. new byte[4],
+            .. "WAVE"u8,
+            .. Chunk("fmt ", FmtBody(16_000, 1, 16)),
+            // ReSharper disable once UseUtf8StringLiteral -- arbitrary filler bytes, not text.
+            .. Chunk("LIST", [9, 9, 9]), // odd size, padded
+            .. "data"u8,
+            .. BitConverter.GetBytes(uint.MaxValue), // streamed: unknown length
+            1, 0, 2, 0, 3, // trailing half sample
+        ];
 
         var audio = SmallestAiWav.Parse(wav.ToArray());
 
