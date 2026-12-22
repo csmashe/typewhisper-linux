@@ -531,6 +531,20 @@ public sealed partial class Reson8Plugin
 
     public async Task SetSettingValueAsync(string key, string? value, CancellationToken ct = default)
     {
+        try
+        {
+            await SaveSettingAsync(key, value);
+        }
+        catch
+        {
+            // The pane stops at the first failure, so a new key may still be paired with the previous server.
+            _modelRefresh.Cancel();
+            throw;
+        }
+    }
+
+    private async Task SaveSettingAsync(string key, string? value)
+    {
         switch (key)
         {
             case ApiKeySecretName:

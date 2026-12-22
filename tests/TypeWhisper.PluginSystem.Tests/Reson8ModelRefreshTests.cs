@@ -132,6 +132,34 @@ public sealed class Reson8ModelRefreshTests
     }
 
     [Theory]
+    [InlineData("customBaseURL", "https://proxy.example.test")]
+    [InlineData("customAuthHeader", "X-Changed")]
+    // Saved between the key and the URL, which the pane then never reaches.
+    [InlineData("fillerMode", "clean")]
+    public async Task FailedSave_CancelsTheRefreshTheNewKeyScheduled(string failing, string value)
+    {
+        var clock = new SteppingClock(s_start);
+        var host = NewHost();
+        var handler = new ListHandler(request => Task.FromResult(IsCustom(request) ? Custom("custom-a") : Listed()));
+        using var sut = CreatePlugin(handler, clock);
+        await sut.ActivateAsync(host);
+        await sut.ModelRefreshTask;
+
+        await sut.SetSettingValueAsync("api-key", "key-b");
+        host.FailingSettingKey = failing;
+        await Assert.ThrowsAsync<IOException>(() => sut.SetSettingValueAsync(failing, value));
+        await AdvancePastSettleDelayAsync(sut, clock);
+        Assert.Equal([CustomList, ModelList], handler.Requests);
+
+        // A key saved on its own still refreshes.
+        await sut.SetSettingValueAsync("api-key", "key-c");
+        await AdvancePastSettleDelayAsync(sut, clock);
+        Assert.Equal(
+            [CustomList, ModelList, "api.reson8.dev/v1/custom-model key-c", "api.reson8.dev/v1/model key-c"],
+            handler.Requests);
+    }
+
+    [Theory]
     [InlineData("api-key", "")]
     [InlineData("customBaseURL", "not a url")]
     [InlineData("customAuthHeader", "not a header")]
