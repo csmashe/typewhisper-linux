@@ -887,19 +887,12 @@ public sealed class OpenRouterPlugin
 
     private void MigrateSavedLlmModel(IPluginHostServices host)
     {
-        // Migrate to openrouter/free *only* when the saved selection is
-        // missing or is the legacy pre-1.1.0 default (openai/gpt-4o). A
-        // saved non-legacy selection from an older build — including the
-        // fork's pre-1.1.0 catalog of anthropic/claude-sonnet-4, google/
-        // gemini-2.5-flash, meta-llama/llama-4-scout — is preserved
-        // verbatim; those IDs are still valid OpenRouter models and
-        // overwriting them would silently downgrade an explicit (often
-        // paid) model choice to the free router. (Codex adversarial
-        // review caught this — upstream's verbatim version triggered the
-        // migration on any saved selection that predated the new
-        // userSelectedLlmModel marker.)
+        // Only a missing selection, or the pre-1.1.0 default without the user-selected marker, moves to
+        // the free router. Other saved IDs may be an explicit (often paid) choice from before the marker.
+        var userSelected = host.GetSetting<bool?>(UserSelectedLlmModelSettingName) == true;
         if (string.IsNullOrWhiteSpace(_savedLlmModelId)
-            || string.Equals(_savedLlmModelId, LegacyFallbackDefaultLlmModelId, StringComparison.OrdinalIgnoreCase))
+            || (!userSelected
+                && string.Equals(_savedLlmModelId, LegacyFallbackDefaultLlmModelId, StringComparison.OrdinalIgnoreCase)))
         {
             _savedLlmModelId = DefaultLlmModelId;
             host.SetSetting(SelectedLlmModelSettingName, _savedLlmModelId);
@@ -908,7 +901,7 @@ public sealed class OpenRouterPlugin
         }
 
         // Backfill the user-selection flag for saved selections that predate it.
-        if (host.GetSetting<bool?>(UserSelectedLlmModelSettingName) != true)
+        if (!userSelected)
             host.SetSetting(UserSelectedLlmModelSettingName, true);
     }
 

@@ -263,6 +263,36 @@ public class OpenRouterPluginTests
     }
 
     [Fact]
+    public async Task ActivateAsync_PreservesExplicitlySelectedLegacyDefaultAcrossRestart()
+    {
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "openrouter-key" } };
+        var firstRun = new OpenRouterPlugin();
+        await firstRun.ActivateAsync(host);
+        firstRun.SelectLlmModel("openai/gpt-4o");
+
+        var sut = new OpenRouterPlugin();
+        await sut.ActivateAsync(host);
+
+        Assert.Equal("openai/gpt-4o", sut.SelectedLlmModelId);
+        Assert.Equal("openai/gpt-4o", host.GetSetting<string>("selectedLlmModel"));
+        Assert.True(host.GetSetting<bool?>("userSelectedLlmModel"));
+    }
+
+    [Fact]
+    public async Task ActivateAsync_MigratesBlankSelectionEvenWhenMarkedAsUserSelected()
+    {
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "openrouter-key" } };
+        host.SetSetting("selectedLlmModel", " ");
+        host.SetSetting("userSelectedLlmModel", true);
+
+        var sut = new OpenRouterPlugin();
+        await sut.ActivateAsync(host);
+
+        Assert.Equal("openrouter/free", host.GetSetting<string>("selectedLlmModel"));
+        Assert.False(host.GetSetting<bool?>("userSelectedLlmModel"));
+    }
+
+    [Fact]
     public async Task ActivateAsync_PreservesUnmarkedSavedSelectionAndBackfillsUserFlag()
     {
         // Fork-specific deviation from upstream `4865959`: upstream's
