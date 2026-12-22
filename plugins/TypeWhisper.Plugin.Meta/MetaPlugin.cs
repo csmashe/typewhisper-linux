@@ -9,6 +9,7 @@ using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.Meta;
 
@@ -26,6 +27,7 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
     private const string SelectedLlmModelSettingName = "selectedLlmModel";
     private const string FetchedLlmModelsSettingName = "fetchedLlmModels";
     private const string FetchedTranscriptionModelsSettingName = "fetchedTranscriptionModels";
+    private const string ModelsFetchedAtSettingName = "fetchedModelsAtUtc";
     private const string ReasoningEffortSettingName = "reasoningEffort";
     private const string SpeakerDiarizationSettingName = "speakerDiarizationEnabled";
     private const int MaxKeywords = 100;
@@ -85,8 +87,12 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
     private readonly HttpClient _httpClient;
     private readonly Func<MetaRealtimeConnectionOptions, CancellationToken, Task<IStreamingSession>>
         _streamingSessionFactory;
-    private readonly Func<Task>? _beforeCatalogPersistenceForTests;
+    private readonly ModelCatalogAutoRefresh _modelRefresh;
     private IPluginHostServices? _host;
+    // The saved choices. While a list lacks one, its default is used instead, and the saved one applies
+    // again once a list offers it.
+    private string? _savedModelId;
+    private string? _savedLlmModelId;
     private List<MetaFetchedModel> _fetchedLlmModels = [];
     private List<MetaFetchedModel> _fetchedTranscriptionModels = [];
 
@@ -94,18 +100,22 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
     /// Initializes a new Meta plugin instance.
     /// </summary>
     public MetaPlugin()
-        : this(new HttpClient { Timeout = TimeSpan.FromMinutes(10) })
+        : this(
+            new HttpClient { Timeout = TimeSpan.FromMinutes(10) },
+            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
+    // Tests keep the background refresh off unless they opt in, so they never reach Meta.
     internal MetaPlugin(
         HttpClient httpClient,
         Func<MetaRealtimeConnectionOptions, CancellationToken, Task<IStreamingSession>>?
             streamingSessionFactory = null,
-        Func<Task>? beforeCatalogPersistenceForTests = null)
+        bool refreshModelsAutomatically = false,
+        TimeProvider? clock = null)
     {
         _httpClient = httpClient;
-        _beforeCatalogPersistenceForTests = beforeCatalogPersistenceForTests;
+        _modelRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
         _streamingSessionFactory = streamingSessionFactory
             ?? (async (options, ct) => await MetaRealtimeStreamingSession.ConnectAsync(
                 options.ApiKey,
@@ -133,22 +143,28 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
         _fetchedTranscriptionModels = NormalizeModels(
             host.GetSetting<List<MetaFetchedModel>>(FetchedTranscriptionModelsSettingName) ?? [],
             IsTranscriptionModel);
-        SelectedModelId = NormalizeSelection(
-            host.GetSetting<string>(SelectedTranscriptionModelSettingName),
-            TranscriptionModels,
-            DefaultTranscriptionModelId);
-        SelectedLlmModelId = NormalizeSelection(
-            host.GetSetting<string>(SelectedLlmModelSettingName),
-            SupportedModels,
-            DefaultLlmModelId);
+        ModelsFetchedAt = host.GetSetting<DateTimeOffset?>(ModelsFetchedAtSettingName);
+        _savedModelId = host.GetSetting<string>(SelectedTranscriptionModelSettingName);
+        _savedLlmModelId = host.GetSetting<string>(SelectedLlmModelSettingName);
         ReasoningEffort = NormalizeReasoningEffort(host.GetSetting<string>(ReasoningEffortSettingName));
         SpeakerDiarizationEnabled = host.GetSetting<bool>(SpeakerDiarizationSettingName);
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured})");
+        lock (_catalogLock)
+            StartModelRefreshIfStale();
+        // The app often runs for days without activating plugins again.
+        _modelRefresh.StartRechecks(RecheckModels);
     }
 
     public Task DeactivateAsync()
     {
-        _host = null;
+        lock (_catalogLock)
+        {
+            _modelRefresh.StopRechecks();
+            _modelRefresh.Cancel();
+            _connectionRevision++;
+            _host = null;
+        }
+
         return Task.CompletedTask;
     }
 
@@ -159,13 +175,10 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
     public bool IsConfigured => !string.IsNullOrWhiteSpace(ApiKey);
 
     public IReadOnlyList<PluginModelInfo> TranscriptionModels =>
-        _fetchedTranscriptionModels.Count > 0
-            ? _fetchedTranscriptionModels
-                .Select(model => new PluginModelInfo(model.Id, DisplayName(model.Id)))
-                .ToList()
-            : s_fallbackTranscriptionModels;
+        ModelInfos(_fetchedTranscriptionModels, s_fallbackTranscriptionModels);
 
-    public string? SelectedModelId { get; private set; }
+    public string? SelectedModelId =>
+        ResolveSelection(_savedModelId, TranscriptionModels, DefaultTranscriptionModelId);
 
     public bool SupportsTranslation => false;
     // Speaker numbers restart in every request, so joined chunks would mix up the speakers.
@@ -187,7 +200,7 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
             throw new ArgumentException($"Unknown transcription model: {modelId}", nameof(modelId));
         }
 
-        SelectedModelId = modelId;
+        _savedModelId = modelId;
         _host?.SetSetting(SelectedTranscriptionModelSettingName, modelId);
     }
 
@@ -275,12 +288,15 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
 
     public bool IsAvailable => IsConfigured;
 
-    public IReadOnlyList<PluginModelInfo> SupportedModels =>
-        _fetchedLlmModels.Count > 0
-            ? _fetchedLlmModels
-                .Select(model => new PluginModelInfo(model.Id, DisplayName(model.Id)))
-                .ToList()
-            : s_fallbackLlmModels;
+    public IReadOnlyList<PluginModelInfo> SupportedModels => ModelInfos(_fetchedLlmModels, s_fallbackLlmModels);
+
+    // The list arrives as an argument, so a refresh replacing it can't land between the check and the read.
+    private static IReadOnlyList<PluginModelInfo> ModelInfos(
+        List<MetaFetchedModel> fetched,
+        IReadOnlyList<PluginModelInfo> fallback) =>
+        fetched.Count > 0
+            ? fetched.Select(model => new PluginModelInfo(model.Id, DisplayName(model.Id))).ToList()
+            : fallback;
 
     public async Task<string> ProcessAsync(
         string systemPrompt,
@@ -313,7 +329,7 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
     }
 
     internal string? ApiKey { get; private set; }
-    internal string? SelectedLlmModelId { get; private set; }
+    internal string? SelectedLlmModelId => ResolveSelection(_savedLlmModelId, SupportedModels, DefaultLlmModelId);
     internal string ReasoningEffort { get; private set; } = "medium";
     internal bool SpeakerDiarizationEnabled { get; private set; }
     internal string TranscriptionMode => SpeakerDiarizationEnabled ? "DIARIZATION" : "PUSH_TO_TALK";
@@ -334,6 +350,14 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
     public LanguageSelectionSupport ExplicitSelectionSupport => LanguageSelectionSupport.Supported;
     internal int FetchedLlmModelCount => _fetchedLlmModels.Count;
     internal int FetchedTranscriptionModelCount => _fetchedTranscriptionModels.Count;
+
+    /// <summary>When the current lists were fetched; null without any, or for ones saved before 1.2.0.</summary>
+    internal DateTimeOffset? ModelsFetchedAt { get; private set; }
+
+    /// <summary>The running or last background refresh. Tests await it.</summary>
+    internal Task ModelRefreshTask => _modelRefresh.Current;
+
+    internal bool RefreshesModelsAutomatically => _modelRefresh.Enabled;
 
     internal async Task SetApiKeyAsync(string? apiKey)
     {
@@ -356,12 +380,16 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
                 {
                     ApiKey = normalized;
                     _connectionRevision++;
+                    _modelRefresh.Cancel();
                     _fetchedLlmModels = [];
                     _fetchedTranscriptionModels = [];
+                    ModelsFetchedAt = null;
+                    // First, so the old account's lists are never saved with a date that keeps them.
+                    _host?.SetSetting<DateTimeOffset?>(ModelsFetchedAtSettingName, null);
                     _host?.SetSetting(FetchedLlmModelsSettingName, _fetchedLlmModels);
                     _host?.SetSetting(FetchedTranscriptionModelsSettingName, _fetchedTranscriptionModels);
-                    NormalizeSelections(persist: true);
                     hostToNotify = _host;
+                    StartModelRefreshIfStale();
                 }
             }
         }
@@ -381,7 +409,7 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
             throw new ArgumentException($"Unknown language model: {modelId}", nameof(modelId));
         }
 
-        SelectedLlmModelId = modelId;
+        _savedLlmModelId = modelId;
         _host?.SetSetting(SelectedLlmModelSettingName, modelId);
     }
 
@@ -417,8 +445,42 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
                 return null;
             apiKey = ApiKey;
             revision = _connectionRevision;
+            // This loads the same lists, and an older background result must not replace them.
+            _modelRefresh.Cancel();
         }
 
+        return await RefreshModelsAsync(apiKey, revision, automatic: false, ct);
+    }
+
+    // Caller holds _catalogLock, under which deactivation and a key change cancel the refresh.
+    private void StartModelRefreshIfStale()
+    {
+        if (_host is not { } host || ApiKey is not { } apiKey || !_modelRefresh.IsStale(ModelsFetchedAt))
+            return;
+
+        var revision = _connectionRevision;
+        _modelRefresh.Start(
+            ct => RefreshModelsAsync(apiKey, revision, automatic: true, ct),
+            ex => host.Log(PluginLogLevel.Warning, $"Could not refresh Meta model catalog: {ex.GetType().Name}"));
+    }
+
+    // The hourly check, on a timer thread.
+    private void RecheckModels()
+    {
+        lock (_catalogLock)
+        {
+            // A key change can start a refresh after the helper checked for one; that refresh keeps running.
+            if (_modelRefresh.Current.IsCompleted)
+                StartModelRefreshIfStale();
+        }
+    }
+
+    private async Task<MetaModelCatalog?> RefreshModelsAsync(
+        string apiKey,
+        long revision,
+        bool automatic,
+        CancellationToken ct)
+    {
         using var request = CreateModelsRequest(apiKey);
         try
         {
@@ -429,40 +491,38 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
             var models = ParseModelCatalog(document.RootElement);
             var llmModels = NormalizeModels(models, IsLlmModel);
             var transcriptionModels = NormalizeModels(models, IsTranscriptionModel);
-            MetaModelCatalog catalog;
-            string? selectedTranscriptionModelId;
-            string? selectedLlmModelId;
             IPluginHostServices? hostToNotify;
             lock (_catalogLock)
             {
+                ct.ThrowIfCancellationRequested();
                 if (revision != _connectionRevision)
                     return null;
+                // Losing a whole list is more likely a provider fault than a retirement, so only the button accepts it.
+                if (automatic
+                    && ((llmModels.Count == 0 && transcriptionModels.Count == 0)
+                        || (llmModels.Count == 0 && _fetchedLlmModels.Count > 0)
+                        || (transcriptionModels.Count == 0 && _fetchedTranscriptionModels.Count > 0)))
+                {
+                    throw new JsonException("Meta returned an incomplete model list.");
+                }
+
+                var fetchedAt = _modelRefresh.UtcNow;
+                _host?.SetSetting(FetchedLlmModelsSettingName, llmModels);
+                _host?.SetSetting(FetchedTranscriptionModelsSettingName, transcriptionModels);
+                _host?.SetSetting<DateTimeOffset?>(ModelsFetchedAtSettingName, fetchedAt);
+                hostToNotify = _fetchedLlmModels.SequenceEqual(llmModels)
+                    && _fetchedTranscriptionModels.SequenceEqual(transcriptionModels)
+                        ? null
+                        : _host;
                 _fetchedLlmModels = llmModels;
                 _fetchedTranscriptionModels = transcriptionModels;
-                NormalizeSelections(persist: false);
-                catalog = new MetaModelCatalog(llmModels, transcriptionModels);
-                selectedTranscriptionModelId = SelectedModelId;
-                selectedLlmModelId = SelectedLlmModelId;
-                hostToNotify = _host;
-            }
-
-            if (_beforeCatalogPersistenceForTests is not null)
-                await _beforeCatalogPersistenceForTests();
-
-            lock (_catalogLock)
-            {
-                if (revision != _connectionRevision)
-                    return null;
-                hostToNotify?.SetSetting(FetchedLlmModelsSettingName, llmModels);
-                hostToNotify?.SetSetting(FetchedTranscriptionModelsSettingName, transcriptionModels);
-                hostToNotify?.SetSetting(SelectedTranscriptionModelSettingName, selectedTranscriptionModelId);
-                hostToNotify?.SetSetting(SelectedLlmModelSettingName, selectedLlmModelId);
+                ModelsFetchedAt = fetchedAt;
             }
 
             // Notification takes the host's lock and calls back into plugins.
             hostToNotify?.NotifyCapabilitiesChanged();
 
-            return catalog;
+            return new MetaModelCatalog(llmModels, transcriptionModels);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -692,6 +752,7 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
 
     public void Dispose()
     {
+        _modelRefresh.Dispose();
         _httpClient.Dispose();
         _apiKeyWriteLock.Dispose();
     }
@@ -713,24 +774,7 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
         }
     }
 
-    private void NormalizeSelections(bool persist)
-    {
-        SelectedModelId = NormalizeSelection(
-            SelectedModelId,
-            TranscriptionModels,
-            DefaultTranscriptionModelId);
-        SelectedLlmModelId = NormalizeSelection(
-            SelectedLlmModelId,
-            SupportedModels,
-            DefaultLlmModelId);
-        if (!persist || _host is null)
-            return;
-
-        _host.SetSetting(SelectedTranscriptionModelSettingName, SelectedModelId);
-        _host.SetSetting(SelectedLlmModelSettingName, SelectedLlmModelId);
-    }
-
-    private static string? NormalizeSelection(
+    private static string? ResolveSelection(
         string? selection,
         IReadOnlyList<PluginModelInfo> models,
         string preferredDefault)
@@ -861,21 +905,31 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
                 await SetApiKeyAsync(value);
                 break;
             case SelectedTranscriptionModelSettingName:
-                if (!string.IsNullOrWhiteSpace(value))
-                    SelectModel(value);
+                if (IsNewChoice(value, _savedModelId, SelectedModelId, TranscriptionModels))
+                    SelectModel(value!);
                 break;
             case SpeakerDiarizationSettingName:
                 SetSpeakerDiarizationEnabled(string.Equals(value, "true", StringComparison.OrdinalIgnoreCase));
                 break;
             case SelectedLlmModelSettingName:
-                if (!string.IsNullOrWhiteSpace(value))
-                    SelectLlmModel(value);
+                if (IsNewChoice(value, _savedLlmModelId, SelectedLlmModelId, SupportedModels))
+                    SelectLlmModel(value!);
                 break;
             case ReasoningEffortSettingName:
                 SetReasoningEffort(value ?? "medium");
                 break;
         }
     }
+
+    // The pane saves every field back. The model in use may only stand in for the saved one, and a refresh
+    // may have dropped the shown one, so neither may replace a saved choice.
+    private static bool IsNewChoice(
+        string? value,
+        string? saved,
+        string? inUse,
+        IReadOnlyList<PluginModelInfo> models) =>
+        (saved is null || !string.Equals(value, inUse, StringComparison.OrdinalIgnoreCase))
+        && models.Any(model => string.Equals(model.Id, value, StringComparison.OrdinalIgnoreCase));
 
     public async Task RefreshModelCatalogAsync(CancellationToken ct = default) =>
         await RefreshAvailableModelsAsync(ct);

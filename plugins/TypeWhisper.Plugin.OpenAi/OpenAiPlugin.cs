@@ -12,6 +12,7 @@ using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.PluginSDK.WebSockets;
+using TypeWhisper.Plugins.Shared.Catalog;
 using TypeWhisper.Plugins.Shared.OpenAi;
 
 namespace TypeWhisper.Plugin.OpenAi;
@@ -37,6 +38,7 @@ public sealed class OpenAiPlugin
     private const string SelectedVoiceSettingName = "selectedVoice";
     private const string TtsInstructionsSettingName = "ttsInstructions";
     private const string FetchedLlmModelsSettingName = "fetchedLLMModels";
+    private const string ApiModelsFetchedAtSettingName = "fetchedApiModelsAtUtc";
     private const string AuthModeSettingName = "authMode";
     private const string ForgetChatGptLoginSettingName = "forgetChatGptLogin";
     private const string OAuthAccessTokenSecretName = "oauth-access-token";
@@ -63,9 +65,11 @@ public sealed class OpenAiPlugin
     private readonly Func<string, IOpenAiOAuthCallbackServer> _oauthServerFactory;
     private readonly IWebSocketTransportFactory? _transportFactory;
     private readonly Lock _catalogCredentialLock = new();
+    private readonly ModelCatalogAutoRefresh _modelRefresh;
     private long _credentialRevision;
     private IPluginHostServices? _host;
-    private string? _selectedApiModelName;
+    // The saved choice; SelectedModelEntry resolves it against the current list.
+    private string? _preferredTranscriptionModelId;
     private List<OpenAiFetchedModel> _fetchedTranscriptionModels = [];
     private List<OpenAiChatGptModel> _fetchedChatGptModels = [];
     private IReadOnlyList<TranscriptionModelEntry> _availableTranscriptionModelEntries = [];
@@ -128,13 +132,16 @@ public sealed class OpenAiPlugin
     ];
 
     public OpenAiPlugin()
-        : this(CreateHttpClient())
+        : this(CreateHttpClient(), refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
+    // Tests keep the background refresh off unless they opt in, so they never reach OpenAI.
     internal OpenAiPlugin(HttpClient httpClient, IWebSocketTransportFactory? transportFactory = null,
-        Func<string, IOpenAiOAuthCallbackServer>? oauthServerFactory = null)
+        Func<string, IOpenAiOAuthCallbackServer>? oauthServerFactory = null,
+        bool refreshModelsAutomatically = false, TimeProvider? clock = null)
     {
+        _modelRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
         _httpClient = httpClient;
         _transportFactory = transportFactory;
         _oauthServerFactory = oauthServerFactory ?? (state => new OpenAiLoopbackOAuthServer(state));
@@ -214,20 +221,32 @@ public sealed class OpenAiPlugin
             _selectedApiKeyModelId = null;
         if (_selectedChatGptModelId is not null && removedChatGptModelIds.Contains(_selectedChatGptModelId))
             _selectedChatGptModelId = null;
-        ApplyTranscriptionCatalog(_fetchedTranscriptionModels, persist: false);
-        SelectModelCore(
-            host.GetSetting<string>(SelectedModelSettingName) ?? s_fallbackTranscriptionModelEntries[0].Id,
-            persist: false);
-        NormalizeSelectedLlmModel(persist: false, preserveUnknownWhenCatalogUnavailable: true, mode: OpenAiAuthMode.ApiKey);
-        NormalizeSelectedLlmModel(persist: false, preserveUnknownWhenCatalogUnavailable: true, mode: OpenAiAuthMode.ChatGpt);
+        ApplyTranscriptionCatalog(_fetchedTranscriptionModels);
+        _preferredTranscriptionModelId =
+            host.GetSetting<string>(SelectedModelSettingName) ?? s_fallbackTranscriptionModelEntries[0].Id;
+        ApiModelsFetchedAt = host.GetSetting<DateTimeOffset?>(ApiModelsFetchedAtSettingName);
         if (migratedChatGptSelection)
+        {
+            _selectedChatGptModelId = ResolveLlmModel(OpenAiAuthMode.ChatGpt);
             host.SetSetting(SelectedChatGptModelSettingName, _selectedChatGptModelId);
+        }
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured})");
+        lock (_catalogCredentialLock)
+            StartApiModelRefreshIfStale();
+        // The app often runs for days without activating plugins again.
+        _modelRefresh.StartRechecks(RecheckApiModels);
     }
 
     public Task DeactivateAsync()
     {
-        _host = null;
+        lock (_catalogCredentialLock)
+        {
+            _modelRefresh.StopRechecks();
+            _modelRefresh.Cancel();
+            _credentialRevision++;
+            _host = null;
+        }
+
         return Task.CompletedTask;
     }
 
@@ -246,7 +265,7 @@ public sealed class OpenAiPlugin
 
     public bool SupportsStructuredDictionaryTerms => true;
 
-    public string? SelectedModelId { get; private set; }
+    public string? SelectedModelId => SelectedModelEntry?.Id;
 
     public bool SupportsTranslation =>
         IsConfigured && SelectedModelEntry is { SupportsTranslation: true };
@@ -263,7 +282,11 @@ public sealed class OpenAiPlugin
         && AuthMode != OpenAiAuthMode.ChatGpt
         && SelectedModelEntry is { SupportsStreaming: true };
 
-    public void SelectModel(string modelId) => SelectModelCore(modelId, persist: true);
+    public void SelectModel(string modelId)
+    {
+        _preferredTranscriptionModelId = ResolveTranscriptionModel(modelId).Id;
+        _host?.SetSetting(SelectedModelSettingName, _preferredTranscriptionModelId);
+    }
 
     public Task<PluginTranscriptionResult> TranscribeAsync(
         byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct) =>
@@ -286,7 +309,7 @@ public sealed class OpenAiPlugin
         string? prompt,
         CancellationToken ct)
     {
-        if (!IsConfigured || _selectedApiModelName is null || SelectedModelEntry is not { } entry)
+        if (!IsConfigured || SelectedModelEntry is not { } entry)
             throw new PluginRequestException("Plugin not configured. API key and model required.", PluginRequestFailureKind.Configuration);
 
         if (translate && !entry.SupportsTranslation)
@@ -413,8 +436,9 @@ public sealed class OpenAiPlugin
     private IReadOnlyList<PluginModelInfo> GetSupportedModels(OpenAiAuthMode mode) =>
         mode == OpenAiAuthMode.ChatGpt
             ? AvailableChatGptModels
-            : _fetchedLlmModels.Count > 0
-                ? _fetchedLlmModels.Select(model => new PluginModelInfo(model.Id, model.Id)).ToList()
+            // Read once: a refresh can replace the list meanwhile.
+            : _fetchedLlmModels is { Count: > 0 } models
+                ? models.Select(model => new PluginModelInfo(model.Id, model.Id)).ToList()
                 : s_fallbackLlmModels;
 
     public async Task<string> ProcessAsync(
@@ -425,7 +449,7 @@ public sealed class OpenAiPlugin
     )
     {
         var modelId = string.IsNullOrWhiteSpace(model)
-            ? SelectedLlmModelId ?? SupportedModels[0].Id
+            ? SelectedLlmModelId
             : model;
 
         if (AuthMode == OpenAiAuthMode.ChatGpt)
@@ -486,7 +510,7 @@ public sealed class OpenAiPlugin
     )
     {
         var modelId = string.IsNullOrWhiteSpace(model)
-            ? SelectedLlmModelId ?? SupportedModels[0].Id
+            ? SelectedLlmModelId
             : model;
 
         // Self-gated per the C7 per-provider toggle. Also bulk-yield the
@@ -627,24 +651,23 @@ public sealed class OpenAiPlugin
                 PluginRequestFailureKind.Authentication);
     }
 
+    // The saved choices. While a list lacks one, its default is used instead, and the saved one applies
+    // again once a list offers it.
     private string? _selectedApiKeyModelId;
     private string? _selectedChatGptModelId;
 
-    private string ActiveLlmModelSettingName => AuthMode == OpenAiAuthMode.ChatGpt
-        ? SelectedChatGptModelSettingName
-        : SelectedLlmModelSettingName;
+    private string? SavedLlmModelId(OpenAiAuthMode mode) =>
+        mode == OpenAiAuthMode.ChatGpt ? _selectedChatGptModelId : _selectedApiKeyModelId;
 
-    internal string? SelectedLlmModelId
-    {
-        get => AuthMode == OpenAiAuthMode.ChatGpt ? _selectedChatGptModelId : _selectedApiKeyModelId;
-        private set
-        {
-            if (AuthMode == OpenAiAuthMode.ChatGpt)
-                _selectedChatGptModelId = value;
-            else
-                _selectedApiKeyModelId = value;
-        }
-    }
+    internal string SelectedLlmModelId => ResolveLlmModel(AuthMode);
+
+    /// <summary>When the API-key models were fetched; null without any, or for ones saved before 1.6.0.</summary>
+    internal DateTimeOffset? ApiModelsFetchedAt { get; private set; }
+
+    /// <summary>The running or last background refresh. Tests await it.</summary>
+    internal Task ModelRefreshTask => _modelRefresh.Current;
+
+    internal bool RefreshesModelsAutomatically => _modelRefresh.Enabled;
 
     internal string ReasoningEffort { get; private set; } = "medium";
 
@@ -759,10 +782,15 @@ public sealed class OpenAiPlugin
     {
         long credentialRevision;
         OpenAiAuthMode authMode;
+        string? apiKey;
         lock (_catalogCredentialLock)
         {
             credentialRevision = _credentialRevision;
             authMode = AuthMode;
+            apiKey = ApiKey;
+            // This loads the same list, and an older background result must not replace it.
+            if (authMode == OpenAiAuthMode.ApiKey)
+                _modelRefresh.Cancel();
         }
 
         if (authMode == OpenAiAuthMode.ChatGpt)
@@ -778,64 +806,111 @@ public sealed class OpenAiPlugin
 
                 _fetchedChatGptModels = chatGptModels.ToList();
                 _host?.SetSetting(FetchedChatGptModelsSettingName, _fetchedChatGptModels);
-                NormalizeSelectedLlmModel(persist: true);
                 _host?.NotifyCapabilitiesChanged();
                 return new CatalogRefreshResult(true, SupportedModels.Count, 0);
             }
         }
 
-        var models = await FetchApiModelsAsync(ct);
+        if (apiKey is null || await FetchApiModelsAsync(apiKey, ct) is not { } models)
+            return default;
+
+        CatalogRefreshResult result;
+        IPluginHostServices? hostToNotify;
         lock (_catalogCredentialLock)
         {
             if (credentialRevision != _credentialRevision)
                 return default;
 
-            if (models is null)
-                return default;
+            result = StoreApiModels(models, out hostToNotify);
+        }
 
-            var llmModels = models
-                .Where(model => IsChatModel(model.Id))
-                .OrderBy(model => model.Id, StringComparer.Ordinal)
-                .ToList();
-            var transcriptionModels = models
-                .Where(model => CreateDiscoveredTranscriptionModelEntry(model.Id) is not null)
-                .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            var changed = false;
-            if (llmModels.Count > 0 && !llmModels.SequenceEqual(_fetchedLlmModels))
+        hostToNotify?.NotifyCapabilitiesChanged();
+        return result;
+    }
+
+    // Caller holds _catalogCredentialLock and notifies the host, if one is returned, after releasing it.
+    // A category without models keeps its current list.
+    private CatalogRefreshResult StoreApiModels(
+        IReadOnlyList<OpenAiFetchedModel> models,
+        out IPluginHostServices? hostToNotify)
+    {
+        hostToNotify = null;
+        var llmModels = models
+            .Where(model => IsChatModel(model.Id))
+            .OrderBy(model => model.Id, StringComparer.Ordinal)
+            .ToList();
+        var transcriptionModels = models
+            .Where(model => CreateDiscoveredTranscriptionModelEntry(model.Id) is not null)
+            .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (llmModels.Count > 0 && !llmModels.SequenceEqual(_fetchedLlmModels))
+        {
+            _host?.SetSetting(FetchedLlmModelsSettingName, llmModels);
+            _fetchedLlmModels = llmModels;
+            hostToNotify = _host;
+        }
+        if (transcriptionModels.Count > 0 && !transcriptionModels.SequenceEqual(_fetchedTranscriptionModels))
+        {
+            _host?.SetSetting(FetchedTranscriptionModelsSettingName, transcriptionModels);
+            _fetchedTranscriptionModels = transcriptionModels;
+            ApplyTranscriptionCatalog(transcriptionModels);
+            hostToNotify = _host;
+        }
+        // ReSharper disable once InvertIf -- subjective nesting-style suggestion; kept as-is.
+        if (llmModels.Count > 0 || transcriptionModels.Count > 0)
+        {
+            var fetchedAt = _modelRefresh.UtcNow;
+            _host?.SetSetting<DateTimeOffset?>(ApiModelsFetchedAtSettingName, fetchedAt);
+            ApiModelsFetchedAt = fetchedAt;
+        }
+        return new CatalogRefreshResult(true, llmModels.Count, transcriptionModels.Count);
+    }
+
+    // Loads only the API-key list, also in ChatGPT mode: transcription and speech keep using the key there.
+    // The ChatGPT list needs a sign-in that may have to be renewed, so it stays on the button.
+    // Caller holds _catalogCredentialLock, under which deactivation and a key change cancel the refresh.
+    private void StartApiModelRefreshIfStale()
+    {
+        if (_host is not { } host || ApiKey is not { } apiKey || !_modelRefresh.IsStale(ApiModelsFetchedAt))
+            return;
+
+        _modelRefresh.Start(
+            async ct =>
             {
-                _fetchedLlmModels = llmModels;
-                _host?.SetSetting(FetchedLlmModelsSettingName, _fetchedLlmModels);
-                var previousSelection = SelectedLlmModelId;
-                NormalizeSelectedLlmModel(persist: false);
-                if (SelectedLlmModelId != previousSelection)
-                    _host?.SetSetting(SelectedLlmModelSettingName, SelectedLlmModelId);
-                changed = true;
-            }
-            if (transcriptionModels.Count > 0 && !transcriptionModels.SequenceEqual(_fetchedTranscriptionModels))
-            {
-                _fetchedTranscriptionModels = transcriptionModels;
-                _host?.SetSetting(FetchedTranscriptionModelsSettingName, _fetchedTranscriptionModels);
-                var previousSelection = SelectedModelId;
-                ApplyTranscriptionCatalog(_fetchedTranscriptionModels, persist: false);
-                if (SelectedModelId != previousSelection)
-                    _host?.SetSetting(SelectedModelSettingName, SelectedModelId);
-                changed = true;
-            }
-            if (changed)
-                _host?.NotifyCapabilitiesChanged();
-            return new CatalogRefreshResult(true, llmModels.Count, transcriptionModels.Count);
+                var models = await FetchApiModelsAsync(apiKey, ct)
+                    ?? throw new InvalidDataException("OpenAI returned no model list.");
+                CatalogRefreshResult result;
+                IPluginHostServices? hostToNotify;
+                lock (_catalogCredentialLock)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    result = StoreApiModels(models, out hostToNotify);
+                }
+
+                hostToNotify?.NotifyCapabilitiesChanged();
+                if (result is { LlmCount: 0, TranscriptionCount: 0 })
+                    throw new InvalidDataException("OpenAI returned no usable models.");
+            },
+            ex => host.Log(
+                PluginLogLevel.Warning,
+                $"OpenAI model list refresh failed ({ex.GetType().Name}). Keeping the current list."));
+    }
+
+    // The hourly check, on a timer thread.
+    private void RecheckApiModels()
+    {
+        lock (_catalogCredentialLock)
+        {
+            // A key change can start a refresh after the helper checked for one; that refresh keeps running.
+            if (_modelRefresh.Current.IsCompleted)
+                StartApiModelRefreshIfStale();
         }
     }
 
-    internal async Task<IReadOnlyList<OpenAiFetchedModel>?> FetchApiModelsAsync(
-        CancellationToken ct = default)
+    private async Task<IReadOnlyList<OpenAiFetchedModel>?> FetchApiModelsAsync(string apiKey, CancellationToken ct)
     {
-        if (!IsConfigured)
-            return null;
-
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/models");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ApiKey);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
         try
         {
@@ -1045,7 +1120,6 @@ public sealed class OpenAiPlugin
             _credentialRevision++;
             AuthMode = mode;
             _host?.SetSetting(AuthModeSettingName, mode.ToStorageValue());
-            NormalizeSelectedLlmModel(persist: true, preserveUnknownWhenCatalogUnavailable: true);
             _host?.NotifyCapabilitiesChanged();
         }
     }
@@ -1056,8 +1130,16 @@ public sealed class OpenAiPlugin
         if (SupportedModels.All(model => !string.Equals(model.Id, modelId, StringComparison.Ordinal)))
             modelId = (SupportedModels.Count > 0 ? SupportedModels[0] : null)?.Id ?? modelId;
 
-        SelectedLlmModelId = modelId;
-        _host?.SetSetting(ActiveLlmModelSettingName, modelId);
+        if (AuthMode == OpenAiAuthMode.ChatGpt)
+        {
+            _selectedChatGptModelId = modelId;
+            _host?.SetSetting(SelectedChatGptModelSettingName, modelId);
+        }
+        else
+        {
+            _selectedApiKeyModelId = modelId;
+            _host?.SetSetting(SelectedLlmModelSettingName, modelId);
+        }
     }
 
     internal void SetReasoningEffort(string effort)
@@ -1180,21 +1262,26 @@ public sealed class OpenAiPlugin
     internal async Task SetApiKeyAsync(string apiKey)
     {
         var normalized = NormalizeApiKey(apiKey);
+        bool changed;
         bool notify;
         lock (_catalogCredentialLock)
         {
             var wasConfigured = IsConfigured;
             var hadFetchedModels = _fetchedLlmModels.Count > 0 || _fetchedTranscriptionModels.Count > 0;
-            var changed = !string.Equals(ApiKey, normalized, StringComparison.Ordinal);
+            changed = !string.Equals(ApiKey, normalized, StringComparison.Ordinal);
             ApiKey = normalized;
             if (changed)
             {
                 _credentialRevision++;
+                _modelRefresh.Cancel();
+                ApiModelsFetchedAt = null;
+                // First, so the old account's lists are never saved with a date that keeps them.
+                _host?.SetSetting<DateTimeOffset?>(ApiModelsFetchedAtSettingName, null);
                 _fetchedLlmModels = [];
                 _fetchedTranscriptionModels = [];
                 _host?.SetSetting(FetchedLlmModelsSettingName, _fetchedLlmModels);
                 _host?.SetSetting(FetchedTranscriptionModelsSettingName, _fetchedTranscriptionModels);
-                ApplyTranscriptionCatalog(_fetchedTranscriptionModels, persist: true);
+                ApplyTranscriptionCatalog(_fetchedTranscriptionModels);
             }
             notify = changed && (wasConfigured != IsConfigured || hadFetchedModels);
         }
@@ -1208,6 +1295,12 @@ public sealed class OpenAiPlugin
 
             if (notify)
                 _host.NotifyCapabilitiesChanged();
+        }
+
+        if (changed)
+        {
+            lock (_catalogCredentialLock)
+                StartApiModelRefreshIfStale();
         }
     }
 
@@ -1238,17 +1331,18 @@ public sealed class OpenAiPlugin
 
     public void Dispose()
     {
+        _modelRefresh.Dispose();
         _httpClient.Dispose();
     }
 
     private IReadOnlyList<TranscriptionModelEntry> AvailableTranscriptionModelEntries =>
-        _availableTranscriptionModelEntries.Count > 0
-            ? _availableTranscriptionModelEntries
+        _availableTranscriptionModelEntries is { Count: > 0 } entries
+            ? entries
             : s_fallbackTranscriptionModelEntries;
 
     private IReadOnlyList<PluginModelInfo> AvailableChatGptModels =>
-        _fetchedChatGptModels.Count > 0
-            ? _fetchedChatGptModels
+        _fetchedChatGptModels is { Count: > 0 } models
+            ? models
                 .Select(model => new PluginModelInfo(
                     model.Slug,
                     string.IsNullOrWhiteSpace(model.DisplayName)
@@ -1258,29 +1352,22 @@ public sealed class OpenAiPlugin
             : s_fallbackChatGptModels;
 
     private TranscriptionModelEntry? SelectedModelEntry =>
-        AvailableTranscriptionModelEntries.FirstOrDefault(model =>
-            string.Equals(model.Id, SelectedModelId, StringComparison.OrdinalIgnoreCase));
+        _preferredTranscriptionModelId is null ? null : ResolveTranscriptionModel(_preferredTranscriptionModelId);
 
-    private void SelectModelCore(string modelId, bool persist)
+    private TranscriptionModelEntry ResolveTranscriptionModel(string modelId)
     {
-        var entry = AvailableTranscriptionModelEntries.FirstOrDefault(model =>
+        var models = AvailableTranscriptionModelEntries;
+        return models.FirstOrDefault(model =>
                 string.Equals(model.Id, modelId, StringComparison.OrdinalIgnoreCase))
-            ?? AvailableTranscriptionModelEntries.FirstOrDefault(model =>
+            ?? models.FirstOrDefault(model =>
                 string.Equals(
                     model.Id,
                     s_fallbackTranscriptionModelEntries[0].Id,
                     StringComparison.OrdinalIgnoreCase))
-            ?? AvailableTranscriptionModelEntries[0];
-        SelectedModelId = entry.Id;
-        _selectedApiModelName = entry.ApiModelName;
-
-        if (persist)
-            _host?.SetSetting(SelectedModelSettingName, entry.Id);
+            ?? models[0];
     }
 
-    private void ApplyTranscriptionCatalog(
-        IReadOnlyList<OpenAiFetchedModel> models,
-        bool persist)
+    private void ApplyTranscriptionCatalog(IReadOnlyList<OpenAiFetchedModel> models)
     {
         var discoveredModels = models
             .Select(model => CreateDiscoveredTranscriptionModelEntry(model.Id))
@@ -1294,9 +1381,6 @@ public sealed class OpenAiPlugin
         _availableTranscriptionModelEntries = discoveredModels.Count > 0
             ? discoveredModels
             : s_fallbackTranscriptionModelEntries;
-
-        if (SelectedModelId is not null)
-            SelectModelCore(SelectedModelId, persist);
     }
 
     private static TranscriptionModelEntry? CreateDiscoveredTranscriptionModelEntry(string modelId)
@@ -1495,11 +1579,14 @@ public sealed class OpenAiPlugin
         host.SetSetting(OAuthExpiresAtSettingName, credentials.ExpiresAt);
         host.SetSetting(OAuthClientIdSettingName, credentials.ClientId);
         host.SetSetting(OAuthGrantedScopesSettingName, credentials.GrantedScopes);
-        NormalizeSelectedLlmModel(
-            persist: true,
-            preserveUnknownWhenCatalogUnavailable: !string.IsNullOrWhiteSpace(credentials.AccessToken)
-                || !string.IsNullOrWhiteSpace(credentials.RefreshToken),
-            mode: OpenAiAuthMode.ChatGpt);
+        // Signed out: a model only the old account's list offered would otherwise stay in use.
+        if (string.IsNullOrWhiteSpace(credentials.AccessToken)
+            && string.IsNullOrWhiteSpace(credentials.RefreshToken)
+            && !IsListed(AvailableChatGptModels, _selectedChatGptModelId))
+        {
+            _selectedChatGptModelId = AvailableChatGptModels[0].Id;
+            host.SetSetting(SelectedChatGptModelSettingName, _selectedChatGptModelId);
+        }
         host.NotifyCapabilitiesChanged();
     }
 
@@ -1522,37 +1609,34 @@ public sealed class OpenAiPlugin
             : ChatCompletionTemperature(modelId, reasoningEffort);
     }
 
-    private void NormalizeSelectedLlmModel(
-        bool persist,
-        bool preserveUnknownWhenCatalogUnavailable = false,
-        OpenAiAuthMode? mode = null)
+    // The saved model while the list offers it. Without a fetched list nothing says it is gone, so it stays.
+    private string ResolveLlmModel(OpenAiAuthMode mode)
     {
-        var targetMode = mode ?? AuthMode;
-        var available = GetSupportedModels(targetMode);
-        if (available.Count == 0)
-            return;
+        var isChatGpt = mode == OpenAiAuthMode.ChatGpt;
+        var saved = SavedLlmModelId(mode);
+        var hasFetchedCatalog = isChatGpt ? _fetchedChatGptModels.Count > 0 : _fetchedLlmModels.Count > 0;
+        var available = GetSupportedModels(mode);
+        if (saved is not null && (!hasFetchedCatalog || IsListed(available, saved)))
+            return saved;
 
-        var isChatGpt = targetMode == OpenAiAuthMode.ChatGpt;
-        var selected = isChatGpt ? _selectedChatGptModelId : _selectedApiKeyModelId;
-        var hasFetchedCatalog = isChatGpt
-            ? _fetchedChatGptModels.Count > 0
-            : _fetchedLlmModels.Count > 0;
-        if (string.IsNullOrWhiteSpace(selected)
-            || (!preserveUnknownWhenCatalogUnavailable || hasFetchedCatalog)
-            && available.All(model =>
-                !string.Equals(model.Id, selected, StringComparison.Ordinal)))
-        {
-            selected = available[0].Id;
-        }
-
-        if (isChatGpt)
-            _selectedChatGptModelId = selected;
-        else
-            _selectedApiKeyModelId = selected;
-
-        if (persist)
-            _host?.SetSetting(isChatGpt ? SelectedChatGptModelSettingName : SelectedLlmModelSettingName, selected);
+        // The API-key list is sorted by id, so its first entry is only the last resort.
+        var preferred = isChatGpt
+            ? null
+            : s_fallbackLlmModels.FirstOrDefault(model => IsListed(available, model.Id));
+        return (preferred ?? available[0]).Id;
     }
+
+    private static bool IsListed(IReadOnlyList<PluginModelInfo> models, string? id) =>
+        models.Any(model => string.Equals(model.Id, id, StringComparison.Ordinal));
+
+    // The pane saves every field back. The model in use may only stand in for the saved one, and a refresh
+    // may have dropped the shown one, so neither may replace a saved choice.
+    private static bool IsNewChoice(
+        string? value,
+        string? saved,
+        string? inUse,
+        IReadOnlyList<PluginModelInfo> models) =>
+        value?.Trim() is { } id && (saved is null || id != inUse) && IsListed(models, id);
 
     private static DateTimeOffset? LoadExpiresAt(IPluginHostServices host)
     {
@@ -1761,12 +1845,12 @@ public sealed class OpenAiPlugin
                 await SetApiKeyAsync(value ?? string.Empty);
                 break;
             case SelectedModelSettingName:
-                if (!string.IsNullOrWhiteSpace(value))
-                    SelectModel(value);
+                if (IsNewChoice(value, _preferredTranscriptionModelId, SelectedModelId, TranscriptionModels))
+                    SelectModel(value!.Trim());
                 break;
             case SelectedLlmModelSettingName:
-                if (!string.IsNullOrWhiteSpace(value))
-                    SelectLlmModel(value);
+                if (IsNewChoice(value, SavedLlmModelId(AuthMode), SelectedLlmModelId, SupportedModels))
+                    SelectLlmModel(value!);
                 break;
             case ReasoningEffortSettingName:
                 if (!string.IsNullOrWhiteSpace(value))

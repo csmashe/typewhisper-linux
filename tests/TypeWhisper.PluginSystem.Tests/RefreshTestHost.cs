@@ -16,11 +16,15 @@ internal sealed class RefreshTestHost : IPluginHostServices
     public Dictionary<string, string?> Secrets { get; } = [];
     public string? FailingSettingKey { get; set; }
 
-    public Task StoreSecretAsync(string key, string value)
+    /// <summary>Runs before a key is stored, so a test can hold a key change open.</summary>
+    public Func<Task>? BeforeSecretStored { get; set; }
+
+    public async Task StoreSecretAsync(string key, string value)
     {
+        if (BeforeSecretStored is { } wait)
+            await wait();
         lock (_gate)
             Secrets[key] = value;
-        return Task.CompletedTask;
     }
 
     public Task<string?> LoadSecretAsync(string key)

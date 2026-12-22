@@ -218,7 +218,7 @@ public class OpenRouterPluginTests
     }
 
     [Fact]
-    public async Task ActivateAsync_RestoresFetchedTranscriptionModelsAndNormalizesStaleSelection()
+    public async Task ActivateAsync_RestoresFetchedTranscriptionModelsAndKeepsTheSavedSelection()
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "openrouter-key" } };
         host.SetSetting("fetchedTranscriptionModels", new List<OpenRouterFetchedModel>
@@ -233,7 +233,7 @@ public class OpenRouterPluginTests
 
         Assert.Equal("a/stt", sut.SelectedModelId);
         Assert.Equal(["a/stt", "z/stt"], sut.TranscriptionModels.Select(m => m.Id).ToArray());
-        Assert.Equal("a/stt", host.GetSetting<string>("selectedTranscriptionModel"));
+        Assert.Equal("missing/stt", host.GetSetting<string>("selectedTranscriptionModel"));
     }
 
     [Fact]
@@ -307,7 +307,7 @@ public class OpenRouterPluginTests
     }
 
     [Fact]
-    public async Task ActivateAsync_RestoresFetchedModelsAndNormalizesStaleSelection()
+    public async Task ActivateAsync_RestoresFetchedModelsAndKeepsTheSavedSelection()
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "openrouter-key" } };
         host.SetSetting("fetchedModels", new List<OpenRouterFetchedModel>
@@ -324,7 +324,7 @@ public class OpenRouterPluginTests
         Assert.Equal(
             ["openrouter/free", "a/model", "z/model"],
             sut.SupportedModels.Select(m => m.Id).ToArray());
-        Assert.Equal("openrouter/free", host.GetSetting<string>("selectedLlmModel"));
+        Assert.Equal("missing/model", host.GetSetting<string>("selectedLlmModel"));
     }
 
     [Fact]
