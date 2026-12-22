@@ -753,7 +753,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             committedOutputPath = outputPath;
 
             string? sourceDeletionError = null;
-            if (run.Options.DeleteSource)
+            if (run.Options.DeleteSource && result.Warning is null)
             {
                 // The export write ignores the token; re-check so a Stop that lands mid-commit
                 // can't still delete the source.
@@ -791,7 +791,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
                     ProcessedAtUtc = DateTime.UtcNow,
                     OutputPath = outputPath,
                     Success = true,
-                    ErrorMessage = sourceDeletionError,
+                    ErrorMessage = result.Warning ?? sourceDeletionError,
                 }
             );
         }

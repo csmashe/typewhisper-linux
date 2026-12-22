@@ -34,9 +34,11 @@ public sealed record FileTranscriptionProcessProgress(
     string StatusText
 );
 
+/// <param name="SpeakerLabelError">Why a requested speaker labelling left the text unlabelled, else null.</param>
 public sealed record FileTranscriptionProcessResult(
     TranscriptionResult RawResult,
-    string ProcessedText
+    string ProcessedText,
+    string? SpeakerLabelError = null
 );
 
 public sealed class FileTranscriptionProcessor(
@@ -236,7 +238,9 @@ public sealed class FileTranscriptionProcessor(
             ShortUtterancePunctuationEnabled = currentSettings.ShortUtterancePunctuationEnabled,
         };
 
-        if (diarizer is not null)
+        string? speakerLabelError = null;
+        // Silence has no words to label.
+        if (diarizer is not null && !string.IsNullOrWhiteSpace(pluginResult.Text))
         {
             // Engines without segments, such as Parakeet, still time their tokens; words carry the labels then.
             var timed = result.Segments.Count > 0
@@ -247,10 +251,12 @@ public sealed class FileTranscriptionProcessor(
             if (timed.Count == 0)
             {
                 Trace.WriteLine("[FileTranscription] No speaker labels: the engine reported no segment or token timing.");
+                speakerLabelError = Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"];
             }
             else if (!SpeakerAttribution.Covers(timed, result.Segments.Count > 0 ? result.Text : pluginResult.Text))
             {
                 Trace.WriteLine("[FileTranscription] No speaker labels: the engine's timing leaves part of the text untimed.");
+                speakerLabelError = Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"];
             }
             else
             {
@@ -269,6 +275,7 @@ public sealed class FileTranscriptionProcessor(
                 catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
                 {
                     Trace.WriteLine($"[FileTranscription] No speaker labels: diarization failed: {ex.Message}");
+                    speakerLabelError = ex.Message;
                 }
 
                 // Without any speech turn there is nothing to label; the regular transcript stays.
@@ -299,6 +306,8 @@ public sealed class FileTranscriptionProcessor(
                         await SpeakerTranscriptAsync(refined ?? labelled, speakerOptions, cancellationToken)
                     );
                 }
+
+                speakerLabelError ??= Loc.Instance["FileTranscription.SpeakerLabelsNoVoices"];
             }
         }
 
@@ -308,7 +317,7 @@ public sealed class FileTranscriptionProcessor(
             cancellationToken
         );
 
-        return new FileTranscriptionProcessResult(result, pipelineResult.Text);
+        return new FileTranscriptionProcessResult(result, pipelineResult.Text, speakerLabelError);
     }
 
     // Runs after the transcription lease ends, so a dictation can load its model meanwhile.

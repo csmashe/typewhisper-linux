@@ -2,6 +2,7 @@ using Moq;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Vocabulary;
 using TypeWhisper.Linux.Tests.Vocabulary;
 using TypeWhisper.PluginSDK;
@@ -45,6 +46,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
             p => p.ProcessAsync(It.IsAny<string>(), It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()),
             Times.Exactly(3)
         );
+        Assert.Null(result.SpeakerLabelError);
     }
 
     [Fact]
@@ -57,6 +59,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.All(result.RawResult.Segments, segment => Assert.Null(segment.Speaker));
         Assert.Equal(0, diarizer.Samples);
+        Assert.Null(result.SpeakerLabelError);
     }
 
     [Fact]
@@ -151,6 +154,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
             p => p.ProcessAsync(It.IsAny<string>(), It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()),
             Times.Once
         );
+        Assert.Equal(Loc.Instance["FileTranscription.SpeakerLabelsNoVoices"], result.SpeakerLabelError);
     }
 
     [Fact]
@@ -163,6 +167,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.Equal(0, diarizer.Samples);
+        Assert.Equal(Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"], result.SpeakerLabelError);
     }
 
     [Fact]
@@ -174,6 +179,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.All(result.RawResult.Segments, segment => Assert.Null(segment.Speaker));
+        Assert.Equal("boom", result.SpeakerLabelError);
     }
 
     [Fact]
@@ -185,6 +191,15 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.Equal(0, diarizer.Samples);
+        Assert.Equal(Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"], result.SpeakerLabelError);
+    }
+
+    [Fact]
+    public async Task LabelSpeakers_WithSilence_ReportsNoError()
+    {
+        var (result, _, _) = await ProcessAsync([], new FakeDiarizer([]), labelSpeakers: true, text: "");
+
+        Assert.Null(result.SpeakerLabelError);
     }
 
     [Fact]

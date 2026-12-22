@@ -173,6 +173,79 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("boom", true)]
+    [InlineData(null, false)]
+    public async Task WatchFolder_WithDeleteSource_KeepsTheRecordingWhenSpeakerLabelsAreMissing(string? labelError, bool kept)
+    {
+        var watchPath = Path.Join(_tempDir, "speaker-labels-watch");
+        Directory.CreateDirectory(watchPath);
+        var sourcePath = Path.Join(watchPath, "meeting.wav");
+        File.WriteAllBytes(sourcePath, [1, 2, 3]);
+        var plugin = new FakeTranscriptionPlugin("com.test.speaker-labels", "speaker-labels");
+        var pluginManager = CreatePluginManager(plugin);
+        await pluginManager.EnablePluginAsync(plugin.PluginId);
+        var settings = CreateSettingsWithWatchFolder(watchPath, autoStart: true);
+        settings.Save(
+            settings.Current with
+            {
+                SelectedModelId = plugin.FullModelId,
+                WatchFolderOutputPath = Path.Join(_tempDir, "speaker-labels-output"),
+                WatchFolderDeleteSource = true,
+            }
+        );
+        var watchFolder = new WatchFolderService(Path.Join(_tempDir, "speaker-labels-data"));
+        var completion = new TaskCompletionSource<WatchFolderHistoryItem>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        watchFolder.FileProcessed += (_, item) => completion.TrySetResult(item);
+        var vm = CreateViewModel(
+            settings,
+            new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(labelError))),
+            watchFolder,
+            pluginManager: pluginManager
+        );
+
+        try
+        {
+            vm.TryAutoStartWatchFolder();
+
+            var item = await completion.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.True(item.Success);
+            Assert.True(File.Exists(item.OutputPath));
+            Assert.Equal(kept, item.ShowsWarning);
+            Assert.Equal(
+                labelError is null ? null : Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", labelError),
+                item.ErrorMessage
+            );
+            Assert.Equal(kept, File.Exists(sourcePath));
+        }
+        finally
+        {
+            await watchFolder.StopAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            await watchFolder.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task QueueItem_WithoutRequestedSpeakerLabels_SaysWhy()
+    {
+        var vm = CreateViewModel(processor: new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult("boom"))));
+
+        var item = await StartAndWaitForTerminalAsync(vm, "meeting.wav");
+        var reason = Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", "boom");
+
+        Assert.Equal(FileTranscriptionQueueItemStatus.Completed, item.Status);
+        Assert.EndsWith(reason, item.StatusText);
+        // A UI-language switch rebuilds the text.
+        item.RefreshLocalizedText();
+        Assert.EndsWith(reason, item.StatusText);
+    }
+
+    private static FileTranscriptionProcessResult UnlabelledResult(string? labelError) =>
+        new(new TranscriptionResult { Text = "transcribed" }, "transcribed", labelError);
+
     [Fact]
     public async Task AutoStart_WhenDefaultSelectedEngineIsUnavailableButAnotherEngineExists_RetriesWithoutCallingProcessor()
     {

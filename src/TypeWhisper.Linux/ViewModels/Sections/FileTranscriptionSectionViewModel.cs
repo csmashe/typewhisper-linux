@@ -399,16 +399,9 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
                     item.DetectedLanguage = result.RawResult.DetectedLanguage;
                     item.ProcessingTime = result.RawResult.ProcessingTime;
                     item.AudioDuration = result.RawResult.Duration;
+                    item.SpeakerLabelError = result.SpeakerLabelError;
                     item.RefreshExportState();
-                    SetStatus(
-                        item,
-                        FileTranscriptionQueueItemStatus.Completed,
-                        Loc.Instance.GetString(
-                            "FileTranscription.DoneIn",
-                            result.RawResult.ProcessingTime,
-                            result.RawResult.Duration
-                        )
-                    );
+                    SetStatus(item, FileTranscriptionQueueItemStatus.Completed, item.CompletedStatusText());
                 }
                 catch (Exception) when (
                     item.Cancellation.Token.IsCancellationRequested
@@ -610,7 +603,10 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
                 result.RawResult.ProcessingTime,
                 result.RawResult.Segments,
                 CleanSettingValue(_settings.Current.WatchFolderEngineOverride),
-                CleanSettingValue(_settings.Current.WatchFolderModelOverride)
+                CleanSettingValue(_settings.Current.WatchFolderModelOverride),
+                result.SpeakerLabelError is { } labelError
+                    ? Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", labelError)
+                    : null
             );
         }
         finally

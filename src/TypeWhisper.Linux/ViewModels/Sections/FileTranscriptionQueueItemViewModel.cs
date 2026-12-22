@@ -104,13 +104,20 @@ public sealed partial class FileTranscriptionQueueItemViewModel : ObservableObje
                 StatusText = Loc.Instance["FileTranscription.Cancelled"];
                 break;
             case FileTranscriptionQueueItemStatus.Completed:
-                StatusText = Loc.Instance.GetString(
-                    "FileTranscription.DoneIn",
-                    ProcessingTime,
-                    AudioDuration
-                );
+                StatusText = CompletedStatusText();
                 break;
         }
+    }
+
+    /// <summary>Why the finished transcript has no requested speaker labels, or null.</summary>
+    public string? SpeakerLabelError { get; set; }
+
+    internal string CompletedStatusText()
+    {
+        var done = Loc.Instance.GetString("FileTranscription.DoneIn", ProcessingTime, AudioDuration);
+        return SpeakerLabelError is null
+            ? done
+            : done + " " + Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", SpeakerLabelError);
     }
 
     partial void OnStatusChanged(FileTranscriptionQueueItemStatus value)
