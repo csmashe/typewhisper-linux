@@ -51,6 +51,9 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
     // Bumped on key change or deactivation so an in-flight refresh cannot commit.
     private long _catalogGeneration;
 
+    // Above zero while a new key is stored; ApiKey is still the old one, so no list may be saved.
+    private int _pendingKeyChanges;
+
     public ClaudePlugin()
         : this(
             new HttpClient { Timeout = TimeSpan.FromSeconds(60) },
@@ -466,26 +469,38 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
                 _host?.SetSetting<DateTimeOffset?>(ModelsFetchedAtSettingKey, null);
                 _host?.SetSetting(FetchedModelsSettingKey, new List<ClaudeModel>());
                 _catalogGeneration++;
+                _pendingKeyChanges++;
                 _modelRefresh.Cancel();
             }
         }
 
-        if (_host is not null)
+        try
         {
-            if (string.IsNullOrEmpty(trimmed))
-                await _host.DeleteSecretAsync("api-key");
-            else
-                await _host.StoreSecretAsync("api-key", trimmed);
-        }
-
-        if (changed)
-        {
-            lock (_catalogLock)
+            if (_host is not null)
             {
-                _catalogGeneration++;
-                ApiKey = normalized;
-                SetCatalog([], null);
-                _modelRefresh.Cancel();
+                if (string.IsNullOrEmpty(trimmed))
+                    await _host.DeleteSecretAsync("api-key");
+                else
+                    await _host.StoreSecretAsync("api-key", trimmed);
+            }
+
+            if (changed)
+            {
+                lock (_catalogLock)
+                {
+                    _catalogGeneration++;
+                    ApiKey = normalized;
+                    SetCatalog([], null);
+                    _modelRefresh.Cancel();
+                }
+            }
+        }
+        finally
+        {
+            if (changed)
+            {
+                lock (_catalogLock)
+                    _pendingKeyChanges--;
             }
         }
 
@@ -633,7 +648,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
     // Tests await it.
     internal Task ModelRefreshTask => _modelRefresh.Current;
 
-    // Commits only when no key change or deactivation happened since the refresh began.
+    // Commits only when no key change or deactivation is under way or happened since the refresh began.
     // A background result is also dropped once it was cancelled, e.g. by a validation loading the same list.
     private bool TryCommitCatalog(
         List<ClaudeModel> models, long generation, string apiKey, bool automatic = false, CancellationToken ct = default)
@@ -644,6 +659,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         {
             if (_host is null
                 || (automatic && ct.IsCancellationRequested)
+                || _pendingKeyChanges > 0
                 || generation != _catalogGeneration
                 || !string.Equals(ApiKey, apiKey, StringComparison.Ordinal))
             {

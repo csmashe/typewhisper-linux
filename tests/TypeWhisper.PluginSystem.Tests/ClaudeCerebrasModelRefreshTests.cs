@@ -185,6 +185,7 @@ public abstract class ModelRefreshTests
         await sut.Refresh;
 
         Assert.Equal([KeyA], handler.Keys);
+        Assert.Equal($"model-{KeyA}", Assert.Single(sut.Models));
         Assert.Equal(KeyA, await sut.Settings.GetSettingValueAsync("api-key"));
     }
 
@@ -222,6 +223,34 @@ public abstract class ModelRefreshTests
 
         Assert.Equal([KeyA, KeyB], handler.Keys);
         Assert.Equal($"model-{KeyB}", Assert.Single(sut.Models));
+    }
+
+    [Fact]
+    public async Task RefreshDuringAKeySave_IsNotLoadedUnderTheNewKeyAfterARestart()
+    {
+        var clock = new SteppingClock(Start);
+        // The new key's own refresh fails, so only a list saved by the old key could survive.
+        var handler = new CatalogHandler { ModelsFor = key => key == KeyA ? [$"model-{KeyA}"] : [] };
+        var host = HostWithList(Start);
+        using var sut = Create(handler, clock);
+        await sut.Plugin.ActivateAsync(host.Object);
+        var secretWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.SecretWrite = secretWrite.Task;
+
+        var keyChange = sut.Settings.SetSettingValueAsync("api-key", KeyB);
+        clock.Advance(TimeSpan.FromHours(24));
+        await sut.Refresh;
+        Assert.Equal([KeyA], handler.Keys);
+        secretWrite.SetResult();
+        await keyChange;
+        await sut.Refresh;
+
+        using var restarted = Create(handler, clock);
+        await restarted.Plugin.ActivateAsync(host.Object);
+        await restarted.Refresh;
+
+        Assert.DoesNotContain($"model-{KeyA}", restarted.Models);
+        Assert.Equal([KeyA, KeyB, KeyB], handler.Keys);
     }
 
     [Fact]
@@ -318,12 +347,12 @@ public abstract class ModelRefreshTests
             mock.Setup(h => h.LoadSecretAsync(It.IsAny<string>()))
                 .ReturnsAsync((string key) => Secrets.GetValueOrDefault(key));
             mock.Setup(h => h.StoreSecretAsync(It.IsAny<string>(), It.IsAny<string>()))
-                .Returns((string key, string value) =>
+                .Returns(async (string key, string value) =>
                 {
                     if (FailSecretWrites)
                         throw new IOException("Secret store unavailable.");
+                    await SecretWrite;
                     Secrets[key] = value;
-                    return Task.CompletedTask;
                 });
             mock.Setup(h => h.Log(It.IsAny<PluginLogLevel>(), It.IsAny<string>()))
                 .Callback((PluginLogLevel level, string _) => LogLevels.Add(level));
@@ -339,6 +368,7 @@ public abstract class ModelRefreshTests
         public Dictionary<string, string> Secrets { get; } = [];
         public List<PluginLogLevel> LogLevels { get; } = [];
         public bool FailSecretWrites { get; set; }
+        public Task SecretWrite { get; set; } = Task.CompletedTask;
         public int CapabilityChanges { get; private set; }
         public int SettingWrites { get; private set; }
 
