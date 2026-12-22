@@ -1166,6 +1166,7 @@
   "Prompts.NoProvider": "LLMプロバイダーが設定されていません",
   "Prompts.NoProviderConfigure": "利用できるAIプロバイダーがありません。拡張機能でAPIキーを設定するか、認証済みのCLIにサインインしてください。",
   "Prompts.Provider": "プロバイダー",
+  "Prompts.ModelNotListedFormat": "{0}（モデル一覧にないため{1}を使用）",
   "Prompts.ProviderUnavailableFormat": "{0}（利用できません）",
   "Prompts.ProviderWarning": "拡張機能でプロバイダーを有効にしてください。APIキーを追加するか、認証済みのCLIにサインインします。",
   "Prompts.SaveFailed": "プロンプトアクションを保存できませんでした：{0}",

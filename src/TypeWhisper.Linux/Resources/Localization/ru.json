@@ -1166,6 +1166,7 @@
   "Prompts.NoProvider": "LLM-провайдер не настроен",
   "Prompts.NoProviderConfigure": "Нет доступного ИИ-провайдера. Укажите API-ключ или войдите в аутентифицированную CLI в разделе «Расширения».",
   "Prompts.Provider": "Провайдер",
+  "Prompts.ModelNotListedFormat": "{0} (нет в списке моделей, используется {1})",
   "Prompts.ProviderUnavailableFormat": "{0} (недоступен)",
   "Prompts.ProviderWarning": "Включите провайдера в разделе «Расширения»: добавьте API-ключ или войдите в аутентифицированную CLI.",
   "Prompts.SaveFailed": "Не удалось сохранить промпт-действия: {0}",
