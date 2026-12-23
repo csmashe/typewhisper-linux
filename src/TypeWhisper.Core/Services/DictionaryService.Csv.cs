@@ -80,11 +80,9 @@ public sealed partial class DictionaryService
         {
             imported = 0;
             var startIndex = LooksLikeHeader(rows[0]) ? 1 : 0;
-            // Our own exports list every entry once. In other files the first term and the last correction
-            // for the same text win.
-            var isOwnExport = startIndex == 1
-                              && rows[0].Count > ExactTextColumn
-                              && rows[0][ExactTextColumn].Equals(ExactTextHeader, StringComparison.OrdinalIgnoreCase);
+            var hasExactText = startIndex == 1
+                               && rows[0].Count > ExactTextColumn
+                               && rows[0][ExactTextColumn].Equals(ExactTextHeader, StringComparison.OrdinalIgnoreCase);
             var incoming = new List<DictionaryEntry>();
             var incomingIndexes = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
 
@@ -103,7 +101,10 @@ public sealed partial class DictionaryService
                     continue;
                 }
 
-                var exactText = isOwnExport && row.Count > ExactTextColumn ? row[ExactTextColumn] : string.Empty;
+                var exactText = hasExactText && row.Count > ExactTextColumn ? row[ExactTextColumn] : string.Empty;
+                // Every exported row has a value here and is an entry of its own. Among other rows for the
+                // same text, the first term and the last correction win.
+                var isExportedRow = !string.IsNullOrWhiteSpace(exactText);
                 var emptyReplacement = exactText.Equals(ExactTextEmptyReplacement, StringComparison.OrdinalIgnoreCase);
                 var isExact = emptyReplacement || exactText.Equals(bool.TrueString, StringComparison.OrdinalIgnoreCase);
 
@@ -120,7 +121,7 @@ public sealed partial class DictionaryService
                 var text = isExact ? cell : cell.Trim();
                 var replacement = text.Length > 0 || emptyReplacement ? text : null;
 
-                if (!isOwnExport)
+                if (!isExportedRow)
                 {
                     if (entryType != DictionaryEntryType.Correction)
                     {
@@ -148,27 +149,29 @@ public sealed partial class DictionaryService
                     CtcMinSimilarity = DictionaryEntry.SanitizeCtcSimilarity(ReadFloat(row, 10)),
                 };
 
-                if (!isOwnExport)
+                if (!incomingIndexes.TryGetValue(original, out var indexes))
                 {
-                    if (!incomingIndexes.TryGetValue(original, out var indexes))
-                    {
-                        incomingIndexes[original] = indexes = [];
-                    }
+                    incomingIndexes[original] = indexes = [];
+                }
 
-                    var duplicate = indexes.FindIndex(index => IsSameEntry(incoming[index], entry));
+                if (!isExportedRow)
+                {
+                    var duplicate = indexes
+                        .Where(index => IsSameEntry(incoming[index], entry))
+                        .OrderByDescending(index => incoming[index].Original == original)
+                        .FirstOrDefault(-1);
                     if (duplicate >= 0)
                     {
                         if (entryType == DictionaryEntryType.Correction)
                         {
-                            incoming[indexes[duplicate]] = entry;
+                            incoming[duplicate] = entry;
                         }
 
                         continue;
                     }
-
-                    indexes.Add(incoming.Count);
                 }
 
+                indexes.Add(incoming.Count);
                 incoming.Add(entry);
             }
 
@@ -252,7 +255,9 @@ public sealed partial class DictionaryService
 
     private static bool IsUnchanged(DictionaryEntry existing, DictionaryEntry incoming)
     {
+        // A correction that ignores case is the same in any spelling; a term is not.
         return IsSameEntry(existing, incoming)
+               && (existing.EntryType == DictionaryEntryType.Correction || existing.Original == incoming.Original)
                && existing.Replacement == incoming.Replacement
                && existing.CaseSensitive == incoming.CaseSensitive
                && existing.IsEnabled == incoming.IsEnabled

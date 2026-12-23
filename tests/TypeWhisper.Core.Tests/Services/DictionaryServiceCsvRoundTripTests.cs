@@ -132,6 +132,51 @@ public sealed class DictionaryServiceCsvRoundTripTests : IDisposable
     }
 
     [Fact]
+    public void Import_RestoresTheMissingSpellingOfATerm()
+    {
+        AddTerm("Polish");
+        AddTerm("polish");
+        var csv = _sut.ExportToCsv();
+        _sut.DeleteEntry(_sut.Entries[0].Id);
+
+        Assert.Equal(1, _sut.ImportFromCsv(csv));
+        Assert.Equal(["polish", "Polish"], _sut.Entries.Select(entry => entry.Original));
+    }
+
+    [Theory]
+    [InlineData("Correction,us,all of us")]
+    [InlineData("Correction,us,all of us,True,True,False,0,Import,False,False,,")]
+    public void Import_RowAddedToAnExportReplacesTheRowForTheSameText(string row)
+    {
+        AddCasePair();
+        var csv = _sut.ExportToCsv() + row;
+
+        Assert.Equal(1, _sut.ImportFromCsv(csv));
+        Assert.Equal("United States and all of us", _sut.PreviewCorrections("US and us"));
+        Assert.Equal(2, _sut.Entries.Count);
+        Assert.Equal(0, _sut.ImportFromCsv(csv));
+
+        var restored = EmptyProfile();
+        Assert.Equal(2, restored.ImportFromCsv(csv));
+        Assert.Equal("United States and all of us", restored.PreviewCorrections("US and us"));
+    }
+
+    [Theory]
+    [InlineData("Correction,foo,")]
+    [InlineData("Correction,foo,,False,True,False,0,Import,False,False,,")]
+    public void Import_BlankRowAddedToAnExportChangesNothing(string row)
+    {
+        AddCorrection("foo", "bar");
+        var csv = _sut.ExportToCsv() + row;
+
+        Assert.Equal(0, _sut.ImportFromCsv(csv));
+
+        var restored = EmptyProfile();
+        Assert.Equal(1, restored.ImportFromCsv(csv));
+        Assert.Equal("a bar b", restored.PreviewCorrections("a foo b"));
+    }
+
+    [Fact]
     public void Import_KeepsAnOriginalWithOuterSpacesApart()
     {
         _sut.UpsertCorrection(" dash ", "x", caseSensitive: false);
