@@ -250,7 +250,12 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
     public ModelStatus GetStatus(string modelId)
     {
-        if (_modelStatuses.TryGetValue(modelId, out var tracked))
+        var plugin = GetTranscriptionPlugin(modelId);
+        var cloudPlugin = plugin is { SupportsModelDownload: false } ? plugin : null;
+        // A cloud plugin can lose or gain its key or address after the load that recorded the status.
+        if (_modelStatuses.TryGetValue(modelId, out var tracked)
+            && !(tracked.Type == ModelStatusType.Ready && cloudPlugin is { IsConfigured: false })
+            && !(cloudPlugin is { IsConfigured: true } && tracked.ErrorMessage == NotConfiguredMessage(cloudPlugin)))
         {
             return tracked;
         }
@@ -260,15 +265,10 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             return ModelStatus.NotDownloaded;
         }
 
-        if (_activeModelId == modelId)
+        if (_activeModelId == modelId && cloudPlugin is null)
         {
             return ModelStatus.Ready;
         }
-
-        var (pluginId, pluginModelId) = ParsePluginModelId(modelId);
-        var plugin = PluginManager.TranscriptionEngines.FirstOrDefault(e =>
-            e.GetTranscriptionSelectionId() == pluginId
-        );
 
         if (plugin is null)
         {
@@ -277,13 +277,16 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         if (plugin.SupportsModelDownload)
         {
-            return plugin.IsModelDownloaded(pluginModelId)
+            return plugin.IsModelDownloaded(ParsePluginModelId(modelId).ModelId)
                 ? ModelStatus.Ready
                 : ModelStatus.NotDownloaded;
         }
 
         return plugin.IsConfigured ? ModelStatus.Ready : ModelStatus.NotDownloaded;
     }
+
+    private static string NotConfiguredMessage(ITranscriptionEngineRole plugin) =>
+        $"{plugin.ProviderDisplayName}: not configured (missing API key or model).";
 
     /// <summary>The status an operation recorded, without <see cref="GetStatus" />'s disk check.</summary>
     public ModelStatus? GetTrackedStatus(string modelId) => _modelStatuses.GetValueOrDefault(modelId);
@@ -1256,9 +1259,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         if (plugin is { IsConfigured: false, SupportsModelDownload: false })
         {
-            throw new InvalidOperationException(
-                $"{plugin.ProviderDisplayName}: not configured (missing API key or model)."
-            );
+            throw new InvalidOperationException(NotConfiguredMessage(plugin));
         }
 
         CancelAutoUnload();
