@@ -970,6 +970,8 @@
   "Plugins.PageNotFoundTitle": "プラグインが見つかりません",
   "Plugins.SettingsSaved": "設定を保存しました。",
   "Plugins.SettingsSaveFailed": "設定を保存できませんでした。詳細はエラーログを確認してください。",
+  "Plugins.SwitchOnToChangeSettings": "設定を変更するには、プラグインを有効にしてください。",
+  "Plugins.SwitchOnToSaveChanges": "これらの変更は保存されていません。保存するには、プラグインを有効にしてください。",
   "Plugins.SummaryFailed": " · {0}個の読み込みに失敗",
   "Plugins.SummaryLoaded": "{0}個のプラグインを読み込みました",
   "Plugins.TabDisabled": "無効（{0}）",

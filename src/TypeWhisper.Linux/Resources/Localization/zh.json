@@ -970,6 +970,8 @@
   "Plugins.PageNotFoundTitle": "未找到插件",
   "Plugins.SettingsSaved": "设置已保存。",
   "Plugins.SettingsSaveFailed": "无法保存设置。详情请查看错误日志。",
+  "Plugins.SwitchOnToChangeSettings": "启用插件后才能更改其设置。",
+  "Plugins.SwitchOnToSaveChanges": "这些更改尚未保存。启用插件后才能保存。",
   "Plugins.SummaryFailed": " · {0}个加载失败",
   "Plugins.SummaryLoaded": "已加载{0}个插件",
   "Plugins.TabDisabled": "已禁用（{0}）",

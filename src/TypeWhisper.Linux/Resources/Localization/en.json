@@ -970,6 +970,8 @@
   "Plugins.PageNotFoundTitle": "Plugin not found",
   "Plugins.SettingsSaved": "Settings saved.",
   "Plugins.SettingsSaveFailed": "Settings could not be saved. See the error log for details.",
+  "Plugins.SwitchOnToChangeSettings": "Switch the plugin on to change its settings.",
+  "Plugins.SwitchOnToSaveChanges": "These changes are not saved. Switch the plugin on to save them.",
   "Plugins.SummaryFailed": " · {0} failed to load",
   "Plugins.SummaryLoaded": "{0} plugin(s) loaded",
   "Plugins.TabDisabled": "Disabled ({0})",

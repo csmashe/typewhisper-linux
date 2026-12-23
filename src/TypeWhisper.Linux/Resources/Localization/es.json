@@ -970,6 +970,8 @@
   "Plugins.PageNotFoundTitle": "Plugin no encontrado",
   "Plugins.SettingsSaved": "Ajustes guardados.",
   "Plugins.SettingsSaveFailed": "No se pudieron guardar los ajustes. Consulte el registro de errores para más detalles.",
+  "Plugins.SwitchOnToChangeSettings": "Activa el plugin para cambiar sus ajustes.",
+  "Plugins.SwitchOnToSaveChanges": "Estos cambios no se han guardado. Activa el plugin para guardarlos.",
   "Plugins.SummaryFailed": " · {0} sin cargar",
   "Plugins.SummaryLoaded": "{0} plugin(s) cargado(s)",
   "Plugins.TabDisabled": "Desactivados ({0})",

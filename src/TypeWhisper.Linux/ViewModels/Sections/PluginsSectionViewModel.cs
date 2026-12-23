@@ -32,6 +32,14 @@ public partial class PluginsSectionViewModel : ObservableObject
     // Keyed by instance like _runningActions: a reload must not inherit the old instance's refresh.
     private readonly Dictionary<string, LoadedPlugin> _refreshingModelPlugins = new(StringComparer.Ordinal);
 
+    // These two write their own files while off. Others get their storage on activation and skip the
+    // write without an error, and nothing in the plugin interface tells the two apart.
+    private static readonly HashSet<string> s_storesSettingsWhileOff = new(StringComparer.Ordinal)
+    {
+        "com.typewhisper.script",
+        "com.typewhisper.webhook",
+    };
+
     // Bumped by every page navigation so an older reveal still waiting for plugins to load
     // does not act after a newer one. UI thread only.
     private int _revealVersion;
@@ -165,7 +173,14 @@ public partial class PluginsSectionViewModel : ObservableObject
                 && ReferenceEquals(existingRow.LoadedPlugin, plugin)
             )
             {
-                existingRow.IsEnabled = _pluginManager.IsEnabled(plugin.Manifest.Id);
+                var isEnabled = _pluginManager.IsEnabled(plugin.Manifest.Id);
+                if (isEnabled && existingRow.ShowsUnsavedWhileOffHint)
+                {
+                    // An earlier "Settings saved." would reappear next to values that are not saved.
+                    existingRow.Status = DefaultSettingsStatus(existingRow);
+                }
+
+                existingRow.IsEnabled = isEnabled;
                 if (!keepStatus)
                 {
                     // The draft keeps its values; only the text around them follows the new language.
@@ -546,10 +561,15 @@ public partial class PluginsSectionViewModel : ObservableObject
         );
     }
 
+    internal static bool StoresSettingsWhileOff(string pluginId) => s_storesSettingsWhileOff.Contains(pluginId);
+
+    private bool CanStoreSettings(string pluginId) =>
+        _pluginManager.IsEnabled(pluginId) || StoresSettingsWhileOff(pluginId);
+
     [RelayCommand]
     private async Task SaveSettingsAsync(PluginRow row)
     {
-        if (!_pluginById.TryGetValue(row.Id, out var loaded))
+        if (!_pluginById.TryGetValue(row.Id, out var loaded) || !CanStoreSettings(row.Id))
         {
             return;
         }
@@ -572,6 +592,12 @@ public partial class PluginsSectionViewModel : ObservableObject
             {
                 return;
             }
+        }
+
+        // Switched off during the save, so some values may not be stored.
+        if (!CanStoreSettings(row.Id))
+        {
+            return;
         }
 
         row.Status = Loc.Instance["Plugins.SettingsSaved"];
@@ -633,7 +659,7 @@ public partial class PluginsSectionViewModel : ObservableObject
     [RelayCommand]
     private async Task ValidateSettingsAsync(PluginRow row)
     {
-        if (!_pluginById.TryGetValue(row.Id, out var loaded))
+        if (!_pluginById.TryGetValue(row.Id, out var loaded) || !CanStoreSettings(row.Id))
         {
             return;
         }
@@ -1696,7 +1722,15 @@ public sealed class PluginCategoryGroup
 
 public partial class PluginRow : ObservableObject
 {
-    private PluginSettingsDraftEntry[]? _settingsBaseline;
+    private PluginSettingsDraftEntry[]? SettingsBaseline
+    {
+        get;
+        set
+        {
+            field = value;
+            NotifySettingsAccessChanged();
+        }
+    }
 
     [ObservableProperty]
     private bool _canEditSettings;
@@ -1838,11 +1872,40 @@ public partial class PluginRow : ObservableObject
     public PluginsSectionViewModel? Owner { get; }
     internal LoadedPlugin? LoadedPlugin { get; init; }
     partial void OnIsRefreshingModelsChanged(bool value) => OnPropertyChanged(nameof(CanRefreshModels));
-    partial void OnCanEditSettingsChanged(bool value) => OnPropertyChanged(nameof(CanRefreshModels));
-    partial void OnCanValidateSettingsChanged(bool value) => OnPropertyChanged(nameof(CanRefreshModels));
+
+    partial void OnCanEditSettingsChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CanRefreshModels));
+        NotifySettingsAccessChanged();
+    }
+
+    partial void OnCanValidateSettingsChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CanRefreshModels));
+        NotifySettingsAccessChanged();
+    }
+
+    /// <summary>False while the plugin is off and can't store a change until it is switched on.</summary>
+    public bool CanStoreSettings => IsEnabled || PluginsSectionViewModel.StoresSettingsWhileOff(Id);
+    public bool NeedsEnablingToSave => !CanStoreSettings && (CanEditSettings || CanValidateSettings);
+    public bool ShowsSwitchOnHint => NeedsEnablingToSave && !HasUnsavedSettings;
+    public bool ShowsUnsavedWhileOffHint => NeedsEnablingToSave && HasUnsavedSettings;
+    public bool CanSave => CanEditSettings && CanStoreSettings;
+    public bool CanValidate => CanValidateSettings && CanStoreSettings;
+
+    private void NotifySettingsAccessChanged()
+    {
+        OnPropertyChanged(nameof(CanStoreSettings));
+        OnPropertyChanged(nameof(NeedsEnablingToSave));
+        OnPropertyChanged(nameof(ShowsSwitchOnHint));
+        OnPropertyChanged(nameof(ShowsUnsavedWhileOffHint));
+        OnPropertyChanged(nameof(CanSave));
+        OnPropertyChanged(nameof(CanValidate));
+    }
+
     internal bool HasUnsavedSettings =>
-        _settingsBaseline is not null
-        && !_settingsBaseline.SequenceEqual(CaptureSettingsDraft());
+        SettingsBaseline is not null
+        && !SettingsBaseline.SequenceEqual(CaptureSettingsDraft());
 
     // Replaced item rows can no longer show a test result.
     internal void CancelItemTests()
@@ -1855,7 +1918,7 @@ public partial class PluginRow : ObservableObject
 
     internal void CaptureSettingsBaseline()
     {
-        _settingsBaseline = CaptureSettingsDraft();
+        SettingsBaseline = CaptureSettingsDraft();
     }
 
     internal int CurrentSettingsLoad { get; private set; }
@@ -1871,19 +1934,19 @@ public partial class PluginRow : ObservableObject
 
     internal void SetSettingsBaseline(PluginSettingsDraftEntry[] draft)
     {
-        _settingsBaseline = draft;
+        SettingsBaseline = draft;
     }
 
     /// <summary>Re-baselines the flat fields only, keeping collection edits unsaved.</summary>
     internal void CaptureFlatSettingsBaseline()
     {
         var draft = CaptureSettingsDraft();
-        _settingsBaseline = _settingsBaseline is null
+        SettingsBaseline = SettingsBaseline is null
             ? draft
             :
             [
                 .. draft.Where(entry => entry.Kind == PluginSettingsDraftEntryKind.FlatField),
-                .. _settingsBaseline.Where(entry => entry.Kind != PluginSettingsDraftEntryKind.FlatField),
+                .. SettingsBaseline.Where(entry => entry.Kind != PluginSettingsDraftEntryKind.FlatField),
             ];
     }
 
@@ -1893,7 +1956,7 @@ public partial class PluginRow : ObservableObject
     /// </summary>
     internal void RelabelSettingsBaseline()
     {
-        _settingsBaseline = _settingsBaseline?
+        SettingsBaseline = SettingsBaseline?
             .Select(entry => entry.SelectedOption is { } option && FindDraftField(entry)?.FindOption(option.Value) is { } relabeled
                 ? entry with { SelectedOption = relabeled }
                 : entry)
@@ -2011,6 +2074,7 @@ public partial class PluginRow : ObservableObject
 
         OnPropertyChanged(nameof(StatusBadge));
         OnPropertyChanged(nameof(CanRefreshModels));
+        NotifySettingsAccessChanged();
     }
 
     internal enum PluginSettingsDraftEntryKind
