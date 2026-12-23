@@ -12,6 +12,17 @@ namespace TypeWhisper.Linux.Tests;
 public sealed class AudioRecordingServiceTests
 {
     [Fact]
+    public void InputStream_RequestsRoomForPipeWiresLargestBuffer()
+    {
+        // PipeWire delivers up to 8192 frames at once: 171 ms at 48 kHz, 186 ms at 44.1 kHz.
+        var device = new DeviceInfo { defaultLowInputLatency = 0.0087 };
+
+        var parameters = AudioRecordingService.BuildInputParameters(3, device);
+
+        Assert.InRange(parameters.suggestedLatency, 0.2, 1.0);
+    }
+
+    [Fact]
     public void TryStartRecording_IsBlockedWhileCaptureIsReserved()
     {
         using var audio = new AudioRecordingService(_ => { }, () => 0, () => { });
