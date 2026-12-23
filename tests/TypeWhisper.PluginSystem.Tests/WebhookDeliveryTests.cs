@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Plugin.Webhook;
 using TypeWhisper.PluginSDK;
@@ -34,7 +35,7 @@ public sealed class WebhookDeliveryTests : IDisposable
     }
 
     [Fact]
-    public async Task SlowDestinations_ShareOneBudgetAndAreSentInParallel()
+    public async Task SlowDestinations_AreSentInParallel()
     {
         var host = new FakeHost(_tempDir);
         var handler = new ScriptedHandler(async (_, ct) =>
@@ -54,6 +55,153 @@ public sealed class WebhookDeliveryTests : IDisposable
         var log = service.SnapshotDeliveryLog();
         Assert.Equal(3, log.Count);
         Assert.All(log, entry => Assert.Equal(DeliveryOutcome.TimedOut, entry.Outcome));
+    }
+
+    [Fact]
+    public async Task SilentWebhook_DoesNotDelayTheOthers_AndEachTextArrivesOnceInOrder()
+    {
+        var host = new FakeHost(_tempDir);
+        var server = new FakeServer();
+        var plugin = await ActivatePluginAsync(host, server);
+        plugin.Service!.ReplaceAll([Config("Silent", FakeServer.SilentUrl), Config("Healthy", FakeServer.HealthyUrl)]);
+
+        Publish(host, "one", "two", "three", "four");
+
+        await WaitForAsync(() => server.Received(FakeServer.HealthyUrl).Count >= 4);
+        Assert.Equal(["one", "two", "three", "four"], server.Received(FakeServer.HealthyUrl));
+        Assert.Equal(["one"], server.Received(FakeServer.SilentUrl));
+        plugin.Service.Dispose();
+    }
+
+    [Fact]
+    public async Task Deactivate_SendsTheTextsStillWaiting()
+    {
+        var host = new FakeHost(_tempDir);
+        var server = new FakeServer();
+        server.HoldHealthy();
+        var plugin = await ActivatePluginAsync(host, server);
+        plugin.Service!.ReplaceAll([Config("Healthy", FakeServer.HealthyUrl), Config("Probe", FakeServer.OtherUrl)]);
+        Publish(host, "one", "two", "three");
+        // The probe having all texts means they are queued for the held webhook too.
+        await WaitForAsync(() => server.Received(FakeServer.OtherUrl).Count == 3);
+
+        var stopping = plugin.DeactivateAsync();
+        server.ReleaseHealthy();
+        await stopping.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(["one", "two", "three"], server.Received(FakeServer.HealthyUrl));
+    }
+
+    [Fact]
+    public async Task Deactivate_WithSilentWebhooks_IsBoundedAndShowsUnsentTextsAfterARestart()
+    {
+        var host = new FakeHost(_tempDir);
+        var server = new FakeServer();
+        var plugin = await ActivatePluginAsync(host, server);
+        plugin.Service!.ReplaceAll(
+            [
+                Config("Silent A", FakeServer.SilentUrl),
+                Config("Silent B", FakeServer.SilentUrl),
+                Config("Healthy", FakeServer.HealthyUrl),
+            ]
+        );
+        var texts = Enumerable.Range(1, 15).Select(i => $"dictated {i}").ToArray();
+        Publish(host, texts);
+        await WaitForAsync(() => server.Received(FakeServer.HealthyUrl).Count == texts.Length);
+
+        var stopwatch = Stopwatch.StartNew();
+        await plugin.DeactivateAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"took {stopwatch.Elapsed}");
+
+        var callsAtStop = server.Received(FakeServer.SilentUrl).Count;
+        var restarted = await ActivatePluginAsync(host, server);
+        var log = await restarted.ExecuteSettingsActionAsync("recent-deliveries", CancellationToken.None);
+
+        Assert.Contains("Silent A, Outcome.NotDelivered: 15", log.Message);
+        Assert.Contains("Silent B, Outcome.NotDelivered: 15", log.Message);
+        Assert.Equal(texts, server.Received(FakeServer.HealthyUrl));
+        // Old texts are not sent again.
+        Assert.Equal(callsAtStop, server.Received(FakeServer.SilentUrl).Count);
+        foreach (var saved in host.Settings.Values.Append(string.Join("\n", host.Logs)))
+        {
+            Assert.DoesNotContain("dictated", saved);
+            Assert.DoesNotContain("example", saved);
+        }
+
+        await restarted.DeactivateAsync();
+    }
+
+    [Fact]
+    public async Task Deactivate_RecordsUnsentTextsEvenWhenASendIgnoresCancellation()
+    {
+        var host = new FakeHost(_tempDir);
+        var server = new FakeServer();
+        var plugin = await ActivatePluginAsync(host, server);
+        plugin.Service!.ReplaceAll([Config("Stuck", FakeServer.StuckUrl), Config("Probe", FakeServer.OtherUrl)]);
+        Publish(host, "one", "two", "three");
+        await WaitForAsync(() => server.Received(FakeServer.OtherUrl).Count == 3);
+
+        await plugin.DeactivateAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        var restarted = await ActivatePluginAsync(host, server);
+        var log = await restarted.ExecuteSettingsActionAsync("recent-deliveries", CancellationToken.None);
+        Assert.Contains("Stuck, Outcome.NotDelivered: 3", log.Message);
+        await restarted.DeactivateAsync();
+    }
+
+    [Fact]
+    public async Task FullQueue_RecordsTheDroppedText()
+    {
+        var host = new FakeHost(_tempDir);
+        var server = new FakeServer();
+        server.HoldHealthy();
+        var plugin = await ActivatePluginAsync(host, server);
+        plugin.Service!.ReplaceAll([Config("Healthy", FakeServer.HealthyUrl)]);
+        Publish(host, "first");
+        await WaitForAsync(() => server.Received(FakeServer.HealthyUrl).Count == 1);
+
+        var waiting = Enumerable.Range(1, 50).Select(i => $"waiting {i}").ToArray();
+        Publish(host, [.. waiting, "dropped"]);
+        await WaitForAsync(() => plugin.Service.SnapshotDeliveryLog().Count == 1);
+        var log = await plugin.ExecuteSettingsActionAsync("recent-deliveries", CancellationToken.None);
+        server.ReleaseHealthy();
+        await plugin.DeactivateAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Contains("Healthy, Outcome.QueueFull", log.Message);
+        Assert.Equal(["first", .. waiting], server.Received(FakeServer.HealthyUrl));
+    }
+
+    [Theory]
+    [InlineData("remove")]
+    [InlineData("disable")]
+    [InlineData("redirect")]
+    public async Task WaitingTexts_FollowTheCurrentSettings(string change)
+    {
+        var host = new FakeHost(_tempDir);
+        var server = new FakeServer();
+        server.HoldHealthy();
+        var plugin = await ActivatePluginAsync(host, server);
+        var original = Config("Hook", FakeServer.HealthyUrl);
+        plugin.Service!.ReplaceAll([original]);
+        Publish(host, "one", "two");
+        await WaitForAsync(() => server.Received(FakeServer.HealthyUrl).Count == 1);
+
+        plugin.Service.ReplaceAll(
+            change switch
+            {
+                "remove" => [],
+                "disable" => [original with { IsEnabled = false }],
+                _ => [original with { Url = FakeServer.OtherUrl }],
+            }
+        );
+        server.ReleaseHealthy();
+        await WaitForAsync(() => plugin.Service.SnapshotDeliveryLog().Count >= (change == "redirect" ? 2 : 1));
+        await plugin.DeactivateAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(["one"], server.Received(FakeServer.HealthyUrl));
+        Assert.Equal(change == "redirect" ? ["two"] : [], server.Received(FakeServer.OtherUrl));
+        // A removed webhook's deliveries are not kept for the next start.
+        Assert.Equal(change != "remove", host.Settings.Values.Any(saved => saved.Contains("Hook")));
     }
 
     [Fact]
@@ -690,6 +838,69 @@ public sealed class WebhookDeliveryTests : IDisposable
         return new PluginCollectionItem(values);
     }
 
+    private static void Publish(FakeHost host, params string[] texts)
+    {
+        foreach (var text in texts)
+            host.EventBus.Publish(new TranscriptionCompletedEvent { Text = text });
+    }
+
+    /// <summary>Returns once the condition holds or after 5 seconds; the caller's assertions decide.</summary>
+    private static async Task WaitForAsync(Func<bool> condition)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        while (!condition() && stopwatch.Elapsed < TimeSpan.FromSeconds(5))
+            await Task.Delay(10);
+    }
+
+    /// <summary>Records each text on arrival. The silent URL never answers.</summary>
+    private sealed class FakeServer : HttpMessageHandler
+    {
+        public const string HealthyUrl = "https://healthy.example/hook";
+        public const string OtherUrl = "https://other.example/hook";
+        /// <summary>Never answers and ignores cancellation.</summary>
+        public const string StuckUrl = "https://stuck.example/hook";
+        public const string SilentUrl = "https://silent.example/hook";
+
+        private readonly List<(string Url, string Text)> _received = [];
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool _holdHealthy;
+
+        public void HoldHealthy() => _holdHealthy = true;
+        public void ReleaseHealthy() => _release.TrySetResult();
+
+        public List<string> Received(string url)
+        {
+            lock (_received)
+                return _received.Where(entry => entry.Url == url).Select(entry => entry.Text).ToList();
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken
+        )
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            var url = request.RequestUri!.ToString();
+            lock (_received)
+                _received.Add((url, body.RootElement.GetProperty("text").GetString()!));
+
+            switch (url)
+            {
+                case StuckUrl:
+                    await new TaskCompletionSource().Task;
+                    break;
+                case SilentUrl:
+                    await Task.Delay(Timeout.Infinite, cancellationToken);
+                    break;
+                case HealthyUrl when _holdHealthy:
+                    await _release.Task.WaitAsync(cancellationToken);
+                    break;
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
     private sealed class ScriptedHandler(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder
     ) : HttpMessageHandler
@@ -758,8 +969,13 @@ public sealed class WebhookDeliveryTests : IDisposable
             return Task.CompletedTask;
         }
 
-        public T? GetSetting<T>(string key) => default;
-        public void SetSetting<T>(string key, T value) { }
+        public Dictionary<string, string> Settings { get; } = [];
+
+        public T? GetSetting<T>(string key) =>
+            Settings.TryGetValue(key, out var json) ? JsonSerializer.Deserialize<T>(json) : default;
+
+        public void SetSetting<T>(string key, T value) => Settings[key] = JsonSerializer.Serialize(value);
+
         public string PluginDataDirectory => dataDirectory;
         public string? ActiveAppProcessName => null;
         public string? ActiveAppName => null;

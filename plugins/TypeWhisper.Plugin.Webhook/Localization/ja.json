@@ -1,6 +1,6 @@
 {
   "Settings.Webhooks": "Webhook",
-  "Settings.WebhooksDescription": "文字起こしが完了したときに通知されるHTTPエンドポイントです。各文字起こしがすべてのWebhookに届くまでの制限時間は10秒です。Webhookの再試行は1回のみで、接続に失敗した場合か、HTTP 429または503が返された場合に限られます。リダイレクトには従いません。",
+  "Settings.WebhooksDescription": "文字起こしが完了したときに通知されるHTTPエンドポイントです。各Webhookが文字起こしを受け付けるまでの制限時間は10秒です。Webhookの再試行は1回のみで、接続に失敗した場合か、HTTP 429または503が返された場合に限られます。リダイレクトには従いません。",
   "Settings.Name": "名前",
   "Settings.Url": "URL",
   "Settings.Method": "メソッド",
@@ -43,6 +43,8 @@
   "Outcome.ConnectionFailed": "接続できませんでした。",
   "Outcome.HeaderSecretUnavailable": "保存されたヘッダーの値を利用できません。もう一度入力してください。",
   "Outcome.Failed": "リクエストに失敗しました。",
+  "Outcome.QueueFull": "送信されませんでした。このWebhookで待機中のテキストが多すぎます。",
+  "Outcome.NotDelivered": "TypeWhisperの終了またはプラグインの無効化までに送信が完了しませんでした。テキスト数：{0}。",
   "Manifest.Name": "Webhook",
   "Manifest.Description": "WebhookのURLにイベント通知を送信します"
 }

@@ -1,6 +1,6 @@
 {
   "Settings.Webhooks": "Webhook",
-  "Settings.WebhooksDescription": "转录完成时通知的HTTP端点。每次转录有10秒时间送达所有Webhook。仅当连接失败或返回HTTP 429或503时，Webhook会重试一次。不跟随重定向。",
+  "Settings.WebhooksDescription": "转录完成时通知的HTTP端点。每个Webhook有10秒时间接收一次转录。仅当连接失败或返回HTTP 429或503时，Webhook会重试一次。不跟随重定向。",
   "Settings.Name": "名称",
   "Settings.Url": "URL",
   "Settings.Method": "方法",
@@ -43,6 +43,8 @@
   "Outcome.ConnectionFailed": "无法连接。",
   "Outcome.HeaderSecretUnavailable": "已存储的标头值不可用；请重新输入。",
   "Outcome.Failed": "请求失败。",
+  "Outcome.QueueFull": "未发送：此Webhook等待发送的文本过多。",
+  "Outcome.NotDelivered": "在TypeWhisper关闭或插件停用前未能送达。文本数：{0}。",
   "Manifest.Name": "Webhook",
   "Manifest.Description": "向Webhook URL发送事件通知"
 }

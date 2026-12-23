@@ -37,6 +37,7 @@ public sealed record WebhookConfig
         AllProfiles || (profileName is not null && ProfileFilter.Contains(profileName));
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<DeliveryOutcome>))]
 public enum DeliveryOutcome
 {
     Delivered,
@@ -45,6 +46,10 @@ public enum DeliveryOutcome
     ConnectionFailed,
     HeaderSecretUnavailable,
     Failed,
+    /// <summary>Dropped because the webhook's queue was full.</summary>
+    QueueFull,
+    /// <summary>Waiting or being sent when the plugin stopped.</summary>
+    NotDelivered,
 }
 
 /// <summary>
@@ -53,11 +58,16 @@ public enum DeliveryOutcome
 /// </summary>
 public sealed record DeliveryLogEntry
 {
-    public DateTime Timestamp { get; } = DateTime.Now;
+    // ReSharper disable once AutoPropertyCanBeMadeGetOnly.Global -- set by System.Text.Json deserialization of the saved log.
+    public DateTime Timestamp { get; init; } = DateTime.Now;
+    public Guid WebhookId { get; init; }
     public string WebhookName { get; init; } = "";
     public DeliveryOutcome Outcome { get; init; }
     public int? StatusCode { get; init; }
     public bool IsTest { get; init; }
+    /// <summary>Texts covered by a <see cref="DeliveryOutcome.NotDelivered"/> entry.</summary>
+    public int TextCount { get; init; } = 1;
+    [JsonIgnore]
     public bool Success => Outcome == DeliveryOutcome.Delivered;
 }
 
@@ -213,17 +223,23 @@ internal sealed class WebhookStore
 /// Delivers completed transcriptions to the configured webhooks.
 /// </summary>
 /// <remarks>
-/// Destinations are sent in parallel within one shared budget per event. A
-/// destination is retried once, only when the request was not processed
-/// (no connection, or HTTP 429/503); other failures may already have been acted
-/// on, so they are not retried. An endpoint that answers 429/503 after acting
-/// can still receive an event twice. Redirects are not followed, so header
-/// secrets only reach the saved URL. Deactivation cancels in-flight deliveries.
+/// Each webhook has its own queue, sent in order with one budget per text, so a
+/// slow webhook delays only itself. A destination is retried once, only when the
+/// request was not processed (no connection, or HTTP 429/503); other failures may
+/// already have been acted on, so they are not retried. An endpoint that answers
+/// 429/503 after acting can still receive an event twice. Redirects are not
+/// followed, so header secrets only reach the saved URL. Deactivation gives the
+/// queues a short limit to empty, then cancels and records what is left.
 /// </remarks>
 public sealed class WebhookService : IDisposable
 {
     private const int MaxLogEntries = 20;
+    private const int MaxWaitingPerWebhook = 50;
+    private const string DeliveryLogSettingKey = "recentDeliveries";
     private static readonly TimeSpan s_defaultDeliveryBudget = TimeSpan.FromSeconds(10);
+    // Together below the 5 seconds the host allows for shutting down all plugins.
+    private static readonly TimeSpan s_stopLimit = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan s_cancelLimit = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan s_testTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan s_defaultRetryDelay = TimeSpan.FromSeconds(1);
     private static readonly JsonSerializerOptions s_jsonOptions = new()
@@ -242,6 +258,10 @@ public sealed class WebhookService : IDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _logLock = new();
     private readonly List<DeliveryLogEntry> _deliveryLog = [];
+    // Guards _queues, their contents and _stopTask.
+    private readonly Lock _queueLock = new();
+    private readonly Dictionary<Guid, DeliveryQueue> _queues = [];
+    private Task? _stopTask;
     // Guards every mutation and enumeration of Webhooks so the
     // ObservableCollection isn't torn between the UI / settings-save thread
     // and the EventBus delivery thread. SendWebhooksAsync only holds this
@@ -281,6 +301,7 @@ public sealed class WebhookService : IDisposable
         _deliveryBudget = deliveryBudget ?? s_defaultDeliveryBudget;
         _retryDelay = retryDelay ?? s_defaultRetryDelay;
         Load(protectExistingFile: true);
+        LoadDeliveryLog();
     }
 
     public void AddWebhook(WebhookConfig config)
@@ -398,7 +419,11 @@ public sealed class WebhookService : IDisposable
             return _deliveryLog.ToList();
     }
 
-    public async Task SendWebhooksAsync(
+    /// <summary>
+    /// Queues the text for every matching webhook before returning. The task
+    /// completes once each of them has been tried.
+    /// </summary>
+    public Task SendWebhooksAsync(
         TranscriptionCompletedEvent evt,
         CancellationToken cancellationToken = default
     )
@@ -407,7 +432,7 @@ public sealed class WebhookService : IDisposable
             .Where(webhook => webhook.IsEnabled && webhook.MatchesProfile(evt.ProfileName))
             .ToList();
         if (targets.Count == 0)
-            return;
+            return Task.CompletedTask;
 
         var json = SerializePayload(
             evt.Text,
@@ -418,30 +443,211 @@ public sealed class WebhookService : IDisposable
             evt.Timestamp
         );
 
+        List<Task?> deliveries;
+        lock (_queueLock)
+        {
+            if (_stopTask is not null)
+                return Task.CompletedTask;
+
+            deliveries = targets
+                .Select(webhook => TryEnqueue(webhook, new QueuedDelivery(json, evt.ProfileName, cancellationToken)))
+                .ToList();
+        }
+
+        if (deliveries.Contains(null))
+            _host.Log(PluginLogLevel.Warning, "Webhook delivery dropped: too many texts are waiting.");
+        return Task.WhenAll(deliveries.OfType<Task>());
+    }
+
+    // Called under _queueLock. Returns null when the queue is full.
+    private Task? TryEnqueue(WebhookConfig webhook, QueuedDelivery delivery)
+    {
+        if (!_queues.TryGetValue(webhook.Id, out var queue))
+            _queues[webhook.Id] = queue = new DeliveryQueue();
+
+        if (queue.Waiting.Count >= MaxWaitingPerWebhook)
+        {
+            AddLogEntry(
+                new DeliveryLogEntry
+                {
+                    WebhookId = webhook.Id,
+                    WebhookName = webhook.Name,
+                    Outcome = DeliveryOutcome.QueueFull,
+                }
+            );
+            return null;
+        }
+
+        queue.Waiting.Enqueue(delivery);
+        queue.Worker ??= Task.Run(() => RunQueueAsync(webhook.Id, queue), CancellationToken.None);
+        return delivery.Done.Task;
+    }
+
+    private async Task RunQueueAsync(Guid webhookId, DeliveryQueue queue)
+    {
+        while (true)
+        {
+            QueuedDelivery? delivery;
+            lock (_queueLock)
+            {
+                queue.Waiting.TryDequeue(out delivery);
+                queue.InFlight = delivery;
+                if (delivery is null)
+                {
+                    _queues.Remove(webhookId);
+                    return;
+                }
+            }
+
+            try
+            {
+                await DeliverQueuedAsync(webhookId, queue, delivery);
+            }
+            catch (Exception ex)
+            {
+                _host.Log(PluginLogLevel.Warning, $"Webhook delivery failed: {ex.GetType().Name}.");
+            }
+            finally
+            {
+                delivery.Done.TrySetResult();
+            }
+        }
+    }
+
+    private async Task DeliverQueuedAsync(Guid webhookId, DeliveryQueue queue, QueuedDelivery delivery)
+    {
+        // The current settings, not those from when the text was queued.
+        var webhook = SnapshotWebhooks().FirstOrDefault(candidate => candidate.Id == webhookId);
+        if (webhook is null || !delivery.IsWantedBy(webhook) || _lifetime.IsCancellationRequested)
+            return;
+
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(
             _lifetime.Token,
-            cancellationToken
+            delivery.CallerToken
         );
         budget.CancelAfter(_deliveryBudget);
 
-        await Task.WhenAll(
-            targets.Select(webhook =>
-                DeliverAsync(
-                    webhook,
-                    json,
-                    // Re-checked before each attempt, so a retry skips a removed, disabled or redirected webhook.
-                    current =>
-                        current.IsEnabled
-                        && current.MatchesProfile(evt.ProfileName)
-                        && IsSameDestination(current, webhook),
-                    maxAttempts: 2,
-                    isTest: false,
-                    // ReSharper disable once AccessToDisposedClosure -- the lambda runs inside Task.WhenAll, which is awaited before budget is disposed.
-                    budget.Token,
-                    cancellationToken
-                )
-            )
+        await DeliverAsync(
+            webhook,
+            delivery.Json,
+            // Re-checked before each attempt, so a retry skips a removed, disabled or redirected webhook.
+            current => delivery.IsWantedBy(current) && IsSameDestination(current, webhook),
+            maxAttempts: 2,
+            isTest: false,
+            budget.Token,
+            delivery.CallerToken,
+            queue
         );
+    }
+
+    /// <summary>
+    /// Accepts no more texts, gives the queued ones a short limit to be sent,
+    /// then cancels the rest and records them in the saved delivery log.
+    /// </summary>
+    public Task StopAsync()
+    {
+        lock (_queueLock)
+            return _stopTask ??= StopCoreAsync(new Dictionary<Guid, DeliveryQueue>(_queues));
+    }
+
+    private async Task StopCoreAsync(Dictionary<Guid, DeliveryQueue> queues)
+    {
+        // Leaves StopAsync's lock before the work below.
+        await Task.Yield();
+
+        var workers = Task.WhenAll(queues.Values.Select(queue => queue.Worker).OfType<Task>());
+        await Task.WhenAny(workers, Task.Delay(s_stopLimit));
+
+        // Recorded before cancelling, so a send that ignores cancellation cannot lose the record.
+        RecordNotDelivered(queues);
+        var cancelling = _lifetime.CancelAsync();
+        SaveDeliveryLog();
+        await Task.WhenAny(Task.WhenAll(workers, cancelling), Task.Delay(s_cancelLimit));
+    }
+
+    private void RecordNotDelivered(Dictionary<Guid, DeliveryQueue> queues)
+    {
+        var webhooks = SnapshotWebhooks();
+        foreach (var (webhookId, queue) in queues)
+        {
+            List<QueuedDelivery> unfinished;
+            lock (_queueLock)
+            {
+                unfinished = [.. queue.Waiting];
+                if (queue.InFlight is { } inFlight)
+                    unfinished.Add(inFlight);
+                queue.Waiting.Clear();
+                queue.InFlight = null;
+            }
+
+            foreach (var delivery in unfinished)
+                delivery.Done.TrySetResult();
+
+            var webhook = webhooks.FirstOrDefault(candidate => candidate.Id == webhookId);
+            if (webhook is null || unfinished.Count(delivery => delivery.IsWantedBy(webhook)) is not (> 0 and var count))
+                continue;
+
+            AddLogEntry(
+                new DeliveryLogEntry
+                {
+                    WebhookId = webhook.Id,
+                    WebhookName = webhook.Name,
+                    Outcome = DeliveryOutcome.NotDelivered,
+                    TextCount = count,
+                }
+            );
+            _host.Log(PluginLogLevel.Warning, $"Webhook stopped with {count} undelivered text(s).");
+        }
+    }
+
+    // Stored as text: the host's serializer must not hold on to this unloadable plugin's types.
+    private void SaveDeliveryLog()
+    {
+        try
+        {
+            var entries = SnapshotDeliveryLog();
+            if (entries.Count == 0)
+                return;
+
+            // A removed webhook leaves nothing behind on disk.
+            var ids = SnapshotWebhooks().Select(webhook => webhook.Id).ToHashSet();
+            _host.SetSetting(
+                DeliveryLogSettingKey,
+                JsonSerializer.Serialize(entries.Where(entry => ids.Contains(entry.WebhookId)), s_jsonOptions)
+            );
+        }
+        catch (Exception ex)
+        {
+            _host.Log(PluginLogLevel.Warning, $"Failed to save recent webhook deliveries: {ex.GetType().Name}.");
+        }
+    }
+
+    private void LoadDeliveryLog()
+    {
+        try
+        {
+            if (_host.GetSetting<string>(DeliveryLogSettingKey) is { Length: > 0 } json)
+                _deliveryLog.AddRange(JsonSerializer.Deserialize<List<DeliveryLogEntry>>(json, s_jsonOptions) ?? []);
+        }
+        catch (Exception ex)
+        {
+            _host.Log(PluginLogLevel.Warning, $"Failed to load recent webhook deliveries: {ex.GetType().Name}.");
+        }
+    }
+
+    private sealed class DeliveryQueue
+    {
+        public Queue<QueuedDelivery> Waiting { get; } = new();
+        public Task? Worker { get; set; }
+        public QueuedDelivery? InFlight { get; set; }
+    }
+
+    private sealed record QueuedDelivery(string Json, string? ProfileName, CancellationToken CallerToken)
+    {
+        public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool IsWantedBy(WebhookConfig webhook) =>
+            webhook.IsEnabled && webhook.MatchesProfile(ProfileName);
     }
 
     /// <summary>
@@ -520,7 +726,8 @@ public sealed class WebhookService : IDisposable
         int maxAttempts,
         bool isTest,
         CancellationToken deadline,
-        CancellationToken callerToken
+        CancellationToken callerToken,
+        DeliveryQueue? queue = null
     )
     {
         var outcome = DeliveryOutcome.Failed;
@@ -565,12 +772,22 @@ public sealed class WebhookService : IDisposable
 
         var entry = new DeliveryLogEntry
         {
+            WebhookId = webhook.Id,
             WebhookName = webhook.Name,
             Outcome = outcome,
             StatusCode = statusCode,
             IsTest = isTest,
         };
-        AddLogEntry(entry);
+        lock (_queueLock)
+        {
+            // Stopping already recorded this text as not delivered.
+            if (queue is { InFlight: null })
+                return null;
+
+            AddLogEntry(entry);
+            queue?.InFlight = null;
+        }
+
         if (!entry.Success && !isTest)
         {
             _host.Log(
@@ -862,15 +1079,21 @@ public sealed class WebhookPlugin
         }
     }
 
-    public Task DeactivateAsync()
+    public async Task DeactivateAsync()
     {
         _subscription?.Dispose();
         _subscription = null;
+        // Service stays set while it stops, so a webhook edited or removed meanwhile is respected.
+        var service = Service;
+        if (service is null)
+            return;
+
+        await service.StopAsync();
         // Dispose the service so its HttpClient is released; otherwise a
         // reactivation would observe stale state and leak the previous client.
-        Service?.Dispose();
-        Service = null;
-        return Task.CompletedTask;
+        service.Dispose();
+        if (ReferenceEquals(Service, service))
+            Service = null;
     }
 
     public IPluginHostServices? Host { get; private set; }
@@ -885,8 +1108,12 @@ public sealed class WebhookPlugin
     // plugin is disabled (never activated, so _host is null).
     internal IPluginLocalization? Loc => Host?.Localization ?? _injectedLocalization;
 
-    private Task OnTranscriptionCompleted(TranscriptionCompletedEvent evt) =>
-        Service?.SendWebhooksAsync(evt) ?? Task.CompletedTask;
+    // Returns once the text is queued: the event bus would hold back the next one until then.
+    private Task OnTranscriptionCompleted(TranscriptionCompletedEvent evt)
+    {
+        _ = Service?.SendWebhooksAsync(evt);
+        return Task.CompletedTask;
+    }
 
     public void Dispose()
     {
@@ -1342,7 +1569,10 @@ public sealed class WebhookPlugin
             entries.Select(entry =>
                 Loc.L(
                     entry.IsTest ? "Actions.DeliveryLogTestLine" : "Actions.DeliveryLogLine",
-                    entry.Timestamp.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+                    entry.Timestamp.ToString(
+                        entry.Timestamp.Date == DateTime.Today ? "HH:mm:ss" : "yyyy-MM-dd HH:mm:ss",
+                        CultureInfo.InvariantCulture
+                    ),
                     entry.WebhookName,
                     DescribeOutcome(entry)
                 )
@@ -1358,6 +1588,8 @@ public sealed class WebhookPlugin
             DeliveryOutcome.TimedOut => Loc.L("Outcome.TimedOut"),
             DeliveryOutcome.ConnectionFailed => Loc.L("Outcome.ConnectionFailed"),
             DeliveryOutcome.HeaderSecretUnavailable => Loc.L("Outcome.HeaderSecretUnavailable"),
+            DeliveryOutcome.QueueFull => Loc.L("Outcome.QueueFull"),
+            DeliveryOutcome.NotDelivered => Loc.L("Outcome.NotDelivered", entry.TextCount),
             _ => Loc.L("Outcome.Failed"),
         };
 

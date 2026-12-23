@@ -1,6 +1,6 @@
 {
   "Settings.Webhooks": "Webhooks",
-  "Settings.WebhooksDescription": "HTTP endpoints notified when a transcription completes. Each transcription has 10 seconds to reach all webhooks. A webhook is retried once, only when the connection failed or it answered HTTP 429 or 503. Redirects are not followed.",
+  "Settings.WebhooksDescription": "HTTP endpoints notified when a transcription completes. Each webhook has 10 seconds to accept a transcription. A webhook is retried once, only when the connection failed or it answered HTTP 429 or 503. Redirects are not followed.",
   "Settings.Name": "Name",
   "Settings.Url": "URL",
   "Settings.Method": "Method",
@@ -43,6 +43,8 @@
   "Outcome.ConnectionFailed": "Could not connect.",
   "Outcome.HeaderSecretUnavailable": "A stored header value is unavailable; enter it again.",
   "Outcome.Failed": "Request failed.",
+  "Outcome.QueueFull": "Not sent: too many texts were already waiting for this webhook.",
+  "Outcome.NotDelivered": "Not delivered before TypeWhisper closed or the plugin was turned off. Texts: {0}.",
   "Manifest.Name": "Webhook",
   "Manifest.Description": "Sends event notifications to a webhook URL"
 }
