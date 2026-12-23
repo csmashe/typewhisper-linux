@@ -1,4 +1,7 @@
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Data;
+using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
@@ -12,11 +15,14 @@ namespace TypeWhisper.Linux.Views.Sections;
 
 public partial class HistorySection : UserControl
 {
+    // Listing results blocks the search box, so a search waits for a pause in typing.
+    private readonly DispatcherTimer _searchDelay = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private HistorySectionViewModel? _viewModel;
 
     public HistorySection()
     {
         InitializeComponent();
+        _searchDelay.Tick += OnSearchDelayElapsed;
         // A Dashboard click that switched to this section revealed its entry before the view existed.
         Loaded += (_, _) => ScrollToRevealedRecord();
     }
@@ -57,6 +63,52 @@ public partial class HistorySection : UserControl
             DispatcherPriority.Loaded
         );
     }
+
+    private void OnSearchTextChanged(object? sender, TextChangedEventArgs e)
+    {
+        _searchDelay.Stop();
+        if (string.IsNullOrEmpty(SearchBox.Text))
+        {
+            ApplySearch();
+        }
+        else
+        {
+            _searchDelay.Start();
+        }
+    }
+
+    // Leaving for the app filter, a toolbar button or another page.
+    private void OnPageLostFocus(object? sender, FocusChangedEventArgs e)
+    {
+        if (e.NewFocusedElement is not Visual focused || !HistoryScroll.IsVisualAncestorOf(focused))
+        {
+            ApplySearch();
+        }
+    }
+
+    private void OnSearchDelayElapsed(object? sender, EventArgs e)
+    {
+        // New results replace the entries, which would lose a click or interrupt an edit, so the
+        // timer tries again.
+        if (!HistoryScroll.GetVisualDescendants().Any(IsClickedOrEdited))
+        {
+            ApplySearch();
+        }
+    }
+
+    private static bool IsClickedOrEdited(Visual control) => control
+        is Button { IsPressed: true }
+        or TextBox { IsFocused: true }
+        or Button { IsFocused: true, DataContext: HistoryRecordRow { IsEditing: true } };
+
+    private void ApplySearch()
+    {
+        _searchDelay.Stop();
+        BindingOperations.GetBindingExpressionBase(SearchBox, TextBox.TextProperty)?.UpdateSource();
+    }
+
+    // Runs before the button's command. A screen reader can press it without moving the focus.
+    private void OnSelectAllShown(object? sender, RoutedEventArgs e) => ApplySearch();
 
     private void OnHistoryScrollChanged(object? sender, ScrollChangedEventArgs e)
     {
@@ -124,6 +176,7 @@ public partial class HistorySection : UserControl
             return;
         }
 
+        ApplySearch();
         var topLevel = TopLevel.GetTopLevel(this);
         if (topLevel?.StorageProvider is null)
         {
