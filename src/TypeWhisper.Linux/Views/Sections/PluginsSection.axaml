@@ -181,7 +181,7 @@
                                             Padding="14,14,14,0">
                                         <StackPanel Spacing="14">
                                             <TextBlock Text="{Binding Status}"
-                                                       IsVisible="{Binding !NeedsEnablingToSave}"
+                                                       IsVisible="{Binding ShowsStatus}"
                                                        TextWrapping="Wrap"
                                                        FontSize="11.5"
                                                        Foreground="{DynamicResource TwTextSecondaryBrush}" />

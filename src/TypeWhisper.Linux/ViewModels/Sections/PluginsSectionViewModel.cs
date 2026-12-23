@@ -174,7 +174,7 @@ public partial class PluginsSectionViewModel : ObservableObject
             )
             {
                 var isEnabled = _pluginManager.IsEnabled(plugin.Manifest.Id);
-                if (isEnabled && existingRow.ShowsUnsavedWhileOffHint)
+                if (isEnabled && (existingRow.ShowsUnsavedWhileOffHint || existingRow.StatusFailedWhileOff))
                 {
                     // An earlier "Settings saved." would reappear next to values that are not saved.
                     existingRow.Status = DefaultSettingsStatus(existingRow);
@@ -267,7 +267,9 @@ public partial class PluginsSectionViewModel : ObservableObject
                     && !ShowsSettingsLoadFailure(previousRow)
                 )
                 {
-                    row.Status = previousRow.Status;
+                    // Empty lets the settings load write the default once the plugin is on again.
+                    row.Status = row.IsEnabled && previousRow.StatusFailedWhileOff ? string.Empty : previousRow.Status;
+                    row.StatusFailedWhileOff = !row.IsEnabled && previousRow.StatusFailedWhileOff;
                 }
 
                 plugins.Add(row);
@@ -639,7 +641,7 @@ public partial class PluginsSectionViewModel : ObservableObject
                     );
                 }
 
-                row.Status = Loc.Instance["Plugins.SettingsSaveFailed"];
+                ShowSettingsFailure(row, loaded, Loc.Instance["Plugins.SettingsSaveFailed"]);
                 await ReloadCurrentVisibleRowAsync(row, loaded, true);
                 return false;
             }
@@ -649,7 +651,7 @@ public partial class PluginsSectionViewModel : ObservableObject
                 continue;
             }
 
-            row.Status = setResult.Value.Message;
+            ShowSettingsFailure(row, loaded, setResult.Value.Message);
             return false;
         }
 
@@ -682,20 +684,31 @@ public partial class PluginsSectionViewModel : ObservableObject
         );
         if (!validation.IsSuccess)
         {
-            row.Status = Loc.Instance["Plugins.UnableToLoadSettings"];
-            // A refresh during validation may have replaced the row; its own reload is already running.
-            var currentRow = AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded));
-            if (currentRow is not null && !ReferenceEquals(currentRow, row))
-            {
-                currentRow.Status = row.Status;
-            }
-
+            ShowSettingsFailure(row, loaded, Loc.Instance["Plugins.UnableToLoadSettings"]);
             return;
         }
 
-        row.Status =
-            validation.Value?.Message ?? Loc.Instance["Plugins.NoValidationAvailable"];
+        if (validation.Value is { IsSuccess: false } rejected)
+        {
+            ShowSettingsFailure(row, loaded, rejected.Message);
+        }
+        else
+        {
+            row.Status = validation.Value?.Message ?? Loc.Instance["Plugins.NoValidationAvailable"];
+        }
+
         await ReloadCurrentVisibleRowAsync(row, loaded, true);
+    }
+
+    // A refresh during the operation may have replaced the row, so the visible one gets the message too.
+    private void ShowSettingsFailure(PluginRow row, LoadedPlugin loaded, string message)
+    {
+        var currentRow = AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded));
+        foreach (var target in new[] { row, currentRow ?? row })
+        {
+            target.Status = message;
+            target.StatusFailedWhileOff = !CanStoreSettings(row.Id);
+        }
     }
 
     // Concurrent so one plugin's refresh does not disable the button on the other rows.
@@ -1076,7 +1089,7 @@ public partial class PluginsSectionViewModel : ObservableObject
             // ReSharper disable once InvertIf -- guard clause; inverting would bury the failure path.
             if (!setResult.IsSuccess)
             {
-                row.Status = Loc.Instance["Plugins.SettingsSaveFailed"];
+                ShowSettingsFailure(row, loaded, Loc.Instance["Plugins.SettingsSaveFailed"]);
                 await ReloadCurrentVisibleRowAsync(row, loaded, true);
                 return false;
             }
@@ -1401,10 +1414,13 @@ public partial class PluginsSectionViewModel : ObservableObject
         row.CanValidateSettings = false;
         row.CaptureSettingsBaseline();
 
-        if (!preserveStatus)
+        if (preserveStatus || row.StatusFailedWhileOff)
         {
-            row.Status = Loc.Instance["Plugins.UnableToLoadSettings"];
+            return;
         }
+
+        row.Status = Loc.Instance["Plugins.UnableToLoadSettings"];
+        row.StatusFailedWhileOff = !row.CanStoreSettings;
     }
 
     private PluginBoundaryResult<T> TryInvokePluginBoundary<T>(
@@ -1747,6 +1763,11 @@ public partial class PluginRow : ObservableObject
     [ObservableProperty]
     private string _status = Loc.Instance["Plugins.ExpandToEdit"];
 
+    /// <summary>The status reports a failure from after the plugin was switched off, so it shows while off.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowsStatus))]
+    private bool _statusFailedWhileOff;
+
     [ObservableProperty]
     private bool _isActionRunning;
 
@@ -1873,6 +1894,8 @@ public partial class PluginRow : ObservableObject
     internal LoadedPlugin? LoadedPlugin { get; init; }
     partial void OnIsRefreshingModelsChanged(bool value) => OnPropertyChanged(nameof(CanRefreshModels));
 
+    partial void OnStatusChanged(string value) => StatusFailedWhileOff = false;
+
     partial void OnCanEditSettingsChanged(bool value)
     {
         OnPropertyChanged(nameof(CanRefreshModels));
@@ -1888,6 +1911,9 @@ public partial class PluginRow : ObservableObject
     /// <summary>False while the plugin is off and can't store a change until it is switched on.</summary>
     public bool CanStoreSettings => IsEnabled || PluginsSectionViewModel.StoresSettingsWhileOff(Id);
     public bool NeedsEnablingToSave => !CanStoreSettings && (CanEditSettings || CanValidateSettings);
+    // Not NeedsEnablingToSave: it is false during a load, which would flash an old "Settings saved.".
+    public bool ShowsStatus => CanStoreSettings || StatusFailedWhileOff
+        || LoadedPlugin?.Instance is not (IPluginSettingsProvider or IPluginCollectionSettingsProvider);
     public bool ShowsSwitchOnHint => NeedsEnablingToSave && !HasUnsavedSettings;
     public bool ShowsUnsavedWhileOffHint => NeedsEnablingToSave && HasUnsavedSettings;
     public bool CanSave => CanEditSettings && CanStoreSettings;
@@ -1897,6 +1923,7 @@ public partial class PluginRow : ObservableObject
     {
         OnPropertyChanged(nameof(CanStoreSettings));
         OnPropertyChanged(nameof(NeedsEnablingToSave));
+        OnPropertyChanged(nameof(ShowsStatus));
         OnPropertyChanged(nameof(ShowsSwitchOnHint));
         OnPropertyChanged(nameof(ShowsUnsavedWhileOffHint));
         OnPropertyChanged(nameof(CanSave));

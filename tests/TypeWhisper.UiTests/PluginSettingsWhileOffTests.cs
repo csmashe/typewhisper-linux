@@ -20,6 +20,10 @@ public sealed class PluginSettingsWhileOffTests(UiSession ui)
 {
     private const string SampleId = "com.typewhisper.ui-host-storage";
     private const string Saved = "Settings saved.";
+    private const string SaveFailed = "Settings could not be saved. See the error log for details.";
+    private const string LoadFailed = "Unable to load plugin settings.";
+    private const string Rejected = "The sample rejected these values.";
+    private const string EditHint = "Edit the values below and click Save.";
     private const string SwitchOnHint = "Switch the plugin on to change its settings.";
     private const string UnsavedHint = "These changes are not saved. Switch the plugin on to save them.";
 
@@ -54,7 +58,7 @@ public sealed class PluginSettingsWhileOffTests(UiSession ui)
         await Run(SampleId, (page, plugin) =>
         {
             Assert.Contains(SwitchOnHint, page.VisibleText);
-            Assert.DoesNotContain("Edit the values below and click Save.", page.VisibleText);
+            Assert.DoesNotContain(EditHint, page.VisibleText);
             Assert.All(page.TextBoxes, box => Assert.False(box.IsEffectivelyEnabled));
 
             page.Toggle();
@@ -114,6 +118,125 @@ public sealed class PluginSettingsWhileOffTests(UiSession ui)
 
             Assert.Contains(Saved, page.VisibleText);
             Assert.Equal("new-key", plugin.StoredItem);
+        });
+    }
+
+    [Theory]
+    [InlineData("setting", true, SaveFailed)]
+    [InlineData("collection", true, SaveFailed)]
+    [InlineData("rejected collection", true, Rejected)]
+    [InlineData("rejected collection", false, Rejected)]
+    [InlineData("validation", true, LoadFailed)]
+    [InlineData("rejected validation", true, Rejected)]
+    public async Task FailureAfterSwitchingOff_IsShownUntilThePluginIsOnAgain(string failure, bool edited, string message)
+    {
+        await Run(SampleId, (page, plugin) =>
+        {
+            page.Toggle();
+            page.Edit("old-key");
+            page.Click(page.Plugins.SaveSettingsCommand);
+            if (edited)
+            {
+                page.Edit("new-key");
+            }
+
+            plugin.Failure = failure;
+            var command = failure.EndsWith("validation", StringComparison.Ordinal)
+                ? page.Plugins.ValidateSettingsCommand
+                : page.Plugins.SaveSettingsCommand;
+            var operation = command.ExecuteAsync(page.Row);
+            Page.Pump(plugin.FailureReached.Task);
+            page.Toggle();
+            Assert.False(page.Row.IsEnabled);
+            Assert.DoesNotContain(Saved, page.VisibleText);
+
+            plugin.FailureRelease.SetResult();
+            Page.Pump(operation);
+            Page.Pump(page.Row.ObservedSettingsLoad);
+
+            Assert.Contains(message, page.VisibleText);
+            Assert.DoesNotContain(Saved, page.VisibleText);
+
+            plugin.Failure = null;
+            page.Toggle();
+
+            Assert.True(page.Row.IsEnabled);
+            Assert.DoesNotContain(message, page.VisibleText);
+            Assert.Contains(EditHint, page.VisibleText);
+        });
+    }
+
+    [Fact]
+    public async Task FailureBeforeSwitchingOff_IsNotShownWhileOff()
+    {
+        await Run(SampleId, (page, plugin) =>
+        {
+            page.Toggle();
+            plugin.Failure = "setting";
+            plugin.FailureRelease.SetResult();
+            page.Click(page.Plugins.SaveSettingsCommand);
+            Assert.Contains(SaveFailed, page.VisibleText);
+
+            page.Toggle();
+
+            Assert.DoesNotContain(SaveFailed, page.VisibleText);
+            Assert.Contains(SwitchOnHint, page.VisibleText);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReloadWhileOff_NeverShowsAnOldStatusButReportsItsOwnFailure(bool readFails)
+    {
+        await Run(SampleId, (page, plugin) =>
+        {
+            page.Toggle();
+            page.Edit("old-key");
+            page.Click(page.Plugins.SaveSettingsCommand);
+            Assert.Contains(Saved, page.VisibleText);
+
+            var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            plugin.PendingRead = read.Task;
+            page.Toggle(waitForLoad: false);
+            Assert.False(page.Row.IsEnabled);
+            Assert.False(page.Row.ObservedSettingsLoad.IsCompleted);
+            Assert.DoesNotContain(Saved, page.VisibleText);
+
+            if (readFails)
+            {
+                read.SetException(new InvalidOperationException("Sample failure."));
+            }
+            else
+            {
+                read.SetResult();
+            }
+
+            Page.Pump(page.Row.ObservedSettingsLoad);
+            Assert.DoesNotContain(Saved, page.VisibleText);
+            Assert.Contains(readFails ? LoadFailed : SwitchOnHint, page.VisibleText);
+        });
+    }
+
+    [Fact]
+    public async Task FailureDuringTheReloadWhileOff_IsKeptWhenThatReloadFails()
+    {
+        await Run(SampleId, (page, plugin) =>
+        {
+            page.Toggle();
+            plugin.Failure = "rejected collection";
+            var save = page.Plugins.SaveSettingsCommand.ExecuteAsync(page.Row);
+            Page.Pump(plugin.FailureReached.Task);
+            var read = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            plugin.PendingRead = read.Task;
+            page.Toggle(waitForLoad: false);
+
+            plugin.FailureRelease.SetResult();
+            Page.Pump(save);
+            read.SetException(new InvalidOperationException("Sample failure."));
+            Page.Pump(page.Row.ObservedSettingsLoad);
+
+            Assert.Contains(Rejected, page.VisibleText);
         });
     }
 
@@ -195,10 +318,14 @@ public sealed class PluginSettingsWhileOffTests(UiSession ui)
         public void Run(IAsyncRelayCommand command) => Pump(command.ExecuteAsync(Row));
 
         /// <summary>Switches the plugin on or off and shows the tab its card moved to.</summary>
-        public void Toggle()
+        public void Toggle(bool waitForLoad = true)
         {
             Pump(plugins.ToggleEnabledCommand.ExecuteAsync(Row));
-            Pump(Row.ObservedSettingsLoad);
+            if (waitForLoad)
+            {
+                Pump(Row.ObservedSettingsLoad);
+            }
+
             plugins.SelectedTab = Row.IsEnabled ? 0 : 1;
             MainWindowRenderTests.Settle();
         }
@@ -233,6 +360,12 @@ public sealed class PluginSettingsWhileOffTests(UiSession ui)
 
         public bool StoresWhileOff { get; set; }
         public int SaveCalls { get; set; }
+        public Task PendingRead { get; set; } = Task.CompletedTask;
+
+        /// <summary>The step that fails once <see cref="FailureRelease" /> completes.</summary>
+        public string? Failure { get; set; }
+        public TaskCompletionSource FailureReached { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource FailureRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string StoredKey { get; private set; } = "";
         public string StoredItem { get; private set; } = "";
 
@@ -258,18 +391,47 @@ public sealed class PluginSettingsWhileOffTests(UiSession ui)
 
         public IReadOnlyList<PluginSettingDefinition> GetSettingDefinitions() => [new("api-key", "API key")];
 
-        public Task<string?> GetSettingValueAsync(string key, CancellationToken ct = default) => Task.FromResult<string?>(_key);
+        public async Task<string?> GetSettingValueAsync(string key, CancellationToken ct = default)
+        {
+            await PendingRead;
+            return _key;
+        }
 
-        public Task SetSettingValueAsync(string key, string? value, CancellationToken ct = default)
+        private async Task<bool> FailsAsync(string step)
+        {
+            if (Failure != step)
+            {
+                return false;
+            }
+
+            FailureReached.TrySetResult();
+            await FailureRelease.Task;
+            return true;
+        }
+
+        public async Task<PluginSettingsValidationResult?> ValidateAsync(CancellationToken ct = default)
+        {
+            if (await FailsAsync("validation"))
+            {
+                throw new InvalidOperationException("Sample failure.");
+            }
+
+            return await FailsAsync("rejected validation") ? new PluginSettingsValidationResult(false, Rejected) : null;
+        }
+
+        public async Task SetSettingValueAsync(string key, string? value, CancellationToken ct = default)
         {
             SaveCalls++;
+            if (await FailsAsync("setting"))
+            {
+                throw new InvalidOperationException("Sample failure.");
+            }
+
             _key = value ?? "";
             if (_hasHost || StoresWhileOff)
             {
                 StoredKey = _key;
             }
-
-            return Task.CompletedTask;
         }
 
         public IReadOnlyList<PluginCollectionDefinition> GetCollectionDefinitions() =>
@@ -279,17 +441,27 @@ public sealed class PluginSettingsWhileOffTests(UiSession ui)
             Task.FromResult<IReadOnlyList<PluginCollectionItem>>(
                 [new PluginCollectionItem(new Dictionary<string, string?> { ["__id"] = "item-1", ["name"] = _item })]);
 
-        public Task<PluginSettingsValidationResult> SetItemsAsync(
+        public async Task<PluginSettingsValidationResult> SetItemsAsync(
             string collectionKey, IReadOnlyList<PluginCollectionItem> items, CancellationToken ct = default)
         {
             SaveCalls++;
+            if (await FailsAsync("collection"))
+            {
+                throw new InvalidOperationException("Sample failure.");
+            }
+
+            if (await FailsAsync("rejected collection"))
+            {
+                return new PluginSettingsValidationResult(false, Rejected);
+            }
+
             _item = items.Single().Values["name"] ?? "";
             if (_hasHost || StoresWhileOff)
             {
                 StoredItem = _item;
             }
 
-            return Task.FromResult(new PluginSettingsValidationResult(true, ""));
+            return new PluginSettingsValidationResult(true, "");
         }
     }
 }
