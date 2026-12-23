@@ -32,6 +32,15 @@ internal sealed class LlmStreamPump
     public bool Faulted { get; private set; }
     public Exception? Failure { get; private set; }
 
+    /// <summary>Rethrows any fault, for a request that was not streamed: the batch request would be the same one.</summary>
+    public void ThrowIfFaulted()
+    {
+        if (Failure is not null)
+        {
+            ExceptionDispatchInfo.Capture(Failure).Throw();
+        }
+    }
+
     /// <summary>
     ///     Rethrows a fault the batch request would hit identically: a configuration fault (a
     ///     signed-out or uninstalled selected provider), or a non-transient account decision —

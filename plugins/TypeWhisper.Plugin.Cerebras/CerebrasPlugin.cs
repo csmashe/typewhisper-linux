@@ -133,6 +133,8 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
         );
     }
 
+    public bool StreamsResponse(string model) => _streamResponses;
+
     public async IAsyncEnumerable<string> ProcessStreamingAsync(
         string systemPrompt,
         string userText,
@@ -140,7 +142,7 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct
     )
     {
-        if (!_streamResponses)
+        if (!StreamsResponse(model))
         {
             yield return await ProcessAsync(systemPrompt, userText, model, ct);
             yield break;

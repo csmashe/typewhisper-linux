@@ -478,6 +478,18 @@ public sealed class OpenAiPlugin
         );
     }
 
+    // Self-gated per the C7 per-provider toggle. Also bulk-yield the
+    // ChatGPT-OAuth and Responses-API sub-paths: only /v1/chat/completions has
+    // a streaming reader so far (the shared helper). The other two stay
+    // byte-identical to ProcessAsync — see the C7 Phase 3 doc's scope note.
+    public bool StreamsResponse(string model) =>
+        _streamResponses
+        && AuthMode != OpenAiAuthMode.ChatGpt
+        && !UsesResponsesApi(ResolveLlmModelId(model));
+
+    private string ResolveLlmModelId(string model) =>
+        string.IsNullOrWhiteSpace(model) ? SelectedLlmModelId ?? SupportedModels[0].Id : model;
+
     public async IAsyncEnumerable<string> ProcessStreamingAsync(
         string systemPrompt,
         string userText,
@@ -485,17 +497,9 @@ public sealed class OpenAiPlugin
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct
     )
     {
-        var modelId = string.IsNullOrWhiteSpace(model)
-            ? SelectedLlmModelId ?? SupportedModels[0].Id
-            : model;
+        var modelId = ResolveLlmModelId(model);
 
-        // Self-gated per the C7 per-provider toggle. Also bulk-yield the
-        // ChatGPT-OAuth and Responses-API sub-paths: only /v1/chat/completions has
-        // a streaming reader so far (the shared helper). The other two stay
-        // byte-identical to ProcessAsync — see the C7 Phase 3 doc's scope note.
-        if (!_streamResponses
-            || AuthMode == OpenAiAuthMode.ChatGpt
-            || UsesResponsesApi(modelId))
+        if (!StreamsResponse(modelId))
         {
             yield return await ProcessAsync(systemPrompt, userText, modelId, ct);
             yield break;
