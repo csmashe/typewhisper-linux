@@ -213,8 +213,11 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
         }
     }
 
+    internal Action? OnCopy { get; set; }
+
     public Task<bool> SendCopyAsync(bool useTerminalShortcut)
     {
+        OnCopy?.Invoke();
         return Task.FromResult(true);
     }
 

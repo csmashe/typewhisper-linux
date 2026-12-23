@@ -8,12 +8,6 @@ internal enum DictationStopGateResult
 }
 
 /// <summary>
-///     A stop that startup must honor after it releases the gate, plus whether that stop was a
-///     cancel (discard).
-/// </summary>
-internal readonly record struct DictationDeferredStop(bool HasPendingStop, bool WasCancel);
-
-/// <summary>
 ///     Coordinates start/stop ownership of the dictation toggle gate. A stop that loses the
 ///     non-blocking gate race to startup is remembered; other gate contention keeps the existing
 ///     bail-out behavior.
@@ -26,7 +20,6 @@ internal sealed class DictationToggleGate : IDisposable
     private TaskCompletionSource? _closedAndIdle;
     private bool _gateDisposed;
     private bool _pendingStop;
-    private bool _pendingStopWasCancel;
     private int _queuedWaiterCount;
     private bool _startupInProgress;
 
@@ -71,7 +64,6 @@ internal sealed class DictationToggleGate : IDisposable
             try
             {
                 _pendingStop = false;
-                _pendingStopWasCancel = false;
                 initializeStartup();
                 _startupInProgress = true;
                 return true;
@@ -90,17 +82,16 @@ internal sealed class DictationToggleGate : IDisposable
     ///     that startup must honor. The pending check is serialized with stop's retry so exactly one
     ///     side takes responsibility for the stop.
     /// </summary>
-    internal DictationDeferredStop CompleteStartupAndRelease()
+    internal bool CompleteStartupAndRelease()
     {
         lock (_coordinationLock)
         {
             _startupInProgress = false;
             ReleaseLocked();
 
-            var deferred = new DictationDeferredStop(_pendingStop, _pendingStopWasCancel);
+            var hasPendingStop = _pendingStop;
             _pendingStop = false;
-            _pendingStopWasCancel = false;
-            return deferred;
+            return hasPendingStop;
         }
     }
 
@@ -109,16 +100,13 @@ internal sealed class DictationToggleGate : IDisposable
     ///     retry once in case startup released after the failed probe. The optional callback is a
     ///     deterministic concurrency seam for the retry-race unit test.
     /// </summary>
-    internal DictationStopGateResult TryAcquireForStop(
-        bool wasCancel = false,
-        Action? beforeRememberingPendingStop = null)
+    internal DictationStopGateResult TryAcquireForStop(Action? beforeRememberingPendingStop = null)
     {
         lock (_coordinationLock)
         {
             if (TryAcquireLocked())
             {
                 _pendingStop = false;
-                _pendingStopWasCancel = false;
                 return DictationStopGateResult.Acquired;
             }
 
@@ -140,8 +128,6 @@ internal sealed class DictationToggleGate : IDisposable
                 return DictationStopGateResult.Busy;
             }
 
-            // Cancel intent is sticky so a later ordinary stop can't downgrade a queued discard to a save.
-            _pendingStopWasCancel |= wasCancel;
             _pendingStop = true;
             if (!TryAcquireLocked())
             {
@@ -149,7 +135,6 @@ internal sealed class DictationToggleGate : IDisposable
             }
 
             _pendingStop = false;
-            _pendingStopWasCancel = false;
             return DictationStopGateResult.Acquired;
         }
     }
@@ -196,11 +181,12 @@ internal sealed class DictationToggleGate : IDisposable
         }
     }
 
-    internal bool TryAcquire()
+    /// <summary>Acquires a free gate, provided <paramref name="condition" /> holds at that moment.</summary>
+    internal bool TryAcquire(Func<bool>? condition = null)
     {
         lock (_coordinationLock)
         {
-            return TryAcquireLocked();
+            return condition?.Invoke() != false && TryAcquireLocked();
         }
     }
 

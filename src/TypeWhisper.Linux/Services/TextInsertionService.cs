@@ -699,11 +699,13 @@ public sealed class TextInsertionService
     ///     no per-chunk focus delay — for streaming a spoken-command result onto the page. The caller
     ///     ensures the target holds focus. Terminal multiline chunks are rejected defensively; the
     ///     orchestrator normally keeps recognized terminals out of streaming entirely so their
-    ///     completed result can use the content-aware one-shot policy.
+    ///     completed result can use the content-aware one-shot policy. <paramref name="throwIfCanceled" />
+    ///     runs before each typing operation, never in the middle of one.
     /// </summary>
     public async Task<(bool Succeeded, bool DeliveredPartialText)> TypeStreamChunkAsync(
         string text,
-        string? targetProcessName = null
+        string? targetProcessName = null,
+        Action? throwIfCanceled = null
     )
     {
         if (IsTerminalApp(targetProcessName) && ContainsLineBreak(text))
@@ -711,7 +713,8 @@ public sealed class TextInsertionService
             return (false, false);
         }
 
-        var ok = await _platform.TypeTextAsync(text, unicodeBackendsOnly: !IsAsciiSafe(text));
+        throwIfCanceled?.Invoke();
+        var ok = await _platform.TypeTextAsync(text, unicodeBackendsOnly: !IsAsciiSafe(text), throwIfCanceled);
         return (ok, !ok && _platform.LastTypingDeliveredPartialText);
     }
 
@@ -1501,6 +1504,12 @@ internal interface ITextInsertionPlatform
     Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly) => TypeTextAsync(text);
 
     /// <summary>
+    ///     Runs <paramref name="throwIfCanceled" /> before each typing operation, so a throw leaves no key pressed.
+    /// </summary>
+    Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly, Action? throwIfCanceled) =>
+        TypeTextAsync(text, unicodeBackendsOnly);
+
+    /// <summary>
     ///     Synthesizes a copy. When <paramref name="useTerminalShortcut" /> is true,
     ///     sends Ctrl+Shift+C (terminals map plain Ctrl+C to SIGINT); otherwise Ctrl+C.
     /// </summary>
@@ -2176,6 +2185,11 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
     public Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly)
     {
+        return TypeTextAsync(text, unicodeBackendsOnly, null);
+    }
+
+    public Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly, Action? throwIfCanceled)
+    {
         // Map newlines to Shift+Enter rather than a bare Return so that
         // dictated paragraph breaks insert a newline instead of submitting
         // in chat boxes (Slack / Discord / web chat / Claude's box), where
@@ -2184,12 +2198,12 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         // as Return, which can submit partial shell commands. The clipboard-
         // paste path is unaffected (pasted multiline text does not submit).
         return WalkChainAsync(
-            backend => TypeWithNewlinesAsync(backend, text),
+            backend => TypeWithNewlinesAsync(backend, text, throwIfCanceled),
             unicodeBackendsOnly ? InputBackend.Ydotool : null
         );
     }
 
-    private async Task<bool> TypeWithNewlinesAsync(InputBackend backend, string text)
+    private async Task<bool> TypeWithNewlinesAsync(InputBackend backend, string text, Action? throwIfCanceled)
     {
         // Normalize CRLF / lone CR to LF so each line break is one Shift+Enter.
         var normalized = text.Replace("\r\n", "\n").Replace('\r', '\n');
@@ -2199,6 +2213,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         {
             if (i > 0)
             {
+                throwIfCanceled?.Invoke();
                 if (!await SendShiftEnterAsync(backend))
                 {
                     return FailPartway(delivered);
@@ -2220,6 +2235,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
             var runs = backend == InputBackend.Wtype ? SplitForWtypeKeycodes(segment) : [segment];
             foreach (var run in runs)
             {
+                throwIfCanceled?.Invoke();
                 if (!await TypeSegmentAsync(backend, run))
                 {
                     return FailPartway(delivered);

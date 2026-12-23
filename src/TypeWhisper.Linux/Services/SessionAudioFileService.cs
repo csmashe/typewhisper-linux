@@ -24,6 +24,19 @@ public sealed class SessionAudioFileService
         return path;
     }
 
+    /// <summary>Removes the capture of a cancelled dictation.</summary>
+    public static void DeleteCapture(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Retention removes the unreferenced capture later.
+        }
+    }
+
     /// <summary>
     ///     Like <see cref="SaveDictationCapture" />, but returns null when the capture cannot be
     ///     written (full disk, permissions) and removes any partial file.

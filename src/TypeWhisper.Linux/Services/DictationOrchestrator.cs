@@ -59,6 +59,9 @@ internal sealed record RecordingContext(
     /// <summary>The AT-SPI field focused at recording start, used to catch a focus move to another field of the same window.</summary>
     public AtSpiElementRef? TargetField { get; init; }
 
+    /// <summary>What a cancel hits. Null for runs that are not a live dictation.</summary>
+    public CancellableDictation? Dictation { get; init; }
+
     public OverlayPresentationToken? OverlayToken { get; init; }
     public string? TranscriptionTaskUsed { get; init; }
     public string? StreamingDetectedLanguage { get; init; }
@@ -169,13 +172,10 @@ public sealed partial class DictationOrchestrator : IDisposable
     private readonly IVocabularyBoostingService _vocabularyBoosting;
     private readonly IVocabularyRescoringService _vocabularyRescoring;
     private AudioRecordingService.AudioCaptureSession? _audioCaptureSession;
-    private CancellationTokenSource? _activeDictationCts;
+    private readonly DictationCancellationTracker _cancellation;
 
-    // Cancels an in-flight spoken command (its LLM stream + typing). Distinct from
-    // _activeDictationCts, which only covers the recording/transcription phase and is nulled once
-    // recording stops — a command runs after that, so it needs its own Escape-reachable source.
-    // Holds the NEWEST command (what Escape targets); _activeCommandCtsSet holds them all.
-    private CancellationTokenSource? _activeCommandCts;
+    // The dictation being recorded; null once its stop has taken it over.
+    private volatile CancellableDictation? _recordingDictation;
 
     // Guarded by itself. Two dictations stopped in quick succession can reach spoken-command
     // processing concurrently; a session-loss discard must cancel all of them so an older command
@@ -183,7 +183,6 @@ public sealed partial class DictationOrchestrator : IDisposable
     private readonly HashSet<CancellationTokenSource> _activeCommandCtsSet = [];
     private EventHandler? _cancelHandler;
     private EventHandler? _sessionActivityHandler;
-    private volatile bool _cancelRequested;
 
     private volatile bool _disposed;
     private int _disposeStarted;
@@ -275,6 +274,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         _telemetry = new DictationTelemetryTracker(diagnostics);
         _atSpiClient = atSpiClient;
         _hotkey = hotkey;
+        _cancellation = new DictationCancellationTracker(enabled => hotkey.IsCancelShortcutEnabled = enabled);
         _audio = audio;
         _sessionAudioFiles = sessionAudioFiles;
         _soundFeedback = soundFeedback;
@@ -676,27 +676,55 @@ public sealed partial class DictationOrchestrator : IDisposable
     }
 
     /// <summary>
-    ///     Aborts the active dictation. While recording, triggers a stop that
-    ///     discards the audio (no transcription). While transcribing or running
-    ///     the post-processing pipeline, cancels the active token so the in-flight
-    ///     async work bails out and "Canceled" is surfaced instead of "Failed".
+    ///     Cancels one dictation: the live recording if there is one, otherwise the newest dictation
+    ///     that is still being transcribed or post-processed. A cancelled dictation leaves no text,
+    ///     History entry or event. Once its text is being delivered it can't be cancelled any more.
     /// </summary>
-    public async Task CancelAsync()
+    public Task CancelAsync()
     {
-        await CancelInFlightWorkAsync().ConfigureAwait(false);
-
-        // If we're still recording, route through StopAsync with the cancel
-        // flag set. StopAsync owns the toggle gate and the recording-cleanup
-        // ordering; piggy-backing on it keeps the lifecycle consistent. Pass the
-        // cancel intent explicitly so a racing StartAsync that clears the shared
-        // _cancelRequested flag between here and the gate probe can't downgrade
-        // this discard to a normal save.
-        if (IsRecording)
-        {
-            _cancelRequested = true;
-            await StopAsync(cancelRequested: true);
-        }
+        return RequestCancel(out _);
     }
+
+    /// <summary>
+    ///     Decides at once what is cancelled; the returned task completes when the cancelled
+    ///     recording or History retry has been torn down.
+    /// </summary>
+    internal Task RequestCancel(out DictationCancelTarget target)
+    {
+        lock (_recoveryLock)
+        {
+            if (_recoveryCts is not null)
+            {
+                target = DictationCancelTarget.HistoryRetry;
+                return CancelRecoveryAndDrainAsync();
+            }
+        }
+
+        var dictation = _cancellation.TryCancelNewest(out var callbacks);
+        if (dictation is null)
+        {
+            target = DictationCancelTarget.None;
+            return Task.CompletedTask;
+        }
+
+        if (!ReferenceEquals(dictation, _recordingDictation))
+        {
+            target = DictationCancelTarget.Processing;
+            return callbacks;
+        }
+
+        // A start or stop that holds the gate now sees the cancelled token once it is done.
+        target = DictationCancelTarget.Recording;
+        return Task.WhenAll(callbacks, Task.Run(() => StopIfCurrentAsync(dictation)));
+    }
+
+    /// <summary>What <c>typewhisper status</c> will report once the last cancel has taken effect.</summary>
+    internal string StateLabelAfterCancel => _cancellation.NewestRunning() switch
+    {
+        null => "idle",
+        { IsCommitted: true } => "injecting",
+        _ => "transcribing",
+    };
 
     /// <summary>
     ///     Orders optional startup feedback ahead of capture. Feedback is best
@@ -768,7 +796,16 @@ public sealed partial class DictationOrchestrator : IDisposable
 
     public async Task<int> StartAsync(string? forcedProfileId = null)
     {
-        if (!_toggleGate.TryBeginStartup(() => _cancelRequested = false))
+        var wasRecording = false;
+        CancellableDictation? dictation = null;
+        // Registered as the gate is taken, so a cancel reaches this start from its first moment.
+        if (!_toggleGate.TryBeginStartup(() =>
+            {
+                wasRecording = IsRecording;
+                if (!wasRecording)
+                    _recordingDictation = _cancellation.Begin();
+                dictation = _recordingDictation;
+            }))
         {
             return 0;
         }
@@ -776,7 +813,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         var startupReserved = false;
         var startedSessionId = 0;
         var telemetryStartedSessionId = 0;
-        DictationDeferredStop pendingStop;
+        bool hasPendingStop;
         try
         {
             startupReserved = _inFlightTracker.TryBeginStartup();
@@ -880,7 +917,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                         var allowed = IsCaptureStartAllowed(
                             _disposed,
                             _sessionActivityMonitor.IsInputAllowed
-                        );
+                        ) && !dictation!.Token.IsCancellationRequested;
                         inputRejectedAfterCue = !allowed;
                         return allowed;
                     },
@@ -896,6 +933,10 @@ public sealed partial class DictationOrchestrator : IDisposable
                     }
                 );
             }
+            catch when (dictation!.Token.IsCancellationRequested)
+            {
+                goto StartupComplete;
+            }
             catch (Exception ex)
             {
                 Trace.WriteLine($"[Dictation] Failed to start recording: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}\n{ex.StackTrace}");
@@ -907,10 +948,10 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             if (captureSession is null)
             {
-                if (inputRejectedAfterCue)
+                if (inputRejectedAfterCue || dictation!.Token.IsCancellationRequested)
                 {
                     Trace.WriteLine(
-                        "[Dictation] Start rejected: session locked or inactive during feedback."
+                        "[Dictation] Start rejected: canceled, or session locked or inactive during feedback."
                     );
                     goto StartupComplete;
                 }
@@ -938,6 +979,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 _overlayToken = overlayToken;
             }
 
+            dictation!.SessionId = sessionId;
             _audioCaptureSession = captureSession;
             _recordingStart = DateTime.UtcNow;
             telemetryStartedSessionId = sessionId;
@@ -1083,12 +1125,6 @@ public sealed partial class DictationOrchestrator : IDisposable
                 );
                 throw;
             }
-
-            // Arm the per-dictation CTS after setup succeeds. CancelAsync uses
-            // this to abort an in-flight pipeline; Escape is armed here so it
-            // only fires while a dictation is live.
-            _activeDictationCts = new CancellationTokenSource();
-            _hotkey.IsCancelShortcutEnabled = true;
 
             // Publish the snapshot task before releasing the gate so a
             // near-immediate StopAsync can observe and await it. The Task.Run
@@ -1457,9 +1493,6 @@ public sealed partial class DictationOrchestrator : IDisposable
                     Trace.WriteLine($"[Dictation] Streaming teardown on lock failed: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}");
                 }
 
-                _hotkey.IsCancelShortcutEnabled = false;
-                _activeDictationCts?.Dispose();
-                _activeDictationCts = null;
                 _telemetry.Finish(startedSessionId, "canceled");
                 ClearSessionInFlight(startedSessionId);
                 startedSessionId = 0;
@@ -1477,34 +1510,33 @@ public sealed partial class DictationOrchestrator : IDisposable
         {
             if (startupReserved)
                 _inFlightTracker.EndStartup();
-            pendingStop = _toggleGate.CompleteStartupAndRelease();
+            if (!wasRecording && startedSessionId == 0)
+            {
+                _recordingDictation = null;
+                _cancellation.End(dictation!);
+            }
+
+            hasPendingStop = _toggleGate.CompleteStartupAndRelease();
         }
 
-        if (pendingStop.HasPendingStop)
+        // Checked after the release: a cancel that found the gate taken leaves the stop to this start.
+        if (dictation is not null && (hasPendingStop || dictation.Token.IsCancellationRequested))
         {
-            await ForwardDeferredStopAsync(pendingStop);
+            await StopIfCurrentAsync(dictation);
         }
 
         return startedSessionId;
     }
 
-    // Honors a stop queued while this startup held the gate. Restore _cancelRequested *before*
-    // re-acquiring so an ordinary stop that wins the release-window race still folds in the discard
-    // intent instead of saving audio the user canceled. If another startup holds the gate, the stop
-    // is re-queued (cancel intent intact) and that startup honors it.
-    private async Task ForwardDeferredStopAsync(DictationDeferredStop deferredStop)
+    internal CancellableDictation? RecordingDictation => _recordingDictation;
+
+    /// <summary>Stops <paramref name="dictation" />, but never a recording started after it.</summary>
+    internal async Task StopIfCurrentAsync(CancellableDictation dictation)
     {
-        if (deferredStop.WasCancel)
+        if (_toggleGate.TryAcquire(() => ReferenceEquals(dictation, _recordingDictation)))
         {
-            _cancelRequested = true;
+            await StopWhileHoldingGateAsync().ConfigureAwait(false);
         }
-
-        if (_toggleGate.TryAcquireForStop(deferredStop.WasCancel) != DictationStopGateResult.Acquired)
-        {
-            return;
-        }
-
-        await StopWhileHoldingGateAsync().ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1514,12 +1546,10 @@ public sealed partial class DictationOrchestrator : IDisposable
     /// </summary>
     public async Task AbortForSessionLossAsync()
     {
-        _cancelRequested = true;
-
-        // Cancel in-flight transcription / spoken command(s) / insertion first: the session can lock
-        // after StopAsync already stopped capture and released its gate, in which case the stop
-        // below is a no-op but a completed transcription could still type into the lock screen.
-        await CancelInFlightWorkAsync(cancelAllCommands: true).ConfigureAwait(false);
+        // Cancel spoken commands first: the session can lock after StopAsync already stopped capture
+        // and released its gate, in which case the stop below is a no-op but a command could still
+        // type into the lock screen. Other text is held back by the lock check before insertion.
+        await CancelForSessionLossAsync().ConfigureAwait(false);
 
         // Unlike StopAsync's non-blocking probe, block (bounded) for the gate so a discard isn't
         // silently dropped while a start/stop is mid-flight. Keep the gate across the stop (rather
@@ -1532,31 +1562,24 @@ public sealed partial class DictationOrchestrator : IDisposable
             return;
         }
 
-        // _cancelRequested makes the stop discard the audio without transcription or insertion.
-        _cancelRequested = true;
+        // The cancelled token makes the stop discard the audio without transcription or insertion.
+        if (_recordingDictation is { } recording)
+        {
+            await _cancellation.TryCancel(recording);
+        }
+
         await StopWhileHoldingGateAsync().ConfigureAwait(false);
     }
 
-    // Cancels the spoken-command source(s) first (they run after recording stops) then the
-    // recording source, so a long-running command or transcription unwinds immediately.
-    // cancelAllCommands widens the scope from the newest command (Escape/IPC cancel) to all of them.
-    private async Task CancelInFlightWorkAsync(bool cancelAllCommands = false)
+    private async Task CancelForSessionLossAsync()
     {
         if (!await CancelRecoveryAndDrainAsync().ConfigureAwait(false))
             Trace.WriteLine("[Dictation] Recovery did not drain; continuing cancellation of in-flight work.");
 
         CancellationTokenSource[] commandSources;
-        if (cancelAllCommands)
+        lock (_activeCommandCtsSet)
         {
-            lock (_activeCommandCtsSet)
-            {
-                commandSources = [.. _activeCommandCtsSet];
-            }
-        }
-        else
-        {
-            var newest = _activeCommandCts;
-            commandSources = newest is null ? [] : [newest];
+            commandSources = [.. _activeCommandCtsSet];
         }
 
         foreach (var commandCts in commandSources)
@@ -1571,25 +1594,18 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
         }
 
-        var cts = _activeDictationCts;
-        if (cts is not null)
+        if (_recordingDictation is { } recording)
         {
-            try
-            {
-                await cts.CancelAsync();
-            }
-            catch (ObjectDisposedException)
-            {
-                /* StopAsync just disposed it — nothing to cancel. */
-            }
+            await _cancellation.TryCancel(recording);
         }
     }
 
-    public Task StopAsync()
+    public async Task StopAsync()
     {
-        // External stops carry no cancel intent of their own; the private overload folds any
-        // in-flight discard in via _cancelRequested.
-        return StopAsync(cancelRequested: false);
+        if (_toggleGate.TryAcquireForStop() == DictationStopGateResult.Acquired)
+        {
+            await StopWhileHoldingGateAsync().ConfigureAwait(false);
+        }
     }
 
     internal static void ReportShortSpeechDiscardOutcome(
@@ -1616,32 +1632,13 @@ public sealed partial class DictationOrchestrator : IDisposable
         showFeedback(recordingContext, message, true, false);
     }
 
-    private async Task StopAsync(bool cancelRequested)
-    {
-        // Fold both intent sources into the gate so a stop deferred behind an in-progress startup
-        // keeps its discard semantics even if a racing start clears the shared _cancelRequested flag.
-        var wasCancel = cancelRequested || _cancelRequested;
-        if (_toggleGate.TryAcquireForStop(wasCancel) != DictationStopGateResult.Acquired)
-        {
-            return;
-        }
-
-        // Owning the gate directly: make the shared flag agree with the intent so teardown discards.
-        if (wasCancel)
-        {
-            _cancelRequested = true;
-        }
-
-        await StopWhileHoldingGateAsync().ConfigureAwait(false);
-    }
-
     // Runs the stop teardown assuming the caller already owns _toggleGate; the finally releases it.
     private async Task StopWhileHoldingGateAsync()
     {
         var earlyCleanupDone = false;
         var wasRecording = false;
         var gateReleased = false;
-        CancellationTokenSource? snapshotCts = null;
+        CancellableDictation? dictation = null;
         LiveCleanupDraft? stoppedLiveCleanup = null;
         int? insertionOrderSessionId = null;
         int? telemetrySessionId = null;
@@ -1655,10 +1652,6 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             wasRecording = true;
             telemetrySessionId = _recordingSession;
-
-            // Snapshot and clear the cancel flag now that we own the gate.
-            var canceledThisStop = _cancelRequested;
-            _cancelRequested = false;
 
             byte[] wav;
             Exception? captureStopFault = null;
@@ -1710,13 +1703,11 @@ public sealed partial class DictationOrchestrator : IDisposable
             RecordingStateChanged?.Invoke(this, false);
 
             // Snapshot context into locals so transcription reads a stable view
-            // even if a new StartAsync overwrites instance fields. Null the
-            // shared CTS so Escape targets only live recordings — once nulled,
-            // Cancel can no longer reach this dictation's background transcription.
-            snapshotCts = _activeDictationCts;
-            _activeDictationCts = null;
-            _hotkey.IsCancelShortcutEnabled = false;
-            _cancelRequested = false;
+            // even if a new StartAsync overwrites instance fields. The dictation
+            // stays registered, so a cancel still reaches it, but only after any
+            // newer recording.
+            dictation = _recordingDictation;
+            _recordingDictation = null;
 
             // Advance the session counter so any late active-window snapshot
             // drops its writes rather than clobbering the next dictation's
@@ -1768,9 +1759,10 @@ public sealed partial class DictationOrchestrator : IDisposable
                     stoppedStreamingModelId,
                     stoppedLanguageSelection,
                     stoppedLanguageHints,
-                    snapshotCts?.Token ?? CancellationToken.None
+                    dictation?.Token ?? CancellationToken.None
                 )
                 {
+                    Dictation = dictation,
                     ScreenContext = finalScreenContext,
                     ClipboardContext = finalClipboardContext,
                     // Read WITHOUT _overlayStateLock on purpose: this runs under
@@ -1835,28 +1827,32 @@ public sealed partial class DictationOrchestrator : IDisposable
             {
                 await _inFlightTracker.RunAsync(recordingContext.SessionId, async () =>
                 {
-                    if (canceledThisStop)
+                    if (recordingContext.CancelToken.IsCancellationRequested)
                     {
                         // User hit Escape while still recording: clean up audio/media
                         // (already done above) and surface "Canceled" without saving
                         // the WAV or running transcription.
-                        SetOverlayState(recordingContext, state =>
-                            state with
-                            {
-                                IsOverlayVisible = true,
-                                ShowFeedback = true,
-                                FeedbackText = Localization.Loc.Instance["Overlay.Canceled"],
-                                FeedbackIsError = false,
-                                ActionResultUrl = null,
-                                NotificationIconName = null,
-                                FeedbackDurationMilliseconds = null,
-                                IsRecording = false,
-                                StatusText = Localization.Loc.Instance["Overlay.Canceled"],
-                                Phase = DictationOverlayPhase.Idle,
-                                PartialText = null,
-                                SessionStartedAtUtc = null,
-                            }
-                        );
+                        if (!TryReturnOverlayToOlderDictation(recordingContext))
+                        {
+                            SetOverlayState(recordingContext, state =>
+                                state with
+                                {
+                                    IsOverlayVisible = true,
+                                    ShowFeedback = true,
+                                    FeedbackText = Localization.Loc.Instance["Overlay.Canceled"],
+                                    FeedbackIsError = false,
+                                    ActionResultUrl = null,
+                                    NotificationIconName = null,
+                                    FeedbackDurationMilliseconds = null,
+                                    IsRecording = false,
+                                    StatusText = Localization.Loc.Instance["Overlay.Canceled"],
+                                    Phase = DictationOverlayPhase.Idle,
+                                    PartialText = null,
+                                    SessionStartedAtUtc = null,
+                                }
+                            );
+                        }
+
                         StatusMessage?.Invoke(this, Localization.Loc.Instance["Overlay.Canceled"]);
                         _models.PluginManager.EventBus.Publish(
                             new RecordingStoppedEvent
@@ -1923,6 +1919,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     switch (shortSpeechDecision)
                     {
                         case LinuxShortSpeechDecision.DiscardTooShort:
+                            CommitOutcome(recordingContext);
                             ReportShortSpeechDiscardOutcome(
                                 LinuxShortSpeechDecision.DiscardTooShort,
                                 recordingContext,
@@ -1938,6 +1935,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                             FinalizeSession(recordingContext.SessionId, "discarded", "Too short");
                             return;
                         case LinuxShortSpeechDecision.DiscardNoSpeech:
+                            CommitOutcome(recordingContext);
                             ReportShortSpeechDiscardOutcome(
                                 LinuxShortSpeechDecision.DiscardNoSpeech,
                                 recordingContext,
@@ -1975,15 +1973,13 @@ public sealed partial class DictationOrchestrator : IDisposable
                     }
                     else if (stoppedStreamingCoordinator is not null)
                     {
-                        var streamingCancelToken = snapshotCts?.Token ?? CancellationToken.None;
                         var streamingFinalizeOperation =
                             _telemetry.Child(recordingContext.SessionId, "streaming.finalize");
                         var (streamingFinalText, streamingFaulted, streamingDetectedLanguage) =
-                            await TeardownStreamingSessionAsync(
+                            await FinalizeStreamingUnlessCanceledAsync(
                                 stoppedStreamingCoordinator,
                                 stoppedStreamingStartupCts,
-                                true,
-                                streamingCancelToken
+                                recordingContext.CancelToken
                             );
                         streamingFinalizeOperation?.Finish(
                             streamingFaulted ? DiagnosticsOutcome.Failed : DiagnosticsOutcome.Ok
@@ -1995,6 +1991,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                             StreamingDetectedLanguage = streamingDetectedLanguage,
                         };
                     }
+
+                    recordingContext.CancelToken.ThrowIfCancellationRequested();
 
                     // Keep the recorded (pre-padding) length: PadWavForFinalTranscription adds ~0.3s of
                     // silence, which would push a borderline-short silent clip past the hallucination filter's
@@ -2022,20 +2020,32 @@ public sealed partial class DictationOrchestrator : IDisposable
                         Trace.WriteLine($"[Dictation] Captured → {path} ({wav.Length} bytes)");
                     }
 
-                    await TranscribeAndInsertAsync(
-                        wav,
-                        path,
-                        duration,
-                        recordedDuration,
-                        recordingContext
-                    );
+                    try
+                    {
+                        await TranscribeAndInsertAsync(
+                            wav,
+                            path,
+                            duration,
+                            recordedDuration,
+                            recordingContext
+                        );
+                    }
+                    finally
+                    {
+                        if (path is not null && recordingContext.CancelToken.IsCancellationRequested)
+                        {
+                            SessionAudioFileService.DeleteCapture(path);
+                        }
+                    }
                 });
             }
             catch (Exception ex) when (
                 ClassifyPostStopTerminal(ex, recordingContext.CancelToken) == "canceled"
+                || !TryCommitOutcome(recordingContext)
             )
             {
                 Trace.WriteLine("[Dictation] Post-stop pipeline canceled before completion.");
+                ReportCanceled(recordingContext);
                 PublishSessionTerminal(recordingContext.SessionId, "canceled", "Canceled");
             }
             catch (Exception ex)
@@ -2096,20 +2106,15 @@ public sealed partial class DictationOrchestrator : IDisposable
                 _mediaPause.ResumeMedia();
             }
 
-            // Dispose after TranscribeAndInsertAsync so token registrations
-            // remain valid for the full pipeline lifetime.
-            if (snapshotCts is not null)
+            if (dictation is null)
             {
-                try
-                {
-                    snapshotCts.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine(
-                        $"[Dictation] Active dictation CTS dispose failed: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}"
-                    );
-                }
+                dictation = _recordingDictation;
+                _recordingDictation = null;
+            }
+
+            if (dictation is not null)
+            {
+                EndCancellation(dictation);
             }
 
             stoppedLiveCleanup?.Dispose();
@@ -2417,6 +2422,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         if (context.TranscriptionTaskUsed == "translate"
             && _models.GetTranslationRejection(effectiveModelId) is { } translationRejection)
         {
+            CommitOutcome(context);
             Trace.WriteLine($"[Dictation] Model '{effectiveModelId}' cannot translate; transcription refused.");
             AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
                 translationRejection, _models.GetTranscriptionPlugin(effectiveModelId)?.ProviderId ?? "unknown",
@@ -2435,17 +2441,17 @@ public sealed partial class DictationOrchestrator : IDisposable
         var modelLoadOperation = _telemetry.Child(context.SessionId, "model.load");
         try
         {
-            lease = await _models.AcquireTranscriptionAsync(
-                effectiveModelId,
-                cancellationToken: cancelToken
+            lease = await WaitUnlessCanceledAsync(
+                ct => _models.AcquireTranscriptionAsync(effectiveModelId, cancellationToken: ct),
+                cancelToken,
+                static late => late.DisposeAsync()
             );
             modelLoadOperation?.Finish(DiagnosticsOutcome.Ok);
         }
-        catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
+        catch (Exception) when (!TryCommitOutcome(context))
         {
             Trace.WriteLine($"[Dictation] Model load canceled by user ('{effectiveModelId}').");
-            ReportStatus(context, Localization.Loc.Instance["Overlay.Canceled"]);
-            ShowFeedback(context, Localization.Loc.Instance["Overlay.Canceled"], false, true);
+            ReportCanceled(context);
             PublishSessionTerminal(context.SessionId, "canceled", "Canceled");
             return;
         }
@@ -2469,7 +2475,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             return;
         }
 
-        await using var leaseScope = lease;
+        await using var leaseScope = new TranscriptionLeaseScope(lease);
         var plugin = lease.Plugin;
 
         // Capture engine metadata while the lease is held; the lease releases
@@ -2569,12 +2575,20 @@ public sealed partial class DictationOrchestrator : IDisposable
                     // back to batch on the captured WAV. The audio tap is
                     // non-destructive so the WAV is complete regardless of
                     // streaming state.
-                    result = await plugin.TranscribeAsync(
-                        wav,
-                        languageSelection,
-                        languageHints,
-                        translate,
-                        TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
+                    result = await WaitUnlessCanceledAsync(
+                        ct =>
+                        {
+                            var transcription = plugin.TranscribeAsync(
+                                wav,
+                                languageSelection,
+                                languageHints,
+                                translate,
+                                TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
+                                ct
+                            );
+                            leaseScope.Transcription = transcription;
+                            return transcription;
+                        },
                         cancelToken
                     );
                     // Trim before the preview fallback and gates so they see the remaining text.
@@ -2590,12 +2604,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                     }
                 }
             }
-            catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
+            catch (Exception) when (!TryCommitOutcome(context))
             {
                 transcribeOperation?.Finish(DiagnosticsOutcome.Cancelled);
                 Trace.WriteLine("[Dictation] Transcription canceled by user.");
-                ReportStatus(context, Localization.Loc.Instance["Overlay.Canceled"]);
-                ShowFeedback(context, Localization.Loc.Instance["Overlay.Canceled"], false, true);
+                ReportCanceled(context);
                 PublishSessionTerminal(context.SessionId, "canceled", "Canceled");
                 return;
             }
@@ -2664,6 +2677,7 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             if (string.IsNullOrEmpty(rawText))
             {
+                CommitOutcome(context);
                 ReportStatus(context, Localization.Loc.Instance["Overlay.TranscriptionEmpty"]);
                 ShowFeedback(context, Localization.Loc.Instance["Overlay.TranscriptionEmpty"], true);
                 PublishSessionTerminal(
@@ -2685,6 +2699,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 && !_settings.Current.TranscribeShortQuietClipsAggressively
             )
             {
+                CommitOutcome(context);
                 ReportStatus(context, Localization.Loc.Instance["Overlay.NoSpeech"]);
                 ShowFeedback(context, Localization.Loc.Instance["Overlay.NoSpeech"], true);
                 PublishSessionTerminal(context.SessionId, "discarded", "No speech detected.");
@@ -2707,6 +2722,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 Trace.WriteLine(
                     $"[Dictation] Discarded likely Whisper hallucination ('{rawText}', {recordedDuration:0.00}s)."
                 );
+                CommitOutcome(context);
                 ReportStatus(context, Localization.Loc.Instance["Overlay.NoSpeech"]);
                 ShowFeedback(context, Localization.Loc.Instance["Overlay.NoSpeech"], true);
                 PublishSessionTerminal(context.SessionId, "discarded", "No speech detected.");
@@ -2799,15 +2815,18 @@ public sealed partial class DictationOrchestrator : IDisposable
                 try
                 {
                     // Timings align against the engine text, so artifact cleanup re-runs afterwards.
-                    var refined = await _vocabularyRescoring.RefineAsync(
-                        new VocabularyRescoringInput(
-                            recordingId,
-                            result?.Text ?? rawText,
-                            wav,
-                            timings,
-                            translate,
-                            engineProviderId,
-                            engineModelId
+                    var refined = await WaitUnlessCanceledAsync(
+                        ct => _vocabularyRescoring.RefineAsync(
+                            new VocabularyRescoringInput(
+                                recordingId,
+                                result?.Text ?? rawText,
+                                wav,
+                                timings,
+                                translate,
+                                engineProviderId,
+                                engineModelId
+                            ),
+                            ct
                         ),
                         cancelToken
                     );
@@ -2825,8 +2844,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
                 {
                     rescoreOperation?.Finish(DiagnosticsOutcome.Cancelled);
-                    ReportStatus(context, Localization.Loc.Instance["Overlay.Canceled"]);
-                    ShowFeedback(context, Localization.Loc.Instance["Overlay.Canceled"], false, true);
+                    ReportCanceled(context);
                     PublishSessionTerminal(context.SessionId, "canceled", "Canceled");
                     return;
                 }
@@ -2834,12 +2852,17 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             var postProcessOperation = _telemetry.Child(context.SessionId, "post_process");
             var stepTimings = new List<(string Name, TimeSpan Elapsed)>();
-            var pipelineResult = await _pipeline.ProcessAsync(
-                pipelineText,
-                BuildPipelineOptions(
-                    context, duration, postProcessingLanguage, configuredLanguage,
-                    languageHints, translate, engineSupportsTranslation, usedPreviewFallback,
-                    rescoreEligible, engineProviderId, engineModelId, stepTimings
+            var usageOnDelivery = new List<Action>();
+            var pipelineResult = await WaitUnlessCanceledAsync(
+                ct => _pipeline.ProcessAsync(
+                    pipelineText,
+                    BuildPipelineOptions(
+                        context, duration, postProcessingLanguage, configuredLanguage,
+                        languageHints, translate, engineSupportsTranslation, usedPreviewFallback,
+                        rescoreEligible, engineProviderId, engineModelId, stepTimings,
+                        usageOnDelivery: usageOnDelivery
+                    ),
+                    ct
                 ),
                 cancelToken
             );
@@ -2863,6 +2886,20 @@ public sealed partial class DictationOrchestrator : IDisposable
                 pipelineResult.Steps.Any(step => !step.Succeeded) || context.CleanupFallback.Occurred
             );
             _telemetry.Measure(context.SessionId, "transcript.chars", finalText.Length, "none");
+
+            // Wait for every earlier-started session to finish inserting first
+            // (audit §2 H3) — but only around the delivery itself, not the
+            // transcription/post-processing above, which stays concurrent. Ahead of the
+            // completion events and the status/focus handoff below, so a queued session
+            // can still be cancelled without a trace and doesn't announce "Inserting…"
+            // minutes before it can deliver. Cancellation here flows to the pipeline's
+            // own handler, and the terminal safety net still releases this session's slot.
+            await _insertionOrder.WaitForTurnAsync(context.SessionId, cancelToken)
+                .ConfigureAwait(false);
+
+            // The point of no return: webhooks, plugins and the target app get the text next.
+            CommitOutcome(context);
+            RecordUsage(usageOnDelivery);
 
             TranscriptionCompleted?.Invoke(this, finalText);
             // The orchestrator has the effective language entering post-processing,
@@ -2935,15 +2972,6 @@ public sealed partial class DictationOrchestrator : IDisposable
                 );
             }
 
-            // Wait for every earlier-started session to finish inserting first
-            // (audit §2 H3) — but only around the delivery call itself, not the
-            // transcription/post-processing above, which stays concurrent. Ahead of the
-            // status/focus handoff below so a queued session doesn't announce "Inserting…" and
-            // take focus minutes before it can deliver. Cancellation here flows to the pipeline's
-            // own handler, and the terminal safety net still releases this session's slot.
-            await _insertionOrder.WaitForTurnAsync(context.SessionId, cancelToken)
-                .ConfigureAwait(false);
-
             // Yield focus before any synthesized keystroke: on Wayland a
             // visible overlay can still hold keyboard focus, and ydotool's
             // virtual keyboard fires Ctrl+V to whatever has focus. wtype on
@@ -2977,18 +3005,15 @@ public sealed partial class DictationOrchestrator : IDisposable
             try
             {
                 // Final lock check before synthesizing any keystroke, re-evaluated
-                // AFTER the insertion-order wait above. A normal stop nulls
-                // _activeDictationCts and releases the gate before transcription
-                // finishes, and the wait can span an arbitrary predecessor (up to
-                // the fail-open backstop), so a lock landing during transcription
-                // OR while queued cannot reach that token — this authoritative
-                // check keeps synthesized paste/type off the lock screen.
+                // AFTER the insertion-order wait above. A lock only cancels the live
+                // recording and spoken commands, not a dictation that is being
+                // transcribed or queued — this authoritative check keeps
+                // synthesized paste/type off the lock screen.
                 if (!_sessionActivityMonitor.IsInputAllowed)
                 {
                     _telemetry.Finish(context.SessionId, "canceled");
                     Trace.WriteLine("[Dictation] Insertion suppressed: session locked or inactive.");
-                    ReportStatus(context, Localization.Loc.Instance["Overlay.Canceled"]);
-                    ShowFeedback(context, Localization.Loc.Instance["Overlay.Canceled"], false, true);
+                    ReportCanceled(context);
                     return;
                 }
 
@@ -3078,8 +3103,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     $"[Dictation] Action canceled by user "
                     + $"(action='{actionPlugin?.ActionId ?? "<none>"}')."
                 );
-                ReportStatus(context, Localization.Loc.Instance["Overlay.Canceled"]);
-                ShowFeedback(context, Localization.Loc.Instance["Overlay.Canceled"], false, true);
+                ReportCanceled(context);
                 return;
             }
             catch (Exception ex)
@@ -3241,7 +3265,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             );
             _telemetry.Finish(context.SessionId, insertionFailed ? "insertion_failed" : "ok");
         }
-        catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
+        catch (Exception) when (!TryCommitOutcome(context))
         {
             _telemetry.Finish(context.SessionId, "canceled");
             // User pressed Escape while the post-processing pipeline (LLM
@@ -3249,8 +3273,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             // "Canceled" rather than a transcription failure regardless of
             // whether TranscriptionCompletedEvent had fired.
             Trace.WriteLine("[Dictation] Pipeline canceled by user.");
-            ReportStatus(context, Localization.Loc.Instance["Overlay.Canceled"]);
-            ShowFeedback(context, Localization.Loc.Instance["Overlay.Canceled"], false, true);
+            ReportCanceled(context);
             if (!transcriptionCompletedPublished)
             {
                 PublishSessionTerminal(context.SessionId, "canceled", "Canceled");
@@ -3373,6 +3396,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                 ),
                 accumulated =>
                 {
+                    if (IsCanceled())
+                    {
+                        return;
+                    }
+
                     // Match ReportStatus(context,...)/ShowFeedback(context,...): a
                     // newer session that has taken over the overlay must not have its
                     // LlmResponseText clobbered by an older session's still-running
@@ -3386,6 +3414,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                         );
                     }
 
+                    if (IsCanceled())
+                    {
+                        return;
+                    }
+
                     _models.PluginManager.EventBus.Publish(
                         new LlmResponseTokenEvent
                         {
@@ -3396,6 +3429,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                 },
                 token
             );
+            // A provider that ignores the cancel gets here after the dictation is gone.
+            context.CancelToken.ThrowIfCancellationRequested();
+            token.ThrowIfCancellationRequested();
             _models.PluginManager.EventBus.Publish(
                 new LlmResponseTokenEvent
                 {
@@ -3407,7 +3443,8 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             return result;
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        // Whatever a cancelled request ends with is not a failed prompt action.
+        catch (Exception) when (IsCanceled())
         {
             throw;
         }
@@ -3421,6 +3458,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                     failure.FailureKind, failure.HttpStatusCode, failure.RetryAfter, failure.IsTransient)
                 : new InvalidOperationException(sanitized);
         }
+
+        // The provider's token follows the dictation's with a delay.
+        bool IsCanceled() => context.CancelToken.IsCancellationRequested || token.IsCancellationRequested;
     }
 
     internal static async Task<PromptActionStreamOutcome> RunPromptActionStreamWithFallbackAsync(
@@ -3475,7 +3515,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     /// <summary>
     ///     Handles a keyphrase-prefixed spoken command: routes edit-vs-create by whether text is
     ///     selected, then transforms the selection or generates new text, streaming the result
-    ///     straight onto the page. Escape aborts mid-flight via <see cref="_activeCommandCts" />.
+    ///     straight onto the page. Escape aborts mid-flight through the dictation's own token.
     /// </summary>
     private async Task<SpokenCommandOutcome?> RunSpokenCommandAsync(
         string command,
@@ -3483,18 +3523,14 @@ public sealed partial class DictationOrchestrator : IDisposable
         CancellationToken cancelToken
     )
     {
-        // Recording's CTS is nulled and Escape disarmed by now, so give the command its own linked
-        // source and re-arm Escape so a long stream/typing pass can be cancelled. Register in the
-        // set so a session-loss discard cancels this command even if a newer one overwrites the
-        // Escape-target field.
+        // Linked so Escape reaches the command through the dictation, and registered in the set so a
+        // session-loss discard cancels it as well.
         using var commandCts = CancellationTokenSource.CreateLinkedTokenSource(cancelToken);
         lock (_activeCommandCtsSet)
         {
             _activeCommandCtsSet.Add(commandCts);
         }
 
-        _activeCommandCts = commandCts;
-        _hotkey.IsCancelShortcutEnabled = true;
         var commandToken = commandCts.Token;
         string? failureInput = null;
         string? failureOutput = null;
@@ -3508,8 +3544,11 @@ public sealed partial class DictationOrchestrator : IDisposable
             // registration cancels commandCts (caught here), one landing before is caught by this
             // IsInputAllowed read. Inside the try so the ownership-aware finally (set removal +
             // conditional Escape disarm) still runs.
-            if (!_sessionActivityMonitor.IsInputAllowed || commandToken.IsCancellationRequested)
+            if (!_sessionActivityMonitor.IsInputAllowed
+                || cancelToken.IsCancellationRequested || commandToken.IsCancellationRequested)
             {
+                // A user cancel goes to the handler below, which also takes the progress overlay down.
+                cancelToken.ThrowIfCancellationRequested();
                 Trace.WriteLine("[Dictation] Spoken command suppressed: session locked or inactive.");
                 PublishSessionTerminal(context.SessionId, "canceled", "Canceled");
                 return null;
@@ -3518,6 +3557,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             if (_promptProcessing.HasNoProviderForRequest(_settings.Current.SpokenCommandLlmProvider))
             {
                 var noProvider = Localization.Loc.Instance["Command.NoProvider"];
+                CommitOutcome(context);
                 ReportStatus(context, noProvider);
                 ShowFeedback(context, noProvider, true);
                 PublishSessionTerminal(context.SessionId, "failed", noProvider);
@@ -3547,6 +3587,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             );
             if (commandProviderProblem is not null)
             {
+                CommitOutcome(context);
                 ReportStatus(context, commandProviderProblem);
                 ShowFeedback(context, commandProviderProblem, true);
                 PublishSessionTerminal(context.SessionId, "failed", commandProviderProblem);
@@ -3570,6 +3611,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 if (CanVerifyTargetWindow(context) && !await IsVerifiedTargetFocusedAsync(context))
                 {
                     var moved = Localization.Loc.Instance["Command.FocusMoved"];
+                    CommitOutcome(context);
                     ReportStatus(context, moved);
                     ShowFeedback(context, moved, false);
                     PublishSessionTerminal(context.SessionId, "discarded", moved);
@@ -3586,6 +3628,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     var nothing = targetIsTerminal
                         ? Localization.Loc.Instance["Command.NoTerminalSelection"]
                         : Localization.Loc.Instance["Command.NothingHighlighted"];
+                    CommitOutcome(context);
                     ReportStatus(context, nothing);
                     ShowFeedback(context, nothing, false);
                     PublishSessionTerminal(context.SessionId, "discarded", nothing);
@@ -3658,13 +3701,15 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             if (!canStreamDirectly)
             {
-                var oneShot = await _promptProcessing
-                    .ProcessAsync(action, input, context.Capture, commandToken, wrapInput,
-                        memorySourceId: context.Profile?.MemorySourceId)
-                    .ConfigureAwait(false);
+                var oneShot = await WaitUnlessCanceledAsync(
+                    ct => _promptProcessing.ProcessAsync(action, input, context.Capture, ct, wrapInput,
+                        memorySourceId: context.Profile?.MemorySourceId),
+                    commandToken
+                ).ConfigureAwait(false);
                 failureOutput = oneShot;
                 if (string.IsNullOrWhiteSpace(oneShot) || IsTrivialCommandResult(oneShot))
                 {
+                    CommitOutcome(context);
                     var empty = Localization.Loc.Instance["Command.NoResult"];
                     ReportStatus(context, empty);
                     ShowFeedback(context, empty, true);
@@ -3714,11 +3759,30 @@ public sealed partial class DictationOrchestrator : IDisposable
                     return await _textInsertion.FocusWindowAsync(context.WindowId).ConfigureAwait(false)
                            && await IsDeliveryTargetStillFocusedAsync(context).ConfigureAwait(false);
                 },
+                () =>
+                {
+                    // The linked token follows a cancel with a delay, long enough to type one more chunk.
+                    if (cancelToken.IsCancellationRequested)
+                    {
+                        // ReSharper disable once AccessToDisposedClosure -- only runs while the stream is awaited here.
+                        commandCts.Cancel();
+                    }
+
+                    commandToken.ThrowIfCancellationRequested();
+                },
                 commandToken
             );
 
             var result = stream.Text;
             failureOutput = result;
+            // The one-shot fallback at the end still checks the target, so it commits by itself.
+            var needsOneShot = stream is { Faulted: false, TypingFailed: true, TypedAnything: false }
+                               && !IsWhitespaceOrTrivialResult(result);
+            if (!needsOneShot)
+            {
+                CommitOutcome(context);
+            }
+
             if (string.IsNullOrWhiteSpace(result) || IsTrivialCommandResult(result))
             {
                 var empty = Localization.Loc.Instance["Command.NoResult"];
@@ -3739,9 +3803,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 return null;
             }
 
-            // Sequential early-return guards read clearer here than a switch on stream.
-            // ReSharper disable once ConvertIfStatementToSwitchStatement
-            if (stream is { TypingFailed: true, TypedAnything: false })
+            if (needsOneShot)
             {
                 // No chunk ever landed (e.g. no working injection backend): fall back to a single
                 // paste/insert of the whole result and report that outcome instead of a false success.
@@ -3785,11 +3847,10 @@ public sealed partial class DictationOrchestrator : IDisposable
             // Streamed directly onto the page, chunk by chunk — a genuine typed insertion.
             return new SpokenCommandOutcome(input, result, TextInsertionStatus.Typed);
         }
-        catch (OperationCanceledException) when (commandToken.IsCancellationRequested)
+        catch (Exception) when (commandToken.IsCancellationRequested || !TryCommitOutcome(context))
         {
             Trace.WriteLine("[Command] Spoken command canceled by user.");
-            ReportStatus(context, Localization.Loc.Instance["Overlay.Canceled"]);
-            ShowFeedback(context, Localization.Loc.Instance["Overlay.Canceled"], false, true);
+            ReportCanceled(context);
             PublishSessionTerminal(context.SessionId, "canceled", "Canceled");
         }
         catch (Exception ex)
@@ -3805,18 +3866,6 @@ public sealed partial class DictationOrchestrator : IDisposable
             lock (_activeCommandCtsSet)
             {
                 _activeCommandCtsSet.Remove(commandCts);
-            }
-
-            if (ReferenceEquals(_activeCommandCts, commandCts))
-            {
-                _activeCommandCts = null;
-            }
-
-            // Don't disarm Escape if a new recording — or a newer overlapping spoken command (its
-            // CTS is still set above) — has taken over the shortcut meanwhile.
-            if (_activeCommandCts is null && _activeDictationCts is null && !IsRecording)
-            {
-                _hotkey.IsCancelShortcutEnabled = false;
             }
         }
 
@@ -3882,6 +3931,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         LlmCallCapture? capture,
         string? targetProcessName,
         Func<Task<bool>> onFirstType,
+        Action throwIfCanceled,
         CancellationToken token
     )
     {
@@ -3894,9 +3944,10 @@ public sealed partial class DictationOrchestrator : IDisposable
 
         try
         {
-            await foreach (var delta in _promptProcessing
-                               .ProcessStreamingAsync(action, input, capture, token, wrapInput,
-                                   memorySourceId: memorySourceId))
+            await foreach (var delta in ReadUnlessCanceledAsync(
+                               ct => _promptProcessing.ProcessStreamingAsync(action, input, capture, ct, wrapInput,
+                                   memorySourceId: memorySourceId),
+                               token))
             {
                 if (string.IsNullOrEmpty(delta))
                 {
@@ -3973,7 +4024,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
 
             var chunk = await _textInsertion
-                .TypeStreamChunkAsync(text, targetProcessName)
+                .TypeStreamChunkAsync(text, targetProcessName, throwIfCanceled)
                 .ConfigureAwait(false);
             (typingFailed, typedAnything) = ApplyStreamChunkTypingOutcome(
                 typedAnything,
@@ -4003,9 +4054,10 @@ public sealed partial class DictationOrchestrator : IDisposable
             // faulted/empty streaming attempt and the batch retry that produced the result,
             // instead of a history entry whose recorded response doesn't match the inserted
             // text (mirrors the prompt-action streaming→batch fallback).
-            var batch = await _promptProcessing
-                .ProcessAsync(action, input, capture, token, wrapInput, memorySourceId: memorySourceId)
-                .ConfigureAwait(false);
+            var batch = await WaitUnlessCanceledAsync(
+                ct => _promptProcessing.ProcessAsync(action, input, capture, ct, wrapInput, memorySourceId: memorySourceId),
+                token
+            ).ConfigureAwait(false);
             if (string.IsNullOrEmpty(batch))
             {
                 return false;
@@ -4081,6 +4133,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                         && (selectionStillTargeted is null
                             ? await IsDeliveryTargetStillFocusedAsync(context)
                             : await selectionStillTargeted());
+        CommitOutcome(context);
         var insertion = await _textInsertion.InsertTextAsync(
             new TextInsertionRequest(
                 result,
@@ -5281,7 +5334,8 @@ public sealed partial class DictationOrchestrator : IDisposable
 
     private void ReportStatus(RecordingContext context, string message, DictationOverlayPhase phase)
     {
-        if (context.SuppressStatus)
+        // Progress from work a cancel has abandoned would bring the overlay back.
+        if (context.SuppressStatus || (phase != DictationOverlayPhase.Idle && context.CancelToken.IsCancellationRequested))
         {
             return;
         }
@@ -5578,7 +5632,9 @@ public sealed partial class DictationOrchestrator : IDisposable
 
     private bool IsSessionStillOwningOverlayLocked(int sessionId)
     {
-        return _recordingSession <= sessionId + 1;
+        return _recordingSession <= sessionId + 1
+               || (_returnedOverlay is { } returned && returned.SessionId == sessionId
+                   && returned.Generation == _recordingSession);
     }
 
     private void RollBackStartedRecording(AudioRecordingService.AudioCaptureSession captureSession)
@@ -5659,7 +5715,13 @@ public sealed partial class DictationOrchestrator : IDisposable
         Func<DictationOverlayState, DictationOverlayState> updater
     )
     {
-        if (context.OverlayToken is { } token)
+        OverlayPresentationToken? token;
+        lock (_recordingSessionLock)
+        {
+            token = OverlayTokenLocked(context);
+        }
+
+        if (token is not null)
         {
             SetOverlayState(token, updater);
         }

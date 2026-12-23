@@ -26,7 +26,7 @@ public sealed class DictationToggleGateTests
 
         Assert.Equal(DictationStopGateResult.PendingStartupCompletion, stopResult);
         Assert.True(gate.HasPendingStop);
-        Assert.True(gate.CompleteStartupAndRelease().HasPendingStop);
+        Assert.True(gate.CompleteStartupAndRelease());
         Assert.False(gate.HasPendingStop);
 
         Assert.Equal(DictationStopGateResult.Acquired, gate.TryAcquireForStop());
@@ -35,44 +35,13 @@ public sealed class DictationToggleGateTests
     }
 
     [Fact]
-    public void CancelDuringStartup_CarriesCancelIntentToStartupCompleter()
+    public void AcquireForARecordingThatIsNoLongerCurrent_LeavesTheGateFree()
     {
         using var gate = new DictationToggleGate();
-        Assert.True(gate.TryBeginStartup(() => { }));
 
-        var stopResult = gate.TryAcquireForStop(wasCancel: true);
-
-        Assert.Equal(DictationStopGateResult.PendingStartupCompletion, stopResult);
-        var deferred = gate.CompleteStartupAndRelease();
-        Assert.True(deferred.HasPendingStop);
-        Assert.True(deferred.WasCancel);
-    }
-
-    [Fact]
-    public void NonCancelStopDuringStartup_ReportsWasCancelFalse()
-    {
-        using var gate = new DictationToggleGate();
-        Assert.True(gate.TryBeginStartup(() => { }));
-
-        gate.TryAcquireForStop(wasCancel: false);
-
-        var deferred = gate.CompleteStartupAndRelease();
-        Assert.True(deferred.HasPendingStop);
-        Assert.False(deferred.WasCancel);
-    }
-
-    [Fact]
-    public void LaterOrdinaryStop_DoesNotClearEarlierCancelIntent()
-    {
-        using var gate = new DictationToggleGate();
-        Assert.True(gate.TryBeginStartup(() => { }));
-
-        gate.TryAcquireForStop(wasCancel: true);
-        gate.TryAcquireForStop(wasCancel: false);
-
-        var deferred = gate.CompleteStartupAndRelease();
-        Assert.True(deferred.HasPendingStop);
-        Assert.True(deferred.WasCancel);
+        Assert.False(gate.TryAcquire(() => false));
+        Assert.Equal(1, gate.CurrentCount);
+        Assert.True(gate.TryAcquire(() => true));
     }
 
     [Fact]
@@ -100,7 +69,7 @@ public sealed class DictationToggleGateTests
         var stopResult = gate.TryAcquireForStop(
             beforeRememberingPendingStop:
             // ReSharper disable once AccessToDisposedClosure -- callback runs synchronously inside TryAcquireForStop, well before the `using var gate` is disposed at scope end.
-            () => startupReportedPendingStop = gate.CompleteStartupAndRelease().HasPendingStop
+            () => startupReportedPendingStop = gate.CompleteStartupAndRelease()
         );
 
         Assert.False(startupReportedPendingStop);
@@ -122,7 +91,7 @@ public sealed class DictationToggleGateTests
         var stopResult = gate.TryAcquireForStop(beforeRememberingPendingStop: () =>
         {
             // ReSharper disable AccessToDisposedClosure -- callback runs synchronously inside TryAcquireForStop, well before the `using var gate` is disposed at scope end.
-            Assert.False(gate.CompleteStartupAndRelease().HasPendingStop);
+            Assert.False(gate.CompleteStartupAndRelease());
             nonStartupHolderAcquired = gate.TryAcquire();
             // ReSharper restore AccessToDisposedClosure
         });
@@ -134,7 +103,7 @@ public sealed class DictationToggleGateTests
         gate.Release();
         Assert.True(gate.TryBeginStartup(() => { }));
         Assert.False(gate.HasPendingStop);
-        Assert.False(gate.CompleteStartupAndRelease().HasPendingStop);
+        Assert.False(gate.CompleteStartupAndRelease());
         Assert.Equal(1, gate.CurrentCount);
     }
 
@@ -171,7 +140,7 @@ public sealed class DictationToggleGateTests
                 if (cycle % 2 == 0)
                 {
                     stopResult = gate.TryAcquireForStop();
-                    startupMustHonorStop = gate.CompleteStartupAndRelease().HasPendingStop;
+                    startupMustHonorStop = gate.CompleteStartupAndRelease();
                 }
                 else
                 {
@@ -180,7 +149,7 @@ public sealed class DictationToggleGateTests
                     var completionTask = Task.Run(gate.CompleteStartupAndRelease);
                     await Task.WhenAll(stopTask, completionTask);
                     stopResult = await stopTask;
-                    startupMustHonorStop = (await completionTask).HasPendingStop;
+                    startupMustHonorStop = await completionTask;
                 }
 
                 if (startupMustHonorStop)
