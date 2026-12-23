@@ -324,6 +324,8 @@ public sealed class UsageStatisticsServiceTests : IDisposable
     [InlineData("{\"days\":[{\"day\":\"not-a-date\"}]}")]
     [InlineData("{\"days\":[{\"day\":123}]}")]
     [InlineData("{\"days\":[42]}")]
+    [InlineData("{\"version\":1,\"version\":1}")]
+    [InlineData("{\"days\":[{\"day\":\"2026-01-01\",\"day\":\"2026-01-01\"}]}")]
     public void CorruptFile_IsPreservedAndReset(string json)
     {
         Directory.CreateDirectory(_directory);

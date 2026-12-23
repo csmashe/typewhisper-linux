@@ -1430,6 +1430,8 @@
   "Speech.Recording": "正在录音",
   "Speech.SystemDefaultVoice": "系统默认语音",
   "Speech.LinuxSystemVoice": "Linux系统语音",
+  "Startup.FileUnreadable": "TypeWhisper 无法读取此文件：\n{0}\n\n文件未被更改。TypeWhisper 将关闭，而不会在缺少该文件的情况下运行，因为那样可能会以不同的方式处理你的听写。\n\n请检查该文件及其文件夹的权限，然后重新启动 TypeWhisper。如果你恢复或复制过数据，请同时检查其他文件。若要在没有此文件的情况下启动，请将其移到其他文件夹。",
+  "Startup.FileUnreadableTitle": "TypeWhisper 无法启动",
   "TextInsertion.Backends": "后端",
   "TextInsertion.ClipboardAvailable": "{0}可用",
   "TextInsertion.ClipboardFallback": "已复制到剪贴板（按 Ctrl+V 粘贴）。",

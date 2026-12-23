@@ -317,6 +317,31 @@ public sealed class LocalDataExportServiceTests : IDisposable
         Assert.True(result.IncludesSettingsBackup);
     }
 
+    [Theory]
+    [InlineData("settings.json", """{"language":"de","language":"de","openAiApiKey":"enc-1"}""")]
+    [InlineData("settings.json.bak", """{"openAiApiKey":"enc-1","openAiApiKey":"enc-2"}""")]
+    [InlineData("PluginData/com.example/settings.json", """{"model":"large","model":"large","secret:apiKey":"enc-1"}""")]
+    [InlineData("PluginData/com.example/settings.json", """{"secret:apiKey":"enc-1","secret:apiKey":"enc-2"}""")]
+    [InlineData("PluginData/com.typewhisper.webhook/webhooks.json", """[{"headers":{"X":"enc-1"},"headers":{"X":"enc-2"}}]""")]
+    public async Task Settings_with_a_repeated_key_are_the_only_file_left_out(string relativePath, string content)
+    {
+        Write(relativePath, content);
+        Write("Data/history.json", "history");
+        Write("PluginData/com.other/settings.json", """{"model":"small"}""");
+
+        var result = await Export(includeRecordings: true);
+
+        Assert.Equal(
+            [new LocalDataExportSkip(relativePath, LocalDataExportSkipReason.SecretsNotRemovable)],
+            result.Skipped
+        );
+        var entries = ReadEntries();
+        Assert.Contains("data/Data/history.json", entries.Keys);
+        Assert.Contains("data/PluginData/com.other/settings.json", entries.Keys);
+        Assert.Contains(relativePath, entries["README.txt"]);
+        Assert.DoesNotContain(entries.Values, text => text.Contains("enc-"));
+    }
+
     [Fact]
     public async Task Copies_a_plugin_settings_store_keeps_beside_its_file_have_their_secrets_removed_too()
     {

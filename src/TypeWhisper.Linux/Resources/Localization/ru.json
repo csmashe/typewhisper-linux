@@ -1430,6 +1430,8 @@
   "Speech.Recording": "Запись",
   "Speech.SystemDefaultVoice": "Системный голос по умолчанию",
   "Speech.LinuxSystemVoice": "Системный голос Linux",
+  "Startup.FileUnreadable": "TypeWhisper не удалось прочитать этот файл:\n{0}\n\nФайл не изменён. TypeWhisper закроется, а не продолжит работу без него, поскольку иначе ваши диктовки могли бы обрабатываться по-другому.\n\nПроверьте права доступа к файлу и его папке, затем снова запустите TypeWhisper. Если вы восстанавливали или копировали данные, проверьте и другие файлы. Чтобы запустить TypeWhisper без этого файла, переместите его в другую папку.",
+  "Startup.FileUnreadableTitle": "Не удаётся запустить TypeWhisper",
   "TextInsertion.Backends": "Бэкенды",
   "TextInsertion.ClipboardAvailable": "{0} доступен",
   "TextInsertion.ClipboardFallback": "Текст скопирован в буфер обмена (вставьте с помощью Ctrl+V).",
