@@ -574,6 +574,64 @@ public sealed class HttpApiUnixSocketTests
             json.RootElement.GetProperty("error").GetString());
     }
 
+    [Theory]
+    [InlineData("srt")]
+    [InlineData("vtt")]
+    [InlineData("verbose_json")]
+    public async Task UntranslatableSegmentKeepsItsTextAndIsReported(string format)
+    {
+        var translation = CreateFailingTranslationMock("Hallo", null);
+        using var fixture = CreateSegmentFixture(translation.Object);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, format, "de");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("Hallo", body);
+        Assert.Contains("World", body);
+        Assert.Equal("1", Assert.Single(response.Headers.GetValues("X-Untranslated-Segments")));
+        if (format == "verbose_json")
+        {
+            using var json = JsonDocument.Parse(body);
+            Assert.Equal("Hallo World", json.RootElement.GetProperty("text").GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData("srt")]
+    [InlineData("vtt")]
+    [InlineData("verbose_json")]
+    [InlineData("json")]
+    [InlineData("text")]
+    public async Task NothingTranslatedIsAnError(string format)
+    {
+        var translation = CreateFailingTranslationMock(null, null);
+        using var fixture = CreateSegmentFixture(translation.Object);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, format, "de");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
+        Assert.Contains("could not translate", await response.Content.ReadAsStringAsync());
+    }
+
+    private static Mock<ITranslationService> CreateFailingTranslationMock(params string?[] segments)
+    {
+        var translation = new Mock<ITranslationService>(MockBehavior.Strict);
+        translation.Setup(service => service.TranslateAsync(
+                "Hello World", "en", "de", null, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new UnusableTranslationException("en", "de"));
+        translation.Setup(service => service.TranslateSegmentsAsync(
+                It.IsAny<IReadOnlyList<string>>(), "en", "de", null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(segments);
+        return translation;
+    }
+
     [Fact]
     public async Task JsonTranslationDoesNotTranslateSegments()
     {

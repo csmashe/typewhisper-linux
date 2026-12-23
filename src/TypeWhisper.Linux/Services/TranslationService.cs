@@ -82,9 +82,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
             // Local Marian ONNX inference never leaves the machine, so there is no
             // provider call to record — the raw≠final diff already shows the change.
             return await TranslateLocalAsync(text, sourceLang, targetLang, ct)
-                ?? throw new InvalidOperationException(
-                    $"The local model could not translate this text from {sourceLang} to {targetLang}."
-                );
+                ?? throw new UnusableTranslationException(sourceLang, targetLang);
         }
 
         var model = llmProvider.SupportedModels[0].Id;
@@ -97,7 +95,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         return translated;
     }
 
-    public async Task<IReadOnlyList<string>> TranslateSegmentsAsync(
+    public async Task<IReadOnlyList<string?>> TranslateSegmentsAsync(
         IReadOnlyList<string> texts,
         string sourceLang,
         string targetLang,
@@ -128,14 +126,13 @@ public sealed class TranslationService : ITranslationService, IDisposable
             );
         }
 
-        var translated = new List<string>(texts.Count);
+        var translated = new List<string?>(texts.Count);
         foreach (var text in texts)
         {
             ct.ThrowIfCancellationRequested();
             translated.Add(string.IsNullOrWhiteSpace(text)
                 ? text
-                // One untranslatable segment keeps its original text rather than failing the whole file.
-                : await TranslateLocalAsync(text, sourceLang, targetLang, ct) ?? text);
+                : await TranslateLocalAsync(text, sourceLang, targetLang, ct));
             ct.ThrowIfCancellationRequested();
         }
 
