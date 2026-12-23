@@ -410,8 +410,8 @@ internal sealed class SherpaDecodeCoordinator
             return null;
         if (
             !string.Equals(
-                CollapseWhitespace(string.Concat(decoded.Tokens).Replace('▁', ' ')),
-                CollapseWhitespace(text),
+                NormalizeSpelling(string.Concat(decoded.Tokens).Replace('▁', ' ')),
+                NormalizeSpelling(text),
                 StringComparison.Ordinal
             )
         )
@@ -683,7 +683,9 @@ internal sealed class SherpaDecodeCoordinator
     private static string JoinWords(List<TimedWord> words) =>
         string.Join(' ', words.Select(word => word.Text));
 
-    private static string CollapseWhitespace(string text) => string.Join(' ', SplitTokens(text));
+    // sherpa's text drops the space before a separate unknown-token marker; its tokens keep it.
+    private static string NormalizeSpelling(string text) =>
+        string.Join(' ', SplitTokens(text)).Replace(" <unk>", "<unk>", StringComparison.Ordinal);
 
     // Untimed fallback: drop the longest run (up to the shared audio's capacity) that
     // ends the accumulated text and begins the next chunk, ignoring case and edge
