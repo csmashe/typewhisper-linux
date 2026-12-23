@@ -296,6 +296,7 @@ public sealed class CohereTranscribePluginTests : IDisposable
         {
             await server.StartAsync(FakeSessionLaunch(), CancellationToken.None);
             var port = sessions[0].ReleasePort();
+            sessions[0].Output.Writer.Complete();
             // Another process: the fake session runs in this one, so a listener here would count as the server's.
             var start = new ProcessStartInfo("python3") { RedirectStandardOutput = true, UseShellExecute = false };
             foreach (var argument in (string[])["-c", IntruderScript, port.ToString()])
@@ -529,6 +530,174 @@ public sealed class CohereTranscribePluginTests : IDisposable
         Assert.Equal(2, server.Launches.Count);
         Assert.Equal(["en", "en"], server.Languages);
     }
+
+    // CrispASR 0.8.57's answers and log lines, recorded with GPU allocations made to fail.
+    private const string NoSegments = """{"text": "", "duration": 6.540, "segments": []}""";
+    private const string OneSilentSegment =
+        """{"text": "", "duration": 6.540, "segments": [{"start": 0.0, "end": 6.54, "text": ""}]}""";
+    private const string Hello =
+        """{"text": "hello world", "duration": 6.540, "segments": [{"start": 0.0, "end": 6.54, "text": "hello world"}]}""";
+    private const string World =
+        """{"text": "world", "duration": 6.540, "segments": [{"start": 3.0, "end": 6.54, "text": "world"}]}""";
+    private const string AllocationFailed =
+        "ggml_gallocr_reserve_n_impl: failed to allocate Vulkan0 buffer of size 49651632";
+
+    [Theory]
+    // Transcribe 2 returns nothing at all, 03-2026 only the parts that fitted.
+    [InlineData(CohereModelCatalog.Transcribe2NanoQ8ModelId, NoSegments)]
+    [InlineData(CohereModelCatalog.Q4KModelId, NoSegments)]
+    [InlineData(CohereModelCatalog.Q4KModelId, World)]
+    public async Task TranscribesOnTheCpuWhenTheGpuRunsOutOfMemory(string modelId, string gpuAnswer)
+    {
+        // The log is read after the answer, as it often is with the real process.
+        var crisp = new ScriptedCrispAsr(launch => launch.OnVulkan
+            ? new ScriptedAnswer(gpuAnswer, [AllocationFailed])
+            : new ScriptedAnswer(Hello));
+        using var plugin = await VulkanPluginAsync(crisp, modelId);
+
+        var first = await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+        var second = await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+
+        Assert.Equal(("hello world", "hello world"), (first.Text, second.Text));
+        // The second one goes straight to the CPU.
+        Assert.Equal(["vulkan", "cpu"], crisp.Backends);
+        Assert.Equal(
+            new TranscriptionAccelerationStatus(TranscriptionAccelerationBackend.Cpu, "Using CPU",
+                "Vulkan failed during a transcription, so the CPU is used until the model loads again: CrispASR ran out of memory."),
+            plugin.AccelerationStatus);
+    }
+
+    [Fact]
+    public async Task LoadingTheModelAgainAfterAGpuFailureTriesTheGpu()
+    {
+        var memoryIsFree = false;
+        // ReSharper disable once AccessToModifiedClosure -- the server must see the later value.
+        var crisp = new ScriptedCrispAsr(launch => launch.OnVulkan && !memoryIsFree
+            ? new ScriptedAnswer(NoSegments, [AllocationFailed])
+            : new ScriptedAnswer(Hello));
+        using var plugin = await VulkanPluginAsync(crisp, CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+
+        memoryIsFree = true;
+        await plugin.LoadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+        var result = await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+
+        Assert.Equal("hello world", result.Text);
+        Assert.Equal(["vulkan", "cpu", "vulkan"], crisp.Backends);
+        Assert.Equal("Using Vulkan", plugin.AccelerationStatus.DisplayText);
+    }
+
+    [Theory]
+    [InlineData(CohereModelCatalog.Transcribe2NanoQ8ModelId, OneSilentSegment)]
+    [InlineData(CohereModelCatalog.Transcribe2NanoQ8ModelId, """{"text": "", "duration": 0.009, "segments": []}""")]
+    [InlineData(CohereModelCatalog.Q4KModelId, NoSegments)]
+    public async Task SilenceStaysEmptyWithoutARetry(string modelId, string answer)
+    {
+        var crisp = new ScriptedCrispAsr(_ => new ScriptedAnswer(answer));
+        using var plugin = await VulkanPluginAsync(crisp, modelId);
+
+        var result = await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+
+        Assert.Equal("", result.Text);
+        Assert.Equal(["vulkan"], crisp.Backends);
+        Assert.Equal("Using Vulkan", plugin.AccelerationStatus.DisplayText);
+    }
+
+    [Fact]
+    public async Task ALateLogLineIsNotBlamedOnTheNextRequest()
+    {
+        var crisp = new ScriptedCrispAsr(_ => new ScriptedAnswer(Hello, [], LinesBefore: [AllocationFailed]));
+        using var plugin = await VulkanPluginAsync(crisp, CohereModelCatalog.Q4KModelId);
+
+        await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+        await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+
+        Assert.Equal(["vulkan"], crisp.Backends);
+    }
+
+    [Fact]
+    public async Task ACrispAsrThatDiesWithoutMemoryIsReplacedOnTheCpu()
+    {
+        // 03-2026 aborts when its cross-attention cache cannot be allocated.
+        var crisp = new ScriptedCrispAsr(launch => launch.OnVulkan
+            ? new ScriptedAnswer(null, ["ggml_vulkan: Device memory allocation of size 1212416 failed."])
+            : new ScriptedAnswer(Hello));
+        using var plugin = await VulkanPluginAsync(crisp, CohereModelCatalog.Q4KModelId);
+
+        var result = await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+
+        Assert.Equal("hello world", result.Text);
+        Assert.Equal(["vulkan", "cpu"], crisp.Backends);
+    }
+
+    [Fact]
+    public async Task AnAnswerWithoutACompleteLogIsTranscribedAgainOnTheCpu()
+    {
+        // The line that names a failed part may be missing, and 03-2026 gives no other sign of one.
+        var crisp = new ScriptedCrispAsr(launch => new ScriptedAnswer(launch.OnVulkan ? World : Hello, LogsEnd: false));
+        var log = new List<string>();
+        using var plugin = await VulkanPluginAsync(crisp, CohereModelCatalog.Q4KModelId, log);
+
+        var result = await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+
+        // Nothing could replace the CPU's text, so it is kept and the doubt is logged.
+        Assert.Equal("hello world", result.Text);
+        Assert.Equal(["vulkan", "cpu"], crisp.Backends);
+        Assert.Contains("CrispASR on Cpu did not log the end of a transcription, so text may be missing.", log);
+    }
+
+    [Theory]
+    [InlineData(true, "CrispASR ran out of memory.")]
+    [InlineData(false, "CrispASR did not start: no such file")]
+    public async Task SaysSoWhenTheCpuCannotTakeOver(bool cpuStarts, string reason)
+    {
+        var crisp = new ScriptedCrispAsr(_ => new ScriptedAnswer(NoSegments, [AllocationFailed])) { CpuStarts = cpuStarts };
+        using var plugin = await VulkanPluginAsync(crisp, CohereModelCatalog.Transcribe2NanoQ8ModelId);
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(
+            () => plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None));
+
+        Assert.Equal(
+            $"Vulkan failed during the transcription: CrispASR ran out of memory. The CPU could not take over: {reason}",
+            error.Message);
+        Assert.Equal(["vulkan", "cpu"], crisp.Backends);
+    }
+
+    [Fact]
+    public async Task CancellingTheCpuRetryStopsCrispAsrAndTheNextRequestWorks()
+    {
+        using var cancel = new CancellationTokenSource();
+        var requests = 0;
+        var crisp = new ScriptedCrispAsr(launch =>
+        {
+            if (++requests == 1)
+                return new ScriptedAnswer(NoSegments, [AllocationFailed]);
+            // ReSharper disable once AccessToDisposedClosure -- the server answers only while this test waits for it.
+            if (!launch.OnVulkan)
+                cancel.Cancel();
+            return new ScriptedAnswer(Hello);
+        });
+        using var plugin = await VulkanPluginAsync(crisp, CohereModelCatalog.Transcribe2NanoQ8ModelId);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => plugin.TranscribeAsync([1, 2], "en", false, null, cancel.Token));
+        Assert.Equal("Not loaded", plugin.AccelerationStatus.DisplayText);
+        var result = await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+
+        Assert.Equal("hello world", result.Text);
+        Assert.Equal(["vulkan", "cpu", "vulkan"], crisp.Backends);
+    }
+
+    [Theory]
+    [InlineData("ggml_backend_cuda_buffer_type_alloc_buffer: allocating 2.56 MiB on device 0: cudaMalloc failed: out of memory", true)]
+    [InlineData("ggml_backend_buft_alloc_buffer_n_default: failed to allocate CUDA0 buffer of size 2686976", true)]
+    [InlineData("ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 1212416", true)]
+    [InlineData("CUDA error: out of memory", true)]
+    [InlineData("ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory", true)]
+    [InlineData("ggml_cuda_host_malloc: failed to allocate 4.00 MiB of pinned memory: out of memory", false)]
+    [InlineData("CUDA pool[0]: alloc of 4.00 MiB failed, flushing 8.00 MiB of cached buffers and retrying", false)]
+    public void RecognizesFailedAllocationsThatLoseText(string line, bool expected) =>
+        Assert.Equal(expected, CrispAsrServer.IsAllocationFailure(line));
 
     [Fact]
     public async Task DoesNotRetryATranscriptionTheServerTimedOutOn()
@@ -780,6 +949,19 @@ public sealed class CohereTranscribePluginTests : IDisposable
         return plugin;
     }
 
+    /// <summary>The plugin with a real <see cref="CrispAsrServer"/> that talks to a scripted CrispASR.</summary>
+    private async Task<CohereTranscribePlugin> VulkanPluginAsync(ScriptedCrispAsr crisp, string modelId, List<string>? log = null)
+    {
+        var plugin = await ActivatedPluginAsync(_ => new CrispAsrServer(() => crisp.Processes, (_, line) => log?.Add(line)),
+            Host(Path.Join(_root, "data")).Object);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.Vulkan);
+        InstallModel(modelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+        plugin.SelectModel(modelId);
+        return plugin;
+    }
+
     private static Mock<IPluginHostServices> Host(string assetDirectory)
     {
         var host = new Mock<IPluginHostServices>();
@@ -952,6 +1134,138 @@ public sealed class CohereTranscribePluginTests : IDisposable
         public void Terminate()
         {
             _listener.Stop();
+            _exit.TrySetResult(new ProcessExitOutcome(ProcessExitReason.Terminated, null));
+        }
+
+        public void Dispose() => Terminate();
+
+        public ValueTask DisposeAsync()
+        {
+            Terminate();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    /// <param name="Json">The body of the 200 answer, or null to break the connection and exit.</param>
+    /// <param name="Lines">What CrispASR logs during the request; it is read after the answer.</param>
+    /// <param name="LinesBefore">What it logs just before the request.</param>
+    /// <param name="LogsEnd">Whether it logs the end of the request.</param>
+    private sealed record ScriptedAnswer(
+        string? Json,
+        string[]? Lines = null,
+        string[]? LinesBefore = null,
+        bool LogsEnd = true
+    );
+
+    /// <summary>Starts sessions that answer like <c>crispasr --server</c>, as the script says.</summary>
+    private sealed class ScriptedCrispAsr
+    {
+        public ScriptedCrispAsr(Func<ScriptedSession, ScriptedAnswer> script)
+        {
+            var processes = new Mock<IPluginProcessSupervisor>();
+            processes.Setup(p => p.StartSession(It.IsAny<ProcessCommand>(), It.IsAny<ProcessSessionOptions>()))
+                .Returns((ProcessCommand command, ProcessSessionOptions _) =>
+                {
+                    var backend = command.Arguments[command.Arguments.ToList().IndexOf("--gpu-backend") + 1];
+                    Backends.Add(backend);
+                    return backend == "cpu" && !CpuStarts
+                        ? new ProcessSessionStartOutcome(null, "no such file")
+                        : new ProcessSessionStartOutcome(new ScriptedSession(command, backend, script), null);
+                });
+            Processes = processes.Object;
+        }
+
+        public IPluginProcessSupervisor Processes { get; }
+        public List<string> Backends { get; } = [];
+        public bool CpuStarts { get; init; } = true;
+    }
+
+    private sealed class ScriptedSession : IPluginProcessSession
+    {
+        private readonly HttpListener _listener = new();
+        private volatile bool _aborting;
+        private readonly Channel<ProcessOutputLine> _output = Channel.CreateUnbounded<ProcessOutputLine>();
+        private readonly TaskCompletionSource<ProcessExitOutcome> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ScriptedSession(ProcessCommand command, string backend, Func<ScriptedSession, ScriptedAnswer> script)
+        {
+            OnVulkan = backend == "vulkan";
+            _listener.Prefixes.Add($"http://127.0.0.1:{command.Arguments[command.Arguments.ToList().IndexOf("--port") + 1]}/");
+            _listener.Start();
+            _ = ServeAsync(script);
+        }
+
+        public bool OnVulkan { get; }
+        public int ProcessId => Environment.ProcessId;
+        public bool IsRunning => !_exit.Task.IsCompleted;
+        public Task<ProcessExitOutcome> Completion => _exit.Task;
+
+        private async Task ServeAsync(Func<ScriptedSession, ScriptedAnswer> script)
+        {
+            try
+            {
+                while (true)
+                {
+                    var context = await _listener.GetContextAsync();
+                    if (context.Request.Url!.AbsolutePath == "/health")
+                    {
+                        context.Response.Close();
+                        continue;
+                    }
+
+                    using var reader = new StreamReader(context.Request.InputStream);
+                    var fileName = (await reader.ReadToEndAsync()).Split("filename=")[1].Split(';')[0].Trim('"');
+                    var answer = script(this);
+                    Log(answer.LinesBefore ?? []);
+                    var received = $"crispasr-server: /v1/audio/transcriptions received '{fileName}' (2 bytes)";
+                    if (answer.Json is null)
+                    {
+                        _aborting = true;
+                        // Part of an answer, so the client sees the connection break.
+                        context.Response.ContentLength64 = 2;
+                        await context.Response.OutputStream.WriteAsync("{"u8.ToArray());
+                        context.Response.Abort();
+                        await Task.Delay(100);
+                        Log([received, .. answer.Lines ?? []]);
+                        _output.Writer.Complete();
+                        Terminate();
+                        return;
+                    }
+
+                    Log(received);
+                    context.Response.Close(Encoding.UTF8.GetBytes(answer.Json), false);
+                    await Task.Delay(100);
+                    Log(answer.Lines ?? []);
+                    if (answer.LogsEnd)
+                        Log("crispasr-server: transcribed 6.5s audio in 0.04s (164.9x realtime), format=verbose_json");
+                }
+            }
+            catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException or InvalidOperationException)
+            {
+                // The session was terminated.
+            }
+        }
+
+        private void Log(params string[] lines)
+        {
+            foreach (var line in lines)
+                _output.Writer.TryWrite(new ProcessOutputLine(ProcessStream.StandardError, line));
+        }
+
+        public IAsyncEnumerable<ProcessOutputLine> ReadOutputAsync(CancellationToken cancellationToken = default) =>
+            _output.Reader.ReadAllAsync(cancellationToken);
+
+        public ValueTask WriteStandardInputAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
+            ValueTask.CompletedTask;
+
+        public ValueTask CompleteStandardInputAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+
+        public void Terminate()
+        {
+            _listener.Close();
+            // Lines written before the abort are still in the pipe.
+            if (!_aborting)
+                _output.Writer.TryComplete();
             _exit.TrySetResult(new ProcessExitOutcome(ProcessExitReason.Terminated, null));
         }
 

@@ -26,6 +26,13 @@ internal sealed record CrispAsrLaunch(
     internal CohereModelFamily Family => CohereModelCatalog.Resolve(ModelId).Family;
 }
 
+/// <summary>CrispASR lost some or all of a transcription, mostly for lack of memory, but may have reported success.</summary>
+internal sealed class CrispAsrLostTranscriptionException(CrispAsrBackend backend, string message)
+    : PluginRequestException(message, PluginRequestFailureKind.Unknown)
+{
+    internal CrispAsrBackend Backend { get; } = backend;
+}
+
 internal interface ICrispAsrServer : IDisposable
 {
     bool IsRunning { get; }
@@ -51,6 +58,7 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
     private static readonly TimeSpan s_startupTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan s_shutdownTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan s_diagnosticsTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan s_requestLogTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>
     ///     Starts CrispASR and stops it once standard input closes, which happens when the process that started it
@@ -75,6 +83,8 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
     private readonly VulkanDeviceSelector _vulkanDevices;
     private readonly Lock _outputLock = new();
     private readonly Queue<string> _outputTail = new();
+    private RequestLog? _requestLog;
+    private Task _outputPump = Task.CompletedTask;
 
     private IPluginProcessSession? _session;
     private string? _baseUrl;
@@ -153,7 +163,7 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
             Volatile.Write(ref _reportedBackend, -1);
         }
 
-        _ = PumpOutputAsync(session);
+        _outputPump = PumpOutputAsync(session);
         _baseUrl = $"http://127.0.0.1:{port.ToString(CultureInfo.InvariantCulture)}";
         _apiKey = apiKey;
         _port = port;
@@ -193,12 +203,20 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
         var timeout = TranscriptionTimeout(wavAudio.Length);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(timeout);
+        var backend = ActiveBackend ?? _requestedBackend;
+        // CrispASR logs the file name, which tells this request's lines from an earlier one's.
+        var log = new RequestLog($"{Guid.NewGuid():N}.wav");
+        lock (_outputLock)
+            _requestLog = log;
         try
         {
-            using var request = CreateRequest(_baseUrl, _apiKey, ModelId!, _family, wavAudio, language);
+            using var request = CreateRequest(_baseUrl, _apiKey, ModelId!, _family, wavAudio, language, log.FileName);
             using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_http, request, deadline.Token)
                 .ConfigureAwait(false);
-            return ParseResponse(await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false));
+            var result = ParseResponse(await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false));
+            return await IsLostAsync(result, backend, log).ConfigureAwait(false)
+                ? throw Lost(backend, log)
+                : result;
         }
         catch (OperationCanceledException ex)
         {
@@ -212,10 +230,69 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
         catch (Exception ex) when (ex is IOException or HttpRequestException
                                        or PluginRequestException { FailureKind: PluginRequestFailureKind.Network })
         {
+            // Closes the output, so everything CrispASR logged is read before StopAsync drops the session.
+            _session?.Terminate();
+            await ReadToEndAsync(log).ConfigureAwait(false);
             // The caller restarts the server and retries once.
             await StopAsync().ConfigureAwait(false);
+            if (log.AllocationFailure is not null)
+                throw Lost(backend, log);
             throw;
         }
+        catch (PluginRequestException ex) when (ex.FailureKind == PluginRequestFailureKind.ServerError)
+        {
+            await ReadToEndAsync(log).ConfigureAwait(false);
+            if (log.AllocationFailure is not null)
+                throw Lost(backend, log);
+            throw;
+        }
+    }
+
+    /// <summary>
+    ///     Whether CrispASR answered 200 after failing. Transcribe 2 returns one segment for any clip it decoded, even
+    ///     a silent one, and none when any part failed; clips too short for one 10 ms frame also have none. 03-2026
+    ///     drops only the failed parts and returns no segments for silence, so just its log tells. Without a complete
+    ///     log its answer counts as lost, except for text from the CPU, which nothing could replace.
+    /// </summary>
+    private async Task<bool> IsLostAsync(PluginTranscriptionResult result, CrispAsrBackend backend, RequestLog log)
+    {
+        var isTranscribe2 = _family == CohereModelFamily.Transcribe2;
+        if (isTranscribe2 && result is not { Text: "", Segments.Count: 0, DurationSeconds: > 0.01 })
+            return false;
+
+        var complete = await ReadToEndAsync(log).ConfigureAwait(false);
+        if (!complete)
+            _log(PluginLogLevel.Warning, $"CrispASR on {backend} did not log the end of a transcription, so text may be missing.");
+        return isTranscribe2
+               || log.AllocationFailure is not null
+               || !complete && (backend != CrispAsrBackend.Cpu || result.Text.Length == 0);
+    }
+
+    /// <summary>
+    ///     Waits for the request's last log line, which can be read after the answer it belongs to. False when it did
+    ///     not come.
+    /// </summary>
+    private async Task<bool> ReadToEndAsync(RequestLog log)
+    {
+        try
+        {
+            await Task.WhenAny(log.Ended, _outputPump).WaitAsync(s_requestLogTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // The caller decides what an incomplete log means.
+        }
+
+        return log.Ended.IsCompleted;
+    }
+
+    private CrispAsrLostTranscriptionException Lost(CrispAsrBackend backend, RequestLog log)
+    {
+        _log(PluginLogLevel.Warning,
+            $"CrispASR lost a transcription on {backend}: {log.AllocationFailure ?? "no failed allocation logged"}");
+        return new CrispAsrLostTranscriptionException(backend, log.AllocationFailure is null
+            ? "CrispASR did not return the whole transcription."
+            : "CrispASR ran out of memory.");
     }
 
     /// <summary>The budget the host gives a worker: two minutes plus ten times the 16 kHz mono PCM16 audio.</summary>
@@ -337,13 +414,14 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
         string modelId,
         CohereModelFamily family,
         byte[] wavAudio,
-        string? language
+        string? language,
+        string fileName = "audio.wav"
     )
     {
         var content = new MultipartFormDataContent();
         var file = new ByteArrayContent(wavAudio);
         file.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
-        content.Add(file, "file", "audio.wav");
+        content.Add(file, "file", fileName);
         content.Add(new StringContent(modelId), "model");
         content.Add(new StringContent("verbose_json"), "response_format");
         if (family == CohereModelFamily.Transcribe2)
@@ -456,6 +534,17 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
     [GeneratedRegex(@"^cohere(?:_v2)?:.*\bbackend:?\s+(?<name>CUDA\d*|Vulkan\d*|CPU)\b", RegexOptions.CultureInvariant)]
     private static partial Regex ReportedBackendPattern();
 
+    /// <summary>
+    ///     A failed GPU or host allocation in the output of ggml, CrispASR's inference library. ggml recovers from a
+    ///     failed pinned-memory allocation, so that line does not match.
+    /// </summary>
+    internal static bool IsAllocationFailure(string line) => AllocationFailurePattern().IsMatch(line);
+
+    [GeneratedRegex(
+        @"failed to allocate (?:\S+ )?buffer of size \d|cudaMalloc failed|CUDA error: out of memory|Device memory allocation of size \d+ failed|ErrorOutOf(?:Device|Host)Memory",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex AllocationFailurePattern();
+
     private async Task WaitUntilReadyAsync(IPluginProcessSession session, CancellationToken ct)
     {
         while (true)
@@ -541,6 +630,7 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
                         return;
                     if (ParseReportedBackend(line.Text) is { } backend)
                         Volatile.Write(ref _reportedBackend, (int)backend);
+                    _requestLog?.Read(line.Text);
                     _outputTail.Enqueue(line.Text.Trim());
                     while (_outputTail.Count > 40)
                         _outputTail.Dequeue();
@@ -550,6 +640,34 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or InvalidOperationException)
         {
             // The session ended.
+        }
+    }
+
+    /// <summary>What CrispASR logged for one request; it handles one at a time and logs its start and end.</summary>
+    private sealed class RequestLog(string fileName)
+    {
+        private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile string? _allocationFailure;
+        private bool _started;
+
+        internal string FileName => fileName;
+
+        internal string? AllocationFailure => _allocationFailure;
+
+        /// <summary>Completes once CrispASR logged the end of the request.</summary>
+        internal Task Ended => _ended.Task;
+
+        internal void Read(string line)
+        {
+            if (!_started)
+                _started = line.Contains(fileName, StringComparison.Ordinal);
+            else if (_allocationFailure is null && IsAllocationFailure(line))
+                _allocationFailure = line.Trim();
+
+            // The second is the line for an exception, which can also name the failed allocation.
+            if (_started && (line.StartsWith("crispasr-server: transcribed ", StringComparison.Ordinal)
+                             || line.StartsWith("crispasr-server: POST ", StringComparison.Ordinal)))
+                _ended.TrySetResult();
         }
     }
 
