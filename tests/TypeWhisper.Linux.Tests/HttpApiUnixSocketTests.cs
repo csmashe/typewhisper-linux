@@ -2,8 +2,10 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Hosting.Internal;
 using Moq;
 using TypeWhisper.Core.Interfaces;
@@ -1134,12 +1136,8 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         AssertSegments(json.RootElement, applyCorrections ? "Hallo" : "Hello", "World");
-        dictionary.Verify(service => service.PreviewCorrections("Hello"),
+        dictionary.Verify(service => service.PreviewSegmentCorrections(It.IsAny<IReadOnlyList<string>>()),
             applyCorrections ? Times.Once() : Times.Never());
-        dictionary.Verify(service => service.PreviewCorrections("World"),
-            applyCorrections ? Times.Once() : Times.Never());
-        dictionary.Verify(service => service.PreviewCorrections(It.IsAny<string>()),
-            Times.Exactly(applyCorrections ? 2 : 0));
         dictionary.Verify(service => service.ApplyCorrections(It.IsAny<string>()), Times.Never);
     }
 
@@ -1186,11 +1184,80 @@ public sealed class HttpApiUnixSocketTests
             "en", "de", null, It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Theory]
+    [InlineData("verbose_json", 1)]
+    [InlineData("srt", 1)]
+    [InlineData("vtt", 1)]
+    [InlineData("json", 0)]
+    [InlineData("text", 0)]
+    public async Task SlowCorrectionTimesOutAtMostOncePerRequest(string format, int expectedTimeouts)
+    {
+        // Unique per case: first-chance exceptions are process-wide.
+        var slowPattern = $"(?<{format}>a+)+$";
+        var directory = TestPaths.CreateTempDirectory("TypeWhisper.SlowCorrection");
+        var timeouts = 0;
+        AppDomain.CurrentDomain.FirstChanceException += CountTimeouts;
+        try
+        {
+            var dictionary = new DictionaryService(Path.Join(directory, "dictionary.json"));
+            dictionary.AddEntries(
+            [
+                new DictionaryEntry
+                {
+                    Id = "slow", EntryType = DictionaryEntryType.Correction,
+                    Original = slowPattern, Replacement = "b", IsRegex = true, Priority = 1,
+                },
+                new DictionaryEntry
+                {
+                    Id = "fast", EntryType = DictionaryEntryType.Correction,
+                    Original = "teh", Replacement = "the",
+                },
+            ]);
+            var pipeline = new Mock<IPostProcessingPipeline>();
+            pipeline.Setup(service => service.ProcessAsync(
+                    It.IsAny<string>(), It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new PostProcessingResult { Text = "Hello World" });
+            using var fixture = new ApiFixture(
+                transcriptionEngine: new SegmentedTranscriptionEngine(
+                    [.. Enumerable.Range(0, 5).Select(index =>
+                        new PluginTranscriptionSegment("teh " + new string('a', 40) + "!", index, index + 0.9))]),
+                dictionary: dictionary,
+                pipeline: pipeline.Object,
+                audioProbeResult: new ProcessRunOutcome(
+                    ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
+            fixture.Start();
+            using var client = fixture.CreateTcpClient(withBearer: true);
+            using var content = CreateSegmentRequest(fixture, format, null);
+
+            using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.Equal(expectedTimeouts, timeouts);
+            Assert.Equal(expectedTimeouts * 5, body.Split("the aaa").Length - 1);
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= CountTimeouts;
+            Directory.Delete(directory, recursive: true);
+        }
+
+        return;
+
+        void CountTimeouts(object? sender, FirstChanceExceptionEventArgs args)
+        {
+            if (args.Exception is RegexMatchTimeoutException timeout && timeout.Pattern == slowPattern)
+            {
+                timeouts++;
+            }
+        }
+    }
+
     private static Mock<IDictionaryService> CreateCorrectingDictionaryMock()
     {
         var dictionary = new Mock<IDictionaryService>(MockBehavior.Strict);
-        dictionary.Setup(service => service.PreviewCorrections(It.IsAny<string>()))
-            .Returns((string text) => text.Replace("Hello", "Hallo"));
+        dictionary.Setup(service => service.PreviewSegmentCorrections(It.IsAny<IReadOnlyList<string>>()))
+            .Returns((IReadOnlyList<string> texts) => texts.Select(text => text.Replace("Hello", "Hallo")).ToList());
         return dictionary;
     }
 
@@ -1281,8 +1348,8 @@ public sealed class HttpApiUnixSocketTests
         if (dictionary is null)
         {
             dictionary = new Mock<IDictionaryService>();
-            dictionary.Setup(service => service.PreviewCorrections(It.IsAny<string>()))
-                .Returns((string text) => text);
+            dictionary.Setup(service => service.PreviewSegmentCorrections(It.IsAny<IReadOnlyList<string>>()))
+                .Returns((IReadOnlyList<string> texts) => texts);
         }
         dictionary.Setup(service => service.GetEnabledTerms()).Returns([]);
         pipeline ??= new Mock<IPostProcessingPipeline>();

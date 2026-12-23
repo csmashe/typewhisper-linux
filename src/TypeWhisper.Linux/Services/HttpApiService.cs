@@ -2292,11 +2292,13 @@ public sealed partial class HttpApiService : IDisposable
                 ? opts.TargetLanguage
                 : result.DetectedLanguage;
         var responseSegments = result.Segments;
-        if (opts.ApplyCorrections && result.Segments.Count > 0)
+        var returnsSegments = opts.ResponseFormat is "verbose_json" or "srt" or "vtt";
+        if (opts.ApplyCorrections && returnsSegments && result.Segments.Count > 0)
         {
             // Preview avoids double-counting dictionary usage already recorded by the full-text pass.
-            responseSegments = result.Segments.Select(segment =>
-                segment with { Text = _dictionary.PreviewCorrections(segment.Text) }).ToList();
+            var corrected = _dictionary.PreviewSegmentCorrections(result.Segments.Select(s => s.Text).ToList());
+            responseSegments = result.Segments.Select((segment, index) =>
+                segment with { Text = corrected[index] }).ToList();
         }
         if (!string.IsNullOrWhiteSpace(opts.TargetLanguage))
         {
@@ -2333,8 +2335,7 @@ public sealed partial class HttpApiService : IDisposable
                         opts.TargetLanguage
                     );
 
-                    if (opts.ResponseFormat is "verbose_json" or "srt" or "vtt"
-                        && responseSegments.Count > 0)
+                    if (returnsSegments && responseSegments.Count > 0)
                     {
                         var translated = await _translation.TranslateSegmentsAsync(
                             responseSegments.Select(s => s.Text).ToList(),
