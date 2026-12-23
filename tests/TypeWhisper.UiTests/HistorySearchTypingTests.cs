@@ -1,11 +1,13 @@
 using System.Collections.Specialized;
 using System.Diagnostics;
+using System.Reflection;
 using Avalonia;
 using Avalonia.Automation.Peers;
 using Avalonia.Automation.Provider;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Interfaces;
@@ -93,8 +95,7 @@ public sealed class HistorySearchTypingTests(UiSession ui)
         MainWindowRenderTests.Settle();
         if (holdPastTheDelay)
         {
-            await Task.Delay(500);
-            MainWindowRenderTests.Settle();
+            await page.WaitForSearchTimer();
         }
 
         page.Window.MouseUp(point, MouseButton.Left);
@@ -162,11 +163,37 @@ public sealed class HistorySearchTypingTests(UiSession ui)
         page.Click(page.Card(row).GetVisualDescendants().OfType<TextBox>().Single(box => box.IsEffectivelyVisible));
 
         page.Type("a");
-        await Task.Delay(500);
-        MainWindowRenderTests.Settle();
+        await page.WaitForSearchTimer();
         page.Type("b");
 
         Assert.Contains("ab", row.EditText);
+
+        page.Toggle(page.Row("match-2")).Focus();
+        await page.WaitForResults("match-1", "match-2");
+        Assert.Equal(Word, page.ViewModel.SearchQuery);
+    });
+
+    [Fact]
+    public Task UsingTheEditorsMenuWhileASearchIsPending_KeepsTheEditor() => Run(async page =>
+    {
+        var row = page.Row("match-1");
+        row.IsExpanded = true;
+        row.StartEditCommand.Execute(null);
+        MainWindowRenderTests.Settle();
+        page.Type(Word);
+        var editor = page.Card(row).GetVisualDescendants().OfType<TextBox>().Single(box => box.IsEffectivelyVisible);
+        page.Click(editor);
+
+        page.Click(editor, MouseButton.Right);
+        MainWindowRenderTests.Settle();
+        Assert.True(editor.ContextFlyout!.IsOpen);
+        await page.WaitForSearchTimer();
+        Assert.True(editor.ContextFlyout.IsOpen, "The menu closed.");
+
+        page.Press(PhysicalKey.Escape);
+        await page.WaitForSearchTimer();
+        page.Type("typed after the menu");
+        Assert.Contains("typed after the menu", row.EditText);
 
         page.Toggle(page.Row("match-2")).Focus();
         await page.WaitForResults("match-1", "match-2");
@@ -188,8 +215,7 @@ public sealed class HistorySearchTypingTests(UiSession ui)
         var card = page.Card(row);
         page.Type(Word);
         card.GetVisualDescendants().OfType<TextBox>().Single(box => box.IsEffectivelyVisible).Focus();
-        await Task.Delay(500);
-        MainWindowRenderTests.Settle();
+        await page.WaitForSearchTimer();
         Assert.Equal("", page.ViewModel.SearchQuery);
 
         switch (ending)
@@ -200,8 +226,7 @@ public sealed class HistorySearchTypingTests(UiSession ui)
             case "save by keyboard":
                 page.Type("edited ");
                 page.Press(PhysicalKey.Tab);
-                await Task.Delay(500);
-                MainWindowRenderTests.Settle();
+                await page.WaitForSearchTimer();
                 page.Press(PhysicalKey.Enter);
                 Assert.Contains("edited ", page.History.Records.Single(record => record.Id == "match-1").FinalText);
                 break;
@@ -282,6 +307,7 @@ public sealed class HistorySearchTypingTests(UiSession ui)
         {
             window.Close();
             viewModel.SearchQuery = "";
+            viewModel.IsSelecting = false;
             history.ClearAll();
             main.Navigate<DashboardSectionViewModel>();
             MainWindowRenderTests.Settle();
@@ -333,16 +359,39 @@ public sealed class HistorySearchTypingTests(UiSession ui)
             Window.KeyReleaseQwerty(key, RawInputModifiers.None);
         }
 
-        internal void Click(Control control)
+        internal void Click(Control control, MouseButton button = MouseButton.Left)
         {
             var point = PointIn(control);
-            Window.MouseDown(point, MouseButton.Left);
-            Window.MouseUp(point, MouseButton.Left);
+            Window.MouseDown(point, button);
+            Window.MouseUp(point, button);
         }
 
         internal IEnumerable<string> ShownIds() => Cards()
             .Where(card => card.IsEffectivelyVisible)
             .Select(card => ((HistoryRecordRow)card.DataContext!).Record.Id);
+
+        /// <summary>Waits until the page's search timer has run and decided whether to apply the search.</summary>
+        internal async Task WaitForSearchTimer()
+        {
+            var section = Window.GetVisualDescendants().OfType<HistorySection>().Single();
+            var timer = (DispatcherTimer)typeof(HistorySection)
+                .GetField("_searchDelay", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(section)!;
+            var ran = new TaskCompletionSource();
+            timer.Tick += OnTick;
+            try
+            {
+                await ran.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                timer.Tick -= OnTick;
+            }
+
+            MainWindowRenderTests.Settle();
+            return;
+
+            void OnTick(object? sender, EventArgs e) => ran.TrySetResult();
+        }
 
         internal async Task WaitForResults(params string[] ids)
         {

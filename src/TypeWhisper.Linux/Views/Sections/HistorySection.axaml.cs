@@ -4,6 +4,7 @@ using Avalonia.Data;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -77,10 +78,11 @@ public partial class HistorySection : UserControl
         }
     }
 
-    // Leaving for the app filter, a toolbar button or another page.
+    // Leaving for the app filter, a toolbar button or another page. The logical tree also holds the
+    // menus opened from an entry.
     private void OnPageLostFocus(object? sender, FocusChangedEventArgs e)
     {
-        if (e.NewFocusedElement is not Visual focused || !HistoryScroll.IsVisualAncestorOf(focused))
+        if (e.NewFocusedElement is not ILogical focused || !HistoryScroll.IsLogicalAncestorOf(focused))
         {
             ApplySearch();
         }
@@ -90,16 +92,16 @@ public partial class HistorySection : UserControl
     {
         // New results replace the entries, which would lose a click or interrupt an edit, so the
         // timer tries again.
-        if (!HistoryScroll.GetVisualDescendants().Any(IsClickedOrEdited))
+        if (!IsEditingEntry() && !HistoryScroll.GetVisualDescendants().Any(control => control is Button { IsPressed: true }))
         {
             ApplySearch();
         }
     }
 
-    private static bool IsClickedOrEdited(Visual control) => control
-        is Button { IsPressed: true }
-        or TextBox { IsFocused: true }
-        or Button { IsFocused: true, DataContext: HistoryRecordRow { IsEditing: true } };
+    // The focused editor, its Save and Cancel buttons and its menu all belong to the edited entry.
+    private bool IsEditingEntry() =>
+        TopLevel.GetTopLevel(this)?.FocusManager.GetFocusedElement()
+            is StyledElement { DataContext: HistoryRecordRow { IsEditing: true } or CorrectionSuggestionRow };
 
     private void ApplySearch()
     {
