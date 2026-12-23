@@ -700,6 +700,8 @@
   "FileTranscription.Result": "結果",
   "FileTranscription.SameAsWatchFolder": "監視フォルダーと同じ",
   "FileTranscription.SelectFiles": "ファイルを選択...",
+  "FileTranscription.SourceKeptChanged": "文字起こしが完了しました。別のプログラムが元のファイルを変更したか、書き込み用に開いたままだったため、ファイルを残しました。",
+  "FileTranscription.SourceKeptUnknownWriter": "文字起こしが完了しました。別のプログラムがまだ書き込んでいるかどうかを TypeWhisper が確認できないため、元のファイルを残しました。ネットワークドライブや、別のユーザーが所有するファイルで発生します。",
   "FileTranscription.Start": "開始",
   "FileTranscription.Stop": "停止",
   "FileTranscription.Stopped": "停止しました",

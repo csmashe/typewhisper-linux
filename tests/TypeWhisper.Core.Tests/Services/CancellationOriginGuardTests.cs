@@ -26,7 +26,7 @@ public partial class CancellationOriginGuardTests
             "WatchFolderService.ProcessFileAsync",
             "src/TypeWhisper.Linux/Services/WatchFolderService.cs",
             "private async Task ProcessFileAsync(",
-            "private async Task<WatchFolderTranscriptionResult> TranscribeWithReadinessRetryAsync"
+            "private async Task<WatchFolderTranscriptionResult?> TranscribeWithReadinessRetryAsync"
         ),
         new(
             "LlmStreamPump.RunAsync",
@@ -92,11 +92,6 @@ public partial class CancellationOriginGuardTests
 
     private static readonly AllowedUnfilteredCatch[] s_allowlist =
     [
-        new(
-            "WatchFolderService.ProcessQueueAsync",
-            1,
-            "The unfiltered catch only exits a locally-owned debounce delay; queue-item cancellation is filtered separately."
-        ),
         new(
             "StreamingTranscriptionCoordinator.FinalizeAsync",
             2,

@@ -700,6 +700,8 @@
   "FileTranscription.Result": "Result",
   "FileTranscription.SameAsWatchFolder": "Same as watch folder",
   "FileTranscription.SelectFiles": "Select files...",
+  "FileTranscription.SourceKeptChanged": "Transcribed. The source file was kept because another program changed it or still had it open for writing.",
+  "FileTranscription.SourceKeptUnknownWriter": "Transcribed. The source file was kept because TypeWhisper can't tell whether another program is still writing to it. This happens on network drives and with files another user owns.",
   "FileTranscription.Start": "Start",
   "FileTranscription.Stop": "Stop",
   "FileTranscription.Stopped": "Stopped",
