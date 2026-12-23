@@ -285,7 +285,7 @@ public sealed class LocalDataExportService
                 ? resolved
                 : null;
         }
-        catch (Exception ex) when (ex is IOException or Win32Exception or UnauthorizedAccessException or JsonException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or Win32Exception or UnauthorizedAccessException or JsonException)
         {
             return null;
         }

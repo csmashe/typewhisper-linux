@@ -318,7 +318,6 @@ public sealed class LocalDataExportServiceTests : IDisposable
     }
 
     [Theory]
-    [InlineData("settings.json", """{"language":"de","language":"de","openAiApiKey":"enc-1"}""")]
     [InlineData("settings.json.bak", """{"openAiApiKey":"enc-1","openAiApiKey":"enc-2"}""")]
     [InlineData("PluginData/com.example/settings.json", """{"model":"large","model":"large","secret:apiKey":"enc-1"}""")]
     [InlineData("PluginData/com.example/settings.json", """{"secret:apiKey":"enc-1","secret:apiKey":"enc-2"}""")]
@@ -340,6 +339,19 @@ public sealed class LocalDataExportServiceTests : IDisposable
         Assert.Contains("data/PluginData/com.other/settings.json", entries.Keys);
         Assert.Contains(relativePath, entries["README.txt"]);
         Assert.DoesNotContain(entries.Values, text => text.Contains("enc-"));
+    }
+
+    // Without the settings the custom model folder is unknown, and its models must not enter the export.
+    [Fact]
+    public async Task A_repeated_key_in_the_app_settings_fails_the_export_and_leaves_no_archive()
+    {
+        var modelFolder = Path.Join(_dataDir, "Data", "my-models");
+        Write("settings.json", $$"""{"autoPaste":true,"autoPaste":true,"localModelStoragePath":"{{modelFolder}}"}""");
+        Write("Data/my-models/ggml-large.bin", "model");
+
+        await Assert.ThrowsAsync<ArgumentException>(() => Export(includeRecordings: true));
+
+        Assert.Empty(Directory.GetFileSystemEntries(Path.GetDirectoryName(_destination)!));
     }
 
     [Fact]
