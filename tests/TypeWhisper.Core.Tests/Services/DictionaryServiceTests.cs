@@ -254,7 +254,7 @@ public sealed class DictionaryServiceTests : IDisposable
             CtcTerm("precise", .734f),
         ]);
         var csv = _sut.ExportToCsv();
-        Assert.EndsWith(",CtcMinSimilarity", csv.Split('\n')[0].TrimEnd('\r'));
+        Assert.EndsWith(",CtcMinSimilarity,ExactText", csv.Split('\n')[0].TrimEnd('\r'));
         Assert.Contains(",False,False,0.65", csv);
         Assert.Contains(",False,False,0.734", csv);
         Assert.Contains(",False,False,", csv);
@@ -1482,7 +1482,7 @@ public sealed class DictionaryServiceTests : IDisposable
         var imported = _sut.ImportFromCsv(
             """
             EntryType,Original,Replacement,CaseSensitive,IsEnabled,IsStarred,Priority,Source
-            Correction,WISPR,Wispr,true,false,true,5,Manual
+            Correction,wispr,Wispr,true,false,true,5,Manual
             """
         );
 
@@ -1506,7 +1506,7 @@ public sealed class DictionaryServiceTests : IDisposable
             """
         );
 
-        Assert.Equal(2, imported);
+        Assert.Equal(1, imported);
         var correction = Assert.Single(
             _sut.Entries,
             entry => entry.EntryType == DictionaryEntryType.Correction
