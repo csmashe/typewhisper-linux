@@ -6,6 +6,7 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using TypeWhisper.Plugins.Shared.Cuda;
 using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
@@ -23,7 +24,7 @@ internal sealed record WhisperCppTranscriptionSegment(
     float NoSpeechProbability
 );
 
-public sealed class WhisperCppPlugin
+public sealed partial class WhisperCppPlugin
     : ITranscriptionEnginePlugin,
         ITranscriptionLanguageSelectionCapabilities,
         IPluginSettingsProvider,
@@ -363,6 +364,7 @@ public sealed class WhisperCppPlugin
         // on it), not only after a download has been attempted. Both are cheap to build;
         // the ?? lets tests inject fakes before activate.
         InitializeCudaDependencies(host);
+        DeleteAbandonedPartialFiles(Path.Join(host.PluginAssetDirectory, "Models"));
 
         host.Log(PluginLogLevel.Info, "Activated");
         return Task.CompletedTask;
@@ -531,6 +533,9 @@ public sealed class WhisperCppPlugin
                 progress?.Report(1.0);
                 return;
             }
+
+            // Before the space check, because leftovers take up the space this download needs.
+            DeleteAbandonedPartialFiles(modelDirectory);
 
             // The ggml stream exposes no length, so check against the catalog size.
             var spaceDescription = $"the {model.DisplayName} model";
@@ -1623,6 +1628,62 @@ public sealed class WhisperCppPlugin
         "vulkan" => "Vulkan",
         _ => "CPU",
     };
+
+    // A killed app never reaches the download's own cleanup.
+    private void DeleteAbandonedPartialFiles(string modelDirectory)
+    {
+        try
+        {
+            if (!Directory.Exists(modelDirectory))
+                return;
+
+            var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (var path in Directory.EnumerateFiles(modelDirectory, "*.tmp", options))
+                if (IsPartialFileName(Path.GetFileName(path)))
+                    TryDeleteAbandonedPartialFile(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _host?.Log(PluginLogLevel.Warning, $"Could not look for abandoned model downloads: {ex.Message}");
+        }
+    }
+
+    // <model file>.<id>.tmp, with the id as Guid.NewGuid() and the "N" format write it.
+    [GeneratedRegex(@"^(.+)\.[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\.tmp\z")]
+    private static partial Regex PartialFileNameRegex();
+
+    private static bool IsPartialFileName(string name) =>
+        PartialFileNameRegex().Match(name) is { Success: true } match
+        && s_models.Any(model => model.FileName == match.Groups[1].Value);
+
+    // Another running copy may be downloading. It locks its file, except for a moment before the first
+    // write and before the final rename, so a file must also have been untouched for this long.
+    private static readonly TimeSpan s_abandonedAfter = TimeSpan.FromDays(1);
+
+    private static bool IsRecent(DateTime lastWriteUtc) => DateTime.UtcNow - lastWriteUtc < s_abandonedAfter;
+
+    private void TryDeleteAbandonedPartialFile(string path)
+    {
+        try
+        {
+            // Checked before opening: the open itself could make another copy's new download fail.
+            if (IsRecent(File.GetLastWriteTimeUtc(path)))
+                return;
+
+            // Fails while any process still downloads into the file.
+            using var partial = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None);
+            // A stalled download may have resumed and finished since the first check.
+            if (IsRecent(File.GetLastWriteTimeUtc(partial.SafeFileHandle)))
+                return;
+
+            File.Delete(path);
+            _host?.Log(PluginLogLevel.Info, $"Removed abandoned model download {Path.GetFileName(path)}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // In use or not deletable; the next start or download tries again.
+        }
+    }
 
     private static void TryDeleteFile(string path)
     {
