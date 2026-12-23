@@ -4,6 +4,7 @@ using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Core.Translation;
 using TypeWhisper.Linux.Services;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.Tests;
@@ -76,6 +77,37 @@ public sealed class TranslationServiceTests
 
         await Assert.ThrowsAsync<SegmentTranslationMismatchException>(() =>
             service.TranslateSegmentsAsync(["Hello", "World"], "en", "de"));
+    }
+
+    [Theory]
+    [InlineData("en")]
+    [InlineData("de")]
+    public async Task JapaneseWithoutLlmProviderAsksForOneAndLoadsNoModel(string source)
+    {
+        using var manager = TestPluginManagerFactory.Create();
+        using var service = new TranslationService(manager);
+        // Loading a model would observe the canceled token before downloading anything.
+        var canceled = new CancellationToken(canceled: true);
+
+        var text = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.TranslateAsync("Thank you.", source, "ja", ct: canceled));
+        var segments = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.TranslateSegmentsAsync(["Thank you."], source, "ja", ct: canceled));
+
+        Assert.Equal(Loc.Instance["Translation.JapaneseNeedsLlm"], text.Message);
+        Assert.Equal(text.Message, segments.Message);
+    }
+
+    [Fact]
+    public async Task JapaneseWithLlmProviderIsTranslated()
+    {
+        var provider = CreateProvider();
+        provider.Setup(p => p.ProcessAsync(It.IsAny<string>(), It.IsAny<string>(), "test", It.IsAny<CancellationToken>()))
+            .ReturnsAsync("ありがとうございます。");
+        using var manager = TestPluginManagerFactory.Create(llmProviders: [provider.Object]);
+        using var service = new TranslationService(manager);
+
+        Assert.Equal("ありがとうございます。", await service.TranslateAsync("Thank you.", "en", "ja"));
     }
 
     [Fact]

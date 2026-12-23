@@ -7,6 +7,7 @@ using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Core.Translation;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.PluginSDK;
 
@@ -79,6 +80,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         var llmProvider = GetConfiguredTranslationProvider();
         if (llmProvider is null)
         {
+            ThrowIfLlmRequired(targetLang);
             // Local Marian ONNX inference never leaves the machine, so there is no
             // provider call to record — the raw≠final diff already shows the change.
             return await TranslateLocalAsync(text, sourceLang, targetLang, ct)
@@ -126,6 +128,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
             );
         }
 
+        ThrowIfLlmRequired(targetLang);
         var translated = new List<string?>(texts.Count);
         foreach (var text in texts)
         {
@@ -137,6 +140,14 @@ public sealed class TranslationService : ITranslationService, IDisposable
         }
 
         return translated;
+    }
+
+    private static void ThrowIfLlmRequired(string targetLang)
+    {
+        if (TranslationModelInfo.NeedsLlmProvider(targetLang))
+        {
+            throw new InvalidOperationException(Loc.Instance["Translation.JapaneseNeedsLlm"]);
+        }
     }
 
     private ILlmProviderRole? GetConfiguredTranslationProvider()
