@@ -69,6 +69,11 @@ public partial class RecorderSectionViewModel : ObservableObject
     [ObservableProperty]
     private string _statusText = Loc.Instance["Recorder.StatusReady"];
 
+    private string? _pausedStatus;
+
+    private string RefreshPausedStatus() =>
+        _pausedStatus = _recorder.MicrophoneLostMessage ?? Loc.Instance["Recorder.StatusPaused"];
+
     private string _readyStatus = Loc.Instance["Recorder.StatusReady"];
 
     // The idle status is computed text; re-resolve it in the new language without replacing
@@ -83,7 +88,7 @@ public partial class RecorderSectionViewModel : ObservableObject
         StatusText = _recorder.State switch
         {
             RecorderState.Recording => Loc.Instance["Recorder.StatusRecording"],
-            RecorderState.Paused => Loc.Instance["Recorder.StatusPaused"],
+            RecorderState.Paused => RefreshPausedStatus(),
             _ => StatusText,
         };
         OnPropertyChanged(nameof(RecordButtonText));
@@ -413,11 +418,11 @@ public partial class RecorderSectionViewModel : ObservableObject
 
             if (IsPaused)
             {
-                StatusText = Loc.Instance["Recorder.StatusPaused"];
+                StatusText = RefreshPausedStatus();
             }
             else if (state == RecorderState.Ready && !IsTranscribing
                      && (StatusText == Loc.Instance["Recorder.StatusRecording"]
-                         || StatusText == Loc.Instance["Recorder.StatusPaused"]))
+                         || StatusText == _pausedStatus))
             {
                 StatusText = Loc.Instance["Recorder.StatusReady"];
             }

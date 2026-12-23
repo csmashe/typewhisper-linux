@@ -14,7 +14,7 @@ internal interface IRecordingNotificationStateSource
 /// <summary>
 ///     Complete dictation state and feedback surface for notification-indicator
 ///     WMs (Hyprland/Sway/River/Niri) via <c>org.freedesktop.Notifications</c>.
-///     No-op on full DEs (GNOME/KDE/Cinnamon), which use the overlay — see
+///     Full DEs (GNOME/KDE/Cinnamon) use the overlay and get only the lost-microphone warning — see
 ///     <see cref="DesktopDetector.UsesNotificationRecordingIndicator" />.
 /// </summary>
 public sealed partial class RecordingNotificationService : IDisposable
@@ -77,7 +77,7 @@ public sealed partial class RecordingNotificationService : IDisposable
         bool startWorker;
         lock (_gate)
         {
-            if (!_enabled || _disposed)
+            if (_disposed)
             {
                 return;
             }
@@ -122,7 +122,7 @@ public sealed partial class RecordingNotificationService : IDisposable
     {
         lock (_gate)
         {
-            if (!_enabled || _initialized || _disposed)
+            if (_initialized || _disposed)
             {
                 return;
             }
@@ -191,12 +191,19 @@ public sealed partial class RecordingNotificationService : IDisposable
         // fall through to the status branch, whose text carries the correct protocol.
         if (state.IsRecording && requester == OverlayRequester.Dictation)
         {
-            return new NotificationPresentation(
-                Loc.Instance["Appearance.NotificationRecordingTitle"],
-                BodyFor(_settings.Current.Mode),
-                0,
-                null
-            );
+            return _enabled || state.MicrophoneWarning is not null
+                ? new NotificationPresentation(
+                    state.MicrophoneWarning ?? Loc.Instance["Appearance.NotificationRecordingTitle"],
+                    BodyFor(_settings.Current.Mode),
+                    0,
+                    null
+                )
+                : null;
+        }
+
+        if (!_enabled)
+        {
+            return null;
         }
 
         if (state.ShowFeedback && !string.IsNullOrWhiteSpace(state.FeedbackText))
