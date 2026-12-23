@@ -2522,6 +2522,43 @@ public sealed class HttpApiUnixSocketTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HistoryListing_DamagedHistory_AddsAWarningToTheNormalAnswer(bool damaged)
+    {
+        var history = new Mock<IHistoryService>();
+        history.SetupGet(service => service.Records).Returns([]);
+        history.SetupGet(service => service.FileProblem).Returns(
+            damaged ? new HistoryFileProblem(IsUnreadable: false, "/data/history.json.broken-1", DateTime.UtcNow) : null);
+        using var fixture = new ApiFixture(history: history);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+
+        using var response = await client.GetAsync("/v1/history");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(0, json.RootElement.GetProperty("total").GetInt32());
+        Assert.Equal(damaged, json.RootElement.TryGetProperty("warning", out _));
+    }
+
+    [Fact]
+    public async Task HistoryListing_UnreadableHistory_IsNotAnsweredAsEmpty()
+    {
+        var history = new Mock<IHistoryService>();
+        history.SetupGet(service => service.Records).Returns([]);
+        history.SetupGet(service => service.FileProblem)
+            .Returns(new HistoryFileProblem(IsUnreadable: true, "/data/history.json"));
+        using var fixture = new ApiFixture(history: history);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+
+        using var response = await client.GetAsync("/v1/history");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+    }
+
     [Fact]
     public async Task HistoryListing_SkipsRecordsThatDidNotSucceed()
     {

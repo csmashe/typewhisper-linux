@@ -1455,7 +1455,7 @@ public class App : Application
 
         try
         {
-            services.GetService<SessionAudioFileService>()?.ApplyRetention(services.GetRequiredService<ISettingsService>().Current.DictationRecoveryRetentionDays);
+            services.GetService<SessionAudioFileService>()?.ApplyRetention(services.GetRequiredService<ISettingsService>().Current);
         }
         catch (Exception ex)
         {
@@ -1614,7 +1614,7 @@ public class App : Application
                 {
                     services
                         .GetRequiredService<SessionAudioFileService>()
-                        .ApplyRetention(services.GetRequiredService<ISettingsService>().Current.DictationRecoveryRetentionDays);
+                        .ApplyRetention(services.GetRequiredService<ISettingsService>().Current);
                     return Task.CompletedTask;
                 },
                 Required: false

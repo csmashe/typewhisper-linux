@@ -13,6 +13,9 @@ public interface IHistoryService
     /// <summary>Whether the last history read succeeded.</summary>
     bool RecordsAvailable => true;
 
+    /// <summary>Why earlier entries are missing from <see cref="Records" />, or <c>null</c> when nothing is known to be missing.</summary>
+    HistoryFileProblem? FileProblem => null;
+
     /// <summary>
     ///     Reads the records and reports in the same operation whether that read succeeded, so callers
     ///     that must distinguish "no records" from "could not read" never see the two answers disagree.

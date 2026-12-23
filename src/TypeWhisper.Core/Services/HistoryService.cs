@@ -17,9 +17,14 @@ public sealed partial class HistoryService : IHistoryService
     private readonly string? _audioDirectory;
     private readonly AtomicJsonStore<ImmutableArray<TranscriptionRecord>> _store;
 
-    public HistoryService(string filePath, string? audioDirectory = null)
+    private readonly IErrorLogService? _errorLog;
+    private bool _damageChecked;
+    private bool _unreadableReported;
+
+    public HistoryService(string filePath, string? audioDirectory = null, IErrorLogService? errorLog = null)
     {
         _audioDirectory = audioDirectory;
+        _errorLog = errorLog;
         _store = new AtomicJsonStore<ImmutableArray<TranscriptionRecord>>(
             filePath,
             static () => [],
@@ -48,6 +53,32 @@ public sealed partial class HistoryService : IHistoryService
     public IReadOnlyList<TranscriptionRecord> Records => ReadRecords().ToArray();
 
     public bool RecordsAvailable { get; private set; } = true;
+
+    public HistoryFileProblem? FileProblem => ReadRecords(out _, out _)
+        ? FindDamagedCopy()
+        : new HistoryFileProblem(IsUnreadable: true, _store.FilePath);
+
+    private HistoryFileProblem? FindDamagedCopy()
+    {
+        var directory = Path.GetDirectoryName(_store.FilePath)!;
+        try
+        {
+            return Directory.Exists(directory)
+                ? new DirectoryInfo(directory)
+                    .EnumerateFiles(Path.GetFileName(_store.FilePath) + ".broken-*")
+                    .OrderByDescending(copy => copy.LastWriteTimeUtc)
+                    .Select(copy => new HistoryFileProblem(IsUnreadable: false, copy.FullName, copy.LastWriteTimeUtc))
+                    .FirstOrDefault()
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A copy may exist, so this must not pass for "nothing is missing".
+            Trace.WriteLine($"[HistoryService] Failed to look for damaged copies: {ex.Message}");
+            return new HistoryFileProblem(IsUnreadable: true, directory);
+        }
+    }
+
     public bool TryGetRecords(out IReadOnlyList<TranscriptionRecord> records)
     {
         var available = ReadRecords(out var read, out var reset);
@@ -79,14 +110,49 @@ public sealed partial class HistoryService : IHistoryService
         {
             records = _store.GetCurrent(out resetAfterCorruption);
             RecordsAvailable = true;
+            _unreadableReported = false;
+            LogDamageOnFirstRead();
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             RecordsAvailable = false;
             Trace.WriteLine($"[HistoryService] Failed to load history: {ex.Message}");
+            if (!_unreadableReported)
+            {
+                _unreadableReported = true;
+                LogOnce(
+                    $"The History file '{_store.FilePath}' could not be read ({ex.GetType().Name}). It was left unchanged, and new dictations cannot be saved to History until it can be read."
+                );
+            }
+
             records = [];
             return false;
+        }
+    }
+
+    private void LogDamageOnFirstRead()
+    {
+        if (_damageChecked)
+        {
+            return;
+        }
+
+        _damageChecked = true;
+        if (FindDamagedCopy() is { IsUnreadable: false } copy)
+        {
+            LogOnce(
+                $"The History file was damaged and its entries could not be loaded. The damaged file was kept as '{copy.Path}'."
+            );
+        }
+    }
+
+    // The log is a bounded list kept across launches, so a file that stays broken must not fill it.
+    private void LogOnce(string message)
+    {
+        if (_errorLog?.Entries.All(entry => entry.Message != message) == true)
+        {
+            _errorLog.AddEntry(message);
         }
     }
 

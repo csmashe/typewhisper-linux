@@ -207,29 +207,74 @@ public sealed partial class DictationOrchestrator
         };
     }
 
-    private void AddFailedHistoryRecord(
+    // False only when the entry should have been saved and was not.
+    private bool AddFailedHistoryRecord(
         RecordingContext context, string? wavPath, double duration, string rawText,
         TranscriptionRecordStatus status, string message, string engine, string? model,
         string? prompt = null)
     {
         if (!_settings.Current.SaveToHistoryEnabled)
-            return;
+            return true;
 
         try
         {
-            _history.AddRecord(BuildHistoryRecord(context, Guid.NewGuid().ToString(),
+            return TrySaveHistoryRecord(BuildHistoryRecord(context, Guid.NewGuid().ToString(),
                 context.RecordingStart == default ? DateTime.UtcNow : context.RecordingStart,
                 rawText, rawText, duration, null, wavPath, engine, model) with
             {
                 Status = status,
                 FailureMessage = FailureMessageSanitizer.Sanitize(message, rawText, prompt,
                     context.StreamingFinalText, context.RecoveredPartialPreview),
-            });
+            }, wavPath);
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"[Dictation] Failed to save recovery record: {ex.GetType().Name}");
+            return false;
         }
+    }
+
+    /// <summary>Saves an entry, or logs the failure and keeps the recording for the user.</summary>
+    private bool TrySaveHistoryRecord(TranscriptionRecord record, string? wavPath)
+    {
+        try
+        {
+            _history.AddRecord(record);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[Dictation] Failed to save history record: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}");
+            // The write can land and still report a failure.
+            if (_history.Records.Any(existing => existing.Id == record.Id))
+            {
+                return true;
+            }
+
+            var recording = wavPath is null ? ""
+                : SessionAudioFileService.KeepUnsavedCapture(wavPath) ? $" Its recording was kept as '{wavPath}'."
+                : $" Its recording '{wavPath}' could not be protected and may be deleted when TypeWhisper closes or starts.";
+            _errorLog.AddEntry(
+                $"A dictation could not be saved to History ({ex.GetType().Name}).{recording}",
+                ErrorCategory.Recording
+            );
+            return false;
+        }
+    }
+
+    // Added to the result already on screen, which can tell the user where the text went.
+    private void ShowHistorySaveFailure(RecordingContext context)
+    {
+        if (!IsContextStillOwningOverlay(context))
+            return;
+
+        var message = Loc.Instance["Overlay.HistorySaveFailed"];
+        SetOverlayState(
+            context,
+            state => state is { ShowFeedback: true, FeedbackText.Length: > 0 }
+                ? state with { FeedbackText = $"{state.FeedbackText} {message}", FeedbackIsError = true }
+                : FeedbackState(state, message, isError: true)
+        );
     }
 
     private static readonly TimeSpan s_recoveryDrainBudget = TimeSpan.FromSeconds(5);

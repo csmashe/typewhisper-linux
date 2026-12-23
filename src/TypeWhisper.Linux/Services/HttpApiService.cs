@@ -2473,6 +2473,12 @@ public sealed partial class HttpApiService : IDisposable
             .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
             .ToArray();
 
+        var fileProblem = _history.FileProblem;
+        if (fileProblem is { IsUnreadable: true })
+        {
+            return (503, Serialize(new { error = "The History file could not be read" }));
+        }
+
         var paged = records
             .Skip(offset)
             .Take(limit)
@@ -2490,6 +2496,14 @@ public sealed partial class HttpApiService : IDisposable
                 profile = record.ProfileName,
                 words = record.WordCount,
             });
+
+        // ReSharper disable once InvertIf -- the warning is the special case; the normal answer stays last.
+        if (fileProblem is not null)
+        {
+            const string warning =
+                "The History file was damaged and set aside, so earlier entries are missing. See the History page.";
+            return (200, Serialize(new { total = records.Length, offset, limit, records = paged, warning }));
+        }
 
         return (
             200,
