@@ -1207,6 +1207,7 @@
   "Recorder.StatusPaused": "En pausa.",
   "Recorder.StatusReady": "Listo.",
   "Recorder.StatusRecording": "Grabando...",
+  "Recorder.StatusRecovered": "Se recuperó una grabación que se interrumpió o no se pudo guardar.",
   "Recorder.StatusSaveFailed": "No se pudo guardar la grabación.",
   "Recorder.StatusSavedNoTranscript": "Guardado, pero no se generó ninguna transcripción.",
   "Recorder.StatusSavedTranscriptionFailed": "Guardado, pero la transcripción falló: {0}",

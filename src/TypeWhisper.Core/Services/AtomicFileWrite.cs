@@ -105,7 +105,17 @@ public static partial class AtomicFileWrite
     )
     {
         SyncTemporaryFile(tempPath, syncHooks);
+        PublishSyncedCreateNew(tempPath, path, directoryPath, attemptHardLink, syncHooks);
+    }
 
+    private static void PublishSyncedCreateNew(
+        string tempPath,
+        string path,
+        string directoryPath,
+        bool attemptHardLink,
+        SyncHooks syncHooks
+    )
+    {
         if (OperatingSystem.IsWindows())
         {
             // MoveFileEx without MOVEFILE_REPLACE_EXISTING already fails atomically here.
@@ -359,6 +369,27 @@ public static partial class AtomicFileWrite
                 stream.Write(bytes);
             }
         );
+    }
+
+    /// <summary>
+    ///     Flushes <paramref name="source" /> to disk and renames it to <paramref name="path" /> in the
+    ///     same folder, failing if that exists. The file stays open, so its lock covers the rename.
+    ///     Unlike a hard link and a delete, one rename cannot be interrupted with both names in place;
+    ///     a file system without it falls back to the link.
+    /// </summary>
+    internal static void MoveCreateNew(FileStream source, string path)
+    {
+        source.Flush(flushToDisk: true);
+        var directoryPath = Path.GetDirectoryName(path)!;
+        try
+        {
+            PublishSyncedCreateNew(source.Name, path, directoryPath, attemptHardLink: false, s_productionSyncHooks);
+        }
+        catch (IOException ex)
+            when (ex is not AtomicFileWriteIndeterminateCommitException && !File.Exists(path))
+        {
+            PublishSyncedCreateNew(source.Name, path, directoryPath, attemptHardLink: true, s_productionSyncHooks);
+        }
     }
 
     private static void WriteCore(

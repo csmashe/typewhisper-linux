@@ -50,6 +50,7 @@ public sealed class LocalDataExportServiceTests : IDisposable
         Write("PluginData/com.example/.ctc-assets.lock", "lock");
         Write("PluginData/com.example/download.partial", "partial");
         Write("PluginData/com.example/store.json.tmp", "temp");
+        Write("Audio/recording-1.wav.partial", "recording in progress");
         Write("Audio/dictation-1.wav", "audio");
         Write("Logs/settings.log", "log");
         Write("backups/gnome-keybindings-1.txt", "keybindings");

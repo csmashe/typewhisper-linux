@@ -42,6 +42,7 @@ public sealed class RecorderService : IDisposable
     private readonly Queue<string> _sessionOrder = new();
     private AudioRecordingService.CaptureReservation? _reservation;
     private AudioRecordingService.AudioCaptureSession? _capture;
+    private RecorderPartialFile? _partialFile;
     private RecorderState _state;
     private string? _activeSessionId;
     private int _samples;
@@ -49,6 +50,7 @@ public sealed class RecorderService : IDisposable
     private TimeSpan _finalizingSegment;
     private bool _whisperMode;
     private bool _disposed;
+    private bool _closing;
 
     public RecorderService(AudioRecordingService audio, ISettingsService settings)
         : this(audio, settings, TypeWhisperEnvironment.AudioPath)
@@ -121,6 +123,11 @@ public sealed class RecorderService : IDisposable
         try
         {
             RequireState(RecorderState.Ready);
+            if (_closing)
+            {
+                throw new RecorderBusyException("TypeWhisper is closing.");
+            }
+
             var reservation = _audio.TryReserveCapture();
             if (reservation is null)
             {
@@ -142,6 +149,8 @@ public sealed class RecorderService : IDisposable
                 {
                     _reservation = reservation;
                     _capture = capture;
+                    _partialFile = new RecorderPartialFile(_audio, _recordingDirectory);
+                    _partialFile.BeginSegment(capture);
                     _segments.Clear();
                     _samples = 0;
                     _segmentStarted = _timeProvider.GetTimestamp();
@@ -183,10 +192,11 @@ public sealed class RecorderService : IDisposable
             try
             {
                 await FinishSegmentAsync(RecorderState.Paused, "paused").ConfigureAwait(false);
+                _partialFile?.EndSegment();
             }
             catch
             {
-                // The segment's audio is lost; a resumable session would later save without it.
+                // The segment is missing in memory; a resumable session could later save without it.
                 CompleteSession("failed", error: "Could not save recording");
                 throw;
             }
@@ -216,6 +226,7 @@ public sealed class RecorderService : IDisposable
                 _segmentStarted = _timeProvider.GetTimestamp();
             }
 
+            _partialFile?.BeginSegment(capture);
             SetState(RecorderState.Recording, "recording");
         }
         finally
@@ -239,25 +250,23 @@ public sealed class RecorderService : IDisposable
             {
                 // AudioRecordingService releases the capture before it can throw, so a
                 // failed finalization must fall into the cleanup below, not stay Recording.
+                AudioRecordingService.AudioCaptureSession? capture = null;
                 if (State == RecorderState.Recording)
                 {
-                    await FinishSegmentAsync(RecorderState.Saving, "finalizing").ConfigureAwait(false);
+                    capture = await FinishSegmentAsync(RecorderState.Saving, "finalizing", buildWav: false)
+                        .ConfigureAwait(false);
                 }
                 else
                 {
                     SetState(RecorderState.Saving, "finalizing");
                 }
 
-                var wav = await Task.Run(() => RecorderWavSegments.Combine(_segments)).ConfigureAwait(false);
-                if (wav.Length == 0)
+                if (await Task.Run(() => Save(capture)).ConfigureAwait(false) is not var (filePath, wav))
                 {
                     CompleteSession("failed", error: "No audio captured");
                     return null;
                 }
 
-                var filePath = await Task.Run(() =>
-                    RecorderFileNamer.CommitRecording(_recordingDirectory, DateTime.Now, wav)
-                ).ConfigureAwait(false);
                 result = new RecorderStopResult(ActiveSessionId!, filePath, wav, ActiveDuration);
             }
             catch
@@ -291,6 +300,32 @@ public sealed class RecorderService : IDisposable
             _gate.Release();
         }
     }
+
+    /// <summary>Saves an active recording and refuses new ones, for when the app closes.</summary>
+    public async Task CloseAsync()
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        _closing = true;
+        _gate.Release();
+
+        if (!IsSessionActive)
+        {
+            return;
+        }
+
+        try
+        {
+            await StopAsync().ConfigureAwait(false);
+        }
+        catch (RecorderBusyException)
+        {
+            // Another stop came first, and this one waited until it had saved the recording.
+        }
+    }
+
+    /// <summary>Saves the recordings an earlier run was closed or crashed in the middle of.</summary>
+    internal IReadOnlyList<RecoveredRecording> RecoverInterrupted() =>
+        RecorderPartialFile.RecoverAll(_recordingDirectory);
 
     public bool TryGetSession(string id, out RecorderSessionSnapshot snapshot)
     {
@@ -330,7 +365,7 @@ public sealed class RecorderService : IDisposable
         {
             try
             {
-                _audio.StopRecording(capture);
+                _audio.StopRecording(capture, buildWav: false);
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -338,10 +373,59 @@ public sealed class RecorderService : IDisposable
             }
         }
 
+        _partialFile?.Dispose();
         _gate.Dispose();
     }
 
-    private async Task FinishSegmentAsync(RecorderState nextState, string status)
+    // Null when there is no audio. Memory is only needed when the partial file could not be written.
+    private (string FilePath, byte[] Wav)? Save(AudioRecordingService.AudioCaptureSession? unfinishedSegment)
+    {
+        _partialFile?.EndSegment();
+        if (_partialFile?.TrySave() is { } saved)
+        {
+            lock (_snapshotLock)
+            {
+                _samples = RecorderWavSegments.SampleCount(saved.Wav);
+                _finalizingSegment = TimeSpan.Zero;
+            }
+
+            return saved;
+        }
+
+        if (unfinishedSegment is not null)
+        {
+            AddSegment(_audio.BuildCapturedWav(unfinishedSegment));
+        }
+
+        var wav = RecorderWavSegments.Combine(_segments);
+        var filePath = wav.Length == 0
+            ? null
+            : RecorderFileNamer.CommitRecording(_recordingDirectory, DateTime.Now, wav);
+        _partialFile?.Delete();
+        return filePath is null ? null : (filePath, wav);
+    }
+
+    private void AddSegment(byte[] wav)
+    {
+        lock (_snapshotLock)
+        {
+            if (wav.Length != 0)
+            {
+                var segment = RecorderWavSegments.Clamp(wav, RecorderWavSegments.MaximumSamples - _samples);
+                _segments.Add(segment);
+                _samples += RecorderWavSegments.SampleCount(segment);
+            }
+
+            _finalizingSegment = TimeSpan.Zero;
+        }
+    }
+
+    // With buildWav false, the caller has to save the returned capture before another one starts.
+    private async Task<AudioRecordingService.AudioCaptureSession> FinishSegmentAsync(
+        RecorderState nextState,
+        string status,
+        bool buildWav = true
+    )
     {
         // Materializing a long segment's WAV can take tens of seconds; publish the transition now,
         // with the elapsed time frozen, so status does not keep reporting a growing recording.
@@ -359,7 +443,7 @@ public sealed class RecorderService : IDisposable
         byte[] wav;
         try
         {
-            wav = await _audio.StopRecordingAsync(capture, CancellationToken.None).ConfigureAwait(false);
+            wav = await _audio.StopRecordingAsync(capture, buildWav, CancellationToken.None).ConfigureAwait(false);
         }
         catch
         {
@@ -372,21 +456,26 @@ public sealed class RecorderService : IDisposable
             throw;
         }
 
-        lock (_snapshotLock)
+        if (!buildWav)
         {
-            if (wav.Length != 0)
+            // The frozen time stays until the length is known.
+            lock (_snapshotLock)
             {
-                var segment = RecorderWavSegments.Clamp(wav, RecorderWavSegments.MaximumSamples - _samples);
-                _segments.Add(segment);
-                _samples += RecorderWavSegments.SampleCount(segment);
+                _capture = null;
             }
 
+            return capture;
+        }
+
+        AddSegment(wav);
+        lock (_snapshotLock)
+        {
             _capture = null;
-            _finalizingSegment = TimeSpan.Zero;
             UpdateSessionLocked(status);
         }
 
         NotifyChanged();
+        return capture;
     }
 
     private TimeSpan DurationLocked() =>
@@ -420,6 +509,10 @@ public sealed class RecorderService : IDisposable
 
     private void CompleteSession(string status, string? outputFile = null, string? error = null)
     {
+        // Still there only when the recording could not be saved; the next start recovers it.
+        _partialFile?.EndSegment();
+        _partialFile?.Dispose();
+        _partialFile = null;
         lock (_snapshotLock)
         {
             _reservation?.Dispose();

@@ -1207,6 +1207,7 @@
   "Recorder.StatusPaused": "Paused.",
   "Recorder.StatusReady": "Ready.",
   "Recorder.StatusRecording": "Recording...",
+  "Recorder.StatusRecovered": "Recovered a recording that was interrupted or could not be saved.",
   "Recorder.StatusSaveFailed": "Could not save recording.",
   "Recorder.StatusSavedNoTranscript": "Saved, but no transcript was produced.",
   "Recorder.StatusSavedTranscriptionFailed": "Saved, but transcription failed: {0}",

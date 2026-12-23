@@ -1207,6 +1207,7 @@
   "Recorder.StatusPaused": "已暂停。",
   "Recorder.StatusReady": "就绪。",
   "Recorder.StatusRecording": "正在录音...",
+  "Recorder.StatusRecovered": "已恢复一段被中断或未能保存的录音。",
   "Recorder.StatusSaveFailed": "无法保存录音。",
   "Recorder.StatusSavedNoTranscript": "已保存，但未生成转录文本。",
   "Recorder.StatusSavedTranscriptionFailed": "已保存，但转录失败：{0}",

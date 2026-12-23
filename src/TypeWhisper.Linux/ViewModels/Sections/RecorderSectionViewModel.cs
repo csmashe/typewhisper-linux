@@ -45,6 +45,7 @@ public partial class RecorderSectionViewModel : ObservableObject
     private readonly Lock _workflowGate = new();
     private bool _commandIngressClosed;
     private bool _uiInitiatedSession;
+    private bool _recoveryNoticePending;
     private Task _publishedWorkflow = Task.CompletedTask;
     private Task _fallbackStop = Task.CompletedTask;
 
@@ -234,17 +235,15 @@ public partial class RecorderSectionViewModel : ObservableObject
             _commandIngressClosed = true;
             // A limit stop that bypassed the workflow lane still has a file to write,
             // so shutdown must drain it before the audio services are disposed.
-            workflow = _fallbackStop.IsCompleted
-                ? _publishedWorkflow
-                : Task.WhenAll(_publishedWorkflow, _fallbackStop);
+            // An active recording is saved too, without a transcript. Off this thread, since
+            // stopping the microphone can block.
+            workflow = Task.WhenAll(_publishedWorkflow, _fallbackStop, Task.Run(_recorder.CloseAsync));
         }
 
         _timer?.Stop();
         _audioPlayback.Stop();
 
-        // Deliberately do not auto-stop an active recording whose stop workflow
-        // was never initiated. Shutdown cancellation applies only to transcription.
-
+        // Shutdown cancellation applies only to transcription.
         // Launch the cancel on the pool so a blocking plugin cancellation callback
         // cannot park the caller before the bounded wait below even starts.
         var cancelWorker = Task.Run(_transcriptionCancellation.Cancel);
@@ -301,6 +300,38 @@ public partial class RecorderSectionViewModel : ObservableObject
             Debug.WriteLine($"[Recorder] Workflow settled non-successfully: {ex.Message}");
             return true;
         }
+    }
+
+    /// <summary>Saves and lists the recordings an earlier run was closed or crashed in the middle of.</summary>
+    internal async Task RecoverInterruptedAsync()
+    {
+        var recovered = await Task.Run(_recorder.RecoverInterrupted);
+        if (recovered.Count == 0)
+        {
+            return;
+        }
+
+        _postToUiThread(() =>
+        {
+            foreach (var recording in recovered)
+            {
+                InsertRecording(recording.FilePath, recording.InterruptedAt, recording.Duration);
+            }
+
+            _recoveryNoticePending = true;
+            ShowRecoveryNoticeWhenIdle();
+        });
+    }
+
+    private void ShowRecoveryNoticeWhenIdle()
+    {
+        if (!_recoveryNoticePending || _recorder.State != RecorderState.Ready || IsTranscribing)
+        {
+            return;
+        }
+
+        _recoveryNoticePending = false;
+        StatusText = Loc.Instance["Recorder.StatusRecovered"];
     }
 
     private async Task StartRecordingAsync()
@@ -420,6 +451,7 @@ public partial class RecorderSectionViewModel : ObservableObject
                          || StatusText == Loc.Instance["Recorder.StatusPaused"]))
             {
                 StatusText = Loc.Instance["Recorder.StatusReady"];
+                ShowRecoveryNoticeWhenIdle();
             }
         }
     }
@@ -493,19 +525,17 @@ public partial class RecorderSectionViewModel : ObservableObject
         {
             return;
         }
-        _postToUiThread(() => InsertRecording(args.Result));
+        _postToUiThread(() => InsertRecording(args.Result.FilePath, DateTime.Now, args.Result.Duration));
     }
 
-    private RecordingItem InsertRecording(RecorderStopResult result)
+    private RecordingItem InsertRecording(string filePath, DateTime createdAt, TimeSpan duration)
     {
-        var existing = Recordings.FirstOrDefault(item => item.FilePath == result.FilePath);
+        var existing = Recordings.FirstOrDefault(item => item.FilePath == filePath);
         if (existing is not null)
         {
             return existing;
         }
-        var item = new RecordingItem(
-            Path.GetFileName(result.FilePath), result.FilePath, DateTime.Now, result.Duration, null
-        );
+        var item = new RecordingItem(Path.GetFileName(filePath), filePath, createdAt, duration, null);
         Recordings.Insert(0, item);
         OnPropertyChanged(nameof(HasRecordings));
         return item;
@@ -569,7 +599,7 @@ public partial class RecorderSectionViewModel : ObservableObject
             AudioLevel = 0;
         }
 
-        var pendingItem = InsertRecording(result);
+        var pendingItem = InsertRecording(result.FilePath, DateTime.Now, result.Duration);
         var wav = result.Wav;
         var filePath = result.FilePath;
         var duration = result.Duration;
@@ -756,7 +786,8 @@ public partial class RecorderSectionViewModel : ObservableObject
                 var txtFile = Path.ChangeExtension(file, ".txt");
                 var transcript = File.Exists(txtFile) ? File.ReadAllText(txtFile) : null;
                 Recordings.Add(
-                    new RecordingItem(info.Name, file, info.CreationTime, TimeSpan.Zero, transcript)
+                    // When it was saved. The file itself was created when the recording started.
+                    new RecordingItem(info.Name, file, info.LastWriteTime, TimeSpan.Zero, transcript)
                 );
             }
 
