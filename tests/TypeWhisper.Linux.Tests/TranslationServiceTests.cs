@@ -2,9 +2,11 @@ using System.Text.Json;
 using Moq;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Translation;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Tests;
 using Xunit;
 
 namespace TypeWhisper.Linux.Tests;
@@ -74,6 +76,73 @@ public sealed class TranslationServiceTests
 
         await Assert.ThrowsAsync<SegmentTranslationMismatchException>(() =>
             service.TranslateSegmentsAsync(["Hello", "World"], "en", "de"));
+    }
+
+    [Fact]
+    public void NextTokenIsNotThePadTokenTheModelConfigBans()
+    {
+        var config = LoadConfig("""
+            {
+              "bad_words_ids": [[5]],
+              "decoder_start_token_id": 5,
+              "eos_token_id": 0,
+              "max_length": 512,
+              "pad_token_id": 5
+            }
+            """);
+
+        Assert.Equal(3, TranslationService.SelectNextToken([1f, 0f, 2f, 8f, 7f, 9f], config));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[[5]]")]
+    public void NextTokenIsTheHighestScoringOneWhenItIsNotBanned(string badWordsIds)
+    {
+        var config = LoadConfig(
+            $$"""{ "bad_words_ids": {{badWordsIds}}, "decoder_start_token_id": 5, "eos_token_id": 0 }""");
+
+        Assert.Equal(3, TranslationService.SelectNextToken([1f, 0f, 2f, 8f, 7f, 6f], config));
+    }
+
+    [Fact]
+    public void EmptyOutputIsNotATranslation()
+    {
+        Assert.False(TranslationService.IsUsableTranslation("", []));
+    }
+
+    [Fact]
+    public void OutputStuckOnOneTokenAtTheLimitIsNotATranslation()
+    {
+        int[] tokens = [.. Enumerable.Range(1, 100), .. Enumerable.Repeat(7, 100)];
+
+        Assert.False(TranslationService.IsUsableTranslation("嗨 嗨 嗨", tokens));
+    }
+
+    [Fact]
+    public void VariedOutputAtTheLimitIsATranslation()
+    {
+        Assert.True(TranslationService.IsUsableTranslation("Wir haben uns", [.. Enumerable.Range(1, 200)]));
+    }
+
+    [Fact]
+    public void RepeatedWordThatEndsBeforeTheLimitIsATranslation()
+    {
+        Assert.True(TranslationService.IsUsableTranslation("Nein nein nein", [.. Enumerable.Repeat(7, 60)]));
+    }
+
+    private static MarianConfig LoadConfig(string json)
+    {
+        var path = TestPaths.NewTempPath("TypeWhisper.MarianConfig");
+        File.WriteAllText(path, json);
+        try
+        {
+            return MarianConfig.Load(path);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     private static Mock<ILlmProviderRole> CreateProvider()
