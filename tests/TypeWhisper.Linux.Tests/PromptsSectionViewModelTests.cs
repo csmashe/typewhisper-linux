@@ -782,7 +782,7 @@ public sealed class PromptsSectionViewModelTests : IDisposable
     }
 
     [Fact]
-    public void SelectedEditProvider_IgnoresTransientSelectionChangesDuringProviderRefresh()
+    public void SelectedEditProvider_IgnoresAnEmptySelection()
     {
         var prompts = new PromptActionService(Path.Join(_tempDir, "prompt-actions.json"));
         var provider = new FakeLlmProviderPlugin(
@@ -798,14 +798,11 @@ public sealed class PromptsSectionViewModelTests : IDisposable
             ]
         );
         var settings = TestPluginManagerFactory.CreateSettings(new AppSettings());
+        // ReSharper disable once UseObjectOrCollectionInitializer -- the empty selection is the step under test, not setup.
         var sut = new PromptsSectionViewModel(prompts, _profiles, _hotkeys, pluginManager, settings.Object)
         {
             EditProviderOverride = "plugin:com.typewhisper.openai:gpt-4.1-mini",
         };
-        // Simulate the guard flag that the view-model sets while it rebuilds
-        // the provider list — a null selection during that window must not
-        // clear a previously configured override.
-        SetPrivateField(sut, "_isRefreshingProviders", true);
 
         sut.SelectedEditProvider = null;
 
@@ -953,20 +950,6 @@ public sealed class PromptsSectionViewModelTests : IDisposable
         sut.SaveActionCommand.Execute(null);
 
         Assert.Equal("com.typewhisper.linear", Assert.Single(prompts.Actions).TargetActionPluginId);
-    }
-
-    private static void SetPrivateField(object target, string fieldName, object value)
-    {
-        var field =
-            target
-                .GetType()
-                .GetField(
-                    fieldName,
-                    BindingFlags.Instance
-                    | BindingFlags.NonPublic
-                )
-            ?? throw new MissingFieldException(target.GetType().FullName, fieldName);
-        field.SetValue(target, value);
     }
 
     [Fact]
