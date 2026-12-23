@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -27,6 +28,7 @@ public partial class DictionarySection
 
         _entriesSource.EntriesRefreshing += RememberRowsInView;
         _entriesSource.EntriesRefreshed += RestoreRowsInView;
+        _entriesSource.FilteredEntries.CollectionChanged += OnEntriesChanged;
     }
 
     private void OnEntriesListDetached(object? sender, VisualTreeAttachmentEventArgs e)
@@ -38,6 +40,15 @@ public partial class DictionarySection
 
         _entriesSource.EntriesRefreshing -= RememberRowsInView;
         _entriesSource.EntriesRefreshed -= RestoreRowsInView;
+        _entriesSource.FilteredEntries.CollectionChanged -= OnEntriesChanged;
+    }
+
+    private void OnEntriesChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action == NotifyCollectionChangedAction.Reset)
+        {
+            ReleaseFocusedRow();
+        }
     }
 
     private void RememberRowsInView()
@@ -89,6 +100,17 @@ public partial class DictionarySection
         e.Container.TabIndex = e.Index;
     }
 
+    // When the focus returns to a row that is out of view, ItemsControl would drop that row before OnEntryGotFocus runs.
+    private void OnEntryGettingFocus(object? sender, FocusChangingEventArgs e)
+    {
+        if (KeyboardNavigation.GetTabOnceActiveElement(EntriesList) is Control row
+            && row.IsVisualAncestorOf(e.NewFocusedElement as Visual)
+            && !EntriesList.GetRealizedContainers().Contains(row))
+        {
+            EntriesList.ScrollIntoView(EntriesList.IndexFromContainer(row));
+        }
+    }
+
     private void OnEntryGotFocus(object? sender, FocusChangedEventArgs e)
     {
         if ((e.Source as Control)?.DataContext is not DictionaryEntry entry
@@ -101,9 +123,19 @@ public partial class DictionarySection
         KeyboardNavigation.SetTabOnceActiveElement(EntriesList, row);
     }
 
+    private void OnEntryLostFocus(object? sender, FocusChangedEventArgs e)
+    {
+        // Switching to another window keeps the row, so the focus can return to it.
+        if (e.NewFocusedElement is Visual focused
+            && (TopLevel.GetTopLevel(focused) is not Window window || window == TopLevel.GetTopLevel(this))
+            && (KeyboardNavigation.GetTabOnceActiveElement(EntriesList) as Visual)?.IsVisualAncestorOf(focused) != true)
+        {
+            ReleaseFocusedRow();
+        }
+    }
+
     // Otherwise Shift+Tab into the list looks for this row, and skips the list when it is out of view.
-    private void OnEntryLostFocus(object? sender, FocusChangedEventArgs e) =>
-        KeyboardNavigation.SetTabOnceActiveElement(EntriesList, null);
+    private void ReleaseFocusedRow() => KeyboardNavigation.SetTabOnceActiveElement(EntriesList, null);
 
     // Tab moves on from the focused row, which may be scrolled out of view, to the next one, which may not exist yet.
     private void OnEntryKeyDown(object? sender, KeyEventArgs e)

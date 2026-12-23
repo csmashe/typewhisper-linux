@@ -170,6 +170,45 @@ public sealed class DictionaryLongListTests(UiSession ui)
         Assert.NotNull(page.Tab(RawInputModifiers.Shift));
     });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task SwitchingWindows_KeepsTheFocusOnAnEntryScrolledOutOfView(bool otherHasFocus) => Run(1280, 731, page =>
+    {
+        var star = Page.Star(page.VisibleRows()[1]);
+        star.Focus();
+        page.ScrollTo(20000);
+        page.SwitchWindows(() => Assert.False(star.IsFocused), otherHasFocus);
+        Assert.Same(star, page.Window.FocusManager.GetFocusedElement());
+        page.ScrollTo(0);
+        Assert.Same(star, Page.Star(page.VisibleRows()[1]));
+    });
+
+    [Theory]
+    [InlineData("delete")]
+    [InlineData("search")]
+    public Task RefillingTheListWithTheWindowInactive_LetsGoOfTheFocusedRow(string change) => Run(1280, 731, page =>
+    {
+        var row = page.VisibleRows()[1];
+        var id = Page.Entry(row).Id;
+        Page.Star(row).Focus();
+        page.ScrollTo(20000);
+        page.SwitchWindows(() =>
+        {
+            if (change == "delete")
+            {
+                page.Dictionary.DeleteEntry(id);
+            }
+            else
+            {
+                page.ViewModel.SearchText = "e";
+            }
+
+            MainWindowRenderTests.Settle();
+        });
+        Assert.Null(KeyboardNavigation.GetTabOnceActiveElement(page.Scroll.FindDescendantOfType<ItemsControl>()!));
+    });
+
     private static IEnumerable<DictionaryEntry> Entries(int count) => Enumerable.Range(0, count).Select(i => new DictionaryEntry
     {
         Id = $"long-{i:0000}",
@@ -247,6 +286,32 @@ public sealed class DictionaryLongListTests(UiSession ui)
             window.KeyPressQwerty(PhysicalKey.Tab, modifiers);
             MainWindowRenderTests.Settle();
             return FocusedEntry;
+        }
+
+        /// <summary>Activates another window, runs <paramref name="whileInactive"/> and comes back.</summary>
+        public void SwitchWindows(Action whileInactive, bool otherHasFocus = false)
+        {
+            var box = new TextBox();
+            var other = new Window { Content = box };
+            if (otherHasFocus)
+            {
+                other.Opened += (_, _) => box.Focus();
+            }
+
+            other.Show();
+            try
+            {
+                MainWindowRenderTests.Settle();
+                Assert.Equal(otherHasFocus, box.IsFocused);
+                whileInactive();
+            }
+            finally
+            {
+                other.Close();
+            }
+
+            window.Activate();
+            MainWindowRenderTests.Settle();
         }
 
         private Point PointIn(Control control) =>

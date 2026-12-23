@@ -368,6 +368,7 @@
                                       AttachedToVisualTree="OnEntriesListAttached"
                                       DetachedFromVisualTree="OnEntriesListDetached"
                                       ContainerPrepared="OnEntryRowPrepared"
+                                      GettingFocus="OnEntryGettingFocus"
                                       GotFocus="OnEntryGotFocus"
                                       LostFocus="OnEntryLostFocus"
                                       KeyDown="OnEntryKeyDown">
