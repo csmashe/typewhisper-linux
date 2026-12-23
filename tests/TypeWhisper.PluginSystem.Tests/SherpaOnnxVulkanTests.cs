@@ -119,6 +119,16 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
     }
 
     [Fact]
+    public void RunsKeepTheUnknownMarkerForTheCleanup()
+    {
+        var parameters = new TranscribeCppNative.RunParams();
+
+        TranscribeCppSession.SetRunOptions(ref parameters);
+
+        Assert.Equal(1, parameters.KeepSpecialTags);
+    }
+
+    [Fact]
     public async Task VulkanLoad_DownloadsTheGgufAndTranscribesOnTheGraphicsCard()
     {
         var server = new FakeRepository();
@@ -661,6 +671,15 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
             Assert.False(string.IsNullOrWhiteSpace(plugin.AccelerationStatus.Detail));
             Assert.StartsWith("He hoped there would be stew for dinner", result.Text, StringComparison.Ordinal);
             Assert.NotEmpty(result.TokenTimings);
+
+            // Optional: Greek speech, whose final sigma the model writes as <unk>.
+            if (Environment.GetEnvironmentVariable("TW_PARAKEET_GREEK_WAV") is not { Length: > 0 } greekPath)
+                return;
+            var greek = await plugin.TranscribeAsync(await File.ReadAllBytesAsync(greekPath), null, false, null, CancellationToken.None);
+
+            Assert.Contains("ς", greek.Text, StringComparison.Ordinal);
+            Assert.DoesNotContain("<unk>", greek.Text, StringComparison.Ordinal);
+            Assert.NotEmpty(greek.TokenTimings);
         }
         finally
         {
