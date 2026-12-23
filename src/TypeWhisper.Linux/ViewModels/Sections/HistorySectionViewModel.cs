@@ -694,6 +694,10 @@ public partial class HistorySectionViewModel : ObservableObject
 
     private void Refresh()
     {
+        // Checked before the records: a read that succeeds is cached, so they cannot fail after it.
+        FileProblemText = _history.FileProblem is { } problem
+            ? Loc.Instance.GetString(problem.IsUnreadable ? "History.FileUnreadable" : "History.FileDamaged", problem.Path)
+            : "";
         RebuildAppFilter();
 
         _filtered.Clear();
@@ -716,9 +720,6 @@ public partial class HistorySectionViewModel : ObservableObject
         AppendNextPage();
         NotifySelectionChanged();
 
-        FileProblemText = _history.FileProblem is { } problem
-            ? Loc.Instance.GetString(problem.IsUnreadable ? "History.FileUnreadable" : "History.FileDamaged", problem.Path)
-            : "";
         UpdateSummary();
         OnPropertyChanged(nameof(HasVisibleRecords));
         OnPropertyChanged(nameof(ShowTimeline));

@@ -2544,6 +2544,44 @@ public sealed class HttpApiUnixSocketTests
     }
 
     [Fact]
+    public async Task HistoryListing_ReadThatFailsOnce_IsNotAnsweredAsEmpty()
+    {
+        var directory = TestPaths.CreateTempDirectory("TypeWhisper.HistoryReadFailsOnce");
+        try
+        {
+            var path = Path.Join(directory, "history.json");
+            new HistoryService(path).AddRecord(new TranscriptionRecord
+            {
+                Id = "existing", Timestamp = DateTime.UtcNow, RawText = "raw", FinalText = "final",
+            });
+            var unreadable = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            var errorLog = new Mock<IErrorLogService>();
+            errorLog.SetupGet(log => log.Entries).Returns([]);
+            // The first failed read is logged, so every read after it succeeds.
+            errorLog.Setup(log => log.AddEntry(It.IsAny<string>(), It.IsAny<string>())).Callback(unreadable.Dispose);
+            var real = new HistoryService(path, errorLog: errorLog.Object);
+            var history = new Mock<IHistoryService>();
+            history.SetupGet(service => service.Records).Returns(() => real.Records);
+            history.SetupGet(service => service.FileProblem).Returns(() => real.FileProblem);
+            using var fixture = new ApiFixture(history: history);
+            fixture.Start();
+            using var client = fixture.CreateTcpClient(withBearer: true);
+
+            using var failed = await client.GetAsync("/v1/history");
+            using var next = await client.GetAsync("/v1/history");
+
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+            Assert.Equal(HttpStatusCode.OK, next.StatusCode);
+            using var json = JsonDocument.Parse(await next.Content.ReadAsStringAsync());
+            Assert.Equal(1, json.RootElement.GetProperty("total").GetInt32());
+        }
+        finally
+        {
+            TestPaths.DeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
     public async Task HistoryListing_UnreadableHistory_IsNotAnsweredAsEmpty()
     {
         var history = new Mock<IHistoryService>();

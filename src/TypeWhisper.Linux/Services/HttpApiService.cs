@@ -2467,17 +2467,18 @@ public sealed partial class HttpApiService : IDisposable
             ? parsedOffset
             : 0;
 
-        // Failed records exist so the History UI can offer a retry; they carry no usable text, so
-        // the API sees only successes — the same rule the exports and TotalRecords follow.
-        var records = (string.IsNullOrWhiteSpace(query) ? _history.Records : _history.Search(query))
-            .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
-            .ToArray();
-
+        // Checked before the records: a read that succeeds is cached, so they cannot fail after it.
         var fileProblem = _history.FileProblem;
         if (fileProblem is { IsUnreadable: true })
         {
             return (503, Serialize(new { error = "The History file could not be read" }));
         }
+
+        // Failed records exist so the History UI can offer a retry; they carry no usable text, so
+        // the API sees only successes — the same rule the exports and TotalRecords follow.
+        var records = (string.IsNullOrWhiteSpace(query) ? _history.Records : _history.Search(query))
+            .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
+            .ToArray();
 
         var paged = records
             .Skip(offset)

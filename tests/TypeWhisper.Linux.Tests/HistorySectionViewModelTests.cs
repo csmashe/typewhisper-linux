@@ -280,6 +280,31 @@ public sealed class HistorySectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void FileProblem_HistoryReadableAgainWhileThePageRefreshes_IsNotShownAsEmpty()
+    {
+        CreateHistoryService().AddRecord(CreateRecord("existing entry"));
+        var unreadable = new FileStream(
+            Path.Join(_tempDir, "history.json"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var sut = CreateViewModel(CreateHistoryService(), CreateDictionaryService());
+        Assert.True(SpinWait.SpinUntil(() => !sut.IsLoading, TimeSpan.FromSeconds(5)));
+        // Raised once the list is built, so the list's reads fail and the later ones succeed.
+        sut.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(sut.SelectedCount))
+                unreadable.Dispose();
+        };
+
+        RefreshHistory(sut);
+
+        Assert.Empty(sut.Groups);
+        Assert.True(sut.HasFileProblem);
+
+        RefreshHistory(sut);
+        Assert.Single(sut.Groups);
+        Assert.False(sut.HasFileProblem);
+    }
+
+    [Fact]
     public async Task EmptyStateText_DistinguishesNoMatchesFromNoHistory()
     {
         var history = CreateHistoryService();
