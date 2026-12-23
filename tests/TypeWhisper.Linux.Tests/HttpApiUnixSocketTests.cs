@@ -276,6 +276,244 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(0, engine.Calls);
     }
 
+    public static TheoryData<string, string> ModelDownloadFailures => new()
+    {
+        { "not-found", "The model download failed: the server answered HTTP 404." },
+        { "unreachable", "The model download failed: the connection to the server failed or was interrupted." },
+        { "cut", "The model download failed: the connection to the server failed or was interrupted." },
+        { "reset", "The model download failed: the connection to the server failed or was interrupted." },
+        { "incomplete", "The model download failed: the connection to the server failed or was interrupted." },
+        { "stalled", "The model download failed: the server stopped responding." },
+        { "http-timeout", "The model download failed: the server stopped responding." },
+        { "rejected", "The model download failed: the downloaded files did not pass verification. Please retry the download." },
+        { "disk-full", "The model download failed: there is not enough disk space." },
+        { "stopped", "The model download was stopped before it finished." },
+    };
+
+    // The messages name a path and a URL so a response that echoes one fails the exact comparison.
+    private static Exception CreateDownloadFailure(string kind)
+    {
+        const string detail = "/home/someone/model.bin from https://models.example/?token=secret";
+        return kind switch
+        {
+            "not-found" => new HttpRequestException(detail, null, HttpStatusCode.NotFound),
+            "unreachable" => new HttpRequestException(detail),
+            "cut" => new HttpIOException(HttpRequestError.ResponseEnded, detail),
+            "reset" => new IOException(detail, new SocketException((int)SocketError.ConnectionReset)),
+            "incomplete" => new EndOfStreamException(detail),
+            "stalled" => new TimeoutException(detail),
+            "http-timeout" => new TaskCanceledException(detail, new TimeoutException()),
+            "rejected" => new InvalidDataException(detail),
+            "disk-full" => new IOException(detail, 28),
+            "stopped" => new OperationCanceledException(detail),
+            "local-io" => new IOException(detail),
+            "bug" => new InvalidOperationException(detail),
+            _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(ModelDownloadFailures))]
+    public async Task ModelLoadReportsDownloadFailure(string kind, string expectedError)
+    {
+        var engine = new DownloadableTranscriptionEngine
+        {
+            Downloaded = false,
+            DownloadFailure = CreateDownloadFailure(kind),
+        };
+        using var fixture = new ApiFixture(transcriptionEngine: engine);
+        fixture.Start();
+
+        using var response = await PostModelLoadAsync(fixture);
+
+        await AssertModelDownloadFailedAsync(response, expectedError);
+        Assert.Equal(1, engine.DownloadCount);
+        Assert.Equal(0, engine.LoadCount);
+    }
+
+    [Theory]
+    [MemberData(nameof(ModelDownloadFailures))]
+    public async Task LocalFileEndpointReportsDownloadFailure(string kind, string expectedError)
+    {
+        var engine = new DownloadableTranscriptionEngine
+        {
+            Downloaded = false,
+            DownloadFailure = CreateDownloadFailure(kind),
+        };
+        using var fixture = CreateDecodingFixture(engine);
+        fixture.Start();
+
+        using var response = await PostLocalFileAsync(fixture, engine);
+
+        await AssertModelDownloadFailedAsync(response, expectedError);
+        Assert.Equal(1, engine.DownloadCount);
+        Assert.Equal(0, engine.LoadCount);
+    }
+
+    [Fact]
+    public async Task LocalFileEndpointReportsDownloadFailureWhenAQueuedDeleteRunsFirst()
+    {
+        var engine = new DownloadableTranscriptionEngine { DownloadFailure = CreateDownloadFailure("not-found") };
+        using var fixture = CreateDecodingFixture(engine);
+        fixture.Start();
+        var lease = await fixture.Models.AcquireTranscriptionAsync(
+            ModelManagerService.GetPluginModelId(engine.PluginId, "other"));
+        var delete = fixture.Models.DeleteModelAsync(ModelManagerService.GetPluginModelId(engine.PluginId, "test"));
+        engine.FilesChecked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var request = PostLocalFileAsync(fixture, engine);
+        // The request has seen the files that the delete, ahead of it in the queue, then removes.
+        await engine.FilesChecked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await lease.DisposeAsync();
+        await delete;
+
+        using var response = await request;
+        await AssertModelDownloadFailedAsync(response, "The model download failed: the server answered HTTP 404.");
+    }
+
+    [Theory]
+    [InlineData("local-io", false)]
+    [InlineData("local-io", true)]
+    [InlineData("bug", false)]
+    [InlineData("bug", true)]
+    public async Task UnknownDownloadExceptionStaysAGenericInternalError(string kind, bool transcribe)
+    {
+        var engine = new DownloadableTranscriptionEngine
+        {
+            Downloaded = false,
+            DownloadFailure = CreateDownloadFailure(kind),
+        };
+        using var fixture = CreateDecodingFixture(engine);
+        fixture.Start();
+
+        using var response = transcribe
+            ? await PostLocalFileAsync(fixture, engine)
+            : await PostModelLoadAsync(fixture);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Equal("""{"error":"Internal server error"}""", await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task LoadFailureAfterADownloadIsNotReportedAsADownloadFailure()
+    {
+        var engine = new DownloadableTranscriptionEngine
+        {
+            Downloaded = false,
+            LoadFailure = CreateDownloadFailure("rejected"),
+        };
+        using var fixture = new ApiFixture(transcriptionEngine: engine);
+        fixture.Start();
+
+        using var response = await PostModelLoadAsync(fixture);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+        Assert.Equal(1, engine.DownloadCount);
+        Assert.Equal(1, engine.LoadCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClientCancellationIsNotReportedAsADownloadFailure(bool transcribe)
+    {
+        var marker = Guid.NewGuid().ToString("N");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Some plugins surface a cancelled transfer as a network error.
+        var engine = new DownloadableTranscriptionEngine
+        {
+            Downloaded = false,
+            Download = async ct =>
+            {
+                started.SetResult();
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw new HttpRequestException(marker);
+                }
+            },
+        };
+        using var fixture = CreateDecodingFixture(engine);
+        fixture.Start();
+        using var log = new MarkerTraceListener(marker);
+        Trace.Listeners.Add(log);
+        try
+        {
+            using var client = new CancellationTokenSource();
+            var request = transcribe
+                ? PostLocalFileAsync(fixture, engine, client.Token)
+                : PostModelLoadAsync(fixture, client.Token);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+            await client.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+
+            var logged = await log.FirstMatch.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+            Assert.StartsWith("[HttpApiService] Request failed:", logged, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Trace.Listeners.Remove(log);
+        }
+    }
+
+    private sealed class MarkerTraceListener(string marker) : TraceListener
+    {
+        private readonly TaskCompletionSource<string> _firstMatch =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<string> FirstMatch => _firstMatch.Task;
+
+        public override void Write(string? message) => WriteLine(message);
+
+        public override void WriteLine(string? message)
+        {
+            if (message?.Contains(marker, StringComparison.Ordinal) == true)
+            {
+                _firstMatch.TrySetResult(message);
+            }
+        }
+    }
+
+    private static ApiFixture CreateDecodingFixture(ITranscriptionEngineRole engine) =>
+        new(
+            transcriptionEngine: engine,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
+
+    private static async Task<HttpResponseMessage> PostModelLoadAsync(ApiFixture fixture, CancellationToken ct = default)
+    {
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var content = new StringContent("""{"engine":"downloadable"}""", Encoding.UTF8, "application/json");
+        return await client.PostAsync("/v1/models/load?await_download=true", content, ct);
+    }
+
+    private static async Task<HttpResponseMessage> PostLocalFileAsync(
+        ApiFixture fixture, ITranscriptionEngineRole engine, CancellationToken ct = default)
+    {
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new
+            {
+                path = fixture.CreateSupportedAudioFile(),
+                engine = engine.ProviderId,
+                await_download = true,
+            }),
+            Encoding.UTF8,
+            "application/json");
+        return await client.PostAsync("/v1/transcribe/local-file", content, ct);
+    }
+
+    private static async Task AssertModelDownloadFailedAsync(HttpResponseMessage response, string expectedError)
+    {
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("model_download_failed", json.RootElement.GetProperty("reason").GetString());
+        Assert.Equal(expectedError, json.RootElement.GetProperty("error").GetString());
+    }
+
     private static async Task AssertProviderNotConfiguredAsync(HttpResponseMessage response)
     {
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
@@ -499,17 +737,34 @@ public sealed class HttpApiUnixSocketTests
         public int DeleteCount { get; private set; }
         public int DownloadCount { get; private set; }
         public void SelectModel(string modelId) { }
-        public bool IsModelDownloaded(string modelId) => Downloaded;
-        public Task DownloadModelAsync(string modelId, IProgress<double>? progress, CancellationToken ct)
+        /// <summary>Completes when the host next checks for the files.</summary>
+        public TaskCompletionSource? FilesChecked { get; set; }
+        public bool IsModelDownloaded(string modelId)
+        {
+            var downloaded = Downloaded;
+            FilesChecked?.TrySetResult();
+            return downloaded;
+        }
+        public Exception? DownloadFailure { get; init; }
+        public Exception? LoadFailure { get; init; }
+        public Func<CancellationToken, Task>? Download { get; init; }
+        public async Task DownloadModelAsync(string modelId, IProgress<double>? progress, CancellationToken ct)
         {
             DownloadCount++;
+            if (Download is not null)
+            {
+                await Download(ct);
+            }
+            if (DownloadFailure is not null)
+            {
+                throw DownloadFailure;
+            }
             Downloaded = true;
-            return Task.CompletedTask;
         }
         public Task LoadModelAsync(string modelId, CancellationToken ct)
         {
             LoadCount++;
-            return Task.CompletedTask;
+            return LoadFailure is null ? Task.CompletedTask : Task.FromException(LoadFailure);
         }
         public Task UnloadModelAsync()
         {
