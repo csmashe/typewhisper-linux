@@ -169,6 +169,72 @@ public class CudaRuntimeProvisionerTests
         Assert.Equal(3, handler.WheelRequests);
     }
 
+    // 9.22.0.52, the previous pin, has no kernels for the GTX 10 series and older.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DownloadAndExtract_CacheHoldsCudnnWithoutOlderCardSupport_ReplacesOnlyCudnn(
+        bool replacementWasInterrupted
+    )
+    {
+        using var temp = new TempDir();
+        var handler = new FakePyPiHandler([
+            Wheel("nvidia-cudnn-cu12", "9.10.2.21", ("nvidia/cudnn/lib/libcudnn.so.9", 16)),
+        ]);
+        using var http = new HttpClient(handler);
+        var provisioner = CreateProvisioner(
+            temp.Path,
+            http,
+            systemLibraryProbe: _ => false
+        );
+        SeedCachedWheel(provisioner, CudartPackage, CudartVersion, "libcudart.so.12");
+        SeedCachedWheel(provisioner, CublasPackage, CublasVersion, "libcublas.so.12", "libcublasLt.so.12");
+        SeedCachedWheel(provisioner, "nvidia-cufft-cu12", "11.4.1.4", "libcufft.so.11");
+        SeedCachedWheel(provisioner, "nvidia-curand-cu12", "10.3.10.19", "libcurand.so.10");
+        SeedCachedWheel(provisioner, "nvidia-cuda-nvrtc-cu12", "12.9.86", "libnvrtc.so.12");
+        SeedCachedWheel(provisioner, "nvidia-cudnn-cu12", "9.22.0.52", "libcudnn.so.9", "libcudnn_ext.so.9");
+        Assert.False(provisioner.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda));
+        if (replacementWasInterrupted)
+        {
+            File.Move(
+                Path.Join(provisioner.CacheDirectory, ".nvidia-cudnn-cu12-9.22.0.52.complete"),
+                Path.Join(provisioner.CacheDirectory, "libcudnn_ops.so.9.0123.tmp")
+            );
+        }
+
+        await provisioner.DownloadAndExtractAsync(
+            CudaRuntimeProfile.OnnxRuntimeCuda, null, CancellationToken.None);
+
+        Assert.Equal(1, handler.WheelRequests);
+        Assert.Equal(
+            [
+                ".nvidia-cublas-cu12-12.9.2.10.complete",
+                ".nvidia-cuda-nvrtc-cu12-12.9.86.complete",
+                ".nvidia-cuda-runtime-cu12-12.9.79.complete",
+                ".nvidia-cudnn-cu12-9.10.2.21.complete",
+                ".nvidia-cufft-cu12-11.4.1.4.complete",
+                ".nvidia-curand-cu12-10.3.10.19.complete",
+                "libcublas.so.12",
+                "libcublasLt.so.12",
+                "libcudart.so.12",
+                "libcudnn.so.9",
+                "libcufft.so.11",
+                "libcurand.so.10",
+                "libnvrtc.so.12",
+            ],
+            Directory.GetFiles(provisioner.CacheDirectory)
+                .Select(Path.GetFileName)
+                .Order(StringComparer.Ordinal)
+        );
+        Assert.NotEqual("cached", await File.ReadAllTextAsync(Path.Join(provisioner.CacheDirectory, "libcudnn.so.9")));
+        Assert.Equal("cached", await File.ReadAllTextAsync(Path.Join(provisioner.CacheDirectory, "libcublas.so.12")));
+        Assert.True(provisioner.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda));
+
+        // An older app version, run in between, puts its own pin back.
+        SeedCachedWheel(provisioner, "nvidia-cudnn-cu12", "9.22.0.52", "libcudnn.so.9");
+        Assert.False(provisioner.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda));
+    }
+
     [Fact]
     public async Task DownloadAndExtract_WhenSystemProvidesLibraries_DownloadsNothing()
     {

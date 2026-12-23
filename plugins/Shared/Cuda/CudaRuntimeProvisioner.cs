@@ -49,8 +49,9 @@ public enum CudaRuntimeProfile
 // internal DownloadAndExtractAsync / ExtractSharedObjects / PruneStaleBundles members.
 public class CudaRuntimeProvisioner
 {
-    // Bump when the wheel set/versions change; stale sibling dirs are pruned so a
-    // bad or superseded cache can't surface as a confusing native load error.
+    // Bump to throw the whole cache away; stale sibling dirs are pruned so a bad cache can't
+    // surface as a confusing native load error. Changing one wheel's version doesn't need it: only
+    // that wheel is fetched again.
     internal const string BundleVersion = "cuda12-v1";
 
     private const int RtldNow = 0x002;
@@ -93,7 +94,10 @@ public class CudaRuntimeProvisioner
 
     private static readonly CudaWheel s_cudnn = new(
         "nvidia-cudnn-cu12",
-        "9.22.0.52",
+        // Don't go to 9.11 or later: it dropped the GTX 10 series and older, so float convolutions
+        // abort the engine there. 9.10.2 covers those cards up to the RTX 50 series, and ONNX Runtime
+        // 1.28's CUDA 12 build needs at least 9.8.
+        "9.10.2.21",
         // Only the dispatcher is required. It dlopens its engine sub-libraries
         // (graph/ops/cnn/adv/engines_*/heuristic, whichever this version ships) at
         // runtime and finds them via its $ORIGIN runpath — and since we extract
@@ -864,6 +868,7 @@ public class CudaRuntimeProvisioner
 
             try
             {
+                RemoveSupersededVersion(wheel);
                 ExtractSharedObjects(wheelPath);
 
                 // Stamp completion only after every .so is extracted. A wheel like cuDNN
@@ -894,8 +899,37 @@ public class CudaRuntimeProvisioner
     private string WheelMarkerPath(CudaWheel wheel) =>
         Path.Join(CacheDirectory, $".{wheel.Package}-{wheel.Version}.complete");
 
+    private string[] WheelMarkers(CudaWheel wheel)
+    {
+        try
+        {
+            return Directory.GetFiles(CacheDirectory, $".{wheel.Package}-*.complete");
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Never provisioned, or cleared while the UI polls.
+            return [];
+        }
+    }
+
+    // An older app version extracts its pin over ours and leaves both markers, so ours only counts alone.
     private bool IsWheelExtractionComplete(CudaWheel wheel) =>
-        File.Exists(WheelMarkerPath(wheel));
+        WheelMarkers(wheel) is [var marker] && PathsEqual(marker, WheelMarkerPath(wheel));
+
+    // Extraction alone would leave companions that only the other version shipped, and the .tmp files
+    // of an interrupted one. A process that has the old files mapped keeps them after the unlink.
+    private void RemoveSupersededVersion(CudaWheel wheel)
+    {
+        foreach (var marker in WheelMarkers(wheel))
+            File.Delete(marker);
+
+        foreach (var soname in wheel.RequiredSonames)
+        {
+            var libraries = soname.Replace(".so.", "*.so.", StringComparison.Ordinal) + "*";
+            foreach (var file in Directory.GetFiles(CacheDirectory, libraries))
+                File.Delete(file);
+        }
+    }
 
     private void WriteCompletionMarker(CudaWheel wheel)
     {
