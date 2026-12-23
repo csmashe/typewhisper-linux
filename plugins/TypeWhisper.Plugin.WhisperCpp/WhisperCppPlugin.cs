@@ -257,12 +257,9 @@ public sealed class WhisperCppPlugin
     private readonly SemaphoreSlim _downloadGate = new(1, 1);
     private CancellationTokenSource _downloadLifetime = new();
 
-    // Drives the on-demand CUDA runtime downloads (cudart/cuBLAS wheels + the ~167 MB
-    // whisper CUDA nupkg). HttpClient.Timeout bounds the WHOLE request including the
-    // streamed body, so a short ceiling would cancel these multi-hundred-MB fetches
-    // mid-stream; use a generous 2 h ceiling and rely on the per-call token for
-    // cancellation. ConnectTimeout bounds a socket that never establishes, and
-    // ResilientDownloader's idle watchdog bounds a half-open socket mid-body to seconds.
+    // Drives the model downloads and the on-demand CUDA runtime downloads. They read the body
+    // after the headers arrive (ResponseHeadersRead), where Timeout no longer applies, so each file
+    // download stops on silence itself: ResilientDownloader for CUDA, DownloadStallLimit for models.
     private readonly HttpClient _httpClient =
         new(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(30) })
         {
@@ -583,8 +580,13 @@ public sealed class WhisperCppPlugin
                 $"{Path.GetFileName(modelPath)}.{Guid.NewGuid():N}.tmp"
             );
 
+            // Armed only while waiting for the server, so slow disk writes don't count as a stall.
+            using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            ct = stall.Token;
+
             try
             {
+                stall.CancelAfter(DownloadStallLimit);
                 await using var modelStream = await (OpenModelDownloadAsync ?? OpenPinnedModelAsync)(
                     GetModelDownloadUri(modelId),
                     ct
@@ -608,7 +610,9 @@ public sealed class WhisperCppPlugin
                 {
                     while (true)
                     {
+                        stall.CancelAfter(DownloadStallLimit);
                         var read = await modelStream.ReadAsync(buffer, ct);
+                        stall.CancelAfter(Timeout.InfiniteTimeSpan);
                         if (read == 0)
                             break;
                         if (bytesCopied > totalBytes - read)
@@ -643,6 +647,12 @@ public sealed class WhisperCppPlugin
             {
                 TryDeleteFile(tempPath);
                 if (
+                    ex is OperationCanceledException
+                    && stall.IsCancellationRequested
+                    && !lifetime.IsCancellationRequested
+                )
+                    throw new TimeoutException(DownloadStalledMessage(), ex);
+                if (
                     DownloadSpace.TranslateWriteFailure(ex, modelDirectory, spaceDescription)
                         is { } full
                     && !ReferenceEquals(full, ex)
@@ -655,6 +665,14 @@ public sealed class WhisperCppPlugin
         {
             _downloadGate.Release();
         }
+    }
+
+    private string DownloadStalledMessage()
+    {
+        var seconds = DownloadStallLimit.TotalSeconds;
+        return Loc is null
+            ? $"The server sent no data for {seconds} seconds, so the model download was stopped. Please retry the download."
+            : Loc.L("Errors.DownloadStalled", seconds);
     }
 
     internal static Uri GetModelDownloadUri(string modelId) =>
@@ -1574,6 +1592,9 @@ public sealed class WhisperCppPlugin
     internal Func<string, long?>? SpaceProbe { get; set; }
 
     internal Func<Uri, CancellationToken, Task<Stream>>? OpenModelDownloadAsync { get; set; }
+
+    // How long a model download may wait for the server's response or its next bytes.
+    internal TimeSpan DownloadStallLimit { get; set; } = TimeSpan.FromSeconds(60);
 
     internal Func<string, (long Bytes, string Sha256)> ExpectedModelArtifact { get; set; } =
         modelId => (GetModel(modelId).ExpectedSizeBytes, GetModel(modelId).Sha256);
