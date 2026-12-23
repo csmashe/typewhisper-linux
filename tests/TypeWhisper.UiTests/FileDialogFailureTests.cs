@@ -11,6 +11,8 @@ using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.Linux.Views;
 using TypeWhisper.Linux.Views.Sections;
@@ -31,6 +33,7 @@ public sealed class FileDialogFailureTests(UiSession ui)
         { "snippet-export", UnixFileMode.UserRead },
         { "snippet-import", UnixFileMode.None },
         { "history-export", UnixFileMode.UserRead },
+        { "dictionary-export", UnixFileMode.UserRead },
     };
 
     [PermissionsEnforcedTheory]
@@ -40,13 +43,19 @@ public sealed class FileDialogFailureTests(UiSession ui)
         var importing = operation.EndsWith("import", StringComparison.Ordinal);
         var snippets = ui.Services.GetRequiredService<ISnippetService>();
         var existing = new Snippet { Id = Guid.NewGuid().ToString(), Trigger = "twqa-existing", Replacement = "kept" };
+        var dictionary = ui.Services.GetRequiredService<IDictionaryService>();
+        var term = new DictionaryEntry { Id = "twqa-term", EntryType = DictionaryEntryType.Term, Original = "twqa-term" };
         var original = importing
             ? JsonSerializer.Serialize(new List<Snippet> { new() { Id = "twqa", Trigger = "twqa-imported", Replacement = "new" } })
             : "OWNED_BEFORE";
         var path = Path.Join(UiEnvironment.Root, $"{operation}-{Guid.NewGuid():N}.json");
         await File.WriteAllTextAsync(path, original);
         File.SetUnixFileMode(path, mode);
-        await ui.Session.Dispatch(() => snippets.AddSnippet(existing), CancellationToken.None);
+        await ui.Session.Dispatch(() =>
+        {
+            snippets.AddSnippet(existing);
+            dictionary.AddEntry(term);
+        }, CancellationToken.None);
 
         try
         {
@@ -76,6 +85,7 @@ public sealed class FileDialogFailureTests(UiSession ui)
         {
             await ui.Session.Dispatch(() =>
             {
+                dictionary.DeleteEntry(term.Id);
                 foreach (var snippet in snippets.Snippets.Where(s => s.Trigger.StartsWith("twqa-", StringComparison.Ordinal)).ToList())
                 {
                     snippets.DeleteSnippet(snippet.Id);
@@ -98,21 +108,182 @@ public sealed class FileDialogFailureTests(UiSession ui)
         Assert.Contains("Could not find file", failure, StringComparison.Ordinal);
     }
 
+    [PermissionsEnforcedTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExportOfADictionaryThatCouldNotBeLoadedKeepsTheBackupAndSaysWhy(bool unreadable)
+    {
+        var directory = CreateUnloadableDictionary(unreadable, out var dictionaryPath);
+        var backup = Path.Join(directory, "backup.csv");
+        const string original = "EntryType,Original\nTerm,only-in-the-backup\n";
+        await File.WriteAllTextAsync(backup, original);
+
+        var message = await ui.Session.Dispatch(
+            () => RunFlow("dictionary-export", backup, null, dictionary: CreateDictionary(dictionaryPath)), CancellationToken.None);
+
+        Assert.Equal(original, await File.ReadAllTextAsync(backup));
+        Assert.NotNull(message);
+        Assert.Contains(unreadable ? "could not be read" : "was damaged", message, StringComparison.Ordinal);
+    }
+
+    [PermissionsEnforcedTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DictionaryPageSaysWhenItsFileCouldNotBeLoaded(bool unreadable)
+    {
+        var directory = CreateUnloadableDictionary(unreadable, out var dictionaryPath);
+
+        var text = await ui.Session.Dispatch(() => DictionaryPageText(CreateDictionary(dictionaryPath)), CancellationToken.None);
+
+        var named = unreadable ? dictionaryPath : Assert.Single(Directory.GetFiles(directory, "*.broken-*"));
+        Assert.DoesNotContain(Loc.Instance["Dictionary.EmptyTitleAll"], text);
+        Assert.Contains(text, line => line.Contains(named, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task RemovingTheDamagedCopyDismissesTheNoticeButStillProtectsTheBackup()
+    {
+        var directory = CreateUnloadableDictionary(unreadable: false, out var dictionaryPath);
+        var backup = Path.Join(directory, "backup.csv");
+        await File.WriteAllTextAsync(backup, "only-in-the-backup");
+
+        var (text, message) = await ui.Session.Dispatch(() =>
+        {
+            var dictionary = CreateDictionary(dictionaryPath);
+            DictionaryPageText(dictionary);
+            var copy = Assert.Single(Directory.GetFiles(directory, "*.broken-*"));
+            File.Delete(copy);
+            var reopened = DictionaryPageText(dictionary);
+            Assert.DoesNotContain(reopened, line => line.Contains(copy, StringComparison.Ordinal));
+            return (reopened, RunFlow("dictionary-export", backup, null, dictionary: dictionary));
+        }, CancellationToken.None);
+
+        Assert.Equal("only-in-the-backup", await File.ReadAllTextAsync(backup));
+        Assert.Contains("no entries", message, StringComparison.Ordinal);
+        Assert.Contains(Loc.Instance["Dictionary.EmptyTitleAll"], text);
+    }
+
+    [Fact]
+    public async Task EmptyDictionaryStillSaysNoEntriesYet()
+    {
+        var directory = CreateDirectory();
+        var dictionaryPath = Path.Join(directory, "dictionary.json");
+        await File.WriteAllTextAsync(dictionaryPath, "[]");
+
+        var text = await ui.Session.Dispatch(() => DictionaryPageText(CreateDictionary(dictionaryPath)), CancellationToken.None);
+
+        Assert.Contains(Loc.Instance["Dictionary.EmptyTitleAll"], text);
+        Assert.DoesNotContain(text, line => line.Contains(dictionaryPath, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DictionaryExportReplacesAnExistingFile(bool throughLink)
+    {
+        var directory = CreateDirectory();
+        var dictionaryPath = Path.Join(directory, "dictionary.json");
+        new DictionaryService(dictionaryPath).AddEntry(new DictionaryEntry { Id = "twqa", EntryType = DictionaryEntryType.Term, Original = "twqa-term" });
+        var file = Path.Join(directory, "backup.csv");
+        await File.WriteAllTextAsync(file, new string('x', 10_000));
+        var picked = file;
+        if (throughLink)
+        {
+            picked = Path.Join(directory, "link.csv");
+            File.CreateSymbolicLink(picked, file);
+        }
+
+        var dictionary = await ui.Session.Dispatch(() => CreateDictionary(dictionaryPath), CancellationToken.None);
+        var expected = dictionary.ExportToCsv();
+        var message = await ui.Session.Dispatch(
+            () => RunFlow("dictionary-export", picked, expected, dictionary: dictionary), CancellationToken.None);
+
+        Assert.Null(message);
+        Assert.Equal(expected, await File.ReadAllTextAsync(file));
+        Assert.Empty(Directory.GetFiles(directory, "*.tmp"));
+        Assert.Equal(throughLink ? file : null, new FileInfo(picked).LinkTarget);
+    }
+
+    [Fact]
+    public void ExportIntoAFolderThatCannotBeSyncedSucceeds()
+    {
+        var directory = CreateDirectory();
+        var file = Path.Join(directory, "backup.csv");
+        File.WriteAllText(file, "old");
+        // Without read access the folder cannot be opened for the sync that follows the replacement.
+        File.SetUnixFileMode(directory, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        try
+        {
+            DictionarySectionViewModel.WriteExport(file, "new");
+        }
+        finally
+        {
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        Assert.Equal("new", File.ReadAllText(file));
+    }
+
+    private static string CreateDirectory() =>
+        Directory.CreateDirectory(Path.Join(UiEnvironment.Root, $"dictionary-{Guid.NewGuid():N}")).FullName;
+
+    private static string CreateUnloadableDictionary(bool unreadable, out string dictionaryPath)
+    {
+        var directory = CreateDirectory();
+        dictionaryPath = Path.Join(directory, "dictionary.json");
+        File.WriteAllText(dictionaryPath, """[{"Id":"twqa","Original":"twqa-te""");
+        if (unreadable)
+        {
+            File.SetUnixFileMode(dictionaryPath, UnixFileMode.None);
+        }
+
+        return directory;
+    }
+
+    private DictionarySectionViewModel CreateDictionary(string path) =>
+        ActivatorUtilities.CreateInstance<DictionarySectionViewModel>(ui.Services, new DictionaryService(path));
+
+    private static List<string> DictionaryPageText(DictionarySectionViewModel dictionary)
+    {
+        var window = new Window { Content = new DictionarySection { DataContext = dictionary } };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            return window.GetVisualDescendants().OfType<TextBlock>()
+                .Where(block => block.IsEffectivelyVisible).Select(block => block.Text ?? "").ToList();
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
     private string ExpectedExport(string operation) =>
-        operation.StartsWith("snippet", StringComparison.Ordinal)
-            ? ui.Services.GetRequiredService<SnippetsSectionViewModel>().ExportToJson()
-            : ui.Services.GetRequiredService<HistorySectionViewModel>().BuildExportContent(".json");
+        operation switch
+        {
+            "snippet-export" => ui.Services.GetRequiredService<SnippetsSectionViewModel>().ExportToJson(),
+            "dictionary-export" => ui.Services.GetRequiredService<DictionarySectionViewModel>().ExportToCsv(),
+            _ => ui.Services.GetRequiredService<HistorySectionViewModel>().BuildExportContent(".json"),
+        };
 
     /// <summary>
     ///     Picks <paramref name="path" /> in the section's chooser and waits for a message dialog or, when
     ///     <paramref name="expectedExport" /> is given, for the file to hold it; returns the dialog's text, or null when none opened.
     ///     <paramref name="afterPick" /> runs once the chooser closes, before the section touches the file.
     /// </summary>
-    private string? RunFlow(string operation, string path, string? expectedExport, Action? afterPick = null)
+    private string? RunFlow(
+        string operation, string path, string? expectedExport, Action? afterPick = null, DictionarySectionViewModel? dictionary = null)
     {
-        Control section = operation.StartsWith("snippet", StringComparison.Ordinal)
-            ? new SnippetsSection { DataContext = ui.Services.GetRequiredService<SnippetsSectionViewModel>() }
-            : new HistorySection { DataContext = ui.Services.GetRequiredService<HistorySectionViewModel>() };
+        Control section = operation switch
+        {
+            "dictionary-export" => new DictionarySection
+            {
+                DataContext = dictionary ?? ui.Services.GetRequiredService<DictionarySectionViewModel>(),
+            },
+            "history-export" => new HistorySection { DataContext = ui.Services.GetRequiredService<HistorySectionViewModel>() },
+            _ => new SnippetsSection { DataContext = ui.Services.GetRequiredService<SnippetsSectionViewModel>() },
+        };
         var handler = operation.EndsWith("import", StringComparison.Ordinal) ? "OnImport" : "OnExport";
 
         var opened = new List<Window>();
@@ -125,15 +296,18 @@ public sealed class FileDialogFailureTests(UiSession ui)
                 .GetMethod(handler, BindingFlags.Instance | BindingFlags.NonPublic)!
                 .Invoke(section, [null, new RoutedEventArgs()]);
 
-            PumpUntil(() => Find<ManagedFileChooser>(opened) is not null);
-            var chooser = Assert.IsType<ManagedFileChooserViewModel>(Find<ManagedFileChooser>(opened)?.DataContext);
-            chooser.Navigate(Path.GetDirectoryName(path)!, Path.GetFileName(path));
-            chooser.FileName = Path.GetFileName(path);
-            chooser.Ok();
-            afterPick?.Invoke();
-            // Saving over an existing file asks first; confirm as the user would.
-            PumpUntil(() => Find<ManagedFileChooserOverwritePrompt>(opened) is not null || opened.OfType<MessageDialogWindow>().Any());
-            Find<ManagedFileChooserOverwritePrompt>(opened)?.Confirm();
+            PumpUntil(() => Find<ManagedFileChooser>(opened) is not null || opened.OfType<MessageDialogWindow>().Any());
+            if (!opened.OfType<MessageDialogWindow>().Any())
+            {
+                var chooser = Assert.IsType<ManagedFileChooserViewModel>(Find<ManagedFileChooser>(opened)?.DataContext);
+                chooser.Navigate(Path.GetDirectoryName(path)!, Path.GetFileName(path));
+                chooser.FileName = Path.GetFileName(path);
+                chooser.Ok();
+                afterPick?.Invoke();
+                // Saving over an existing file asks first; confirm as the user would.
+                PumpUntil(() => Find<ManagedFileChooserOverwritePrompt>(opened) is not null || opened.OfType<MessageDialogWindow>().Any());
+                Find<ManagedFileChooserOverwritePrompt>(opened)?.Confirm();
+            }
 
             PumpUntil(() => opened.OfType<MessageDialogWindow>().Any() || (expectedExport is not null && FileHolds(path, expectedExport)));
             var dialog = opened.OfType<MessageDialogWindow>().SingleOrDefault();

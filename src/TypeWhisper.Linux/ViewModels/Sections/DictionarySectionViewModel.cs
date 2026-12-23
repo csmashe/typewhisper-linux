@@ -5,6 +5,7 @@ using System.Collections.ObjectModel;
 using System.Text.RegularExpressions;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.AppImport;
 using TypeWhisper.Linux.Services.Localization;
@@ -21,6 +22,13 @@ public partial class DictionarySectionViewModel : ObservableObject
     private readonly ISettingsService _settings;
     private readonly ModelManagerService _models;
     private readonly IVocabularyRescoringService _rescoring;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasFileProblem))]
+    [NotifyPropertyChangedFor(nameof(FileProblemText))]
+    [NotifyPropertyChangedFor(nameof(EmptyStateTitle))]
+    [NotifyPropertyChangedFor(nameof(EmptyStateSubtitle))]
+    private DictionaryFileProblem? _fileProblem;
 
     [ObservableProperty]
     private bool _caseSensitive;
@@ -109,6 +117,7 @@ public partial class DictionarySectionViewModel : ObservableObject
 
                 OnPropertyChanged(nameof(VocabularyBoostingStatusText));
                 RefreshAcousticStatus();
+                OnPropertyChanged(nameof(FileProblemText));
                 OnPropertyChanged(nameof(EmptyStateTitle));
                 OnPropertyChanged(nameof(EmptyStateSubtitle));
             });
@@ -178,9 +187,19 @@ public partial class DictionarySectionViewModel : ObservableObject
     public bool ShowFilterRow => SelectedTab != 3;
     public bool ShowPacksHeader => SelectedTab == 3;
 
+    public bool HasFileProblem => FileProblem is not null;
+
+    public string FileProblemText =>
+        FileProblem is { } problem
+            ? Loc.Instance.GetString(problem.IsUnreadable ? "Dictionary.FileUnreadable" : "Dictionary.FileDamaged", problem.Path)
+            : "";
+
+    private bool EntriesNotLoaded => HasFileProblem && _dict.Entries.Count == 0;
+
     public string EmptyStateTitle =>
         SelectedTab switch
         {
+            _ when EntriesNotLoaded => Loc.Instance["Dictionary.EntriesNotLoaded"],
             1 => Loc.Instance["Dictionary.EmptyTitleTerms"],
             2 => Loc.Instance["Dictionary.EmptyTitleCorrections"],
             _ => Loc.Instance["Dictionary.EmptyTitleAll"],
@@ -189,6 +208,7 @@ public partial class DictionarySectionViewModel : ObservableObject
     public string EmptyStateSubtitle =>
         SelectedTab switch
         {
+            _ when EntriesNotLoaded => "",
             1 => Loc.Instance["Dictionary.EmptySubtitleTerms"],
             2 => Loc.Instance["Dictionary.EmptySubtitleCorrections"],
             _ => Loc.Instance["Dictionary.EmptySubtitleAll"],
@@ -218,9 +238,44 @@ public partial class DictionarySectionViewModel : ObservableObject
         }
     }
 
+    /// <summary>Whether exporting now would replace a file that has content with an export without entries.</summary>
+    internal bool WouldExportNothingOver(string path) =>
+        _dict.Entries.Count == 0 && new FileInfo(path) is { Exists: true, Length: > 0 };
+
+    public DictionaryFileProblem? CheckFileProblem()
+    {
+        FileProblem = _dict.FileProblem;
+        return FileProblem;
+    }
+
     public string ExportToCsv()
     {
         return _dict.ExportToCsv();
+    }
+
+    /// <summary>Writes an export so that a failure leaves an existing file as it was.</summary>
+    internal static void WriteExport(string path, string csv)
+    {
+        if (!File.Exists(path))
+        {
+            File.WriteAllText(path, csv);
+            return;
+        }
+
+        // Replacing a file needs no write access to it, so check that first to respect a read-only one.
+        using (File.OpenWrite(path))
+        {
+        }
+
+        try
+        {
+            // Replacing a symbolic link would leave the file it points to unchanged.
+            AtomicFileWrite.WriteAllText(File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path, csv);
+        }
+        catch (AtomicFileWriteIndeterminateCommitException)
+        {
+            // The complete export is in place; only its folder could not be synced.
+        }
     }
 
     public int ImportFromCsv(string csv)
@@ -513,6 +568,7 @@ public partial class DictionarySectionViewModel : ObservableObject
 
     private void Refresh()
     {
+        CheckFileProblem();
         FilteredEntries.Clear();
 
         IEnumerable<DictionaryEntry> entries = _dict.Entries;
