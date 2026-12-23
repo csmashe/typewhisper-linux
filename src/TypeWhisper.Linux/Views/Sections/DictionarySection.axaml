@@ -358,10 +358,24 @@
                                    Margin="0,6,0,0" />
                     </StackPanel>
 
-                    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                    <ScrollViewer x:Name="EntriesScroll"
+                                  VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled"
                                   IsVisible="{Binding ShowEntriesList}">
-                        <ItemsControl ItemsSource="{Binding FilteredEntries}">
+                        <ItemsControl x:Name="EntriesList"
+                                      ItemsSource="{Binding FilteredEntries}"
+                                      KeyboardNavigation.TabNavigation="Local"
+                                      AttachedToVisualTree="OnEntriesListAttached"
+                                      DetachedFromVisualTree="OnEntriesListDetached"
+                                      ContainerPrepared="OnEntryRowPrepared"
+                                      GotFocus="OnEntryGotFocus"
+                                      LostFocus="OnEntryLostFocus"
+                                      KeyDown="OnEntryKeyDown">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <VirtualizingStackPanel />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="models:DictionaryEntry">
                                     <Border Classes="entry-card"
