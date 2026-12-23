@@ -318,6 +318,10 @@ public partial class RecorderSectionViewModel : ObservableObject
             RefreshRecorderState();
             return;
         }
+        catch (SoundServiceNotRespondingException)
+        {
+            started = false;
+        }
 
         if (!started)
         {

@@ -14,8 +14,6 @@ public sealed class AudioPlaybackService : IDisposable
     private const int Channels = 1;
     private const uint FramesPerBuffer = 512;
 
-    private static int s_paInitCount;
-
     private readonly Lock _gate = new();
     private readonly Action _initializeNative;
     private readonly Action _terminateNative;
@@ -26,7 +24,7 @@ public sealed class AudioPlaybackService : IDisposable
     private PaStream? _stream;
 
     public AudioPlaybackService()
-        : this(EnsurePortAudioInitialized, EnsurePortAudioTerminated, null)
+        : this(PortAudioLifetime.Shared.AcquirePlayback, PortAudioLifetime.Shared.ReleasePlayback, null)
     {
     }
 
@@ -397,37 +395,6 @@ public sealed class AudioPlaybackService : IDisposable
         catch
         {
             /* ignore */
-        }
-    }
-
-    private static void EnsurePortAudioInitialized()
-    {
-        // Reference-counted: both services share the process-global PortAudio library
-        // and each Initialize() must be balanced by a Terminate().
-        lock (AudioRecordingService.PortAudioLifetimeLock)
-        {
-            if (s_paInitCount == 0)
-            {
-                PortAudio.Initialize();
-            }
-
-            s_paInitCount++;
-        }
-    }
-
-    private static void EnsurePortAudioTerminated()
-    {
-        lock (AudioRecordingService.PortAudioLifetimeLock)
-        {
-            if (s_paInitCount <= 0)
-            {
-                return;
-            }
-
-            if (--s_paInitCount == 0)
-            {
-                PortAudio.Terminate();
-            }
         }
     }
 }

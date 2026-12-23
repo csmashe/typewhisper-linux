@@ -533,6 +533,7 @@
   "Dictation.ShortUtterancePunctuationHint": "オフにすると、「Hello Marco」のような1～2語の発話から、モデルが追加した呼びかけのカンマや文末の句読点をTypeWhisperが削除します。",
   "Dictation.SilenceTimeoutSeconds": "無音タイムアウト（秒）",
   "Dictation.SoundFeedback": "サウンドフィードバック",
+  "Dictation.SoundServiceNotResponding": "サウンドサービスが応答しないため、マイクを利用できません。サービスが応答すると、TypeWhisper は自動的にマイクを使用します。このメッセージが消えない場合は、PipeWire が動作していることを確認してから TypeWhisper を再起動してください。",
   "Dictation.SpokenFormatting": "音声による書式設定",
   "Dictation.SpokenFormattingAutomatic": "自動",
   "Dictation.SpokenFormattingExpected": "期待される結果",

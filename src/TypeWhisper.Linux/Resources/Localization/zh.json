@@ -533,6 +533,7 @@
   "Dictation.ShortUtterancePunctuationHint": "关闭后，TypeWhisper会从一两个词的短语句（如“Hello Marco”）中移除模型添加的问候逗号和句末标点。",
   "Dictation.SilenceTimeoutSeconds": "静音超时（秒）",
   "Dictation.SoundFeedback": "声音反馈",
+  "Dictation.SoundServiceNotResponding": "声音服务没有响应，因此没有可用的麦克风。服务恢复响应后，TypeWhisper 会自动使用麦克风。如果此消息一直存在，请检查 PipeWire 是否正在运行，然后重新启动 TypeWhisper。",
   "Dictation.SpokenFormatting": "口述格式",
   "Dictation.SpokenFormattingAutomatic": "自动",
   "Dictation.SpokenFormattingExpected": "预期",

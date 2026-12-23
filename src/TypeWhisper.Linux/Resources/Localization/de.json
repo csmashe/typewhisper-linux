@@ -533,6 +533,7 @@
   "Dictation.ShortUtterancePunctuationHint": "Ist diese Option ausgeschaltet, entfernt TypeWhisper bei Äußerungen mit ein oder zwei Wörtern automatisch gesetzte Grußkommas und Satzendzeichen, zum Beispiel in \"Hallo Marco\".",
   "Dictation.SilenceTimeoutSeconds": "Stille-Zeitlimit (Sekunden)",
   "Dictation.SoundFeedback": "Akustisches Feedback",
+  "Dictation.SoundServiceNotResponding": "Kein Mikrofon verfügbar, weil der Audiodienst nicht antwortet. TypeWhisper verwendet das Mikrofon, sobald der Dienst antwortet. Falls diese Meldung bestehen bleibt, prüfen Sie, ob PipeWire läuft, und starten Sie TypeWhisper dann neu.",
   "Dictation.SpokenFormatting": "Gesprochene Formatierung",
   "Dictation.SpokenFormattingAutomatic": "Automatisch",
   "Dictation.SpokenFormattingExpected": "Erwartet",

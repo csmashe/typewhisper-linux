@@ -533,6 +533,7 @@
   "Dictation.ShortUtterancePunctuationHint": "When turned off, TypeWhisper removes model-added greeting commas and sentence-ending punctuation from one- or two-word utterances, such as \"Hello Marco\".",
   "Dictation.SilenceTimeoutSeconds": "Silence timeout (seconds)",
   "Dictation.SoundFeedback": "Sound Feedback",
+  "Dictation.SoundServiceNotResponding": "No microphone is available because the sound service is not responding. TypeWhisper will use the microphone as soon as the service answers. If this message stays, check that PipeWire is running, then restart TypeWhisper.",
   "Dictation.SpokenFormatting": "Spoken formatting",
   "Dictation.SpokenFormattingAutomatic": "Automatic",
   "Dictation.SpokenFormattingExpected": "Expected",
