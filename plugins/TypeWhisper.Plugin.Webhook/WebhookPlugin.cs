@@ -626,8 +626,12 @@ public sealed class WebhookService : IDisposable
     {
         try
         {
-            if (_host.GetSetting<string>(DeliveryLogSettingKey) is { Length: > 0 } json)
-                _deliveryLog.AddRange(JsonSerializer.Deserialize<List<DeliveryLogEntry>>(json, s_jsonOptions) ?? []);
+            if (_host.GetSetting<string>(DeliveryLogSettingKey) is not { Length: > 0 } json)
+                return;
+
+            var saved = JsonSerializer.Deserialize<List<DeliveryLogEntry>>(json, s_jsonOptions) ?? [];
+            // A webhook can be removed while the plugin is off.
+            _deliveryLog.AddRange(saved.Where(entry => Webhooks.Any(webhook => webhook.Id == entry.WebhookId)));
         }
         catch (Exception ex)
         {

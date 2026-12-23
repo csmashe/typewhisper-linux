@@ -67,7 +67,9 @@ public sealed class WebhookDeliveryTests : IDisposable
 
         Publish(host, "one", "two", "three", "four");
 
-        await WaitForAsync(() => server.Received(FakeServer.HealthyUrl).Count >= 4);
+        await WaitForAsync(() =>
+            server.Received(FakeServer.HealthyUrl).Count >= 4 && server.Received(FakeServer.SilentUrl).Count >= 1
+        );
         Assert.Equal(["one", "two", "three", "four"], server.Received(FakeServer.HealthyUrl));
         Assert.Equal(["one"], server.Received(FakeServer.SilentUrl));
         plugin.Service.Dispose();
@@ -146,6 +148,23 @@ public sealed class WebhookDeliveryTests : IDisposable
         var restarted = await ActivatePluginAsync(host, server);
         var log = await restarted.ExecuteSettingsActionAsync("recent-deliveries", CancellationToken.None);
         Assert.Contains("Stuck, Outcome.NotDelivered: 3", log.Message);
+        await restarted.DeactivateAsync();
+    }
+
+    [Fact]
+    public async Task WebhookRemovedWhileInactive_LeavesTheRecentDeliveries()
+    {
+        var host = new FakeHost(_tempDir);
+        var plugin = await ActivatePluginAsync(host);
+        var kept = Config("Kept");
+        plugin.Service!.ReplaceAll([kept, Config("Removed")]);
+        await plugin.Service.SendWebhooksAsync(Event());
+        await plugin.DeactivateAsync();
+
+        new WebhookStore(_tempDir).Save([kept]);
+        var restarted = await ActivatePluginAsync(host);
+
+        Assert.Equal("Kept", restarted.Service!.SnapshotDeliveryLog().Single().WebhookName);
         await restarted.DeactivateAsync();
     }
 
