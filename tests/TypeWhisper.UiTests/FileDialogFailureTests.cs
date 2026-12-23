@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.Versioning;
 using System.Text.Json;
@@ -205,6 +206,48 @@ public sealed class FileDialogFailureTests(UiSession ui)
     }
 
     [Fact]
+    public async Task DataFolderThatCannotBeListedDoesNotBlockAnExport()
+    {
+        var directory = CreateDirectory();
+        var folder = Directory.CreateDirectory(Path.Join(directory, "Data")).FullName;
+        var dictionaryPath = Path.Join(folder, "dictionary.json");
+        new DictionaryService(dictionaryPath).AddEntry(new DictionaryEntry { Id = "twqa", EntryType = DictionaryEntryType.Term, Original = "twqa-term" });
+        var backup = Path.Join(directory, "backup.csv");
+        await File.WriteAllTextAsync(backup, "old");
+        File.SetUnixFileMode(folder, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        try
+        {
+            var dictionary = await ui.Session.Dispatch(() => CreateDictionary(dictionaryPath), CancellationToken.None);
+            var expected = dictionary.ExportToCsv();
+            var message = await ui.Session.Dispatch(
+                () => RunFlow("dictionary-export", backup, expected, dictionary: dictionary), CancellationToken.None);
+
+            Assert.Null(message);
+            Assert.Equal(expected, await File.ReadAllTextAsync(backup));
+        }
+        finally
+        {
+            File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [SecondGroupFact]
+    public void ExportKeepsTheGroupOfAnExistingFile()
+    {
+        var file = Path.Join(CreateDirectory(), "backup.csv");
+        File.WriteAllText(file, "old");
+        Run("chgrp", SecondGroupFactAttribute.Group!, file);
+        const UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+        File.SetUnixFileMode(file, mode);
+
+        DictionarySectionViewModel.WriteExport(file, "new");
+
+        Assert.Equal("new", File.ReadAllText(file));
+        Assert.Equal(SecondGroupFactAttribute.Group, Run("stat", "-c", "%g", file));
+        Assert.Equal(mode, File.GetUnixFileMode(file));
+    }
+
+    [Fact]
     public void ExportIntoAFolderThatCannotBeSyncedSucceeds()
     {
         var directory = CreateDirectory();
@@ -343,6 +386,28 @@ public sealed class FileDialogFailureTests(UiSession ui)
         while (!condition() && DateTime.UtcNow < deadline)
         {
             Dispatcher.UIThread.RunJobs();
+        }
+    }
+
+    private static string Run(string command, params string[] arguments)
+    {
+        using var process = Process.Start(new ProcessStartInfo(command, arguments) { RedirectStandardOutput = true })!;
+        var output = process.StandardOutput.ReadToEnd().Trim();
+        process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+        return output;
+    }
+
+    private sealed class SecondGroupFactAttribute : FactAttribute
+    {
+        internal static string? Group { get; } = Run("id", "-G").Split(' ').FirstOrDefault(group => group != Run("id", "-g"));
+
+        public SecondGroupFactAttribute()
+        {
+            if (Group is null)
+            {
+                Skip = "The user belongs to one group only.";
+            }
         }
     }
 

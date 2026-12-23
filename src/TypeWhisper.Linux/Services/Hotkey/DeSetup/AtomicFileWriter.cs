@@ -550,6 +550,32 @@ internal static partial class AtomicFileWriter
             );
     }
 
+    /// <summary>Gives <paramref name="destination" /> the group of <paramref name="source" />, or throws.</summary>
+    internal static void CopyGroup(string source, string destination)
+    {
+        var group = GetGroup(source);
+        // Some file systems refuse any change, even to the same group.
+        if (group == GetGroup(destination) || chown(destination, uint.MaxValue, group) == 0)
+        {
+            return;
+        }
+
+        var error = Marshal.GetLastPInvokeError();
+        throw new IOException($"Could not keep the group of '{source}'.", new Win32Exception(error));
+    }
+
+    private static uint GetGroup(string path)
+    {
+        const int atFdcwd = -100;
+        const uint statxGid = 0x0010;
+        return statx(atFdcwd, path, 0, statxGid, out var stat) == 0
+            ? stat.GroupId
+            : throw new IOException(
+                $"Could not inspect '{path}'.",
+                new Win32Exception(Marshal.GetLastPInvokeError())
+            );
+    }
+
     private enum AtomicPathKind
     {
         Absent,
@@ -579,4 +605,8 @@ internal static partial class AtomicFileWriter
         uint mask,
         out StatxBuffer buffer
     );
+
+    // ReSharper disable once InconsistentNaming -- native libc function name; LibraryImport EntryPoint defaults to the method name.
+    [LibraryImport("libc", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int chown(string path, uint owner, uint group);
 }

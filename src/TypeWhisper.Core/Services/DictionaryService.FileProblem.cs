@@ -24,9 +24,9 @@ public sealed partial class DictionaryService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // A copy may exist, so this must not pass for "nothing is missing".
+            // The dictionary itself was read, so this must not report it as unreadable.
             Trace.WriteLine($"[DictionaryService] Could not look for damaged copies: {ex.Message}");
-            return new DictionaryFileProblem(IsUnreadable: true, directory);
+            return null;
         }
     }
 }

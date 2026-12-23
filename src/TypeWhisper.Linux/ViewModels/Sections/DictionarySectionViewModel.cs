@@ -8,6 +8,7 @@ using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.AppImport;
+using TypeWhisper.Linux.Services.Hotkey.DeSetup;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Vocabulary;
 
@@ -270,7 +271,9 @@ public partial class DictionarySectionViewModel : ObservableObject
         try
         {
             // Replacing a symbolic link would leave the file it points to unchanged.
-            AtomicFileWrite.WriteAllText(File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path, csv);
+            var target = File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path;
+            // With another group, the kept mode could let other users read the export.
+            AtomicFileWrite.WriteAllText(target, csv, staged => AtomicFileWriter.CopyGroup(target, staged));
         }
         catch (AtomicFileWriteIndeterminateCommitException)
         {
