@@ -51,6 +51,7 @@ public sealed class LocalDataExportServiceTests : IDisposable
         Write("PluginData/com.example/download.partial", "partial");
         Write("PluginData/com.example/store.json.tmp", "temp");
         Write("Audio/dictation-1.wav", "audio");
+        Write("Audio/dictation-1.wav.pending", "running dictation");
         Write("Logs/settings.log", "log");
         Write("backups/gnome-keybindings-1.txt", "keybindings");
         Write("Models/ggml-base.bin", "model");

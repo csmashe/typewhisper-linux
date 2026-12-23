@@ -818,6 +818,7 @@
   "History.Inspect.Title": "LLMに送信された内容",
   "History.Inspect.Toggle": "詳細を表示 / ソースを表示",
   "History.Inspect.UserPrompt": "ユーザープロンプト",
+  "History.Interrupted": "この音声入力が完了する前に TypeWhisper が終了しました。",
   "History.LearnApproved": "承認したものを学習",
   "History.ApproveSuggestionName": "修正を承認：{0}",
   "History.SelectEntryName": "選択：{0}",

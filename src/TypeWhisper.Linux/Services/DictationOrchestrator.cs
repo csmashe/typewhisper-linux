@@ -2008,9 +2008,12 @@ public sealed partial class DictationOrchestrator : IDisposable
 
                     // The text matters more than the recording: when the capture cannot be written,
                     // transcription continues from memory.
-                    var path = _sessionAudioFiles.TrySaveDictationCapture(wav, out var saveFailure);
-                    if (path is null)
+                    var path = _sessionAudioFiles.NewCapturePath();
+                    // Turns into a failed History entry at the next start if the app stops before this ends.
+                    using var pendingEntry = KeepPendingEntry(recordingContext, path, duration);
+                    if (!_sessionAudioFiles.TrySaveDictationCapture(path, wav, out var saveFailure))
                     {
+                        path = null;
                         _errorLog.AddEntry(
                             $"Dictation audio could not be saved ({saveFailure?.GetType().Name}); transcription continues without a recording to retry from.",
                             ErrorCategory.Recording
