@@ -503,7 +503,7 @@ public sealed class PluginManager : IDisposable
 
                 if (isEnabled)
                 {
-                    await ActivateSharedAsync(plugin);
+                    await ActivateSharedAsync(plugin, atStartup: true);
                 }
             }
         }
@@ -518,7 +518,7 @@ public sealed class PluginManager : IDisposable
 
     // The startup pass and an Enable from Settings share one activation. Claim before activating:
     // GetOrAdd stores a factory's task only once it returns, so a second caller would start another.
-    private async Task<bool> ActivateSharedAsync(LoadedPlugin plugin)
+    private async Task<bool> ActivateSharedAsync(LoadedPlugin plugin, bool atStartup = false)
     {
         var pluginId = plugin.Manifest.Id;
         var claim = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -534,7 +534,7 @@ public sealed class PluginManager : IDisposable
 
             try
             {
-                claim.SetResult(alreadyActive || await ActivatePluginAsync(plugin));
+                claim.SetResult(alreadyActive || await ActivatePluginAsync(plugin, atStartup));
             }
             catch (Exception ex)
             {
@@ -847,7 +847,7 @@ public sealed class PluginManager : IDisposable
     /// </summary>
     public event EventHandler? PluginStateChanged;
 
-    private async Task<bool> ActivatePluginAsync(LoadedPlugin plugin)
+    private async Task<bool> ActivatePluginAsync(LoadedPlugin plugin, bool atStartup = false)
     {
         PluginProcessSupervisorScope? processScope = null;
         try
@@ -870,7 +870,8 @@ public sealed class PluginManager : IDisposable
                 _loader.PluginDataRoot,
                 _secretProtectionKeyFilePath,
                 processScope,
-                new PcmPlaybackService(processScope)
+                new PcmPlaybackService(processScope),
+                atStartup
             );
 
             await plugin.Instance.ActivateAsync(hostServices);

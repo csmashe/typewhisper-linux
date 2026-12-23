@@ -573,6 +573,7 @@
   "Dictionary.AcousticBoostingStatusActive": "ローカルのParakeetモデルで有効です。",
   "Dictionary.AcousticBoostingStatusEngine": "無効: ローカルのParakeetモデル（UltraまたはTDT）が必要です（現在: {0}）。",
   "Dictionary.AcousticBoostingStatusNoPlugin": "Parakeet CTC Vocabularyプラグインが有効になっていません。",
+  "Dictionary.AcousticBoostingStatusNotReady": "Parakeet CTCモデルはまだ準備できていません。ダウンロードに失敗した場合は、「情報」>「エラーログ」で理由を確認できます。プラグインを一度オフにしてからオンにすると再試行します。",
   "Dictionary.AcousticBoostingStatusNoTerms": "照合する有効な用語がありません。",
   "Dictionary.ActiveBoostingTerms": "ブーストに使用できる有効な用語: {0}件",
   "Dictionary.Add": "+ 追加",

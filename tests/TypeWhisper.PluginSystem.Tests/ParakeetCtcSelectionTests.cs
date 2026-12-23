@@ -73,6 +73,7 @@ public sealed class ParakeetCtcSelectionTests
         var missing = Path.Join(Path.GetTempPath(), "ctc-missing-" + Guid.NewGuid());
         var host = new Mock<IPluginHostServices>(MockBehavior.Strict);
         host.Setup(h => h.GetSetting<string>("ModelDirectory")).Returns(missing);
+        host.SetupGet(h => h.IsStartupActivation).Returns(false);
         using var plugin = new ParakeetCtcPlugin();
         var request = new VocabularyRescoreRequest(
             Guid.NewGuid(),

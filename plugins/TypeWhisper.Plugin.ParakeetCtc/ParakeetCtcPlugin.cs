@@ -53,10 +53,40 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
     // ReSharper disable once MemberCanBePrivate.Global -- upstream public API kept for hosts that cancel activation.
     public async Task ActivateAsync(IPluginHostServices host, CancellationToken cancellationToken)
     {
+        // Read before taking the gate: only SetUpAsync releases it.
+        var atStartup = host.IsStartupActivation;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        using var activation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var activation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         lock (_activationSync)
             _activation = activation;
+        // A download at app start would hold up every other plugin.
+        if (atStartup)
+            _ = Task.Run(() => SetUpInBackgroundAsync(host, activation), CancellationToken.None);
+        else
+            await SetUpAsync(host, activation).ConfigureAwait(false);
+    }
+
+    // The plugin stays on after a failure; the next app start or switching it off and on retries.
+    private async Task SetUpInBackgroundAsync(
+        IPluginHostServices host,
+        CancellationTokenSource activation
+    )
+    {
+        var cancellation = activation.Token;
+        try
+        {
+            await SetUpAsync(host, activation).ConfigureAwait(false);
+        }
+        catch (Exception) when (cancellation.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            host.Log(PluginLogLevel.Error, ex.Message);
+        }
+    }
+
+    // Takes over the gate and the activation from the caller.
+    private async Task SetUpAsync(IPluginHostServices host, CancellationTokenSource activation)
+    {
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -102,6 +132,7 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
             }
             finally
             {
+                activation.Dispose();
                 _gate.Release();
             }
         }

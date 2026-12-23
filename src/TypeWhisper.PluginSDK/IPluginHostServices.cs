@@ -68,6 +68,14 @@ public interface IPluginHostServices
     // ReSharper disable once UnusedMemberInSuper.Global
     TimeSpan? LocalModelIdleTimeout => null;
 
+    /// <summary>
+    ///     Whether the host is activating the plugin because the app starts, not because the user
+    ///     switched it on. Every other plugin and dictation wait for this activation, so finish
+    ///     long setup such as a model download in the background.
+    /// </summary>
+    // ReSharper disable once UnusedMemberInSuper.Global
+    bool IsStartupActivation => false;
+
     /// <summary>Stores a secret value using the platform secret store, scoped to the plugin.</summary>
     /// <remarks>
     ///     Throws an <see cref="IOException"/> or similar exception if persistence fails; the

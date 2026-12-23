@@ -267,6 +267,7 @@
                         <TextBlock Text="{Binding AcousticBoostingStatusText}"
                                    FontSize="12"
                                    Foreground="{DynamicResource TwTextSecondaryBrush}"
+                                   TextWrapping="Wrap"
                                    Margin="0,8,0,0" />
                     </StackPanel>
 
