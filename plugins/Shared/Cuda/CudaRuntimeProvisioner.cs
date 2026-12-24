@@ -234,7 +234,10 @@ public class CudaRuntimeProvisioner
     /// </summary>
     public static string DefaultCacheRoot() =>
         Path.Join(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData,
+                Environment.SpecialFolderOption.DoNotVerify
+            ),
             "TypeWhisper",
             "Runtimes",
             "cuda"

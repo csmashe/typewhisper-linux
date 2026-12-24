@@ -55,6 +55,27 @@ public sealed class CliConnectionResolverTests : IDisposable
         Assert.Equal("from-discovery", connection.ApiToken);
     }
 
+    // Mutates process state, safe only because the assembly disables test parallelization.
+    [Fact]
+    public void Resolve_WithoutADataHome_IgnoresTheCurrentFolder()
+    {
+        WriteDiscovery(new { version = 2, port = 5555, token = "from-current-folder" });
+        var dataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+        var currentDirectory = Environment.CurrentDirectory;
+        try
+        {
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", Path.Join(_root, "missing"));
+            Environment.CurrentDirectory = _root;
+
+            Assert.Equal(9876, CliConnectionResolver.Resolve(new CliConnectionOptions()).Port);
+        }
+        finally
+        {
+            Environment.CurrentDirectory = currentDirectory;
+            Environment.SetEnvironmentVariable("XDG_DATA_HOME", dataHome);
+        }
+    }
+
     [Fact]
     public void Resolve_WithOutOfRangeDiscoveryPort_FallsBackToTheDefault()
     {

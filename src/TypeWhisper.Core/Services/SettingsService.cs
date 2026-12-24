@@ -332,11 +332,7 @@ public sealed class SettingsService : ISettingsService
 
         try
         {
-            var logDir = Path.Join(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "TypeWhisper",
-                "Logs"
-            );
+            var logDir = TypeWhisperEnvironment.LogsPath;
             Directory.CreateDirectory(logDir);
             File.AppendAllText(Path.Join(logDir, "settings.log"), line + Environment.NewLine);
         }

@@ -18,6 +18,9 @@ public static class Program
     // Boot-time profiling stopwatch. BootTrace.Stage(name) writes "+Xms: name";
     // lightweight enough to leave on in release builds.
     public static readonly Stopwatch BootStopwatch = Stopwatch.StartNew();
+    /// <summary>Why the data in <c>~/TypeWhisper</c> stays there unused, if it does.</summary>
+    internal static string? MisplacedProfileWarning { get; private set; }
+
     public static ServiceProvider Services { get; private set; } = null!;
     public static bool StartMinimized { get; private set; }
 
@@ -40,18 +43,22 @@ public static class Program
         BootTrace.Stage("Main entered");
         AppRelauncher.WaitForPreviousInstance();
 
-        TypeWhisperEnvironment.EnsureDirectories();
-        BootTrace.Initialize();
-        BootTrace.Stage("EnsureDirectories");
-
-        // EnsureDirectories runs before the boot trace exists, so re-report its one privacy-
-        // relevant outcome here.
-        if (!TypeWhisperEnvironment.AudioDirectoryIsOwnerOnly)
+        if (!Path.IsPathRooted(TypeWhisperEnvironment.BasePath))
         {
-            BootTrace.Stage(
-                $"WARNING: '{TypeWhisperEnvironment.AudioPath}' is not owner-only; "
-                + "recordings stored there may be readable by other local users"
-            );
+            return ReportUnusableDataFolder("HOME is not an absolute path.");
+        }
+
+        // A profile that still has to move is moved below, once no running instance can be using it.
+        // Until then the data folder must not be created, or the move would never happen.
+        var misplacedProfile = MisplacedProfile.Find(TypeWhisperEnvironment.BasePath);
+        var canMoveProfile = misplacedProfile is { Obstacle: null };
+        if (canMoveProfile)
+        {
+            SocketPathResolver.UnmovedProfileFolder = misplacedProfile!.Folder;
+        }
+        else if (!TryCreateDataFolder())
+        {
+            return 1;
         }
 
         // GNOME launches menu apps at nice 6 / ionice idle, which throttles cold start ~60×
@@ -149,6 +156,41 @@ public static class Program
             BootTrace.Stage($"control socket probe threw: {ex.GetType().Name}");
             StartupCancellation.NotifyUnverifiedInstance();
             return 1;
+        }
+
+        if (misplacedProfile is not null)
+        {
+            if (canMoveProfile)
+            {
+                // The probe above misses an older instance that runs without this launch's XDG_RUNTIME_DIR.
+                var olderSocket = Path.Join(misplacedProfile.Folder, "Runtime", "control.sock");
+                if (ControlSocketClient.IsLivePeer(olderSocket))
+                {
+                    Console.Error.WriteLine("TypeWhisper is already running.");
+                    LinuxStartupNotification.NotifyComplete();
+                    return 0;
+                }
+
+                // The probe removes a stale socket, so one that is left may still be in use.
+                if (File.Exists(olderSocket))
+                {
+                    StartupCancellation.NotifyUnverifiedInstance();
+                    return 1;
+                }
+            }
+
+            SocketPathResolver.UnmovedProfileFolder = null;
+            MisplacedProfileWarning = misplacedProfile.Move();
+            if (canMoveProfile && !TryCreateDataFolder())
+            {
+                return 1;
+            }
+
+            BootTrace.Stage(
+                MisplacedProfileWarning is { } warning
+                    ? $"WARNING: {warning}"
+                    : $"'{misplacedProfile.Folder}' is now '{misplacedProfile.DataFolder}'"
+            );
         }
 
         if (!ApplyPendingReset())
@@ -296,6 +338,44 @@ public static class Program
         TypeWhisperEnvironment.EnsureDirectories();
         BootTrace.Initialize();
         BootTrace.Stage($"local data reset ({result.Status}, {result.RemainingCount} left)");
+        return true;
+    }
+
+    private static int ReportUnusableDataFolder(string reason)
+    {
+        Console.Error.WriteLine(
+            $"TypeWhisper could not create its data folder '{TypeWhisperEnvironment.BasePath}': "
+            + $"{reason} Startup was canceled."
+        );
+        LinuxStartupNotification.NotifyComplete();
+        return 1;
+    }
+
+    private static bool TryCreateDataFolder()
+    {
+        try
+        {
+            TypeWhisperEnvironment.EnsureDirectories();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ReportUnusableDataFolder(ex.Message);
+            return false;
+        }
+
+        BootTrace.Initialize();
+        BootTrace.Stage("EnsureDirectories");
+
+        // EnsureDirectories runs before the boot trace exists, so re-report its one privacy-
+        // relevant outcome here.
+        if (!TypeWhisperEnvironment.AudioDirectoryIsOwnerOnly)
+        {
+            BootTrace.Stage(
+                $"WARNING: '{TypeWhisperEnvironment.AudioPath}' is not owner-only; "
+                + "recordings stored there may be readable by other local users"
+            );
+        }
+
         return true;
     }
 
