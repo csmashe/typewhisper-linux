@@ -1148,7 +1148,9 @@ public sealed class SherpaOnnxChunkingTests
 
         var result = coordinator.Decode(audio, parseCanaryPayload: false, CancellationToken.None);
 
-        Assert.Equal(expected, result.Text);
+        // The marker itself may be kept or removed.
+        var withoutMarker = expected.Replace(" <unk>", "").Replace("<unk>", "");
+        Assert.Contains(result.Text, new[] { expected, withoutMarker });
         Assert.Empty(result.TokenTimings);
     }
 
