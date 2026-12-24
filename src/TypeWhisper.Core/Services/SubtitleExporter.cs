@@ -36,7 +36,7 @@ public static class SubtitleExporter
             sb.Append(FormatVttTime(start));
             sb.Append(" --> ");
             sb.AppendLine(FormatVttTime(end));
-            sb.AppendLine(text);
+            sb.AppendLine(EscapeVtt(text));
             sb.AppendLine();
         }
 
@@ -52,7 +52,7 @@ public static class SubtitleExporter
             .Select(segment =>
             {
                 var (start, end) = CueTimes(segment);
-                return (start, end, segment.Text);
+                return (start, end, WithoutBlankLines(segment.Text));
             })
             .OrderBy(cue => cue.start);
 
@@ -64,6 +64,18 @@ public static class SubtitleExporter
         var end = Math.Max(start + 1, ToMilliseconds(segment.End));
         return (TimeSpan.FromMilliseconds(start), TimeSpan.FromMilliseconds(end));
     }
+
+    // A blank line ends the cue, so players would drop the text after it.
+    private static string WithoutBlankLines(string text)
+    {
+        var lines = text.Split(["\r\n", "\n", "\r"], StringSplitOptions.None);
+        var kept = lines.Where(line => !string.IsNullOrWhiteSpace(line)).ToArray();
+        return kept.Length == lines.Length ? text : string.Join(Environment.NewLine, kept);
+    }
+
+    // SRT has no escapes; players would show the entities.
+    private static string EscapeVtt(string text) =>
+        text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
 
     private static string FormatSrtTime(TimeSpan ts) =>
         $"{(int)ts.TotalHours:D2}:{ts.Minutes:D2}:{ts.Seconds:D2},{ts.Milliseconds:D3}";
