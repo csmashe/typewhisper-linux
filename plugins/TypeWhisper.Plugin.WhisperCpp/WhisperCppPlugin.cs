@@ -902,7 +902,7 @@ public sealed class WhisperCppPlugin
 
     // whisper.cpp reports silence as a marker such as "[BLANK_AUDIO]", which is no speech, not text.
     internal static async Task<PluginTranscriptionResult> TranscribeWithPromptAsync(
-        Func<string?, Task<PluginTranscriptionResult>> decode,
+        Func<string?, Task<WhisperDecode>> decode,
         string? prompt,
         Action<string> log
     )
@@ -911,40 +911,51 @@ public sealed class WhisperCppPlugin
         return DictionaryPromptEcho.IsOnlyNonSpeechMarkers(result.Text) ? result with { Text = "" } : result;
     }
 
-    // Without speech, Whisper tends to repeat its prompt. A transcript that only resembles it is decoded
-    // again without the terms; the prompted spelling survives only if that pass confidently hears words.
-    // Otherwise the host's silence-artifact filter sees the plain result, as it would without a prompt.
+    // Without speech, Whisper tends to repeat its prompt or invent a sentence. Such a transcript is decoded
+    // again without the terms and dropped if that pass hears no words. An echo of the terms also needs that
+    // pass to be confident; otherwise the host's silence-artifact filter sees the plain result, as it would
+    // without a prompt.
     private static async Task<PluginTranscriptionResult> DecodeWithPromptAsync(
-        Func<string?, Task<PluginTranscriptionResult>> decode,
+        Func<string?, Task<WhisperDecode>> decode,
         string? prompt,
         Action<string> log
     )
     {
         var whisperPrompt = WhisperPrompt.Create(prompt);
         if (whisperPrompt is null)
-            return await decode(null);
+            return (await decode(null)).Result;
 
-        var prompted = await decode(whisperPrompt.Value);
-        if (!whisperPrompt.HasTerms || !DictionaryPromptEcho.IsSuspected(prompted.Text, whisperPrompt.Value))
+        var promptedDecode = await decode(whisperPrompt.Value);
+        var prompted = promptedDecode.Result;
+        if (!whisperPrompt.HasTerms)
             return prompted;
 
-        var plain = await decode(whisperPrompt.Text);
-        if (!DictionaryPromptEcho.HasWords(plain.Text)
-            || plain.NoSpeechProbability >= ConfidentSpeechNoSpeechProbability)
+        var isEcho = DictionaryPromptEcho.IsSuspected(prompted.Text, whisperPrompt.Value);
+        if (!isEcho && !DictionaryPromptEcho.MayBeInvented(promptedDecode))
+            return prompted;
+
+        var plain = (await decode(whisperPrompt.Text)).Result;
+        var plainHasWords = DictionaryPromptEcho.HasWords(plain.Text);
+        // A prompted result without words has no dictionary spelling worth keeping over recovered speech.
+        if (plainHasWords && !DictionaryPromptEcho.HasWords(prompted.Text))
+            return plain;
+
+        if (!isEcho && plainHasWords)
+            return prompted;
+
+        // ReSharper disable once InvertIf -- subjective nesting-style suggestion; kept as-is.
+        if (!plainHasWords || plain.NoSpeechProbability >= ConfidentSpeechNoSpeechProbability)
         {
             log("Discarded a transcript that the dictionary prompt produced without speech.");
-            return plain;
+            // The certain value keeps the host from recovering the same text from a live preview.
+            return plainHasWords ? plain : plain with { NoSpeechProbability = 1f };
         }
-
-        // A marker-only prompted result has no dictionary spelling worth keeping over recovered speech.
-        if (!DictionaryPromptEcho.HasWords(prompted.Text))
-            return plain;
 
         // The plain pass confirmed speech, so its confidence travels with the kept spelling.
         return prompted with { NoSpeechProbability = plain.NoSpeechProbability };
     }
 
-    private static async Task<PluginTranscriptionResult> DecodeAsync(
+    private static async Task<WhisperDecode> DecodeAsync(
         WhisperFactory factory,
         byte[] wavAudio,
         string? language,
@@ -967,6 +978,8 @@ public sealed class WhisperCppPlugin
 
         await using var processor = builder.Build();
         await using var audioStream = new MemoryStream(wavAudio, writable: false);
+        var tokenCount = 0;
+        var logProbabilitySum = 0d;
 
         // ReSharper disable once MoveLocalFunctionAfterJumpStatement -- local function kept near its point of use for readability.
         async IAsyncEnumerable<WhisperCppTranscriptionSegment> GetSegmentsAsync()
@@ -976,6 +989,21 @@ public sealed class WhisperCppPlugin
             // ReSharper disable AccessToDisposedClosure
             await foreach (var segment in processor.ProcessAsync(audioStream, ct))
             {
+                // Only the kept segments, without special tokens such as "[_BEG_]".
+                if (prompt is not null && segment.NoSpeechProbability <= threshold)
+                {
+                    foreach (var token in segment.Tokens)
+                    {
+                        if (token.Text is null
+                            || token.Text.StartsWith("[_", StringComparison.Ordinal)
+                            || token.Text.StartsWith("<|", StringComparison.Ordinal))
+                            continue;
+
+                        tokenCount++;
+                        logProbabilitySum += Math.Log(Math.Max(token.Probability, 1e-9f));
+                    }
+                }
+
                 yield return new WhisperCppTranscriptionSegment(
                     segment.Text,
                     segment.Language,
@@ -986,10 +1014,15 @@ public sealed class WhisperCppPlugin
             // ReSharper restore AccessToDisposedClosure
         }
 
-        return await AccumulateSegmentsAsync(
+        var result = await AccumulateSegmentsAsync(
             GetSegmentsAsync(),
             threshold,
             CalculateWavDurationSeconds(wavAudio)
+        );
+        return new WhisperDecode(
+            result,
+            tokenCount,
+            tokenCount > 0 ? Math.Exp(logProbabilitySum / tokenCount) : null
         );
     }
 

@@ -2212,12 +2212,15 @@ public sealed partial class DictationOrchestrator : IDisposable
     /// <summary>
     ///     Selects the raw text for post-processing, falling back to the
     ///     streaming live preview when batch transcription returned nothing.
+    ///     A no-speech probability of exactly 1 means the engine checked and
+    ///     discarded its own text, so the preview must not bring it back.
     ///     Exposed internally for unit testing.
     /// </summary>
     internal static string SelectRawTextWithPreviewFallback(
         string? batchText,
         string recoveredPreview,
-        out bool usedPreviewFallback
+        out bool usedPreviewFallback,
+        float? noSpeechProbability = null
     )
     {
         var rawText = LinuxDictationFinalTextPolicy.SelectRawText(batchText);
@@ -2228,7 +2231,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         }
 
         var preview = LinuxDictationFinalTextPolicy.SelectRawText(recoveredPreview);
-        if (!string.IsNullOrEmpty(preview))
+        if (!string.IsNullOrEmpty(preview) && noSpeechProbability is not 1f)
         {
             usedPreviewFallback = true;
             return preview;
@@ -2652,7 +2655,8 @@ public sealed partial class DictationOrchestrator : IDisposable
             rawText = SelectRawTextWithPreviewFallback(
                 result?.Text,
                 context.RecoveredPartialPreview,
-                out var usedPreviewFallback
+                out var usedPreviewFallback,
+                result?.NoSpeechProbability
             );
             if (usedPreviewFallback)
             {
