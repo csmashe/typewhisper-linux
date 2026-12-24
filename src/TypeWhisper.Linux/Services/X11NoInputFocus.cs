@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Avalonia.Controls;
 
 namespace TypeWhisper.Linux.Services;
 
@@ -7,7 +8,8 @@ namespace TypeWhisper.Linux.Services;
 ///     Puts an X11/XWayland toplevel in the ICCCM "No Input" focus model (<c>WM_HINTS</c> input =
 ///     False), so the window manager never makes it the keyboard-active window, not even when it is
 ///     clicked. ShowActivated=false only covers the initial map. Without this, KWin activates a
-///     window on click and keeps it active after it is hidden. Pointer clicks still reach the window.
+///     window on click and keeps it active after it is hidden, and KWin and Mutter pick a mapped
+///     but transparent window when the active one goes away. Pointer clicks still reach the window.
 ///     Best-effort: no-ops without an X display and swallows all failures.
 /// </summary>
 internal static partial class X11NoInputFocus
@@ -17,7 +19,20 @@ internal static partial class X11NoInputFocus
     // <X11/Xutil.h> WM_HINTS flag for the input field.
     private const long InputHint = 1L << 0;
 
-    public static void Apply(nuint window)
+    /// <summary>
+    ///     Shows the window with the hint already set, so the window manager never sees it without.
+    /// </summary>
+    public static void Show(Window window)
+    {
+        if (window.TryGetPlatformHandle() is { Handle: var xid })
+        {
+            Apply((nuint)xid);
+        }
+
+        window.Show();
+    }
+
+    private static void Apply(nuint window)
     {
         if (window == 0)
         {
@@ -94,6 +109,7 @@ internal static partial class X11NoInputFocus
     [LibraryImport(Lib)]
     private static partial IntPtr XGetWMHints(IntPtr display, nuint window);
 
+    // ReSharper disable once InconsistentNaming -- the native Xlib function name.
     [LibraryImport(Lib)]
     private static partial int XSetWMHints(IntPtr display, nuint window, ref XWmHints hints);
 }

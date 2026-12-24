@@ -73,12 +73,7 @@ public partial class LearnedCorrectionToastWindow : Window
             // ShowActivated=false only covers the map. Clicking Undo would still make KWin
             // activate the toast, and it stays the keyboard target after HideToast parks it.
             // Opt out of focus entirely before the first map.
-            if (TryGetPlatformHandle() is { Handle: var xid } && xid != IntPtr.Zero)
-            {
-                X11NoInputFocus.Apply((nuint)xid);
-            }
-
-            Show();
+            X11NoInputFocus.Show(this);
             // Mapped once and kept alive via Opacity (never Hide()), so without this the WM pins it
             // to the workspace it was first shown on and later feedback/Undo stays invisible after
             // the user switches desktops. Mirrors DictationOverlayWindow's sticky handling.
