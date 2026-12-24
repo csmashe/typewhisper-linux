@@ -70,6 +70,13 @@ public static partial class AtomicFileWrite
     [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
     private static partial int Close(int fileDescriptor);
 
+    /// <summary>
+    ///     Gives an existing file a second name. False when <paramref name="path" /> exists or the
+    ///     filesystem cannot, such as across drives; nothing changes then.
+    /// </summary>
+    internal static bool TryHardLink(string existingPath, string path) =>
+        !OperatingSystem.IsWindows() && Link(existingPath, path) == 0;
+
     private static readonly SyncHooks s_productionSyncHooks = new(
         FlushToDisk,
         FlushDirectoryToDisk

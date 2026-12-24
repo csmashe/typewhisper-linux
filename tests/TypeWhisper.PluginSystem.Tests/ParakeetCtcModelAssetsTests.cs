@@ -352,6 +352,56 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
     }
 
     [Fact]
+    public async Task ModelStorageMovedAfterActivationLoadsFromTheNewFolder()
+    {
+        var archive = ValidArchive();
+        using var client = new HttpClient(
+            new Handler(
+                (request, _) =>
+                    Task.FromResult(
+                        Response(
+                            request.RequestUri!.AbsolutePath == "/model" ? archive : s_tokenizer
+                        )
+                    )
+            )
+        );
+        var host = new Mock<IPluginHostServices>();
+        host.Setup(h => h.GetSetting<string>("ModelDirectory")).Returns((string?)null);
+        host.SetupGet(h => h.PluginAssetDirectory).Returns(_root);
+        string? loaded = null;
+        using var plugin = new ParakeetCtcPlugin(
+            client,
+            modelFactory: path =>
+            {
+                loaded = path;
+                throw new InvalidDataException("not a real model");
+            },
+            assetsFactory: http => Create(http, archive)
+        );
+        await plugin.ActivateAsync(host.Object);
+
+        var storage = Path.Join(_root, "moved");
+        host.SetupGet(h => h.PluginAssetDirectory).Returns(storage);
+        Directory.CreateDirectory(storage);
+        Directory.Move(Model, Path.Join(storage, "model"));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            plugin.RescoreAsync(
+                new VocabularyRescoreRequest(
+                    Guid.NewGuid(),
+                    "a",
+                    ReadOnlyMemory<float>.Empty,
+                    16000,
+                    [],
+                    []
+                ),
+                CancellationToken.None
+            )
+        );
+
+        Assert.Equal(Path.Join(storage, "model", "model.int8.onnx"), loaded);
+    }
+
+    [Fact]
     public async Task ModelThatFailsToLoadIsHashedAndRepairedOnTheNextActivation()
     {
         var archive = ValidArchive();

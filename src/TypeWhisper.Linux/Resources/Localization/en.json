@@ -506,6 +506,7 @@
   "Dictation.ModelStorageReset": "Reset",
   "Dictation.ModelStorageResetStatus": "Future downloads will use the default location. Existing files were left in place.",
   "Dictation.ModelStorageUpdated": "Model storage location updated.",
+  "Dictation.ModelStorageUpdatedFilesStayed": "Model storage location updated. These files were already in the new location or could not be moved, so the old copies are still here:\n{0}",
   "Dictation.MoveLanguageEarlier": "Move language earlier",
   "Dictation.MoveLanguageLater": "Move language later",
   "Dictation.NoEngineSelected": "No engine selected",

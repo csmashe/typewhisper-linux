@@ -506,6 +506,7 @@
   "Dictation.ModelStorageReset": "Zurücksetzen",
   "Dictation.ModelStorageResetStatus": "Künftige Downloads verwenden den Standardspeicherort. Vorhandene Dateien wurden beibehalten.",
   "Dictation.ModelStorageUpdated": "Modellspeicherort aktualisiert.",
+  "Dictation.ModelStorageUpdatedFilesStayed": "Modellspeicherort aktualisiert. Diese Dateien waren am neuen Ort bereits vorhanden oder konnten nicht verschoben werden; die alten Kopien liegen noch hier:\n{0}",
   "Dictation.MoveLanguageEarlier": "Sprache nach vorne verschieben",
   "Dictation.MoveLanguageLater": "Sprache nach hinten verschieben",
   "Dictation.NoEngineSelected": "Keine Engine ausgewählt",

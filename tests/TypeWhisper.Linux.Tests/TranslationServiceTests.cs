@@ -5,6 +5,7 @@ using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Tests;
 using Xunit;
 
 namespace TypeWhisper.Linux.Tests;
@@ -74,6 +75,25 @@ public sealed class TranslationServiceTests
 
         await Assert.ThrowsAsync<SegmentTranslationMismatchException>(() =>
             service.TranslateSegmentsAsync(["Hello", "World"], "en", "de"));
+    }
+
+    [Fact]
+    public void LocalModelsFollowTheCustomModelStorage()
+    {
+        var custom = TestPaths.CreateTempDirectory("TypeWhisper.TranslationServiceTests");
+        try
+        {
+            using var manager = TestPluginManagerFactory.Create();
+            var settings = TestPluginManagerFactory.CreateSettings(
+                AppSettings.Default with { LocalModelStoragePath = custom });
+            using var service = new TranslationService(manager, settings.Object);
+
+            Assert.Equal(Path.Join(custom, "translation-test"), service.ResolveModelDirectory("translation-test"));
+        }
+        finally
+        {
+            TestPaths.DeleteDirectory(custom);
+        }
     }
 
     private static Mock<ILlmProviderRole> CreateProvider()

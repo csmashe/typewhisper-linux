@@ -11,6 +11,7 @@ using System.Net.Sockets;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Cli.Commands;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Hotkey.DeSetup;
@@ -1649,6 +1650,7 @@ public class App : Application
                 [BootstrapStageNames.BundledPluginDeployment],
                 async () =>
                 {
+                    await RestoreDefaultModelStorageAsync(services.GetRequiredService<ISettingsService>());
                     var pluginManager = services.GetRequiredService<PluginManager>();
                     await pluginManager.InitializeAsync();
                     BootTrace.Stage("PluginManager.InitializeAsync");
@@ -1741,6 +1743,23 @@ public class App : Application
                 Required: false
             ),
         ];
+    }
+
+    // Runs before the plugins look for their models.
+    private static async Task RestoreDefaultModelStorageAsync(ISettingsService settings)
+    {
+        try
+        {
+            var stayed = await new LocalModelStorageService(settings).RestoreDefaultLayoutAsync();
+            if (stayed.Count > 0)
+            {
+                Trace.WriteLine($"[App] Model files already in the default folder, old copies kept: {string.Join(", ", stayed)}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[App] Could not restore the default model storage: {ex.Message}");
+        }
     }
 
     /// <summary>

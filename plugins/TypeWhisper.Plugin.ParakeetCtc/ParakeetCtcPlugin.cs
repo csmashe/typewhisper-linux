@@ -153,6 +153,12 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         NemoCtcModel? model = null;
         try
         {
+            // The model storage may have moved since activation.
+            if (_managedDirectory is not null && !File.Exists(_modelPath))
+            {
+                _managedDirectory = Path.Join(_host!.PluginAssetDirectory, "model");
+                _modelPath = Path.Join(_managedDirectory, "model.int8.onnx");
+            }
             // A session that finished loading stays for the next request even when this one was
             // cancelled meanwhile; the host's rescoring timeout would otherwise repeat the cold
             // load on every call.

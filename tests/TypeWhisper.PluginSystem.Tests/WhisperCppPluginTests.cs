@@ -53,6 +53,20 @@ public partial class WhisperCppPluginTests
             Path.Join(storageRoot, "Runtimes", "cuda"),
             plugin.CudaRuntimeCacheRootForTests
         );
+
+        // Moving the model storage while the plugin is active moves the runtime it checks and clears.
+        var movedRoot = Path.Join(temp.Path, "moved-storage");
+        host.SetupGet(h => h.PluginAssetDirectory)
+            .Returns(Path.Join(movedRoot, "PluginData", "com.typewhisper.whisper-cpp"));
+        _ = plugin.IsCudaRuntimeProvisioned;
+        Assert.Equal(Path.Join(movedRoot, "Runtimes", "cuda"), plugin.CudaRuntimeCacheRootForTests);
+
+        // So does turning the plugin off and on again.
+        movedRoot = Path.Join(temp.Path, "moved-again");
+        host.SetupGet(h => h.PluginAssetDirectory)
+            .Returns(Path.Join(movedRoot, "PluginData", "com.typewhisper.whisper-cpp"));
+        plugin.InitializeCudaDependenciesForTests(host.Object);
+        Assert.Equal(Path.Join(movedRoot, "Runtimes", "cuda"), plugin.CudaRuntimeCacheRootForTests);
     }
 
     [Fact]
@@ -610,6 +624,20 @@ public partial class SherpaOnnxPluginTests
             Path.Join(storageRoot, "Runtimes", "cuda"),
             plugin.CudaRuntimeCacheRootForTests
         );
+
+        // Moving the model storage while the plugin is active moves the runtime it checks and clears.
+        var movedRoot = Path.Join(temp.Path, "moved-storage");
+        host.SetupGet(h => h.PluginAssetDirectory)
+            .Returns(Path.Join(movedRoot, "PluginData", "com.typewhisper.sherpa-onnx"));
+        _ = plugin.IsCudaRuntimeProvisioned;
+        Assert.Equal(Path.Join(movedRoot, "Runtimes", "cuda"), plugin.CudaRuntimeCacheRootForTests);
+
+        // So does turning the plugin off and on again.
+        movedRoot = Path.Join(temp.Path, "moved-again");
+        host.SetupGet(h => h.PluginAssetDirectory)
+            .Returns(Path.Join(movedRoot, "PluginData", "com.typewhisper.sherpa-onnx"));
+        plugin.InitializeCudaDependenciesForTests(host.Object);
+        Assert.Equal(Path.Join(movedRoot, "Runtimes", "cuda"), plugin.CudaRuntimeCacheRootForTests);
     }
 
     [Fact]

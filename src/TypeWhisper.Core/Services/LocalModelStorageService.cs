@@ -13,13 +13,14 @@ public sealed class LocalModelStorageService
     // Large on-disk assets each local-model plugin keeps under its PluginData folder.
     // Small per-plugin settings.json stays in AppData and is intentionally not migrated,
     // so an unplugged custom-storage drive can never lose plugin configuration.
-    private static readonly IReadOnlyDictionary<string, IReadOnlyList<string>> s_pluginAssetEntries =
+    internal static readonly IReadOnlyDictionary<string, IReadOnlyList<string>> s_pluginAssetEntries =
         new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase)
         {
             ["com.typewhisper.whisper-cpp"] = ["Models", "Runtimes"],
             ["com.typewhisper.sherpa-onnx"] = ["Models", "Runtimes"],
             ["com.typewhisper.gigaam"] = ["Models"],
             ["com.typewhisper.gemma-local"] = ["Models"],
+            ["com.typewhisper.parakeet-ctc"] = ["model"],
             ["com.typewhisper.supertonic-tts"] = ["Models"],
             ["com.typewhisper.granite-speech"] =
             [
@@ -30,6 +31,18 @@ public sealed class LocalModelStorageService
                 "get-pip.py",
             ],
         };
+
+    // The dictionary boosting model's record of its verified files. The plugin rewrites it, so two good
+    // copies can differ; the one beside the target's files is kept.
+    private const string VerifiedAssetsFileName = "verified-assets.json";
+
+    private const string RuntimesFolderName = "Runtimes";
+
+    /// <summary>Where the downloads of one storage location are.</summary>
+    /// <param name="Models">The app's own models.</param>
+    /// <param name="PluginData">One folder per plugin.</param>
+    /// <param name="CudaRuntime">The CUDA libraries the engines share, kept beside <paramref name="PluginData" />.</param>
+    private sealed record StorageLayout(string Models, string PluginData, string CudaRuntime);
 
     private readonly ISettingsService _settings;
     private readonly Action? _unloadActiveModels;
@@ -49,22 +62,41 @@ public sealed class LocalModelStorageService
         _defaultPluginDataPath = defaultPluginDataPath ?? TypeWhisperEnvironment.PluginDataPath;
     }
 
+    // Test seam: a link that fails stands in for a target on another drive.
+    internal Func<string, string, bool> TryHardLink { get; init; } = AtomicFileWrite.TryHardLink;
+
     public string ResolvedModelStoragePath =>
         LocalModelStoragePaths.ResolveModelStoragePath(_settings.Current, _defaultModelStoragePath);
+
+    /// <summary>Whether downloads are kept outside the default folder.</summary>
+    public bool IsUsingCustomPath => !PathsEqual(ResolvedModelStoragePath, _defaultModelStoragePath);
+
+    private StorageLayout DefaultLayout =>
+        new(
+            _defaultModelStoragePath,
+            _defaultPluginDataPath,
+            Path.Join(Path.GetDirectoryName(Path.GetFullPath(_defaultPluginDataPath)), RuntimesFolderName, "cuda"));
+
+    private static StorageLayout CustomLayout(string root) =>
+        new(
+            root,
+            Path.Join(root, LocalModelStoragePaths.PluginDataFolderName),
+            Path.Join(root, RuntimesFolderName, "cuda"));
 
     /// <summary>
     /// Resolves and validates the active local model storage path.
     /// </summary>
-    private static void ResolveAvailableModelStoragePath(AppSettings settings)
+    public static string ResolveAvailableModelStoragePath(AppSettings settings)
     {
         var root = LocalModelStoragePaths.ResolveModelStoragePath(settings);
         if (AppSettings.NormalizeLocalModelStoragePath(settings.LocalModelStoragePath) is null)
         {
             Directory.CreateDirectory(root);
-            return;
+            return root;
         }
 
         EnsureExistingWritableCustomRoot(root);
+        return root;
     }
 
     /// <summary>
@@ -91,99 +123,158 @@ public sealed class LocalModelStorageService
     }
 
     /// <summary>
-    /// Moves known large local model assets to the target path and saves it as the active storage path.
+    /// Moves the downloaded models and runtimes to the target path and makes it the active storage
+    /// path. The default folder clears the custom path.
     /// </summary>
-    public async Task MoveDownloadsAndUsePathAsync(string targetPath, CancellationToken ct = default)
+    /// <returns>The files and folders that stayed in the old location.</returns>
+    public async Task<IReadOnlyList<string>> MoveDownloadsAndUsePathAsync(string targetPath, CancellationToken ct = default)
     {
         var targetRoot = PrepareWritableTarget(targetPath);
-        var migrated = new MigratedTargets();
         var sourceRoot = ResolvedModelStoragePath;
-        var currentIsDefault =
-            AppSettings.NormalizeLocalModelStoragePath(_settings.Current.LocalModelStoragePath) is null;
-        var pluginAssetSourceRoot = currentIsDefault
-            ? _defaultPluginDataPath
-            : Path.Join(sourceRoot, LocalModelStoragePaths.PluginDataFolderName);
-
+        var stayed = await RestoreDefaultLayoutAsync().ConfigureAwait(false);
         if (PathsEqual(sourceRoot, targetRoot))
         {
-            // Even when the target is the current default models root, the sibling default
-            // plugin data must still move under <target>/PluginData — saving the setting alone
-            // would strand it. Once already custom, the asset roots coincide; nothing to move.
-            if (currentIsDefault)
-            {
-                _unloadActiveModels?.Invoke();
-                await Task.Run(() =>
-                {
-                    ct.ThrowIfCancellationRequested();
-                    CopyPluginAssets(pluginAssetSourceRoot, targetRoot, migrated, ct);
-                }, ct);
-            }
-
-            _settings.Update(current => current with { LocalModelStoragePath = targetRoot });
-
-            if (currentIsDefault)
-            {
-                // Settings already point at targetRoot, so this cleanup is best-effort: a failure or
-                // interruption wastes disk space, never data — hence CancellationToken.None after the commit.
-                await Task.Run(
-                    () => TryCleanUp(() =>
-                        DeletePluginAssetSourceContents(pluginAssetSourceRoot, targetRoot, migrated)),
-                    CancellationToken.None);
-            }
-
-            return;
+            return stayed;
         }
 
-        // Equality as well as nesting: the plugin-asset root is a sibling of the default models
-        // root, so selecting it verbatim slips past the source-equality and models-nesting guards
-        // and would migrate assets into a degenerate PluginData/PluginData tree.
-        if (PathsEqual(targetRoot, pluginAssetSourceRoot)
-            || IsNestedUnder(targetRoot, pluginAssetSourceRoot))
+        var source = IsUsingCustomPath ? CustomLayout(sourceRoot) : DefaultLayout;
+
+        // A target inside a folder being moved would be copied into itself.
+        var nestedIn = new[] { source.PluginData, source.Models, source.CudaRuntime }.FirstOrDefault(folder =>
+            PathsEqual(targetRoot, folder) || IsNestedUnder(targetRoot, folder));
+        if (nestedIn is not null)
         {
             throw new LocalModelStorageUnavailableException(
                 LocalModelStorageUnavailableReason.NestedUnderCurrentFolder,
                 targetRoot,
                 string.Format(
                     CultureInfo.InvariantCulture,
-                    "Target model storage folder '{0}' must not be, or be inside, the current plugin asset folder '{1}'.",
+                    "Target model storage folder '{0}' must not be, or be inside, the current folder '{1}'.",
                     targetRoot,
-                    pluginAssetSourceRoot),
-                currentPath: pluginAssetSourceRoot);
+                    nestedIn),
+                currentPath: nestedIn);
         }
 
-        // A target nested under the source would make MigrateModelRootContents copy the
-        // source's contents into one of its own subdirectories — self-recursive copying.
-        if (IsNestedUnder(targetRoot, sourceRoot))
+        return PathsEqual(targetRoot, _defaultModelStoragePath)
+            ? await MoveAsync(source, DefaultLayout, null, keepTargetFiles: false, ct).ConfigureAwait(false)
+            : [.. stayed, .. await MoveAsync(source, CustomLayout(targetRoot), targetRoot, keepTargetFiles: false, ct)
+                .ConfigureAwait(false)];
+    }
+
+    /// <summary>
+    /// Picking the default folder used to save it as a custom one, which put the plugins' downloads
+    /// inside it, where Reset lost them. Moves such downloads back to where the default looks.
+    /// </summary>
+    /// <returns>The files and folders that stayed.</returns>
+    public async Task<IReadOnlyList<string>> RestoreDefaultLayoutAsync()
+    {
+        if (IsUsingCustomPath)
         {
-            throw new LocalModelStorageUnavailableException(
-                LocalModelStorageUnavailableReason.NestedUnderCurrentFolder,
-                targetRoot,
-                string.Format(
-                    CultureInfo.InvariantCulture,
-                    "Target model storage folder '{0}' must not be inside the current folder '{1}'.",
-                    targetRoot,
-                    sourceRoot),
-                currentPath: sourceRoot);
+            return [];
         }
 
+        var source = CustomLayout(_defaultModelStoragePath);
+        if (Directory.Exists(source.PluginData) || Directory.Exists(source.CudaRuntime))
+        {
+            return await MoveAsync(source, DefaultLayout, null, keepTargetFiles: true, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+
+        if (_settings.Current.LocalModelStoragePath is not null)
+        {
+            ResetToDefault();
+        }
+
+        return [];
+    }
+
+    private async Task<IReadOnlyList<string>> MoveAsync(
+        StorageLayout source,
+        StorageLayout target,
+        string? newStoragePath,
+        bool keepTargetFiles,
+        CancellationToken ct)
+    {
         _unloadActiveModels?.Invoke();
 
-        await Task.Run(() =>
+        var migrated = new MigratedTargets();
+        var entries = await Task.Run(() =>
         {
-            ct.ThrowIfCancellationRequested();
-            CopyModelRootContents(sourceRoot, targetRoot, migrated, ct);
-            CopyPluginAssets(pluginAssetSourceRoot, targetRoot, migrated, ct);
-        }, ct);
+            var found = FindDownloads(source, target);
+            foreach (var (from, to) in found)
+            {
+                CopyEntry(from, to, keepTargetFiles, migrated, ct);
+            }
 
-        _settings.Update(current => current with { LocalModelStoragePath = targetRoot });
+            return found;
+        }, ct).ConfigureAwait(false);
 
-        // Best-effort cleanup after the commit above — see comment in the currentIsDefault branch.
-        await Task.Run(() =>
+        _settings.Update(current => current with { LocalModelStoragePath = newStoragePath });
+
+        // Settings already point at the target, so this cleanup is best-effort: a failure or
+        // interruption wastes disk space, never data — hence CancellationToken.None after the commit.
+        return await Task.Run(
+            () =>
+            {
+                foreach (var (from, to) in entries)
+                {
+                    TryCleanUp(() => DeleteMigratedEntry(from, to, migrated));
+                }
+
+                return entries.Select(entry => entry.Source).Where(HoldsData).ToArray();
+            },
+            CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private List<(string Source, string Target)> FindDownloads(StorageLayout source, StorageLayout target)
+    {
+        var entries = new List<(string Source, string Target)>();
+        if (!PathsEqual(source.Models, target.Models))
         {
-            TryCleanUp(() => DeleteModelRootSourceContents(sourceRoot, targetRoot, migrated));
-            TryCleanUp(() =>
-                DeletePluginAssetSourceContents(pluginAssetSourceRoot, targetRoot, migrated));
-        }, CancellationToken.None);
+            entries.AddRange(
+                EntriesIn(source.Models)
+                    .Where(entry => entry.Name is not (LocalModelStoragePaths.PluginDataFolderName or RuntimesFolderName))
+                    .Select(entry => (entry.Path, Path.Join(target.Models, entry.Name))));
+        }
+
+        if (PathsEqual(source.PluginData, _defaultPluginDataPath))
+        {
+            // Plugin settings, secrets and user data are in the same folders and stay.
+            entries.AddRange(
+                s_pluginAssetEntries.SelectMany(plugin => plugin.Value.Select(name => (
+                    Path.Join(source.PluginData, plugin.Key, name),
+                    Path.Join(target.PluginData, plugin.Key, name)))));
+        }
+        else
+        {
+            // A custom location holds nothing but downloads.
+            entries.AddRange(
+                EntriesIn(source.PluginData)
+                    .Select(entry => (entry.Path, Path.Join(target.PluginData, entry.Name))));
+        }
+
+        entries.Add((source.CudaRuntime, target.CudaRuntime));
+        return entries;
+    }
+
+    private static IEnumerable<(string Path, string Name)> EntriesIn(string directory) =>
+        Directory.Exists(directory)
+            ? Directory.EnumerateFileSystemEntries(directory).Select(path => (path, Path.GetFileName(path)))
+            : [];
+
+    // Lock files stay and are empty.
+    private static bool HoldsData(string path)
+    {
+        try
+        {
+            return Directory.Exists(path)
+                ? new DirectoryInfo(path).EnumerateFiles("*", SearchOption.AllDirectories).Any(file => file.Length > 0)
+                : new FileInfo(path) is { Exists: true, Length: > 0 };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
     }
 
     /// <summary>
@@ -242,102 +333,6 @@ public sealed class LocalModelStorageService
         }
     }
 
-    private static void CopyModelRootContents(
-        string sourceRoot,
-        string targetRoot,
-        MigratedTargets migrated,
-        CancellationToken ct)
-    {
-        if (!Directory.Exists(sourceRoot))
-            return;
-
-        Directory.CreateDirectory(targetRoot);
-
-        foreach (var entry in Directory.EnumerateFileSystemEntries(sourceRoot))
-        {
-            ct.ThrowIfCancellationRequested();
-            var name = Path.GetFileName(entry);
-            if (string.Equals(name, LocalModelStoragePaths.PluginDataFolderName, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            CopyEntry(entry, Path.Join(targetRoot, SafeLeafName(name, nameof(entry))), migrated, ct);
-        }
-    }
-
-    private static void DeleteModelRootSourceContents(
-        string sourceRoot,
-        string targetRoot,
-        MigratedTargets migrated)
-    {
-        if (!Directory.Exists(sourceRoot))
-            return;
-
-        foreach (var entry in Directory.EnumerateFileSystemEntries(sourceRoot))
-        {
-            var name = Path.GetFileName(entry);
-            if (string.Equals(name, LocalModelStoragePaths.PluginDataFolderName, StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            DeleteMigratedEntry(entry, Path.Join(targetRoot, SafeLeafName(name, nameof(entry))), migrated);
-        }
-    }
-
-    private static void CopyPluginAssets(
-        string assetSourceRoot,
-        string targetRoot,
-        MigratedTargets migrated,
-        CancellationToken ct)
-    {
-        var pluginDataFolderName = SafeRelativeName(LocalModelStoragePaths.PluginDataFolderName, nameof(LocalModelStoragePaths.PluginDataFolderName));
-
-        foreach (var (pluginId, entries) in s_pluginAssetEntries)
-        {
-            ct.ThrowIfCancellationRequested();
-            var pluginFolderName = SafeLeafName(pluginId, nameof(pluginId));
-            var sourcePluginDir = Path.Join(assetSourceRoot, pluginFolderName);
-            if (!Directory.Exists(sourcePluginDir))
-                continue;
-
-            var targetPluginDir = Path.Join(targetRoot, pluginDataFolderName, pluginFolderName);
-            foreach (var entryName in entries)
-            {
-                ct.ThrowIfCancellationRequested();
-                var safeEntryName = SafeRelativeName(entryName, nameof(entryName));
-                CopyEntry(
-                    Path.Join(sourcePluginDir, safeEntryName),
-                    Path.Join(targetPluginDir, safeEntryName),
-                    migrated,
-                    ct);
-            }
-        }
-    }
-
-    private static void DeletePluginAssetSourceContents(
-        string assetSourceRoot,
-        string targetRoot,
-        MigratedTargets migrated)
-    {
-        var pluginDataFolderName = SafeRelativeName(LocalModelStoragePaths.PluginDataFolderName, nameof(LocalModelStoragePaths.PluginDataFolderName));
-
-        foreach (var (pluginId, entries) in s_pluginAssetEntries)
-        {
-            var pluginFolderName = SafeLeafName(pluginId, nameof(pluginId));
-            var sourcePluginDir = Path.Join(assetSourceRoot, pluginFolderName);
-            if (!Directory.Exists(sourcePluginDir))
-                continue;
-
-            var targetPluginDir = Path.Join(targetRoot, pluginDataFolderName, pluginFolderName);
-            foreach (var entryName in entries)
-            {
-                var safeEntryName = SafeRelativeName(entryName, nameof(entryName));
-                DeleteMigratedEntry(
-                    Path.Join(sourcePluginDir, safeEntryName),
-                    Path.Join(targetPluginDir, safeEntryName),
-                    migrated);
-            }
-        }
-    }
-
     /// <summary>
     ///     The targets this run copied itself, stamped with the size and modification time they had
     ///     immediately after the copy. Deletion is gated on this rather than on any inference from
@@ -347,49 +342,46 @@ public sealed class LocalModelStorageService
     /// </summary>
     private sealed class MigratedTargets
     {
-        private readonly Dictionary<string, (long Length, DateTime LastWriteUtc)> _written =
-            new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (Stamp Source, Stamp Target)> _written = new(StringComparer.Ordinal);
 
-        public void Record(string target)
+        public void Record(Stamp? source, string target)
         {
-            try
+            // Unstattable right after writing it: leave it unrecorded so cleanup keeps
+            // the source rather than deleting against an unverifiable copy.
+            if (source is { } copied && StampOf(target) is { } written)
             {
-                var info = new FileInfo(target);
-                _written[target] = (info.Length, info.LastWriteTimeUtc);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // Unstattable right after writing it: leave it unrecorded so cleanup keeps
-                // the source rather than deleting against an unverifiable copy.
+                _written[target] = (copied, written);
             }
         }
 
-        public bool IsUnchangedSinceThisRunWroteIt(string target)
-        {
-            if (!_written.TryGetValue(target, out var written))
-            {
-                return false;
-            }
+        /// <summary>Also false when the source was replaced since: the target is then a copy of something else.</summary>
+        public bool AreUnchanged(string source, string target) =>
+            _written.TryGetValue(target, out var written)
+            && StampOf(source) == written.Source
+            && StampOf(target) == written.Target;
 
+        public static Stamp? StampOf(string path)
+        {
             try
             {
-                var info = new FileInfo(target);
-                return info.Exists
-                       && info.Length == written.Length
-                       && info.LastWriteTimeUtc == written.LastWriteUtc;
+                var info = new FileInfo(path);
+                return info.Exists ? new Stamp(info.Length, info.LastWriteTimeUtc) : null;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                return false;
+                return null;
             }
         }
+
+        public readonly record struct Stamp(long Length, DateTime LastWriteUtc);
     }
 
     // Files land at target only via an atomic same-directory rename, so a crash or I/O error
     // mid-copy never leaves a partial file visible there.
-    private static void CopyEntry(
+    private void CopyEntry(
         string source,
         string target,
+        bool keepTargetFiles,
         MigratedTargets migrated,
         CancellationToken ct)
     {
@@ -403,6 +395,7 @@ public sealed class LocalModelStorageService
                 CopyEntry(
                     child,
                     Path.Join(target, SafeLeafName(Path.GetFileName(child), nameof(child))),
+                    keepTargetFiles,
                     migrated,
                     ct);
             }
@@ -410,7 +403,8 @@ public sealed class LocalModelStorageService
             return;
         }
 
-        if (!File.Exists(source))
+        // Another process may hold a lock file; the new location gets its own.
+        if (!File.Exists(source) || source.EndsWith(".lock", StringComparison.Ordinal))
             return;
 
         if (File.Exists(target))
@@ -419,7 +413,9 @@ public sealed class LocalModelStorageService
             // fail rather than migrate onto an unrelated file. A size match may be a resumed
             // migration's own output but is not proven to be, so the target is deliberately NOT
             // recorded — costing disk rather than risking the source.
-            if (!FileLengthsMatch(source, target))
+            if (!keepTargetFiles
+                && Path.GetFileName(target) != VerifiedAssetsFileName
+                && !FileLengthsMatch(source, target))
             {
                 throw new IOException(string.Format(
                     CultureInfo.InvariantCulture,
@@ -433,14 +429,37 @@ public sealed class LocalModelStorageService
 
         var targetDir = Path.GetDirectoryName(target)!;
         Directory.CreateDirectory(targetDir);
+
+        var sourceStamp = MigratedTargets.StampOf(source);
+
+        // On the same drive a second name needs no space. A link would only name the link again.
+        if (new FileInfo(source).LinkTarget is null && TryHardLink(source, target))
+        {
+            migrated.Record(sourceStamp, target);
+            return;
+        }
+
         var stagingTarget = Path.Join(
             targetDir,
             $".{Path.GetFileName(target)}.tw-migrate-{Guid.NewGuid():N}.tmp");
         try
         {
             File.Copy(source, stagingTarget);
+            using (var copy = File.OpenHandle(stagingTarget))
+            {
+                RandomAccess.FlushToDisk(copy);
+            }
+
+            if (!FileLengthsMatch(source, stagingTarget))
+            {
+                throw new IOException(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "The copy of '{0}' is incomplete.",
+                    source));
+            }
+
             File.Move(stagingTarget, target);
-            migrated.Record(target);
+            migrated.Record(sourceStamp, target);
         }
         catch
         {
@@ -477,9 +496,9 @@ public sealed class LocalModelStorageService
         }
 
         // Provenance, not resemblance: only a target this run wrote is known to be the source's
-        // copy, and it must still carry the size and timestamp it had when written — a target
-        // swapped out between the copy and this cleanup pass spares the source.
-        if (!File.Exists(source) || !migrated.IsUnchangedSinceThisRunWroteIt(target))
+        // copy, and both must still carry the size and timestamp they had then — a file swapped
+        // out on either side between the copy and this cleanup pass spares the source.
+        if (!File.Exists(source) || !migrated.AreUnchanged(source, target))
         {
             return;
         }
@@ -538,20 +557,6 @@ public sealed class LocalModelStorageService
             throw new InvalidOperationException($"Invalid path segment for {parameterName}.");
 
         return safeName;
-    }
-
-    private static string SafeRelativeName(string value, string parameterName)
-    {
-        if (string.IsNullOrWhiteSpace(value)
-            || value is "." or ".."
-            || Path.IsPathRooted(value)
-            || value.Contains(Path.DirectorySeparatorChar)
-            || value.Contains(Path.AltDirectorySeparatorChar))
-        {
-            throw new InvalidOperationException($"Invalid relative path segment for {parameterName}.");
-        }
-
-        return value;
     }
 
     private static void TryDeleteDirectoryIfEmpty(string path)

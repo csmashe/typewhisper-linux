@@ -33,12 +33,14 @@ public sealed class TranslationService : ITranslationService, IDisposable
     private readonly Dictionary<string, LoadedTranslationModel> _loadedModels = new();
 
     private readonly PluginManager _pluginManager;
+    private readonly ISettingsService? _settings;
     private bool _disposed;
 
-    public TranslationService(PluginManager pluginManager)
+    public TranslationService(PluginManager pluginManager, ISettingsService? settings = null)
     {
         RegisterOnnxRuntimeResolver();
         _pluginManager = pluginManager;
+        _settings = settings;
     }
 
     public void Dispose()
@@ -251,7 +253,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
                     $"No translation model for {sourceLang} -> {targetLang}."
                 );
 
-            var modelDir = Path.Join(TypeWhisperEnvironment.ModelsPath, modelInfo.SubDirectory);
+            var modelDir = ResolveModelDirectory(modelInfo.SubDirectory);
             Directory.CreateDirectory(modelDir);
 
             await DownloadMissingFilesAsync(modelInfo, modelDir, ct);
@@ -265,6 +267,22 @@ public sealed class TranslationService : ITranslationService, IDisposable
         {
             _downloadSemaphore.Release();
         }
+    }
+
+    // Models follow the custom model storage. One downloaded to the default folder is still used there.
+    internal string ResolveModelDirectory(string name)
+    {
+        var defaultDirectory = Path.Join(TypeWhisperEnvironment.ModelsPath, name);
+        if (
+            _settings is null
+            || Directory.Exists(defaultDirectory)
+            && !Directory.Exists(Path.Join(LocalModelStoragePaths.ResolveModelStoragePath(_settings.Current), name))
+        )
+        {
+            return defaultDirectory;
+        }
+
+        return Path.Join(LocalModelStorageService.ResolveAvailableModelStoragePath(_settings.Current), name);
     }
 
     private async Task DownloadMissingFilesAsync(
