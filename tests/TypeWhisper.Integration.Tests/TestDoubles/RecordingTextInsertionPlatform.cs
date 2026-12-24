@@ -121,8 +121,14 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
         }
     }
 
+    // Invoked as text is staged on the clipboard, so tests can move focus just before the paste key.
+    internal Action<string>? OnClipboardWrite { get; set; }
+
+    internal Action? OnPasting { get; set; }
+
     public Task<bool> SetClipboardTextAsync(string text)
     {
+        OnClipboardWrite?.Invoke(text);
         lock (_gate)
         {
             _clipboardWrites.Add(text);
@@ -154,6 +160,7 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
 
     public Task<bool> SendPasteAsync(bool useTerminalShortcut = false)
     {
+        OnPasting?.Invoke();
         lock (_gate)
         {
             _pasteAttemptCount++;

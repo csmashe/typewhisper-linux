@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services;
@@ -546,6 +547,29 @@ public sealed class TextInsertionServiceTests
         Assert.True(platform.EnterSent);
         Assert.Equal(InsertionFailureReason.None, sut.LastFailureReason);
         Assert.Equal(0, client.GrabFocusCount);
+    }
+
+    // Another window has focus until the locked field is grabbed back.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EnterOnly_ChecksTheWindowAfterRestoringTheLockedField(bool grabBringsWindowBack)
+    {
+        var focused = false;
+        var client = new FakeAtSpiEventClient { FocusedResult = false };
+        client.OnGrabFocus = () =>
+        {
+            client.FocusedResult = true;
+            focused = grabBringsWindowBack;
+        };
+        var platform = new FakeTextInsertionPlatform();
+
+        await new TextInsertionService(platform, atSpiClient: client).InsertTextAsync(new TextInsertionRequest(
+            "", AutoEnter: true, LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field")),
+            TargetStillFocused: () => Task.FromResult(focused)
+        ));
+
+        Assert.Equal(grabBringsWindowBack, platform.EnterSent);
     }
 
     [Theory]
@@ -5483,6 +5507,253 @@ public sealed class TextInsertionServiceTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InsertTextAsync_TypingWithFocusCheck_SendsTheSameTextInPieces(bool checkAnswersAtOnce)
+    {
+        var platform = new FakeTextInsertionPlatform();
+        // Both pairs straddle the end of a 20-character piece.
+        const string text = "1234567890123456789\r\nab\tc Ünï 123456789\U0001F600 the end";
+
+        var result = await TypeAsync(platform, text, () => true, checkAnswersAtOnce);
+
+        Assert.Equal(InsertionResult.Typed, result);
+        Assert.Equal(text, platform.TypedText);
+        Assert.True(platform.TypedPieces.Count > 1);
+        Assert.DoesNotContain(platform.TypedPieces, piece => piece.EndsWith('\r') || char.IsHighSurrogate(piece[^1]));
+        Assert.True(platform.EnterSent);
+        Assert.Equal(0, platform.SetClipboardCount);
+    }
+
+    [Theory]
+    [InlineData(true, 40)]
+    [InlineData(false, 60)]
+    public async Task InsertTextAsync_FocusLeavesWhileTyping_CopiesOnlyTheRest(bool checkAnswersAtOnce, int typed)
+    {
+        var platform = new FakeTextInsertionPlatform();
+        var text = new string('a', 30) + new string('b', 70);
+
+        // The user leaves while the second piece is typed.
+        var result = await TypeAsync(platform, text, () => platform.TypedPieces.Count < 2, checkAnswersAtOnce);
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(text[..typed], platform.TypedText);
+        Assert.Equal(text[typed..], platform.Clipboard);
+        Assert.False(platform.EnterSent);
+    }
+
+    // A first check still pending when it returns, like a compositor query, makes the later ones overlap the typing.
+    private static async Task<InsertionResult> TypeAsync(
+        FakeTextInsertionPlatform platform,
+        string text,
+        Func<bool> focused,
+        bool checkAnswersAtOnce
+    )
+    {
+        var first = new TaskCompletionSource<bool>();
+        var asked = false;
+        var insertion = new TextInsertionService(platform).InsertTextAsync(TypingRequest(text, Check) with { AutoEnter = true });
+        first.TrySetResult(true);
+        return await insertion;
+
+        Task<bool> Check()
+        {
+            var isFirst = !asked;
+            asked = true;
+            return isFirst && !checkAnswersAtOnce ? first.Task : Task.FromResult(focused());
+        }
+    }
+
+    // Alt+Tab: the window changes when Alt is let go, so typing resumes, and checks, only after that.
+    [Fact]
+    public async Task InsertTextAsync_ModifierPressedWhileTyping_WaitsForItsRelease()
+    {
+        var focused = true;
+        var platform = new FakeTextInsertionPlatform();
+        platform.OnTypeText = () => platform.IsModifierHeld = true;
+        var polls = 0;
+        platform.OnDelay = _ =>
+        {
+            polls += platform.IsModifierHeld ? 1 : 0;
+            if (polls != 3)
+            {
+                return;
+            }
+
+            platform.IsModifierHeld = false;
+            focused = false;
+        };
+        var text = new string('a', 50);
+
+        var result = await new TextInsertionService(platform).InsertTextAsync(TypingRequest(text, () => Task.FromResult(focused)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(text[..20], platform.TypedText);
+        Assert.Equal(text[20..], platform.Clipboard);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_ModifierNeverReleased_CopiesTheRest()
+    {
+        var platform = new FakeTextInsertionPlatform();
+        platform.OnTypeText = () => platform.IsModifierHeld = true;
+        var sut = new TextInsertionService(platform);
+        var text = new string('a', 50);
+
+        var result = await sut.InsertTextAsync(TypingRequest(text, () => Task.FromResult(true)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.None, sut.LastFailureReason);
+        Assert.Equal(text[..20], platform.TypedText);
+        Assert.Equal(text[20..], platform.Clipboard);
+    }
+
+    // A failed piece was not typed, so it stays with the rest; a switch explains the failure better than the backend.
+    [Theory]
+    [InlineData(1, false, InsertionFailureReason.FocusFailed)]
+    [InlineData(2, false, InsertionFailureReason.FocusFailed)]
+    [InlineData(2, true, InsertionFailureReason.WtypeXWaylandTarget)]
+    public async Task InsertTextAsync_PieceFails_CopiesTheRest(int failingPiece, bool focused, InsertionFailureReason reason)
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            FailingTypingPiece = failingPiece, TypeFailureReason = InsertionFailureReason.WtypeXWaylandTarget,
+        };
+        var sut = new TextInsertionService(platform);
+        var text = new string('a', 30) + new string('b', 30);
+
+        var result = await sut.InsertTextAsync(
+            TypingRequest(text, () => Task.FromResult(focused || platform.TypedPieces.Count < failingPiece))
+        );
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(reason, sut.LastFailureReason);
+        Assert.Equal(text[((failingPiece - 1) * 20)..], platform.Clipboard);
+        Assert.False(platform.PasteSent);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_FocusLeavesAfterTheText_SkipsEnter()
+    {
+        var typing = new FakeTextInsertionPlatform();
+        var typed = await new TextInsertionService(typing).InsertTextAsync(
+            TypingRequest("short", () => Task.FromResult(typing.TypedPieces.Count == 0)) with { AutoEnter = true }
+        );
+        var pasting = new FakeTextInsertionPlatform { Clipboard = "user" };
+        var pasted = await new TextInsertionService(pasting).InsertTextAsync(
+            new TextInsertionRequest("short", AutoEnter: true, TargetStillFocused: () => Task.FromResult(!pasting.PasteSent))
+        );
+
+        Assert.Equal((InsertionResult.Typed, InsertionResult.Pasted), (typed, pasted));
+        Assert.False(typing.EnterSent);
+        Assert.False(pasting.EnterSent);
+        Assert.Equal("user", pasting.Clipboard);
+    }
+
+    // Hyprland is asked about XWayland before wtype may send the chord; the user can switch meanwhile.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PasteChord_IsSentOnlyIfFocusHeldThroughTheBackendProbe(bool staysFocused)
+    {
+        var focused = true;
+        var runner = new FakeProcessRunner();
+        runner.RespondWith(
+            (file, _) =>
+            {
+                if (file != "hyprctl")
+                {
+                    return false;
+                }
+
+                focused = staysFocused;
+                return true;
+            },
+            "{}"
+        );
+        var sut = new TextInsertionService(
+            new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true, "hyprland", false, false), runner)
+        );
+        var sent = await (Task<bool>)typeof(TextInsertionService)
+            .GetMethod("TrySendPasteAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(sut, [false, (Func<Task<bool>>)Check])!;
+
+        Assert.Equal(staysFocused, sent);
+        Assert.Equal(staysFocused, runner.Invocations.Any(invocation => invocation.FileName == "wtype"));
+        Assert.Equal(staysFocused ? InsertionFailureReason.None : InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        return;
+
+        Task<bool> Check() => Task.FromResult(focused);
+    }
+
+    // The second backend's check can't read the window, which alone would allow the chord.
+    [Fact]
+    public async Task InsertTextAsync_PasteRefusedForOneBackend_IsNotSentByTheNext()
+    {
+        var platform = new FakeTextInsertionPlatform { PasteBackends = 2 };
+        var checks = 0;
+
+        var result = await new TextInsertionService(platform).InsertTextAsync(
+            new TextInsertionRequest("text", TargetStillFocused: () => Task.FromResult(++checks != 1))
+        );
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.False(platform.PasteSent);
+        Assert.Equal("text", platform.Clipboard);
+    }
+
+    // The new window made the platform skip its only backend, so the check before the chord never ran.
+    [Fact]
+    public async Task InsertTextAsync_SwitchLeavesNoPasteBackend_KeepsMultilineTerminalTextOnTheClipboard()
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "user", PasteBackends = 0, PasteFailureReason = InsertionFailureReason.WtypeXWaylandTarget,
+        };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(
+            new TextInsertionRequest("one\ntwo", TargetProcessName: "konsole", TargetStillFocused: () => Task.FromResult(false))
+        );
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        Assert.Equal("one\ntwo", platform.Clipboard);
+    }
+
+    // The overlapping check saw the first window; the switch came while the piece was typed.
+    [Fact]
+    public async Task InsertTextAsync_FirstPieceFailsAfterASwitch_CopiesTheText()
+    {
+        var platform = new FakeTextInsertionPlatform { FailingTypingPiece = 1 };
+        var text = new string('a', 50);
+
+        var result = await TypeAsync(platform, text, () => platform.TypedPieces.Count == 0, checkAnswersAtOnce: false);
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(text, platform.Clipboard);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_FocusLeavesBeforePasteRetry_KeepsTheTextOnTheClipboard()
+    {
+        var platform = new FakeTextInsertionPlatform { Clipboard = "user", PasteSucceeds = false };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(
+            new TextInsertionRequest("text", TargetStillFocused: () => Task.FromResult(!platform.PasteSent))
+        );
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        Assert.Equal(1, platform.PasteAttemptCount);
+        Assert.Equal("text", platform.Clipboard);
+    }
+
+    private static TextInsertionRequest TypingRequest(string text, Func<Task<bool>> targetStillFocused) =>
+        new(text, Strategy: TextInsertionStrategy.DirectTyping, TargetStillFocused: targetStillFocused);
+
     private sealed class FakeTextInsertionPlatform : ITextInsertionPlatform
     {
         public string? Clipboard { get; set; }
@@ -5508,7 +5779,11 @@ public sealed class TextInsertionServiceTests
         public int ActivationAttemptCount { get; private set; }
         public bool LastPasteUsedTerminalShortcut { get; private set; }
         public bool EnterSent { get; private set; }
-        public string? TypedText { get; private set; }
+        public string? TypedText => TypedPieces.Count == 0 ? null : string.Concat(TypedPieces);
+        public List<string> TypedPieces { get; } = [];
+
+        // One-based piece whose typing fails.
+        public int? FailingTypingPiece { get; init; }
 
         // When set, a Ctrl+C copy lands this text on the clipboard (models a real selection).
         // When null, SendCopyAsync leaves the clipboard untouched (nothing selected / copy ignored).
@@ -5535,6 +5810,8 @@ public sealed class TextInsertionServiceTests
         public bool IsPasteAvailable => PasteAvailable;
 
         public bool IsKdePlasma => false;
+
+        public bool IsModifierHeld { get; set; }
 
         public bool PrefersDirectTypingForUnknownTarget { get; init; }
 
@@ -5666,6 +5943,23 @@ public sealed class TextInsertionServiceTests
         // AT-SPI event "during" the paste.
         public Action? OnPasteSent { get; set; }
 
+        // Backends that ask before sending the chord; 0 models a platform that skips every one.
+        public int PasteBackends { get; init; } = 1;
+
+        public async Task<bool> SendPasteAsync(bool useTerminalShortcut, Func<Task<bool>> maySend)
+        {
+            for (var backend = 0; backend < PasteBackends; backend++)
+            {
+                if (await maySend())
+                {
+                    return await SendPasteAsync(useTerminalShortcut);
+                }
+            }
+
+            LastFailureReason = PasteFailureReason;
+            return false;
+        }
+
         public Task<bool> SendPasteAsync(bool useTerminalShortcut = false)
         {
             PasteSent = true;
@@ -5677,7 +5971,7 @@ public sealed class TextInsertionServiceTests
             return Task.FromResult(succeeded);
         }
 
-        public Action? OnTypeText { get; init; }
+        public Action? OnTypeText { get; set; }
 
         public bool LastTypeUsedUnicodeBackendsOnly { get; private set; }
 
@@ -5703,12 +5997,13 @@ public sealed class TextInsertionServiceTests
 
         public Task<bool> TypeTextAsync(string text)
         {
-            TypedText = text;
+            TypedPieces.Add(text);
             OnTypeText?.Invoke();
-            LastFailureReason = TypeSucceeds
+            var succeeded = TypeSucceeds && TypedPieces.Count != FailingTypingPiece;
+            LastFailureReason = succeeded
                 ? InsertionFailureReason.None
                 : TypeFailureReason;
-            return Task.FromResult(TypeSucceeds);
+            return Task.FromResult(succeeded);
         }
 
         // Models a compositor/app dropping the first N synthesized copies before one lands —

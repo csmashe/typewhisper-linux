@@ -3066,7 +3066,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                             context.AppTitle,
                             autoEnter,
                             insertionStrategy,
-                            context.LockedFocusField
+                            context.LockedFocusField,
+                            TargetStillFocusedCheck(context)
                         )
                     );
                 }
@@ -4090,7 +4091,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 context.AppTitle,
                 false,
                 strategy,
-                context.LockedFocusField
+                context.LockedFocusField,
+                TargetStillFocusedCheck(context)
             )
         );
 
@@ -5211,24 +5213,47 @@ public sealed partial class DictationOrchestrator : IDisposable
             return true;
         }
 
-        ActiveWindowSnapshot? current = null;
-        try
-        {
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-            current = await _activeWindow.GetActiveWindowSnapshotAsync(cts.Token).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            Trace.WriteLine($"[Dictation] Target window re-check failed: {ex.GetType().Name}");
-        }
-
-        if (!HasTargetWindowChanged(context.TargetWindow, current))
+        if (!HasTargetWindowChanged(context.TargetWindow, await ReadActiveWindowAsync().ConfigureAwait(false)))
         {
             return true;
         }
 
         Trace.WriteLine("[Dictation] Auto paste fell back to clipboard: focus moved off the recording's window.");
         return false;
+    }
+
+    private async Task<ActiveWindowSnapshot?> ReadActiveWindowAsync()
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+            return await _activeWindow.GetActiveWindowSnapshotAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[Dictation] Target window re-check failed: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    // Asked while the text is being inserted, so only a certain switch counts: unlike HasTargetWindowChanged,
+    // an unreadable window or one reported by another provider doesn't. Null when there is nothing to compare.
+    private Func<Task<bool>>? TargetStillFocusedCheck(RecordingContext context)
+    {
+        if (context is { IsWaylandSession: false, WindowId: { Length: > 0 } windowId })
+        {
+            return () => Task.FromResult(_activeWindow.GetActiveWindowId() is not { } activeId || activeId == windowId);
+        }
+
+        if (string.IsNullOrWhiteSpace(context.TargetWindow?.WindowId))
+        {
+            return null;
+        }
+
+        return async () => await ReadActiveWindowAsync().ConfigureAwait(false) is not { } current
+                           || string.IsNullOrWhiteSpace(current.WindowId)
+                           || !string.Equals(context.TargetWindow.Source, current.Source, StringComparison.Ordinal)
+                           || string.Equals(context.TargetWindow.WindowId, current.WindowId, StringComparison.Ordinal);
     }
 
     // A tab switch keeps the window ID, so the title is the only tab signal the snapshot has;

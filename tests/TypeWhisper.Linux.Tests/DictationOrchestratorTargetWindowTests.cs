@@ -216,6 +216,59 @@ public sealed class DictationOrchestratorTargetWindowTests
         Assert.False(await IsStillFocusedAsync(sut, Context(null, s_editor) with { TargetField = s_field }));
     }
 
+    // While text is being inserted only a certain switch stops it, so an unreadable window or another provider's
+    // answer (a compositor query that fell through to xdotool) counts as still focused.
+    [Theory]
+    [InlineData("{aaa}", "kwin", true)]
+    [InlineData("{bbb}", "kwin", false)]
+    [InlineData("{bbb}", "xdotool", true)]
+    [InlineData(null, "kwin", true)]
+    [InlineData(null, null, true)]
+    public async Task TargetStillFocusedCheck_StopsOnlyForACertainSwitch(string? currentId, string? source, bool expected)
+    {
+        var captured = s_editor with { WindowId = "{aaa}", Source = "kwin" };
+        var (sut, _) = Create(source is null ? null : captured with { WindowId = currentId, Source = source });
+
+        var check = StillFocusedCheck(sut, Context(null, captured));
+
+        Assert.NotNull(check);
+        Assert.Equal(expected, await check());
+    }
+
+    // Another window of the same app counts too: it can be another browser profile or another person's chat.
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("", true)]
+    [InlineData("2", false)]
+    public async Task TargetStillFocusedCheck_OnX11_AnyOtherActiveWindowIsASwitch(string activeId, bool expected)
+    {
+        var (sut, _) = Create(null);
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((_, args) => args[0] == "getactivewindow", activeId);
+        typeof(DictationOrchestrator).GetField("_activeWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(sut, new ActiveWindowService([], new AtSpiUrlExtractor(runner), runner));
+
+        var check = StillFocusedCheck(sut, Context("1", s_editor));
+
+        Assert.NotNull(check);
+        Assert.Equal(expected, await check());
+    }
+
+    [Fact]
+    public void TargetStillFocusedCheck_WithoutACapturedWindow_IsNull()
+    {
+        var (sut, _) = Create(s_editor);
+
+        Assert.Null(StillFocusedCheck(sut, Context(null, s_editor with { WindowId = null })));
+    }
+
+    private static Func<Task<bool>>? StillFocusedCheck(DictationOrchestrator sut, RecordingContext context)
+    {
+        return (Func<Task<bool>>?)typeof(DictationOrchestrator)
+            .GetMethod("TargetStillFocusedCheck", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(sut, [context]);
+    }
+
     private static readonly AtSpiElementRef s_field = new("app", "/field1");
 
     private static void SetFocusedField(DictationOrchestrator sut, AtSpiElementRef focused, bool learningConsent = true)
