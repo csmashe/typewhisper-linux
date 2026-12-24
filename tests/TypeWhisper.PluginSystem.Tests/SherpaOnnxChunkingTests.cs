@@ -245,6 +245,28 @@ public sealed class SherpaOnnxChunkingTests
     }
 
     [Fact]
+    public void Transducer_FallbackAfterARepeatedWord_SeamsOnTheCopyWithTheSameMarker()
+    {
+        var audio = Speech(20 * SampleRate);
+        var cut = SherpaDecodeCoordinator.PlanChunks(audio, false)[0].OwnedEnd / (double)SampleRate;
+        var index = 0;
+        var coordinator = new SherpaDecodeCoordinator(_ =>
+            index++ == 0
+                ? new SherpaDecodeChunk(
+                    "μέσα στη<unk> στη",
+                    ["▁μέσα", "▁στη", "<unk>", "▁στη"],
+                    [(float)(cut - 1.0), (float)(cut - 0.4), (float)(cut - 0.2), (float)(cut + 0.1)],
+                    [0.25f, 0.2f, 0.1f, 0.2f]
+                )
+                : new SherpaDecodeChunk("στη<unk> πόλη")
+        );
+
+        var result = coordinator.Decode(audio, parseCanaryPayload: false, CancellationToken.None);
+
+        Assert.Equal("μέσα στης πόλη", result.Text);
+    }
+
+    [Fact]
     public void Transducer_KeepsAWordGenuinelyRepeatedAcrossACut()
     {
         var audio = Speech(20 * SampleRate);

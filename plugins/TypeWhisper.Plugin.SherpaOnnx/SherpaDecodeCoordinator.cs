@@ -704,7 +704,7 @@ internal sealed class SherpaDecodeCoordinator
 
         var kept = SplitTokens(accumulated);
         var nextTokens = SplitTokens(next);
-        var overlap = CountTokenOverlap(accumulated, next);
+        var overlap = CountTokenOverlap(accumulated, next, ignoreMarkers: true);
         for (var i = 0; i < overlap; i++)
         {
             if (!HasMarker(kept[^(overlap - i)]) && HasMarker(nextTokens[i]))
@@ -714,8 +714,11 @@ internal sealed class SherpaDecodeCoordinator
         return string.Join(' ', kept.Concat(nextTokens.Skip(overlap)));
     }
 
-    private static int CountTokenOverlap(string accumulated, string next)
+    // Choosing which tail to keep needs exact matches: "Johnson" must not match a restated
+    // "Johnson<unk>" that comes before it.
+    private static int CountTokenOverlap(string accumulated, string next, bool ignoreMarkers = false)
     {
+        Func<string, string> key = ignoreMarkers ? WordKey : MarkedWordKey;
         var accumulatedTokens = SplitTokens(accumulated);
         var nextTokens = SplitTokens(next);
         var maximumOverlap = Math.Min(
@@ -730,8 +733,8 @@ internal sealed class SherpaDecodeCoordinator
                 // ReSharper disable once InvertIf -- already the inverted mismatch guard; inverting again would re-nest the loop body.
                 if (
                     !string.Equals(
-                        WordKey(accumulatedTokens[accumulatedTokens.Length - length + i]),
-                        WordKey(nextTokens[i]),
+                        key(accumulatedTokens[accumulatedTokens.Length - length + i]),
+                        key(nextTokens[i]),
                         StringComparison.Ordinal
                     )
                 )
@@ -756,11 +759,12 @@ internal sealed class SherpaDecodeCoordinator
     // only a marker keeps it, so its key is not empty.
     private static string WordKey(string word)
     {
-        var unmarked = TrimEdges(word.Replace(UnknownTokens.Marker, string.Empty, StringComparison.Ordinal));
-        return (unmarked.Length > 0 ? unmarked : TrimEdges(word)).Replace('’', '\'').ToUpperInvariant();
+        var unmarked = MarkedWordKey(word.Replace(UnknownTokens.Marker, string.Empty, StringComparison.Ordinal));
+        return unmarked.Length > 0 ? unmarked : MarkedWordKey(word);
     }
 
-    private static string TrimEdges(string word) => word.Trim().Trim(s_punctuationToTrim);
+    private static string MarkedWordKey(string word) =>
+        word.Trim().Trim(s_punctuationToTrim).Replace('’', '\'').ToUpperInvariant();
 
     private static bool HasMarker(string word) => word.Contains(UnknownTokens.Marker, StringComparison.Ordinal);
 
