@@ -251,6 +251,10 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         );
     }
 
+    /// <summary>Offers a second engine beside <see cref="Plugin" />.</summary>
+    internal void AddTranscriptionEngine(RecordingTranscriptionPlugin plugin) =>
+        InjectTranscriptionEngine(PluginManager, Plugin, plugin);
+
     internal void FeedNonSilentAudio()
     {
         Audio.ProcessAudioBufferForTest(Enumerable.Repeat(0.2f, 16_000).ToArray());
@@ -313,7 +317,7 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
 
     private static void InjectTranscriptionEngine(
         PluginManager pluginManager,
-        ITranscriptionEngineRole plugin
+        params ITranscriptionEngineRole[] plugins
     )
     {
         var field = typeof(PluginManager).GetField(
@@ -323,7 +327,7 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
             typeof(PluginManager).FullName,
             "_transcriptionEngines"
         );
-        field.SetValue(pluginManager, new List<ITranscriptionEngineRole> { plugin });
+        field.SetValue(pluginManager, new List<ITranscriptionEngineRole>(plugins));
     }
 
     private static void InjectLlmProvider(PluginManager pluginManager, ILlmProviderRole provider)

@@ -103,9 +103,17 @@ internal sealed class ScriptedActiveWindowProvider : IActiveWindowProvider
         return true;
     }
 
-    public Task<ActiveWindowSnapshot?> TryGetActiveWindowAsync(CancellationToken ct)
+    /// <summary>When set, the window is reported only once this completes.</summary>
+    internal Task? Gate { get; set; }
+
+    public async Task<ActiveWindowSnapshot?> TryGetActiveWindowAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        return Task.FromResult<ActiveWindowSnapshot?>(_snapshot);
+        if (Gate is { } gate)
+        {
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+        }
+
+        return _snapshot;
     }
 }
