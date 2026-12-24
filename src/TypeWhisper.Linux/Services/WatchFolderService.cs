@@ -908,7 +908,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
     }
 
     /// <returns>
-    ///     <see langword="null" /> when the file changed while waiting for the engine. The next scan
+    ///     <see langword="null" /> when the file changed or is being written to. The next scan
     ///     queues it again.
     /// </returns>
     private async Task<WatchFolderTranscriptionResult?> TranscribeWithReadinessRetryAsync(
@@ -920,6 +920,17 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
     {
         for (var attempt = 1; ; attempt++)
         {
+            ct.ThrowIfCancellationRequested();
+            var writers = CheckWriters(filePath);
+            if (
+                writers.State is WatchFolderWriterState.Writing
+                || writers.Status != completeFile.Status
+                || WatchFolderFileVersion.TryRead(filePath) != completeFile.Version
+            )
+            {
+                return null;
+            }
+
             try
             {
                 return await run.TranscribeHandler(
@@ -935,16 +946,6 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
                     s_readinessRetryBaseDelay.Ticks * multiplier
                 );
                 await _readinessRetryDelay(delay, ct);
-                ct.ThrowIfCancellationRequested();
-                var writers = CheckWriters(filePath);
-                if (
-                    writers.State is WatchFolderWriterState.Writing
-                    || writers.Status != completeFile.Status
-                    || WatchFolderFileVersion.TryRead(filePath) != completeFile.Version
-                )
-                {
-                    return null;
-                }
             }
         }
     }

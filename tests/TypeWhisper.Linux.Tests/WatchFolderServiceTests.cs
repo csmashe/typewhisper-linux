@@ -1893,7 +1893,12 @@ public sealed class WatchFolderServiceTests : IDisposable
                     using var stream = new FileStream(path, FileMode.Append);
                     stream.WriteByte(2);
                 });
-                Thread.Sleep(500);
+                Assert.True(
+                    SpinWait.SpinUntil(
+                        () => IsLeaseBreaking(status.Inode),
+                        TimeSpan.FromSeconds(15)
+                    )
+                );
             }
         );
         await writer!.WaitAsync(TimeSpan.FromSeconds(15));
@@ -1901,6 +1906,14 @@ public sealed class WatchFolderServiceTests : IDisposable
         Assert.False(deleted);
         Assert.Equal([1, 2], File.ReadAllBytes(path));
         Assert.Single(Directory.EnumerateFiles(_tempDir));
+        return;
+
+        // The kernel lists the lease this way once a program is waiting to open the file.
+        static bool IsLeaseBreaking(ulong inode)
+        {
+            return File.ReadLines("/proc/locks")
+                .Any(line => line.Contains("BREAKING") && line.Contains($":{inode} "));
+        }
     }
 
     [Fact]
@@ -1980,6 +1993,65 @@ public sealed class WatchFolderServiceTests : IDisposable
         Assert.Equal([("voice.wav", sameSizeAndTime ? 1L : 2L)], heard.Files);
         Assert.Null(Assert.Single(service.History).ErrorMessage);
         Assert.True(quietTime >= service.QuietTime, $"Transcribed {quietTime} after the change.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessFile_WhenFileChangesDuringTheStateNotification_TranscribesOnlyTheFinalOne(
+        bool staysOpen
+    )
+    {
+        var watchPath = Path.Join(_tempDir, "changed-in-notification-watch");
+        var dataPath = Path.Join(_tempDir, "changed-in-notification-data");
+        Directory.CreateDirectory(watchPath);
+        var path = Path.Join(watchPath, "voice.wav");
+        File.WriteAllBytes(path, [1]);
+        await using var service = new WatchFolderService(dataPath);
+        var heard = new HeardFiles(service);
+        var writer = new TaskCompletionSource<FileStream>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        service.StateChanged += (_, _) =>
+        {
+            // ReSharper disable once AccessToDisposedClosure -- DisposeAsync drains the worker that raises this.
+            if (service.CurrentlyProcessing is null || writer.Task.IsCompleted)
+            {
+                return;
+            }
+
+            var stream = new FileStream(path, FileMode.Append);
+            if (!staysOpen)
+            {
+                stream.WriteByte(2);
+                stream.Dispose();
+            }
+
+            writer.SetResult(stream);
+        };
+        service.Start(
+            CreateOptions(watchPath, Path.Join(_tempDir, "changed-in-notification-output")),
+            heard.HearAsync
+        );
+
+        await using (var stream = await writer.Task.WaitAsync(TimeSpan.FromSeconds(15)))
+        {
+            if (staysOpen)
+            {
+                await Task.Delay(1000);
+                Assert.Empty(heard.Files);
+                stream.WriteByte(2);
+            }
+        }
+
+        await heard.WaitForProcessedAsync(1);
+
+        Assert.Equal([("voice.wav", 2L)], heard.Files);
+        Assert.Null(Assert.Single(service.History).ErrorMessage);
+        Assert.Equal(
+            [CreateTestFingerprint(path)],
+            ReadFingerprints(Path.Join(dataPath, "watch-folder-processed.json"))
+        );
     }
 
     private (string WatchPath, WatchFolderOptions Options) CreateDeletingFolder(string name)
