@@ -129,6 +129,54 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
     }
 
+#pragma warning disable CA1416 // TypeWhisper.Linux is a Linux-only assembly.
+    [Fact]
+    public async Task RecorderSaveFailure_IsExplainedAndBlocksStartUntilItIsSaved()
+    {
+        using var fixture = new ApiFixture();
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var start = await client.PostAsync("/v1/recorder/start", null);
+        using var started = JsonDocument.Parse(await start.Content.ReadAsStringAsync());
+        var id = started.RootElement.GetProperty("id").GetString();
+        fixture.Audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+        File.SetUnixFileMode(fixture.RecordingDirectory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            using var stop = await client.PostAsync("/v1/recorder/stop", null);
+            Assert.Equal(HttpStatusCode.InternalServerError, stop.StatusCode);
+            using var stopped = JsonDocument.Parse(await stop.Content.ReadAsStringAsync());
+            Assert.Equal("Failed to save recording", stopped.RootElement.GetProperty("error").GetString());
+            Assert.Equal("failed", stopped.RootElement.GetProperty("status").GetString());
+            Assert.Equal("no_permission", stopped.RootElement.GetProperty("reason").GetString());
+
+            using var status = JsonDocument.Parse(await client.GetStringAsync("/v1/recorder/status"));
+            Assert.False(status.RootElement.GetProperty("recording").GetBoolean());
+            Assert.Equal("idle", status.RootElement.GetProperty("state").GetString());
+            Assert.True(status.RootElement.GetProperty("unsaved_recording").GetBoolean());
+
+            using var refused = await client.PostAsync("/v1/recorder/start", null);
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            Assert.Contains("could not be saved", await refused.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.SetUnixFileMode(
+                fixture.RecordingDirectory,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            );
+        }
+
+        using var next = await client.PostAsync("/v1/recorder/start", null);
+        Assert.Equal(HttpStatusCode.OK, next.StatusCode);
+        using var session = JsonDocument.Parse(await client.GetStringAsync($"/v1/recorder/session?id={id}"));
+        Assert.Equal("completed", session.RootElement.GetProperty("status").GetString());
+        Assert.True(File.Exists(session.RootElement.GetProperty("output_file").GetString()));
+        using var active = JsonDocument.Parse(await client.GetStringAsync("/v1/recorder/status"));
+        Assert.False(active.RootElement.GetProperty("unsaved_recording").GetBoolean());
+    }
+#pragma warning restore CA1416
+
     [Theory]
     [InlineData("", HttpStatusCode.BadRequest)]
     [InlineData("?id=invalid", HttpStatusCode.BadRequest)]
@@ -2673,6 +2721,8 @@ public sealed class HttpApiUnixSocketTests
 
         internal AudioRecordingService Audio { get; }
         internal RecorderService Recorder { get; }
+        // ReSharper disable once ConvertToAutoPropertyWhenPossible -- the field is the fixture's whole folder; this names one use of it.
+        internal string RecordingDirectory => _tempDirectory;
 
         internal ModelManagerService Models { get; }
 

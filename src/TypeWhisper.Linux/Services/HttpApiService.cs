@@ -2619,7 +2619,8 @@ public sealed partial class HttpApiService : IDisposable
             return (400, Serialize(new { error = "This endpoint accepts no parameters" }));
         }
 
-        if (_recorder.State != RecorderState.Ready)
+        // Starting first tries to save a recording that could not be saved before.
+        if (_recorder.State is not (RecorderState.Ready or RecorderState.Unsaved))
         {
             return (409, Serialize(new { error = "A recorder session is already active" }));
         }
@@ -2632,6 +2633,14 @@ public sealed partial class HttpApiService : IDisposable
             }
 
             return (200, Serialize(new { started = true, id = _recorder.ActiveSessionId, status = "recording" }));
+        }
+        catch (RecorderUnsavedException ex)
+        {
+            return (409, Serialize(new
+            {
+                error = "The last recording could not be saved. Save or discard it on the Recorder page first",
+                reason = SaveFailureReason(ex.Failure),
+            }));
         }
         catch (InvalidOperationException)
         {
@@ -2673,11 +2682,24 @@ public sealed partial class HttpApiService : IDisposable
         {
             return (409, Serialize(new { error = "No recorder session is active" }));
         }
-        catch
+        catch (Exception ex)
         {
-            return (500, Serialize(new { error = "Failed to save recording", id, status = "failed" }));
+            return (500, Serialize(new
+            {
+                error = "Failed to save recording",
+                id,
+                status = "failed",
+                reason = SaveFailureReason(RecorderSaveFailure.From(ex)),
+            }));
         }
     }
+
+    private static string SaveFailureReason(RecorderSaveFailure failure) => failure.Kind switch
+    {
+        RecorderSaveFailureKind.NoPermission => "no_permission",
+        RecorderSaveFailureKind.DiskFull => "disk_full",
+        _ => "other",
+    };
 
     private (int, string) HandleRecorderStatus()
     {
@@ -2693,6 +2715,7 @@ public sealed partial class HttpApiService : IDisposable
             },
             id = _recorder.ActiveSessionId,
             durationSeconds = _recorder.ActiveDuration.TotalSeconds,
+            unsavedRecording = _recorder.State == RecorderState.Unsaved,
         }));
     }
 
