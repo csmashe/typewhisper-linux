@@ -169,7 +169,14 @@ public sealed partial class ParakeetCtcCandidateSearchTests
                         original,
                         times[0].From,
                         times[^1].To,
-                        similarity
+                        similarity,
+                        (int)Math.Round(
+                            similarity
+                                * Math.Max(
+                                    original.Count(char.IsLetterOrDigit),
+                                    term.Text.Count(char.IsLetterOrDigit)
+                                )
+                        )
                     )
                 );
             }

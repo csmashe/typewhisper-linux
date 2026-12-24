@@ -569,7 +569,7 @@
   "Dictation.TargetLanguage": "翻訳先の言語",
   "Dictation.TranscribeShortQuietClips": "短いまたは小さな音のクリップも文字起こしする",
   "Dictation.UpdatedStrategy": "{0}の挿入方法を更新しました。",
-  "Dictionary.AcousticBoostingHint": "ローカルのParakeetで文字起こしした後、Parakeet CTCモデルを使って辞書の用語を音声と照合します。Parakeet CTC Vocabularyプラグイン（「プラグイン」セクション）が必要です。有効な間はテキストのみのブーストに代わって使用されます。",
+  "Dictionary.AcousticBoostingHint": "ローカルのParakeetで文字起こしした後、Parakeet CTCモデルを使って辞書の用語を音声と照合します。英語以外の言語では、認識された単語とつづりがほぼ同じ長めの用語だけを修正します。Parakeet CTC Vocabularyプラグイン（「プラグイン」セクション）が必要です。有効な間はテキストのみのブーストに代わって使用されます。",
   "Dictionary.AcousticBoostingStatusActive": "ローカルのParakeetモデルで有効です。",
   "Dictionary.AcousticBoostingStatusEngine": "無効: ローカルのParakeetモデル（UltraまたはTDT）が必要です（現在: {0}）。",
   "Dictionary.AcousticBoostingStatusNoPlugin": "Parakeet CTC Vocabularyプラグインが有効になっていません。",

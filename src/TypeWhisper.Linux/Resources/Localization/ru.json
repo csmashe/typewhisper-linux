@@ -569,7 +569,7 @@
   "Dictation.TargetLanguage": "Целевой язык",
   "Dictation.TranscribeShortQuietClips": "Транскрибировать короткие или тихие фрагменты",
   "Dictation.UpdatedStrategy": "Обновлена стратегия вставки для {0}.",
-  "Dictionary.AcousticBoostingHint": "После локальной транскрипции Parakeet сверяет термины словаря с аудио с помощью модели Parakeet CTC. Требуется плагин Parakeet CTC Vocabulary (раздел «Плагины»); пока включено, заменяет текстовое усиление.",
+  "Dictionary.AcousticBoostingHint": "После локальной транскрипции Parakeet сверяет термины словаря с аудио с помощью модели Parakeet CTC. На других языках, кроме английского, исправляются только более длинные термины, которые пишутся почти так же, как распознанное слово. Требуется плагин Parakeet CTC Vocabulary (раздел «Плагины»); пока включено, заменяет текстовое усиление.",
   "Dictionary.AcousticBoostingStatusActive": "Активно с локальной моделью Parakeet.",
   "Dictionary.AcousticBoostingStatusEngine": "Неактивно: требуется локальная модель Parakeet, Ultra или TDT (сейчас: {0}).",
   "Dictionary.AcousticBoostingStatusNoPlugin": "Плагин Parakeet CTC Vocabulary не включён.",

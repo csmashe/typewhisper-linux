@@ -569,7 +569,7 @@
   "Dictation.TargetLanguage": "目标语言",
   "Dictation.TranscribeShortQuietClips": "转录简短或安静的片段",
   "Dictation.UpdatedStrategy": "已更新{0}的插入策略。",
-  "Dictionary.AcousticBoostingHint": "在本地Parakeet转录后，使用Parakeet CTC模型将词典词条与音频进行比对。需要Parakeet CTC Vocabulary插件（插件部分）；启用时取代纯文本增强。",
+  "Dictionary.AcousticBoostingHint": "在本地Parakeet转录后，使用Parakeet CTC模型将词典词条与音频进行比对。对于英语以外的语言，仅更正拼写与识别出的单词几乎相同的较长词条。需要Parakeet CTC Vocabulary插件（插件部分）；启用时取代纯文本增强。",
   "Dictionary.AcousticBoostingStatusActive": "已通过本地Parakeet模型启用。",
   "Dictionary.AcousticBoostingStatusEngine": "未启用：需要本地Parakeet模型（Ultra或TDT）（当前：{0}）。",
   "Dictionary.AcousticBoostingStatusNoPlugin": "Parakeet CTC Vocabulary插件未启用。",
