@@ -4,6 +4,8 @@
   "Settings.UsingDefaultThreshold": "Standardschwellenwert {0} wird verwendet.",
   "Settings.ThresholdSet": "Schwellenwert auf {0} gesetzt.",
   "Settings.ThresholdInvalid": "Der Schwellenwert für Sprachlosigkeit muss eine Zahl zwischen 0.0 und 1.0 sein.",
+  "Errors.GpuRuntimeLoadFailed": "Die {0}-Runtime konnte nicht geladen werden. Wählen Sie unter „Lokale Modellbeschleunigung“ die Option CPU, um Whisper weiter zu verwenden.",
+  "Status.CudaLoadFailed": "Die CUDA-Runtime konnte nicht geladen werden und ist möglicherweise beschädigt. Um die Grafikkarte wieder zu verwenden, wählen Sie „GPU-Runtime löschen“ und starten Sie TypeWhisper neu.",
   "Errors.TranslationUnsupported": "{0} kann nicht ins Englische übersetzen. Wählen Sie ein mehrsprachiges Modell außer Turbo, zum Beispiel Small oder Medium.",
   "Provider.DisplayName": "Lokal (whisper.cpp)",
   "Manifest.Name": "whisper.cpp (Lokal)",

@@ -4,6 +4,8 @@
   "Settings.UsingDefaultThreshold": "既定のしきい値{0}を使用しています。",
   "Settings.ThresholdSet": "しきい値を{0}に設定しました。",
   "Settings.ThresholdInvalid": "無音判定のしきい値は0.0～1.0の数値である必要があります。",
+  "Errors.GpuRuntimeLoadFailed": "{0}ランタイムを読み込めませんでした。Whisperを引き続き使用するには、「ローカルモデルのアクセラレーション」でCPUを選択してください。",
+  "Status.CudaLoadFailed": "CUDAランタイムを読み込めませんでした。破損している可能性があります。グラフィックカードを再び使用するには、「GPUランタイムを消去」を選択してからTypeWhisperを再起動してください。",
   "Errors.TranslationUnsupported": "{0}は英語に翻訳できません。SmallやMediumなど、Turbo以外の多言語モデルを選択してください。",
   "Provider.DisplayName": "ローカル（whisper.cpp）",
   "Manifest.Name": "whisper.cpp（ローカル）",
