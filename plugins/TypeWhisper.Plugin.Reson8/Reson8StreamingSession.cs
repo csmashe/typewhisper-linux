@@ -2,6 +2,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.WebSockets;
 
 namespace TypeWhisper.Plugin.Reson8;
@@ -59,6 +60,8 @@ internal sealed class Reson8StreamingSession : IStreamingSession, IStreamingSess
             foreach (var (name, value) in connection.Headers ?? new Dictionary<string, string>())
                 ws.Options.SetRequestHeader(name, value);
             ws.Options.CollectHttpResponseDetails = true;
+            if (LoopbackEndpoint.IsLoopback(new UriBuilder(connection.Uri) { Scheme = Uri.UriSchemeHttp }.Uri))
+                ws.Options.Proxy = null;
             await ws.ConnectAsync(connection.Uri, ct);
         }
         catch (WebSocketException ex) when (RejectionOf((int)ws.HttpStatusCode, ws.HttpResponseHeaders, ex) is { } rejection)

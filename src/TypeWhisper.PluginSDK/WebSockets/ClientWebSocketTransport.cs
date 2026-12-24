@@ -1,4 +1,5 @@
 using System.Net.WebSockets;
+using TypeWhisper.PluginSDK.Helpers;
 
 namespace TypeWhisper.PluginSDK.WebSockets;
 
@@ -53,6 +54,10 @@ public sealed class ClientWebSocketTransport : IWebSocketTransport
 
             return;
         }
+
+        // .NET would otherwise send ws:// traffic for this computer through the user's proxy.
+        if (LoopbackEndpoint.IsLoopback(new UriBuilder(options.Uri) { Scheme = Uri.UriSchemeHttp }.Uri))
+            _clientSocket.Options.Proxy = null;
 
         if (options.Headers is not null)
         {
