@@ -872,6 +872,10 @@ public partial class ProfilesSectionViewModel : ObservableObject
         EditHotkeyData = hotkeyData;
         HotkeyValidationMessage = null;
 
+        // Text not confirmed with Enter; a refused save above leaves it in the fields.
+        AddProcessNameChip();
+        AddUrlPatternChip();
+
         var updated = SelectedProfile with
         {
             Name = EditName.Trim(),
@@ -1026,19 +1030,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
     [RelayCommand]
     private void AddProcessNameChip()
     {
-        var value = ProcessNameInput.Trim();
-        if (string.IsNullOrEmpty(value))
-        {
-            return;
-        }
-
-        if (!ProcessNameChips.Contains(value, StringComparer.OrdinalIgnoreCase))
-        {
-            ProcessNameChips.Add(value);
-        }
-
+        AddRule(ProcessNameChips, ProcessNameInput);
         ProcessNameInput = "";
-        OnPropertyChanged(nameof(SelectedProfileSummary));
     }
 
     [RelayCommand]
@@ -1051,19 +1044,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
     [RelayCommand]
     private void AddUrlPatternChip()
     {
-        var value = UrlPatternInput.Trim();
-        if (string.IsNullOrEmpty(value))
-        {
-            return;
-        }
-
-        if (!UrlPatternChips.Contains(value, StringComparer.OrdinalIgnoreCase))
-        {
-            UrlPatternChips.Add(value);
-        }
-
+        AddRule(UrlPatternChips, UrlPatternInput);
         UrlPatternInput = "";
-        OnPropertyChanged(nameof(SelectedProfileSummary));
     }
 
     [RelayCommand]
@@ -1073,76 +1055,31 @@ public partial class ProfilesSectionViewModel : ObservableObject
         OnPropertyChanged(nameof(SelectedProfileSummary));
     }
 
-    [RelayCommand]
-    private void CaptureCurrentProcessName()
-    {
-        // Use the live-context cache rather than re-querying: when this button is clicked,
-        // TypeWhisper is focused so a fresh query would return our own process name.
-        if (
-            string.IsNullOrWhiteSpace(CurrentProcessName)
-            || CurrentProcessName == "-"
-            || string.Equals(
-                CurrentProcessName,
-                _hostProcessName,
-                StringComparison.OrdinalIgnoreCase
-            )
-        )
-        {
-            return;
-        }
-
-        ProcessNameInput = CurrentProcessName;
-    }
-
-    [RelayCommand]
-    private void CaptureCurrentUrlPattern()
-    {
-        // Same rationale as CaptureCurrentProcessName: TypeWhisper is focused so
-        // a fresh GetBrowserUrl call would return null.
-        if (string.IsNullOrWhiteSpace(CurrentUrl) || CurrentUrl == "-")
-        {
-            return;
-        }
-
-        var pattern = TryExtractUrlPattern(CurrentUrl);
-        if (string.IsNullOrWhiteSpace(pattern))
-        {
-            return;
-        }
-
-        UrlPatternInput = pattern;
-    }
-
+    // Uses the live-context cache: TypeWhisper is focused now, so a fresh query would find itself.
     [RelayCommand]
     private void AddCurrentProcessRule()
     {
-        if (!HasCurrentProcess)
+        if (HasCurrentProcess)
         {
-            return;
+            AddRule(ProcessNameChips, CurrentProcessName);
         }
-
-        if (!ProcessNameChips.Contains(CurrentProcessName, StringComparer.OrdinalIgnoreCase))
-        {
-            ProcessNameChips.Add(CurrentProcessName);
-        }
-
-        OnPropertyChanged(nameof(SelectedProfileSummary));
     }
 
     [RelayCommand]
     private void AddCurrentUrlRule()
     {
-        var pattern = CurrentUrlPattern;
-        if (string.IsNullOrWhiteSpace(pattern))
+        AddRule(UrlPatternChips, CurrentUrlPattern);
+    }
+
+    private void AddRule(ObservableCollection<string> chips, string text)
+    {
+        var value = text.Trim();
+        if (value.Length == 0 || chips.Contains(value, StringComparer.OrdinalIgnoreCase))
         {
             return;
         }
 
-        if (!UrlPatternChips.Contains(pattern, StringComparer.OrdinalIgnoreCase))
-        {
-            UrlPatternChips.Add(pattern);
-        }
-
+        chips.Add(value);
         OnPropertyChanged(nameof(SelectedProfileSummary));
     }
 
