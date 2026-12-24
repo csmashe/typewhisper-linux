@@ -141,7 +141,7 @@ public partial class HistorySection : UserControl
 
         try
         {
-            var file = await topLevel.StorageProvider.SaveFilePickerAsync(
+            var path = await topLevel.StorageProvider.PickExportPathAsync(
                 new FilePickerSaveOptions
                 {
                     Title = Loc.Instance["Dialog.ExportHistory"],
@@ -159,22 +159,12 @@ public partial class HistorySection : UserControl
                 }
             );
 
-            var path = file?.TryGetLocalPath();
             if (string.IsNullOrWhiteSpace(path))
             {
                 return;
             }
 
-            var extension = Path.GetExtension(path);
-            if (string.IsNullOrWhiteSpace(extension))
-            {
-                // Some Linux file choosers omit the extension when the user types a
-                // bare filename; default to .txt so the export has the right format.
-                extension = ".txt";
-                path += extension;
-            }
-
-            var content = viewModel.BuildExportContent(extension, selectedIds, out var exportedCount);
+            var content = viewModel.BuildExportContent(Path.GetExtension(path), selectedIds, out var exportedCount);
             await File.WriteAllTextAsync(path, content);
             if (selectedIds is { Count: > 0 })
             {

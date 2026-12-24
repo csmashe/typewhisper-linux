@@ -37,7 +37,7 @@ public partial class DictionarySection : UserControl
 
         try
         {
-            var file = await topLevel.StorageProvider.SaveFilePickerAsync(
+            var path = await topLevel.StorageProvider.PickExportPathAsync(
                 new FilePickerSaveOptions
                 {
                     Title = Loc.Instance["Dialog.ExportDictionary"],
@@ -47,14 +47,12 @@ public partial class DictionarySection : UserControl
                 }
             );
 
-            if (file is null)
+            if (string.IsNullOrWhiteSpace(path))
             {
                 return;
             }
 
-            await using var stream = await file.OpenWriteAsync();
-            await using var writer = new StreamWriter(stream);
-            await writer.WriteAsync(viewModel.ExportToCsv());
+            await File.WriteAllTextAsync(path, viewModel.ExportToCsv());
         }
         catch (Exception ex)
         {

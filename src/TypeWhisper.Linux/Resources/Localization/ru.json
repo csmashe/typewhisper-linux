@@ -247,6 +247,8 @@
   "Common.Refresh": "Обновить",
   "Common.Remove": "Удалить",
   "Common.RemoveIntegration": "Удалить интеграцию",
+  "Common.Replace": "Заменить",
+  "Common.ReplaceFileConfirm": "Заменить «{0}»? Файл уже существует, и его текущее содержимое будет потеряно.",
   "Common.Revert": "Откатить",
   "Common.Save": "Сохранить",
   "Common.SearchPlaceholder": "Поиск...",

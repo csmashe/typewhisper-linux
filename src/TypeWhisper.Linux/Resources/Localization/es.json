@@ -247,6 +247,8 @@
   "Common.Refresh": "Actualizar",
   "Common.Remove": "Quitar",
   "Common.RemoveIntegration": "Quitar integración",
+  "Common.Replace": "Reemplazar",
+  "Common.ReplaceFileConfirm": "¿Reemplazar «{0}»? El archivo ya existe y se perderá su contenido actual.",
   "Common.Revert": "Revertir",
   "Common.Save": "Guardar",
   "Common.SearchPlaceholder": "Buscar...",

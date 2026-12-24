@@ -1,4 +1,7 @@
+using System.Reflection;
 using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Dialogs;
 using Avalonia.Headless;
 using TypeWhisper.Linux;
@@ -24,4 +27,12 @@ public sealed class UiTestApp : App
     public override void OnFrameworkInitializationCompleted()
     {
     }
+
+    /// <summary>
+    ///     Makes <paramref name="window" /> the main window; message dialogs need one to be modal. The
+    ///     headless session starts without a lifetime and Avalonia refuses a later one, hence the field.
+    /// </summary>
+    internal static void SetMainWindow(Window? window) =>
+        typeof(Application).GetField("_applicationLifetime", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(Current, window is null ? null : new ClassicDesktopStyleApplicationLifetime { MainWindow = window });
 }

@@ -247,6 +247,8 @@
   "Common.Refresh": "更新",
   "Common.Remove": "削除",
   "Common.RemoveIntegration": "連携を削除",
+  "Common.Replace": "置き換える",
+  "Common.ReplaceFileConfirm": "「{0}」を置き換えますか？このファイルは既に存在し、現在の内容は失われます。",
   "Common.Revert": "元に戻す",
   "Common.Save": "保存",
   "Common.SearchPlaceholder": "検索...",
