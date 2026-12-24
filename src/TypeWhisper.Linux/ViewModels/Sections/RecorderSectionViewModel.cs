@@ -44,7 +44,9 @@ public partial class RecorderSectionViewModel : ObservableObject
     private readonly CancellationTokenSource _transcriptionCancellation = new();
     private readonly Lock _workflowGate = new();
     private bool _commandIngressClosed;
-    private bool _uiInitiatedSession;
+    // Sessions, not flags: the API can start another recording before this page notices.
+    private string? _uiInitiatedSession;
+    private string? _transcribeUnsavedSession;
     private bool _recoveryNoticePending;
     private Task _publishedWorkflow = Task.CompletedTask;
     private Task _fallbackStop = Task.CompletedTask;
@@ -63,6 +65,24 @@ public partial class RecorderSectionViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _isPaused;
+
+    [ObservableProperty]
+    private bool _isUnsaved;
+
+    /// <summary>Why the last recording is not saved yet, and what to do about it.</summary>
+    public string? UnsavedText => _recorder.SaveFailure is { } failure
+        ? Loc.Instance.GetString("Recorder.UnsavedMessage", ReasonText(failure))
+        : null;
+
+    /// <summary>The recording a question about an unsaved recording is about.</summary>
+    internal string UnsavedSessionId => _recorder.ActiveSessionId!;
+
+    private static string ReasonText(RecorderSaveFailure failure) => failure.Kind switch
+    {
+        RecorderSaveFailureKind.NoPermission => Loc.Instance["Recorder.SaveFailedNoPermission"],
+        RecorderSaveFailureKind.DiskFull => Loc.Instance["Recorder.SaveFailedDiskFull"],
+        _ => failure.SystemMessage,
+    };
 
     public bool IsSessionActive => IsRecording;
     public string PauseResumeButtonText => Loc.Instance[IsPaused ? "Recorder.Resume" : "Recorder.Pause"];
@@ -89,6 +109,7 @@ public partial class RecorderSectionViewModel : ObservableObject
         };
         OnPropertyChanged(nameof(RecordButtonText));
         OnPropertyChanged(nameof(PauseResumeButtonText));
+        OnPropertyChanged(nameof(UnsavedText));
     }
 
     private Timer? _timer;
@@ -186,32 +207,20 @@ public partial class RecorderSectionViewModel : ObservableObject
             _publishedWorkflow = workflow;
         }
 
-        _ = RunToggleRecordingWorkflowAsync(
+        _ = RunWorkflowAsync(
             publishedWorkflow,
-            stopRecording,
-            transcribeOnStop,
-            _transcriptionCancellation.Token
+            () => stopRecording
+                ? StopRecordingAsync(() => _recorder.StopAsync(this), transcribeOnStop, _transcriptionCancellation.Token)
+                : StartRecordingAsync()
         );
         return workflow;
     }
 
-    private async Task RunToggleRecordingWorkflowAsync(
-        TaskCompletionSource publishedWorkflow,
-        bool stopRecording,
-        bool transcribeOnStop,
-        CancellationToken transcriptionCancellationToken
-    )
+    private static async Task RunWorkflowAsync(TaskCompletionSource publishedWorkflow, Func<Task> work)
     {
         try
         {
-            if (stopRecording)
-            {
-                await StopRecordingAsync(transcribeOnStop, transcriptionCancellationToken);
-            }
-            else
-            {
-                await StartRecordingAsync();
-            }
+            await work();
         }
         catch (OperationCanceledException ex)
         {
@@ -356,28 +365,118 @@ public partial class RecorderSectionViewModel : ObservableObject
         }
         else
         {
-            _uiInitiatedSession = true;
+            _uiInitiatedSession = _recorder.ActiveSessionId;
             RefreshRecorderState();
+        }
+    }
+
+    [RelayCommand]
+    private Task RetrySave()
+    {
+        // Without a transcription there is nothing to run beside the recorder, which queues the save
+        // itself, so an earlier transcription that still runs must not block it.
+        if (_transcribeUnsavedSession != _recorder.ActiveSessionId)
+        {
+            return RetryAsync(transcribe: false);
+        }
+
+        if (TryClaimWorkflow() is not { } completion)
+        {
+            return Task.CompletedTask;
+        }
+
+        _ = RunWorkflowAsync(completion, () => RetryAsync(transcribe: true));
+        return completion.Task;
+
+        Task RetryAsync(bool transcribe) =>
+            StopRecordingAsync(() => _recorder.RetrySaveAsync(this), transcribe, _transcriptionCancellation.Token);
+    }
+
+    internal async Task SaveUnsavedAsAsync(string sessionId, string filePath)
+    {
+        try
+        {
+            await _recorder.SaveUnsavedAsAsync(sessionId, filePath);
+            RefreshRecorderState();
+            ForgetReplacedTranscript(filePath);
+            StatusText = Loc.Instance.GetString("Recorder.StatusSavedTo", filePath);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // The recorder has logged the reason, and the page shows it while the recording is unsaved.
+            RefreshRecorderState();
+        }
+    }
+
+    // Save as can replace a listed recording, whose transcript does not match the new audio.
+    private void ForgetReplacedTranscript(string filePath)
+    {
+        if (Recordings.FirstOrDefault(item => item.FilePath == filePath) is not { } replaced)
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(Path.ChangeExtension(filePath, ".txt"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Trace.WriteLine($"[Recorder] Could not remove a replaced transcript: {ex.GetType().Name}");
+        }
+
+        Recordings[Recordings.IndexOf(replaced)] =
+            new RecordingItem(replaced.FileName, filePath, DateTime.Now, TimeSpan.Zero, transcript: null);
+    }
+
+    internal async Task DiscardUnsavedAsync(string sessionId)
+    {
+        try
+        {
+            await _recorder.DiscardUnsavedAsync(sessionId);
+            RefreshRecorderState();
+            StatusText = Loc.Instance["Recorder.StatusDiscarded"];
+        }
+        catch (RecorderBusyException)
+        {
+            // Saved in the meantime, for example by an API start.
+            RefreshRecorderState();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            RefreshRecorderState();
+            StatusText = Loc.Instance.GetString(
+                "Recorder.StatusDiscardFailed",
+                ReasonText(RecorderSaveFailure.From(ex))
+            );
         }
     }
 
     [RelayCommand]
     private Task PauseResume()
     {
-        TaskCompletionSource completion;
-        lock (_workflowGate)
+        if (TryClaimWorkflow() is not { } completion)
         {
-            if (_commandIngressClosed || !_publishedWorkflow.IsCompleted)
-            {
-                return Task.CompletedTask;
-            }
-
-            completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _publishedWorkflow = completion.Task;
+            return Task.CompletedTask;
         }
 
         _ = RunPauseResumeAsync(completion);
         return completion.Task;
+    }
+
+    private TaskCompletionSource? TryClaimWorkflow()
+    {
+        lock (_workflowGate)
+        {
+            if (_commandIngressClosed || !_publishedWorkflow.IsCompleted)
+            {
+                return null;
+            }
+
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _publishedWorkflow = completion.Task;
+            return completion;
+        }
     }
 
     private async Task RunPauseResumeAsync(TaskCompletionSource completion)
@@ -420,6 +519,8 @@ public partial class RecorderSectionViewModel : ObservableObject
         var state = _recorder.State;
         IsRecording = state is RecorderState.Recording or RecorderState.Paused;
         IsPaused = state == RecorderState.Paused;
+        IsUnsaved = state == RecorderState.Unsaved;
+        OnPropertyChanged(nameof(UnsavedText));
         OnPropertyChanged(nameof(IsSessionActive));
         OnPropertyChanged(nameof(RecordButtonText));
         OnPropertyChanged(nameof(PauseResumeButtonText));
@@ -437,14 +538,13 @@ public partial class RecorderSectionViewModel : ObservableObject
         else
         {
             AudioLevel = 0;
-            if (state == RecorderState.Ready)
-            {
-                _uiInitiatedSession = false;
-            }
-
             if (IsPaused)
             {
                 StatusText = Loc.Instance["Recorder.StatusPaused"];
+            }
+            else if (IsUnsaved)
+            {
+                StatusText = Loc.Instance["Recorder.StatusSaveFailed"];
             }
             else if (state == RecorderState.Ready && !IsTranscribing
                      && (StatusText == Loc.Instance["Recorder.StatusRecording"]
@@ -475,11 +575,12 @@ public partial class RecorderSectionViewModel : ObservableObject
             StatusText = Loc.Instance["Recorder.StatusLimitReached"];
             // An API-started session must never be transcribed: /v1/recorder/start
             // promises no automatic transcription, limit stop included.
-            if (TryStartWorkflow(transcribeOnStop: _uiInitiatedSession) is not null)
+            var uiInitiated = _uiInitiatedSession == _recorder.ActiveSessionId;
+            if (TryStartWorkflow(transcribeOnStop: uiInitiated) is not null)
             {
                 timer.Stop();
             }
-            else if (!_uiInitiatedSession)
+            else if (!uiInitiated)
             {
                 // The workflow lane is still held by an earlier transcription, which
                 // only an API session can outlive. Stop it straight through the
@@ -508,7 +609,7 @@ public partial class RecorderSectionViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"[Recorder] Limit stop failed: {ex}");
+            Debug.WriteLine($"[Recorder] Limit stop failed: {ex.GetType().Name}");
             status = "Recorder.StatusSaveFailed";
         }
 
@@ -571,15 +672,17 @@ public partial class RecorderSectionViewModel : ObservableObject
     }
 
     private async Task StopRecordingAsync(
+        Func<Task<RecorderStopResult?>> stopAndSave,
         bool transcribe,
         CancellationToken transcriptionCancellationToken
     )
     {
         _timer?.Stop();
+        var sessionId = _recorder.ActiveSessionId;
         RecorderStopResult? result;
         try
         {
-            result = await _recorder.StopAsync(this);
+            result = await stopAndSave();
             if (result is null)
             {
                 StatusText = Loc.Instance["Recorder.StatusNoAudio"];
@@ -590,7 +693,7 @@ public partial class RecorderSectionViewModel : ObservableObject
         catch
         {
             StatusText = Loc.Instance["Recorder.StatusSaveFailed"];
-            DurationText = "0:00";
+            _transcribeUnsavedSession = transcribe ? sessionId : null;
             return;
         }
         finally

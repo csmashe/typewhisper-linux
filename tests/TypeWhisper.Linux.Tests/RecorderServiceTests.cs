@@ -197,7 +197,7 @@ public sealed class RecorderServiceTests : IDisposable
         await recorder.StartAsync();
         audio.ProcessAudioBufferForTest([0.1f]);
         await Assert.ThrowsAnyAsync<IOException>(() => recorder.StopAsync());
-        Assert.Equal(RecorderState.Ready, recorder.State);
+        Assert.Equal(RecorderState.Unsaved, recorder.State);
         Assert.False(audio.IsCaptureReserved);
         Assert.True(recorder.TryGetSession(recorder.ActiveSessionId!, out var snapshot));
         Assert.Equal("Could not save recording", snapshot.Error);

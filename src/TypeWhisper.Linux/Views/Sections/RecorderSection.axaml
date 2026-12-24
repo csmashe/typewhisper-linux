@@ -78,12 +78,32 @@
                                         IsVisible="{Binding IsSessionActive}" />
                                 <Button Content="{Binding RecordButtonText}"
                                         Command="{Binding ToggleRecordingCommand}"
+                                        IsVisible="{Binding !IsUnsaved}"
                                         MinWidth="110"
                                         HorizontalContentAlignment="Center"
                                         VerticalContentAlignment="Center"
                                         VerticalAlignment="Center" />
                             </StackPanel>
                         </Grid>
+                    </Border>
+
+                    <Border Classes="section-row"
+                            Padding="18,0,18,14"
+                            IsVisible="{Binding IsUnsaved}">
+                        <StackPanel Spacing="10">
+                            <TextBlock Text="{Binding UnsavedText}"
+                                       Classes="row-hint"
+                                       Margin="0" />
+                            <WrapPanel ItemSpacing="8"
+                                       LineSpacing="8">
+                                <Button Content="{loc:Str Recorder.TryAgain}"
+                                        Command="{Binding RetrySaveCommand}" />
+                                <Button Content="{loc:Str Recorder.SaveAs}"
+                                        Click="OnSaveUnsavedAs" />
+                                <Button Content="{loc:Str Recorder.Discard}"
+                                        Click="OnDiscardUnsaved" />
+                            </WrapPanel>
+                        </StackPanel>
                     </Border>
 
                     <Border Height="1"
