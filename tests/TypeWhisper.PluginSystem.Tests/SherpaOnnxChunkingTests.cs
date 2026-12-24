@@ -173,6 +173,77 @@ public sealed class SherpaOnnxChunkingTests
         AssertTimingsValid(result, audio);
     }
 
+    [Theory]
+    // On the cut: both copies are complete.
+    [InlineData("τη<unk>", "τη", -0.30, 0.35, -0.05, 0.2, "της")]
+    [InlineData("τη", "τη<unk>", -0.30, 0.35, -0.05, 0.2, "της")]
+    [InlineData("τη<unk>,", "τη", -0.30, 0.35, -0.05, 0.2, "της,")]
+    [InlineData("M<unk>A", "MA", -0.30, 0.35, -0.05, 0.2, "M&A")]
+    // The earlier copy with the marker is cut off at its chunk's end.
+    [InlineData("τη<unk>", "τη", 0.15, 0.35, 0.2, 0.4, "της")]
+    public void Transducer_SharedWordWithAnUnknownMarkerInOneCopy_IsKeptOnceWithItsCharacter(
+        string earlierText,
+        string laterText,
+        double earlierStart,
+        double earlierDuration,
+        double laterStart,
+        double laterDuration,
+        string expected
+    )
+    {
+        var audio = Speech(20 * SampleRate);
+        var chunks = SherpaDecodeCoordinator.PlanChunks(audio, false);
+        var cut = chunks[0].OwnedEnd / (double)SampleRate;
+        var laterOffset = cut - chunks[1].Start / (double)SampleRate;
+        var index = 0;
+        var coordinator = new SherpaDecodeCoordinator(_ =>
+            index++ == 0
+                ? OneWord(earlierText, cut + earlierStart, earlierDuration)
+                : OneWord(laterText, laterOffset + laterStart, laterDuration)
+        );
+
+        var result = coordinator.Decode(audio, parseCanaryPayload: false, CancellationToken.None);
+
+        Assert.Equal(expected, result.Text);
+        Assert.NotEmpty(result.TokenTimings);
+        AssertTimingsValid(result, audio);
+        return;
+
+        // The marker is its own token, as in Parakeet's output.
+        static SherpaDecodeChunk OneWord(string text, double start, double duration)
+        {
+            var tokens = ("▁" + text)
+                .Replace("<unk>", "|<unk>|")
+                .Split('|', StringSplitOptions.RemoveEmptyEntries);
+            var piece = duration / tokens.Length;
+            return new SherpaDecodeChunk(
+                text,
+                tokens,
+                [.. tokens.Select((_, i) => (float)(start + i * piece))],
+                [.. tokens.Select(_ => (float)piece)]
+            );
+        }
+    }
+
+    [Theory]
+    [InlineData("μέσα στη<unk>", "στη πόλη", "μέσα στης πόλη")]
+    [InlineData("μέσα στη", "στη<unk> πόλη", "μέσα στης πόλη")]
+    // A marker alone is not the same word as other text without letters.
+    [InlineData("one <unk>", "… two", "one… two")]
+    public void Transducer_UntimedFallback_MatchesWordsWithoutTheUnknownMarker(
+        string earlier,
+        string later,
+        string expected
+    )
+    {
+        var index = 0;
+        var coordinator = new SherpaDecodeCoordinator(_ => new SherpaDecodeChunk(index++ == 0 ? earlier : later));
+
+        var result = coordinator.Decode(Speech(20 * SampleRate), parseCanaryPayload: false, CancellationToken.None);
+
+        Assert.Equal(expected, result.Text);
+    }
+
     [Fact]
     public void Transducer_KeepsAWordGenuinelyRepeatedAcrossACut()
     {

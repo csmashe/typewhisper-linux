@@ -18,7 +18,7 @@ namespace TypeWhisper.Plugin.SherpaOnnx;
 /// </summary>
 internal static partial class UnknownTokens
 {
-    private const string Marker = "<unk>";
+    internal const string Marker = "<unk>";
 
     /// <summary>Replaces or removes every marker and repairs the spacing it leaves behind.</summary>
     public static string Remove(string text)
