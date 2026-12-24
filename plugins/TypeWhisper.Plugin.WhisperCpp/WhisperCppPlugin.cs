@@ -580,15 +580,10 @@ public sealed class WhisperCppPlugin
                 $"{Path.GetFileName(modelPath)}.{Guid.NewGuid():N}.tmp"
             );
 
-            // Armed only while waiting for the server, so slow disk writes don't count as a stall.
-            using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            ct = stall.Token;
-
             try
             {
-                stall.CancelAfter(DownloadStallLimit);
-                await using var modelStream = await (OpenModelDownloadAsync ?? OpenPinnedModelAsync)(
-                    GetModelDownloadUri(modelId),
+                await using var modelStream = await WithStallLimitAsync(
+                    token => (OpenModelDownloadAsync ?? OpenPinnedModelAsync)(GetModelDownloadUri(modelId), token),
                     ct
                 );
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -610,9 +605,10 @@ public sealed class WhisperCppPlugin
                 {
                     while (true)
                     {
-                        stall.CancelAfter(DownloadStallLimit);
-                        var read = await modelStream.ReadAsync(buffer, ct);
-                        stall.CancelAfter(Timeout.InfiniteTimeSpan);
+                        var read = await WithStallLimitAsync(
+                            token => modelStream.ReadAsync(buffer, token).AsTask(),
+                            ct
+                        );
                         if (read == 0)
                             break;
                         if (bytesCopied > totalBytes - read)
@@ -647,12 +643,6 @@ public sealed class WhisperCppPlugin
             {
                 TryDeleteFile(tempPath);
                 if (
-                    ex is OperationCanceledException
-                    && stall.IsCancellationRequested
-                    && !lifetime.IsCancellationRequested
-                )
-                    throw new TimeoutException(DownloadStalledMessage(), ex);
-                if (
                     DownloadSpace.TranslateWriteFailure(ex, modelDirectory, spaceDescription)
                         is { } full
                     && !ReferenceEquals(full, ex)
@@ -664,6 +654,31 @@ public sealed class WhisperCppPlugin
         finally
         {
             _downloadGate.Release();
+        }
+    }
+
+    /// <summary>Limits one wait for the server, so slow disk writes don't count as a stall.</summary>
+    private async Task<T> WithStallLimitAsync<T>(Func<CancellationToken, Task<T>> receive, CancellationToken ct)
+    {
+        using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var received = receive(stall.Token);
+        try
+        {
+            return await received.WaitAsync(DownloadStallLimit, CancellationToken.None);
+        }
+        catch (TimeoutException ex)
+        {
+            if (received.IsCompleted)
+                return await received;
+
+            // Canceling can close the connection, so only do it once the wait has counted as a stall.
+            await stall.CancelAsync();
+            await ((Task)received).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            // ReSharper disable once MergeIntoPattern -- a pattern may read Result first, which throws after a cancellation.
+            if (received.IsCompletedSuccessfully && received.Result is IAsyncDisposable lateResponse)
+                await lateResponse.DisposeAsync();
+            ct.ThrowIfCancellationRequested();
+            throw new TimeoutException(DownloadStalledMessage(), ex);
         }
     }
 
