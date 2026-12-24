@@ -1114,6 +1114,44 @@ public sealed class SherpaOnnxChunkingTests
         AssertTimingsValid(result, audio);
     }
 
+    [Theory]
+    [InlineData("Johnson<unk> Johnson", "Johnson<unk> Johnson after", "before Johnson<unk> Johnson after")]
+    // Restates only part of the words after the cut.
+    [InlineData("Johnson<unk> Johnson", "Johnson<unk> Jensen", "before Johnson<unk> Jensen")]
+    // The text kept the space.
+    [InlineData("Johnson <unk> Johnson", "Johnson <unk> Johnson after", "before Johnson <unk> Johnson after")]
+    public void Transducer_FallbackAfterAnUnknownToken_KeepsTheSharedPhraseOnce(
+        string phrase,
+        string untimedText,
+        string expected
+    )
+    {
+        var audio = Speech(20 * SampleRate);
+        var cut = SherpaDecodeCoordinator.PlanChunks(audio, false)[0].OwnedEnd / (double)SampleRate;
+        var index = 0;
+        var coordinator = new SherpaDecodeCoordinator(_ =>
+            index++ == 0
+                ? new SherpaDecodeChunk(
+                    "before " + phrase,
+                    [" before", " Johnson", " ", "<unk>", " Johnson"],
+                    [
+                        (float)(cut - 1.0),
+                        (float)(cut - 0.4),
+                        (float)(cut + 0.05),
+                        (float)(cut + 0.05),
+                        (float)(cut + 0.15),
+                    ],
+                    [0.25f, 0.3f, 0.05f, 0.05f, 0.2f]
+                )
+                : new SherpaDecodeChunk(untimedText)
+        );
+
+        var result = coordinator.Decode(audio, parseCanaryPayload: false, CancellationToken.None);
+
+        Assert.Equal(expected, result.Text);
+        Assert.Empty(result.TokenTimings);
+    }
+
     [Fact]
     public void Transducer_TokensThatDoNotSpellTheText_FallBackToText()
     {
