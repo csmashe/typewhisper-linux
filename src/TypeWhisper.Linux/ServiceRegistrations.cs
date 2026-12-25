@@ -228,6 +228,7 @@ internal static class ServiceRegistrations
         services.AddSingleton<ISetupTask, KwinActiveWindowSetupTask>();
         services.AddSingleton<ISetupTask, FfmpegSetupTask>();
         services.AddSingleton<TrayIconService>();
+        services.AddSingleton<RecorderIndicatorService>();
         services.AddSingleton<OverlayCoordinator>();
         services.AddSingleton<SentryTelemetryService>();
         services.AddSingleton<LocalDiagnosticLogService>();

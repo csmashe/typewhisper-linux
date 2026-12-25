@@ -19,7 +19,12 @@ public sealed record WebhookConfig
 {
     public Guid Id { get; init; } = Guid.NewGuid();
     public string Name { get; init; } = "";
+    /// <summary>
+    /// Held in memory only once <see cref="UrlSecretReference"/> is set: destination URLs often carry
+    /// their own access token, so they live in the secret store and webhooks.json keeps them empty.
+    /// </summary>
     public string Url { get; init; } = "";
+    public string? UrlSecretReference { get; init; }
     public string HttpMethod { get; init; } = "POST";
     public Dictionary<string, string> HeaderSecretReferences { get; init; } = [];
     [JsonIgnore]
@@ -75,6 +80,8 @@ internal sealed class WebhookStore
         public Guid Id { get; init; } = Guid.NewGuid();
         public string Name { get; init; } = "";
         public string Url { get; init; } = "";
+        // ReSharper disable once UnusedAutoPropertyAccessor.Local -- set by System.Text.Json deserialization via reflection.
+        public string? UrlSecretReference { get; init; }
         public string HttpMethod { get; init; } = "POST";
         public Dictionary<string, string> HeaderSecretReferences { get; init; } = [];
         public Dictionary<string, string> Headers { get; init; } = [];
@@ -90,6 +97,7 @@ internal sealed class WebhookStore
                 Id = Id,
                 Name = Name,
                 Url = Url,
+                UrlSecretReference = UrlSecretReference,
                 HttpMethod = HttpMethod,
                 HeaderSecretReferences = new Dictionary<string, string>(
                     HeaderSecretReferences,
@@ -149,7 +157,8 @@ internal sealed class WebhookStore
     }
 
     /// <summary>
-    /// Persists the supplied configs, creating the data directory if needed.
+    /// Persists the supplied configs, creating the data directory if needed. A URL
+    /// kept in the secret store is written empty.
     /// Writes through a sibling temp file and renames it over the target so a
     /// crash or kill mid-write can't truncate webhooks.json. The temp file is
     /// created with 0600 permissions before the rename.
@@ -159,7 +168,10 @@ internal sealed class WebhookStore
         var dir = Path.GetDirectoryName(_configPath)!;
         Directory.CreateDirectory(dir);
 
-        var json = JsonSerializer.Serialize(configs.ToList(), s_jsonOptions);
+        var json = JsonSerializer.Serialize(
+            configs.Select(config => config.UrlSecretReference is null ? config : config with { Url = "" }).ToList(),
+            s_jsonOptions
+        );
         var tempPath = _configPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
         try
@@ -254,6 +266,9 @@ public sealed class WebhookService : IDisposable
     // thread A would write its older snapshot last and clobber B's state on
     // disk while memory still reflects B's mutation.
     private readonly Lock _saveLock = new();
+    // URL secret references whose failed read was already logged, so a locked
+    // secret store doesn't log on every delivery.
+    private readonly HashSet<string> _unreadableUrlReferences = new(StringComparer.Ordinal);
     private bool _loadSucceeded;
 
     public ObservableCollection<WebhookConfig> Webhooks { get; } = [];
@@ -499,7 +514,9 @@ public sealed class WebhookService : IDisposable
         );
 
     private static bool IsSameDestination(WebhookConfig current, WebhookConfig original) =>
-        current.Url == original.Url
+        // A URL read again from the secret store keeps its reference.
+        (current.Url == original.Url
+            || (current.UrlSecretReference is not null && current.UrlSecretReference == original.UrlSecretReference))
         && current.HttpMethod == original.HttpMethod
         && current.HeaderSecretReferences.Count == original.HeaderSecretReferences.Count
         && current.HeaderSecretReferences.All(pair =>
@@ -535,6 +552,16 @@ public sealed class WebhookService : IDisposable
             bool retryable;
             try
             {
+                // The URL could not be read from the secret store at activation.
+                if (current is { Url.Length: 0, UrlSecretReference: { } urlReference })
+                {
+                    await RecoverUrlAsync(current.Id, urlReference, deadline);
+                    // Settings may have changed while the secret was read.
+                    current = SnapshotWebhooks().FirstOrDefault(candidate => candidate.Id == webhook.Id);
+                    if (current is null || !stillWanted(current))
+                        return null;
+                }
+
                 (outcome, statusCode, retryable) = await SendOnceAsync(current, json, deadline);
             }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested)
@@ -591,6 +618,10 @@ public sealed class WebhookService : IDisposable
         var method = webhook.HttpMethod.Equals("PUT", StringComparison.OrdinalIgnoreCase)
             ? HttpMethod.Put
             : HttpMethod.Post;
+
+        // The URL could not be read from the secret store at activation.
+        if (webhook.Url.Length == 0)
+            return (DeliveryOutcome.Failed, null, false);
 
         try
         {
@@ -741,6 +772,153 @@ public sealed class WebhookService : IDisposable
         }
     }
 
+    internal async Task LoadStoredUrlsAsync()
+    {
+        List<WebhookConfig> stored;
+        lock (_webhooksLock)
+            stored = Webhooks.ToList();
+
+        if (stored.All(config => config.UrlSecretReference is null))
+            return;
+
+        var resolved = new List<WebhookConfig>(stored.Count);
+        foreach (var config in stored)
+        {
+            resolved.Add(
+                config.UrlSecretReference is { } reference
+                    ? config with { Url = await LoadUrlAsync(reference, CancellationToken.None) }
+                    : config
+            );
+        }
+
+        lock (_webhooksLock)
+        {
+            Webhooks.Clear();
+            foreach (var config in resolved)
+                Webhooks.Add(config);
+        }
+    }
+
+    /// <summary>
+    /// Reads a URL that could not be read at activation and keeps it for
+    /// later deliveries.
+    /// </summary>
+    private async Task RecoverUrlAsync(Guid id, string reference, CancellationToken ct)
+    {
+        var url = await LoadUrlAsync(reference, ct);
+        if (url.Length == 0)
+            return;
+
+        lock (_webhooksLock)
+        {
+            for (var i = 0; i < Webhooks.Count; i++)
+            {
+                if (Webhooks[i] is not { Url.Length: 0 } current || current.Id != id || current.UrlSecretReference != reference)
+                    continue;
+
+                Webhooks[i] = current with { Url = url };
+                break;
+            }
+        }
+    }
+
+    private async Task<string> LoadUrlAsync(string reference, CancellationToken ct)
+    {
+        string problem;
+        try
+        {
+            if (await _host.LoadSecretAsync(reference).WaitAsync(ct) is { Length: > 0 } url)
+            {
+                lock (_unreadableUrlReferences)
+                    _unreadableUrlReferences.Remove(reference);
+                return url;
+            }
+
+            problem = "A webhook destination URL is missing from the secret store. Enter it again.";
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            problem = $"A webhook destination URL could not be read from the secret store: {ex.Message}";
+        }
+
+        bool firstFailure;
+        lock (_unreadableUrlReferences)
+            firstFailure = _unreadableUrlReferences.Add(reference);
+        if (firstFailure)
+            _host.Log(PluginLogLevel.Warning, problem);
+
+        return "";
+    }
+
+    /// <summary>
+    /// Moves URLs saved before they went to the secret store. The settings write
+    /// that drops them is the commit point; when the secret store is unavailable
+    /// they stay in webhooks.json and the move is retried on the next activation.
+    /// </summary>
+    internal async Task EncryptPlaintextUrlsAsync()
+    {
+        List<WebhookConfig> previous;
+        lock (_webhooksLock)
+            previous = Webhooks.ToList();
+
+        if (!previous.Any(IsPlaintextUrl))
+            return;
+
+        var staged = new List<string>();
+        try
+        {
+            var migrated = new List<WebhookConfig>(previous.Count);
+            foreach (var config in previous)
+            {
+                if (!IsPlaintextUrl(config))
+                {
+                    migrated.Add(config);
+                    continue;
+                }
+
+                var reference = WebhookPlugin.NewUrlSecretReference(config.Id);
+                await _host.StoreSecretAsync(reference, config.Url);
+                staged.Add(reference);
+                migrated.Add(config with { UrlSecretReference = reference });
+            }
+
+            Save(migrated);
+            lock (_webhooksLock)
+            {
+                Webhooks.Clear();
+                foreach (var config in migrated)
+                    Webhooks.Add(config);
+            }
+        }
+        catch (Exception ex)
+        {
+            foreach (var reference in staged)
+                await TryDeleteSecretAsync(_host, reference);
+            _host.Log(
+                PluginLogLevel.Warning,
+                $"Webhook URLs could not be moved to the secret store and stay in webhooks.json until the next start: {ex.Message}"
+            );
+        }
+    }
+
+    private static bool IsPlaintextUrl(WebhookConfig config) =>
+        config.UrlSecretReference is null && config.Url.Length > 0;
+
+    internal static async Task TryDeleteSecretAsync(IPluginHostServices host, string reference)
+    {
+        try
+        {
+            await host.DeleteSecretAsync(reference);
+        }
+        catch (Exception ex)
+        {
+            host.Log(
+                PluginLogLevel.Warning,
+                $"Failed to delete obsolete webhook secret: {ex.Message}"
+            );
+        }
+    }
+
     private void Load(bool protectExistingFile)
     {
         List<WebhookConfig> loaded;
@@ -810,6 +988,7 @@ public sealed class WebhookPlugin
         IPluginLocalizationAware
 {
     internal const string StoredHeaderPlaceholder = "<stored securely>";
+    internal const string StoredSecretPlaceholder = StoredHeaderPlaceholder;
     internal const string AllProfilesMode = "all";
     internal const string ListedProfilesMode = "listed";
     private const string TestActionPrefix = "test:";
@@ -837,28 +1016,40 @@ public sealed class WebhookPlugin
 
     public async Task ActivateAsync(IPluginHostServices host)
     {
-        Host = host;
-        // Single canonical data dir: prefer the one set via SetDataDirectory
-        // (called by the loader before ActivateAsync); fall back to the host's
-        // value for hosts that don't drive IPluginDataLocationAware. Threading
-        // the same string through WebhookService and ResolveDataDir() keeps
-        // the live service and any on-disk fallback path reading/writing the
-        // same webhooks.json.
-        _dataDirectory ??= host.PluginDataDirectory;
-        var service = _createService(host, _dataDirectory);
+        // The migrations below rewrite the whole webhook list after awaiting the
+        // secret store, so a settings save must wait until they are done.
+        await _settingsSaveLock.WaitAsync();
         try
         {
-            await service.MigrateLegacyHeadersAsync();
-            Service = service;
-            _subscription = host.EventBus.Subscribe<TranscriptionCompletedEvent>(
-                OnTranscriptionCompleted
-            );
+            Host = host;
+            // Single canonical data dir: prefer the one set via SetDataDirectory
+            // (called by the loader before ActivateAsync); fall back to the host's
+            // value for hosts that don't drive IPluginDataLocationAware. Threading
+            // the same string through WebhookService and ResolveDataDir() keeps
+            // the live service and any on-disk fallback path reading/writing the
+            // same webhooks.json.
+            _dataDirectory ??= host.PluginDataDirectory;
+            var service = _createService(host, _dataDirectory);
+            try
+            {
+                await service.MigrateLegacyHeadersAsync();
+                await service.LoadStoredUrlsAsync();
+                await service.EncryptPlaintextUrlsAsync();
+                Service = service;
+                _subscription = host.EventBus.Subscribe<TranscriptionCompletedEvent>(
+                    OnTranscriptionCompleted
+                );
+            }
+            catch
+            {
+                service.Dispose();
+                Host = null;
+                throw;
+            }
         }
-        catch
+        finally
         {
-            service.Dispose();
-            Host = null;
-            throw;
+            _settingsSaveLock.Release();
         }
     }
 
@@ -995,7 +1186,10 @@ public sealed class WebhookPlugin
                 new Dictionary<string, string?>
                 {
                     ["name"] = c.Name,
-                    ["url"] = c.Url,
+                    // Unresolved when the plugin is inactive or the secret store could not be read.
+                    ["url"] = c.Url.Length == 0 && c.UrlSecretReference is not null
+                        ? StoredSecretPlaceholder
+                        : c.Url,
                     ["method"] = c.HttpMethod,
                     ["headers"] = SerializeStoredHeaders(c),
                     ["profileMode"] = c.AllProfiles ? AllProfilesMode : ListedProfilesMode,
@@ -1032,15 +1226,19 @@ public sealed class WebhookPlugin
                 return Fail(label, Loc.L("Settings.NameRequired"));
 
             var url = (Get(item, "url") ?? "").Trim();
-            if (
-                !Uri.TryCreate(url, UriKind.Absolute, out var parsedUrl)
-                || (parsedUrl.Scheme != Uri.UriSchemeHttp && parsedUrl.Scheme != Uri.UriSchemeHttps)
-                || string.IsNullOrEmpty(parsedUrl.Host)
-            )
-                return Fail(label, Loc.L("Settings.UrlInvalid"));
-            // HttpClient ignores URL credentials, and webhooks.json would hold them in plain text.
-            if (parsedUrl.UserInfo.Length > 0)
-                return Fail(label, Loc.L("Settings.UrlCredentials"));
+            // The placeholder is resolved against the saved webhook below.
+            if (url != StoredSecretPlaceholder)
+            {
+                if (
+                    !Uri.TryCreate(url, UriKind.Absolute, out var parsedUrl)
+                    || (parsedUrl.Scheme != Uri.UriSchemeHttp && parsedUrl.Scheme != Uri.UriSchemeHttps)
+                    || string.IsNullOrEmpty(parsedUrl.Host)
+                )
+                    return Fail(label, Loc.L("Settings.UrlInvalid"));
+                // HttpClient ignores URL credentials.
+                if (parsedUrl.UserInfo.Length > 0)
+                    return Fail(label, Loc.L("Settings.UrlCredentials"));
+            }
 
             var rawMethod = (Get(item, "method") ?? "").Trim();
             if (
@@ -1130,10 +1328,34 @@ public sealed class WebhookPlugin
 
             var configs = new List<WebhookConfig>(parsedItems.Count);
             var pendingSecretWrites = new List<(string Reference, string Value)>();
+            var pendingUrlWrites = new List<PendingUrlWrite>();
 
             foreach (var parsedItem in parsedItems)
             {
                 existingById.TryGetValue(parsedItem.Config.Id, out var existingConfig);
+                var url = parsedItem.Config.Url;
+                string? urlReference;
+                if (url == StoredSecretPlaceholder)
+                {
+                    if (existingConfig?.UrlSecretReference is null)
+                        return Fail(parsedItem.Config.Name, Loc.L("Settings.UrlInvalid"));
+
+                    url = existingConfig.Url;
+                    urlReference = existingConfig.UrlSecretReference;
+                }
+                else if (existingConfig is { UrlSecretReference: { } savedReference } && existingConfig.Url == url)
+                {
+                    urlReference = savedReference;
+                }
+                else
+                {
+                    // A fresh name per write, so a failed save never changes the saved URL's secret.
+                    urlReference = NewUrlSecretReference(parsedItem.Config.Id);
+                    pendingUrlWrites.Add(
+                        new PendingUrlWrite(configs.Count, urlReference, url, KeepsPlaintext: existingConfig?.Url == url)
+                    );
+                }
+
                 var references = new Dictionary<string, string>(
                     StringComparer.OrdinalIgnoreCase
                 );
@@ -1167,10 +1389,8 @@ public sealed class WebhookPlugin
                     }
                     else
                     {
-                        reference = GetHeaderSecretReference(
-                            parsedItem.Config.Id,
-                            header.Key
-                        );
+                        // A fresh name per write, so a failed save never changes a saved header's secret.
+                        reference = NewHeaderSecretReference(parsedItem.Config.Id, header.Key);
                         pendingSecretWrites.Add((reference, header.Value));
                     }
 
@@ -1180,23 +1400,29 @@ public sealed class WebhookPlugin
                 configs.Add(
                     parsedItem.Config with
                     {
+                        Url = url,
+                        UrlSecretReference = urlReference,
                         HeaderSecretReferences = references,
                     }
                 );
             }
 
-            var newReferences = configs
-                .SelectMany(config => config.HeaderSecretReferences.Values)
-                .ToHashSet(StringComparer.Ordinal);
-            var obsoleteReferences = existing
-                .SelectMany(config => config.HeaderSecretReferences.Values)
-                .Where(reference => !newReferences.Contains(reference))
-                .Distinct(StringComparer.Ordinal)
+            var host = Host;
+            var obsoleteReferences = SecretReferences(existing)
+                .Except(SecretReferences(configs), StringComparer.Ordinal)
                 .ToList();
-
+            var storedUrlReferences = existing
+                .Select(config => config.UrlSecretReference)
+                .OfType<string>()
+                .ToHashSet(StringComparer.Ordinal);
+            // Without a host a replaced URL's secret stays behind in the encrypted store, so a
+            // disabled plugin's webhooks can still be changed or removed.
             if (
-                Host is null
-                && (pendingSecretWrites.Count > 0 || obsoleteReferences.Count > 0)
+                host is null
+                && (
+                    pendingSecretWrites.Count > 0
+                    || obsoleteReferences.Any(reference => !storedUrlReferences.Contains(reference))
+                )
             )
             {
                 throw new InvalidOperationException(
@@ -1204,27 +1430,48 @@ public sealed class WebhookPlugin
                 );
             }
 
-            foreach (var (reference, value) in pendingSecretWrites)
-                await Host!.StoreSecretAsync(reference, value);
-
-            if (Service is not null)
-                Service.ReplaceAll(configs);
-            else
-                new WebhookStore(ResolveDataDir()).Save(configs);
-
-            foreach (var reference in obsoleteReferences)
+            var staged = new List<string>();
+            try
             {
-                try
+                foreach (var (reference, value) in pendingSecretWrites)
                 {
-                    await Host!.DeleteSecretAsync(reference);
+                    await host!.StoreSecretAsync(reference, value);
+                    staged.Add(reference);
                 }
-                catch (Exception ex)
+
+                foreach (var write in pendingUrlWrites)
                 {
-                    Host!.Log(
-                        PluginLogLevel.Warning,
-                        $"Failed to delete obsolete webhook header secret: {ex.Message}"
-                    );
+                    try
+                    {
+                        if (host is null)
+                            throw new InvalidOperationException("The secret store is unavailable.");
+                        await host.StoreSecretAsync(write.Reference, write.Url);
+                        staged.Add(write.Reference);
+                    }
+                    catch (Exception ex) when ((write.KeepsPlaintext || host is null) && ex is not OperationCanceledException)
+                    {
+                        // A pre-move URL, or one saved while inactive, stays in webhooks.json until
+                        // activation moves it; an active plugin never writes a new URL in plain text.
+                        configs[write.Index] = configs[write.Index] with { UrlSecretReference = null };
+                    }
                 }
+
+                if (Service is not null)
+                    Service.ReplaceAll(configs);
+                else
+                    new WebhookStore(ResolveDataDir()).Save(configs);
+            }
+            catch
+            {
+                foreach (var reference in staged)
+                    await WebhookService.TryDeleteSecretAsync(host!, reference);
+                throw;
+            }
+
+            if (host is not null)
+            {
+                foreach (var reference in obsoleteReferences)
+                    await WebhookService.TryDeleteSecretAsync(host, reference);
             }
         }
         catch (Exception ex)
@@ -1366,6 +1613,18 @@ public sealed class WebhookPlugin
         Dictionary<string, string> HeaderValues
     );
 
+    private sealed record PendingUrlWrite(int Index, string Reference, string Url, bool KeepsPlaintext);
+
+    private static IEnumerable<string> SecretReferences(IEnumerable<WebhookConfig> configs) =>
+        configs.SelectMany(config =>
+            config.UrlSecretReference is { } url
+                ? config.HeaderSecretReferences.Values.Append(url)
+                : config.HeaderSecretReferences.Values
+        );
+
+    internal static string NewUrlSecretReference(Guid webhookId) =>
+        $"webhook-url:{webhookId:N}:{Guid.NewGuid():N}";
+
     private static string? Get(PluginCollectionItem item, string key) =>
         item.Values.GetValueOrDefault(key);
 
@@ -1380,6 +1639,9 @@ public sealed class WebhookPlugin
 
     internal static string GetHeaderSecretReference(Guid webhookId, string headerName) =>
         $"webhook-header:{webhookId:N}:{NormalizeHeaderName(headerName)}";
+
+    internal static string NewHeaderSecretReference(Guid webhookId, string headerName) =>
+        $"{GetHeaderSecretReference(webhookId, headerName)}:{Guid.NewGuid():N}";
 
     private static string NormalizeHeaderName(string headerName) =>
         headerName.Trim().ToLowerInvariant();

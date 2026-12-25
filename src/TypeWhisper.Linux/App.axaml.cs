@@ -188,6 +188,7 @@ public class App : Application
             // GeneralSection's close-to-tray binding latches (the probe raises no PropertyChanged).
             var tray = services.GetRequiredService<TrayIconService>();
             tray.Initialize();
+            services.GetRequiredService<RecorderIndicatorService>().Initialize();
             BootTrace.Stage("tray.Initialize");
 
             var main = services.GetRequiredService<MainWindow>();
@@ -1697,7 +1698,9 @@ public class App : Application
                 {
                     var modelManager = services.GetRequiredService<ModelManagerService>();
                     modelManager.MigrateSettings();
-                    ModelManagerService.MigrateProfiles(services.GetRequiredService<IProfileService>());
+                    var profiles = services.GetRequiredService<IProfileService>();
+                    ModelManagerService.MigrateProfiles(profiles);
+                    modelManager.ApplyOneTimeModelMoves(profiles);
                     return Task.CompletedTask;
                 },
                 Required: false

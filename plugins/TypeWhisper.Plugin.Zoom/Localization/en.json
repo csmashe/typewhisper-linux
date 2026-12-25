@@ -1,0 +1,17 @@
+{
+  "Settings.ApiKey": "API key",
+  "Settings.ApiKeyDescription": "Create a key at zoom.ai under Configure > API Keys. Zoom bills usage in Build Credits. Validate checks the key without sending audio or using credits.",
+  "Settings.TranscriptionModel": "Transcription model",
+  "Settings.ModelDescription": "Scribe Multilingual takes English, German, Spanish, French, Italian, Portuguese, Japanese, Korean, Chinese and Arabic, and detects the language when none is set; it does not use dictionary terms. Scribe Single Language uses Zoom's model for the dictation language, with dictionary terms, in the same languages except Korean; without a dictation language, Scribe Multilingual detects it. Scribe English Pro is Zoom's most accurate English model, with dictionary terms; other languages go to Scribe Multilingual.",
+  "Settings.TranscriptionMode": "Transcription",
+  "Settings.TranscriptionModeDescription": "Live streams dictations to Zoom while you speak and shows live text; the final text is usually ready half a second after you stop. Recordings, files and dictations without live text are sent when they end. After recording sends every recording to Zoom when you stop; the text is usually ready in about a second. Zoom shows no live text then, unless Online batch live preview is on, which also sends the recording while you speak.",
+  "Settings.TranscriptionMode.Live": "Live (streams while you speak)",
+  "Settings.TranscriptionMode.Batch": "After recording",
+  "Settings.EnterApiKey": "Enter an API key first.",
+  "Settings.ApiKeyValid": "Connection verified. The API key is valid.",
+  "Settings.ApiKeyInvalid": "API key is invalid.",
+  "Settings.CheckFailed": "Could not check the API key: {0}",
+  "Settings.NotConfiguredApiKeyRequired": "Plugin not configured. API key required.",
+  "Manifest.Name": "Zoom Scribe",
+  "Manifest.Description": "Cloud transcription with Zoom Scribe: a multilingual model for ten languages, single-language models with dictionary terms, English Pro, and live streaming for dictations. Requires an API key from Zoom AI Services."
+}

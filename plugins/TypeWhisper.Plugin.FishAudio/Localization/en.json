@@ -1,0 +1,16 @@
+{
+  "Settings.ApiKey": "API key",
+  "Settings.ApiKeyDescription": "Create a key at fish.audio under API Keys. Fish Audio bills transcription from your API credit.",
+  "Settings.TranscriptionMode": "Transcription",
+  "Settings.TranscriptionModeDescription": "Live streams dictations to Transcribe Stream 2 while you speak and shows a live preview; the final text is usually ready a fraction of a second after you stop. Recordings, files and dictations without a preview go to Transcribe 2 Pro when they end. After recording sends every recording to Transcribe 2 Pro when you stop and does not stream to Fish Audio.",
+  "Settings.ModeLive": "Live",
+  "Settings.ModeBatch": "After recording",
+  "Settings.EnterApiKey": "Enter an API key first.",
+  "Settings.ApiKeyValid": "API key is valid.",
+  "Settings.ApiKeyInvalid": "Fish Audio rejected the API key.",
+  "Settings.ApiKeyNoSpeechScope": "This API key may not use speech to text. Give it the stt:write scope at fish.audio.",
+  "Settings.CheckFailed": "Could not check the API key: {0}",
+  "Settings.NotConfigured": "Configure a Fish Audio API key first.",
+  "Manifest.Name": "Fish Audio",
+  "Manifest.Description": "Cloud transcription with Fish Audio: Transcribe 2 Pro for recordings and files, Transcribe Stream 2 for live dictation, in 29 languages with dictionary terms. Requires an API key from Fish Audio."
+}
