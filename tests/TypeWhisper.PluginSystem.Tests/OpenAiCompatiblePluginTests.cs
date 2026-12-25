@@ -1002,6 +1002,87 @@ public sealed class OpenAiCompatiblePluginTests
         Assert.Equal(host.Localization.GetString(expectedKey), validation.Message);
     }
 
+    // [::ffff:127.0.0.2] reaches this computer but, like a LAN address, isn't a loopback URL, so the key is withheld.
+    [Theory]
+    [MemberData(nameof(Rejections))]
+    public async Task RejectedRequest_BlamesTheKeyOnlyWhenItWasSent(string request, bool profile, int status, bool withheld)
+    {
+        using var server = new System.Net.Sockets.TcpListener(IPAddress.Parse("127.0.0.2"), 0);
+        server.Start();
+        var keySeen = false;
+        var serverTask = Task.Run(async () =>
+        {
+            // ReSharper disable once AccessToDisposedClosure -- the test awaits this task before disposing the listener.
+            using var client = await server.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            while (await reader.ReadLineAsync() is { Length: > 0 } header)
+                keySeen |= header.Contains("saved-key", StringComparison.Ordinal);
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(
+                $"HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+            // Closing with an unread request body would reset the connection before the client sees the status.
+            await reader.ReadToEndAsync();
+        });
+        var baseUrl = $"http://{(withheld ? "[::ffff:127.0.0.2]" : "127.0.0.2")}:{((IPEndPoint)server.LocalEndpoint).Port}";
+        var textApi = request == "responses" ? "responses" : "chat-completions";
+        var mode = request.StartsWith("realtime", StringComparison.Ordinal) ? "realtime" : "batch";
+        var host = new TestPluginHostServices { Localization = OpenAiCompatibleLocalization() };
+        if (profile)
+        {
+            host.SetSetting("additionalProfiles", new List<OpenAiCompatibleProfile>
+            {
+                new() { Id = "openai-compatible-lan", Name = "LAN", BaseUrl = baseUrl, TextApi = textApi,
+                    TranscriptionMode = mode, SelectedModelId = "m1", SelectedLlmModelId = "m1" },
+            });
+            host.Secrets["api-key.openai-compatible-lan"] = "saved-key";
+        }
+        else
+        {
+            host.SetSetting("baseUrl", baseUrl);
+            host.SetSetting("selectedModel", "m1");
+            host.SetSetting("textApi", textApi);
+            host.SetSetting("transcriptionMode", mode);
+            host.Secrets["api-key"] = "saved-key";
+        }
+        using var sut = new OpenAiCompatiblePlugin();
+        await sut.ActivateAsync(host);
+        var llm = profile ? Assert.Single(sut.AdditionalLlmProviders) : sut;
+        var stt = profile ? Assert.Single(sut.AdditionalTranscriptionEngines) : sut;
+
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => request switch
+        {
+            "batch" or "realtime-recorded" => stt.TranscribeAsync([], null, false, null, CancellationToken.None),
+            "realtime-live" => stt.StartStreamingAsync(null, CancellationToken.None),
+            _ => ProcessTextOptionsAsync(llm, request == "chat-streaming"),
+        });
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(!withheld, keySeen);
+        if (withheld)
+        {
+            Assert.Equal(host.Localization.GetString("Settings.ApiKeyWithheldRejected"), error.Message);
+            var failure = Assert.IsType<PluginRequestException>(error);
+            Assert.Equal(status, failure.HttpStatusCode);
+            Assert.Equal(status == 401 ? PluginRequestFailureKind.Authentication : PluginRequestFailureKind.Permission,
+                failure.FailureKind);
+        }
+        else if (mode == "realtime")
+            Assert.Contains($"'{status}'", error.Message);
+        else
+            Assert.StartsWith(status == 401 ? "Invalid API key" : "API error 403", error.Message);
+    }
+
+    public static TheoryData<string, bool, int, bool> Rejections()
+    {
+        var data = new TheoryData<string, bool, int, bool>();
+        foreach (var request in new[] { "batch", "realtime-live", "realtime-recorded", "chat", "chat-streaming", "responses" })
+            foreach (var profile in new[] { false, true })
+                foreach (var status in new[] { 401, 403 })
+                    foreach (var withheld in new[] { true, false })
+                        data.Add(request, profile, status, withheld);
+        return data;
+    }
+
     [Theory]
     [InlineData("http://localhost:11434")]
     [InlineData("https://api.example.com")]

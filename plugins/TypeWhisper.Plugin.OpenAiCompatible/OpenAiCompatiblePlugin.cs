@@ -6,6 +6,7 @@
 
 using System.Globalization;
 using System.Net;
+using System.Net.WebSockets;
 using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
@@ -214,7 +215,8 @@ public sealed class OpenAiCompatiblePlugin
         CancellationToken ct
     )
     {
-        if (string.IsNullOrEmpty(BaseUrl))
+        var (baseUrl, apiKey) = (BaseUrl, ApiKey);
+        if (string.IsNullOrEmpty(baseUrl))
             throw new PluginRequestException(Loc.L("Settings.ServerUrlNotConfigured"), PluginRequestFailureKind.Configuration);
         if (string.IsNullOrEmpty(SelectedModelId))
             throw new PluginRequestException(Loc.L("Settings.NoTranscriptionModelSelected"), PluginRequestFailureKind.Configuration);
@@ -224,14 +226,14 @@ public sealed class OpenAiCompatiblePlugin
         {
             if (translate)
                 throw new PluginRequestException(Loc.L("Settings.RealtimeNoTranslation"), PluginRequestFailureKind.Configuration);
-            return await TranscribeRealtimeAsync(BaseUrl!, _apiVersion, ApiKey, SelectedModelId!, _realtimeProtocol,
+            return await TranscribeRealtimeAsync(baseUrl, _apiVersion, apiKey, SelectedModelId!, _realtimeProtocol,
                 wavAudio, hints, prompt, ct);
         }
 
-        var endpoint = BatchUri(BaseUrl!, _apiVersion, _batchEndpoint, SelectedModelId!, translate);
-        return await RunNonLlmRequestAsync(token => OpenAiTranscriptionHelper.TranscribeAsync(
-            ClientFor(BaseUrl),
-            BaseUrl!,
+        var endpoint = BatchUri(baseUrl, _apiVersion, _batchEndpoint, SelectedModelId!, translate);
+        return await RunNonLlmRequestAsync(baseUrl, apiKey, token => OpenAiTranscriptionHelper.TranscribeAsync(
+            ClientFor(baseUrl),
+            baseUrl,
             "",
             SelectedModelId!,
             wavAudio,
@@ -240,7 +242,7 @@ public sealed class OpenAiCompatiblePlugin
             _batchEndpoint == "deployment-scoped" || _apiVersion.Length > 0 ? "json" : "verbose_json",
             prompt,
             endpointOverride: endpoint,
-            requestHeaders: AuthenticationHeaders(endpoint, ApiKey),
+            requestHeaders: AuthenticationHeaders(endpoint, apiKey),
             ct: token
         ), ct);
     }
@@ -271,9 +273,16 @@ public sealed class OpenAiCompatiblePlugin
 
         var endpoint = RealtimeUri(baseUrl, apiVersion);
         // Server VAD commits per utterance so live partials arrive before the user stops.
-        return await OpenAiRealtimeStreamingSession.ConnectAsync(
-            endpoint, AuthenticationHeaders(endpoint, apiKey), modelId, languageHints, prompt,
-            useServerVad: true, realtimeProtocol, ct, _transportFactory);
+        try
+        {
+            return await OpenAiRealtimeStreamingSession.ConnectAsync(
+                endpoint, AuthenticationHeaders(endpoint, apiKey), modelId, languageHints, prompt,
+                useServerVad: true, realtimeProtocol, ct, _transportFactory);
+        }
+        catch (Exception ex) when (WithheldKeyRejection(baseUrl, apiKey, ex) is { } rejection)
+        {
+            throw rejection;
+        }
     }
 
     // Recorded audio on a realtime endpoint goes over the same WebSocket; there is no batch route.
@@ -282,7 +291,7 @@ public sealed class OpenAiCompatiblePlugin
         byte[] wavAudio, IReadOnlyList<string> languageHints, string? prompt, CancellationToken ct)
     {
         var endpoint = RealtimeUri(baseUrl, apiVersion);
-        return RunNonLlmRequestAsync(token => OpenAiRealtimeStreamingSession.TranscribeWavAsync(
+        return RunNonLlmRequestAsync(baseUrl, apiKey, token => OpenAiRealtimeStreamingSession.TranscribeWavAsync(
             endpoint, AuthenticationHeaders(endpoint, apiKey), modelId, wavAudio, languageHints,
             prompt, realtimeProtocol, token, _transportFactory), ct);
     }
@@ -331,7 +340,8 @@ public sealed class OpenAiCompatiblePlugin
         CancellationToken ct
     )
     {
-        if (string.IsNullOrEmpty(BaseUrl))
+        var (baseUrl, apiKey) = (BaseUrl, ApiKey);
+        if (string.IsNullOrEmpty(baseUrl))
             throw new PluginRequestException(Loc.L("Settings.ServerUrlNotConfigured"), PluginRequestFailureKind.Configuration);
 
         var modelId = !string.IsNullOrEmpty(model) ? model : SelectedLlmModelId ?? "";
@@ -342,20 +352,24 @@ public sealed class OpenAiCompatiblePlugin
         try
         {
             if (_textApi == "responses")
-                return StripThinking(await CreateResponsesClient(BaseUrl!, _apiVersion, ApiKey).ProcessAsync(
+                return StripThinking(await CreateResponsesClient(baseUrl, _apiVersion, apiKey).ProcessAsync(
                     systemPrompt, userText, modelId, NullIfWhiteSpace(_reasoningEffort), timeout.Token,
                     _temperatureMode == "custom" && _reasoningEffort.Length == 0 ? _temperature : null));
 
             return await OpenAiChatHelper.SendChatCompletionAsync(
-                ClientFor(BaseUrl),
-                BaseUrl!,
+                ClientFor(baseUrl),
+                baseUrl,
                 "",
                 modelId,
                 systemPrompt,
                 userText,
-                BuildRequestOptions(BaseUrl!, _thinkingMode, _temperatureMode, _temperature, _apiVersion, ApiKey),
+                BuildRequestOptions(baseUrl, _thinkingMode, _temperatureMode, _temperature, _apiVersion, apiKey),
                 timeout.Token
             );
+        }
+        catch (Exception ex) when (WithheldKeyRejection(baseUrl, apiKey, ex) is { } rejection)
+        {
+            throw rejection;
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested)
         {
@@ -376,7 +390,8 @@ public sealed class OpenAiCompatiblePlugin
             yield break;
         }
 
-        if (string.IsNullOrEmpty(BaseUrl))
+        var (baseUrl, apiKey) = (BaseUrl, ApiKey);
+        if (string.IsNullOrEmpty(baseUrl))
             throw new PluginRequestException(Loc.L("Settings.ServerUrlNotConfigured"), PluginRequestFailureKind.Configuration);
 
         var modelId = !string.IsNullOrEmpty(model) ? model : SelectedLlmModelId ?? "";
@@ -385,13 +400,13 @@ public sealed class OpenAiCompatiblePlugin
 
         using var timeout = CreateLlmTimeout(_llmRequestTimeoutSeconds, ct);
         var source = OpenAiChatHelper.SendChatCompletionStreamingAsync(
-            ClientFor(BaseUrl),
-            BaseUrl!,
+            ClientFor(baseUrl),
+            baseUrl,
             "",
             modelId,
             systemPrompt,
             userText,
-            BuildRequestOptions(BaseUrl!, _thinkingMode, _temperatureMode, _temperature, _apiVersion, ApiKey),
+            BuildRequestOptions(baseUrl, _thinkingMode, _temperatureMode, _temperature, _apiVersion, apiKey),
             timeout.Token
         );
 
@@ -402,6 +417,10 @@ public sealed class OpenAiCompatiblePlugin
             try
             {
                 hasNext = await enumerator.MoveNextAsync();
+            }
+            catch (Exception ex) when (WithheldKeyRejection(baseUrl, apiKey, ex) is { } rejection)
+            {
+                throw rejection;
             }
             catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested)
             {
@@ -742,13 +761,18 @@ public sealed class OpenAiCompatiblePlugin
         _ => "default",
     };
 
-    private async Task<T> RunNonLlmRequestAsync<T>(Func<CancellationToken, Task<T>> request, CancellationToken ct)
+    private async Task<T> RunNonLlmRequestAsync<T>(
+        string baseUrl, string? apiKey, Func<CancellationToken, Task<T>> request, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(_nonLlmTimeout);
         try
         {
             return await request(timeout.Token);
+        }
+        catch (Exception ex) when (WithheldKeyRejection(baseUrl, apiKey, ex) is { } rejection)
+        {
+            throw rejection;
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested)
         {
@@ -873,6 +897,24 @@ public sealed class OpenAiCompatiblePlugin
 
     internal static bool WithholdsApiKey(Uri uri, string? key) =>
         !string.IsNullOrWhiteSpace(key) && !SendsApiKeyTo(uri);
+
+    // A server that rejects a request without the withheld key says nothing about the key itself.
+    private PluginRequestException? WithheldKeyRejection(string baseUrl, string? apiKey, Exception failure)
+    {
+        var status = failure switch
+        {
+            PluginRequestException request => request.HttpStatusCode,
+            WebSocketException { InnerException: HttpRequestException handshake } => (int?)handshake.StatusCode,
+            _ => null,
+        };
+        if (status is not (401 or 403) || !WithholdsApiKey(new Uri(baseUrl), apiKey))
+            return null;
+        return new PluginRequestException(
+            Loc.L("Settings.ApiKeyWithheldRejected"),
+            status == 401 ? PluginRequestFailureKind.Authentication : PluginRequestFailureKind.Permission,
+            status,
+            innerException: failure);
+    }
 
     // The shared helpers get an empty key: they add "Bearer <key>" whenever these headers carry no
     // Authorization, which would send a withheld key anyway.
@@ -1645,17 +1687,18 @@ public sealed class OpenAiCompatiblePlugin
         if (string.IsNullOrEmpty(profile.SelectedModelId))
             throw new PluginRequestException(Loc.L("Settings.NoTranscriptionModelSelected"), PluginRequestFailureKind.Configuration);
 
+        var apiKey = GetProfileApiKey(id);
         var hints = NormalizeLanguageHints(languageHints);
         if (UsesRealtime(profile.TranscriptionMode, profile.SelectedModelId))
         {
             if (translate)
                 throw new PluginRequestException(Loc.L("Settings.RealtimeNoTranslation"), PluginRequestFailureKind.Configuration);
-            return await TranscribeRealtimeAsync(profile.BaseUrl, profile.ApiVersion, GetProfileApiKey(id),
+            return await TranscribeRealtimeAsync(profile.BaseUrl, profile.ApiVersion, apiKey,
                 profile.SelectedModelId!, profile.RealtimeProtocol, wavAudio, hints, prompt, ct);
         }
 
         var endpoint = BatchUri(profile.BaseUrl, profile.ApiVersion, profile.BatchEndpoint, profile.SelectedModelId!, translate);
-        return await RunNonLlmRequestAsync(token => OpenAiTranscriptionHelper.TranscribeAsync(
+        return await RunNonLlmRequestAsync(profile.BaseUrl, apiKey, token => OpenAiTranscriptionHelper.TranscribeAsync(
             ClientFor(profile.BaseUrl),
             profile.BaseUrl,
             "",
@@ -1666,7 +1709,7 @@ public sealed class OpenAiCompatiblePlugin
             profile.BatchEndpoint == "deployment-scoped" || profile.ApiVersion.Length > 0 ? "json" : "verbose_json",
             prompt,
             endpointOverride: endpoint,
-            requestHeaders: AuthenticationHeaders(endpoint, GetProfileApiKey(id)),
+            requestHeaders: AuthenticationHeaders(endpoint, apiKey),
             ct: token
         ), ct);
     }
@@ -1687,11 +1730,12 @@ public sealed class OpenAiCompatiblePlugin
         if (string.IsNullOrEmpty(modelId))
             throw new PluginRequestException(Loc.L("Settings.NoLlmModelSelected"), PluginRequestFailureKind.Configuration);
 
+        var apiKey = GetProfileApiKey(id);
         using var timeout = CreateLlmTimeout(profile.LlmRequestTimeoutSeconds, ct);
         try
         {
             if (profile.TextApi == "responses")
-                return StripThinking(await CreateResponsesClient(profile.BaseUrl, profile.ApiVersion, GetProfileApiKey(id)).ProcessAsync(
+                return StripThinking(await CreateResponsesClient(profile.BaseUrl, profile.ApiVersion, apiKey).ProcessAsync(
                     systemPrompt, userText, modelId, NullIfWhiteSpace(profile.ReasoningEffort), timeout.Token,
                     profile is { TemperatureMode: "custom", ReasoningEffort.Length: 0 } ? profile.Temperature : null));
 
@@ -1702,9 +1746,13 @@ public sealed class OpenAiCompatiblePlugin
                 modelId,
                 systemPrompt,
                 userText,
-                BuildRequestOptions(profile.BaseUrl, ParseThinkingMode(profile.ThinkingMode), profile.TemperatureMode, profile.Temperature, profile.ApiVersion, GetProfileApiKey(id)),
+                BuildRequestOptions(profile.BaseUrl, ParseThinkingMode(profile.ThinkingMode), profile.TemperatureMode, profile.Temperature, profile.ApiVersion, apiKey),
                 timeout.Token
             );
+        }
+        catch (Exception ex) when (WithheldKeyRejection(profile.BaseUrl, apiKey, ex) is { } rejection)
+        {
+            throw rejection;
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested)
         {
@@ -1738,6 +1786,7 @@ public sealed class OpenAiCompatiblePlugin
         if (string.IsNullOrEmpty(modelId))
             throw new PluginRequestException(Loc.L("Settings.NoLlmModelSelected"), PluginRequestFailureKind.Configuration);
 
+        var apiKey = GetProfileApiKey(id);
         using var timeout = CreateLlmTimeout(profile.LlmRequestTimeoutSeconds, ct);
         var source = OpenAiChatHelper.SendChatCompletionStreamingAsync(
             ClientFor(profile.BaseUrl),
@@ -1746,7 +1795,7 @@ public sealed class OpenAiCompatiblePlugin
             modelId,
             systemPrompt,
             userText,
-            BuildRequestOptions(profile.BaseUrl, ParseThinkingMode(profile.ThinkingMode), profile.TemperatureMode, profile.Temperature, profile.ApiVersion, GetProfileApiKey(id)),
+            BuildRequestOptions(profile.BaseUrl, ParseThinkingMode(profile.ThinkingMode), profile.TemperatureMode, profile.Temperature, profile.ApiVersion, apiKey),
             timeout.Token
         );
 
@@ -1757,6 +1806,10 @@ public sealed class OpenAiCompatiblePlugin
             try
             {
                 hasNext = await enumerator.MoveNextAsync();
+            }
+            catch (Exception ex) when (WithheldKeyRejection(profile.BaseUrl, apiKey, ex) is { } rejection)
+            {
+                throw rejection;
             }
             catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested)
             {
