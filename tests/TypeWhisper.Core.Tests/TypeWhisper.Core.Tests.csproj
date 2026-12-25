@@ -38,5 +38,7 @@
                  Link="Shared/Net/DownloadSpace.cs" />
         <Compile Include="../../plugins/Shared/Net/InterProcessFileLock.cs"
                  Link="Shared/Net/InterProcessFileLock.cs" />
+        <Compile Include="../../plugins/Shared/Catalog/ModelCatalogAutoRefresh.cs"
+                 Link="Shared/Catalog/ModelCatalogAutoRefresh.cs" />
     </ItemGroup>
 </Project>

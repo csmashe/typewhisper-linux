@@ -1166,6 +1166,7 @@
   "Prompts.NoProvider": "Kein LLM-Anbieter konfiguriert",
   "Prompts.NoProviderConfigure": "Kein KI-Anbieter verfügbar. Hinterlegen Sie in den Erweiterungen einen API-Schlüssel oder melden Sie sich bei einer authentifizierten CLI an.",
   "Prompts.Provider": "Anbieter",
+  "Prompts.ModelNotListedFormat": "{0} (nicht in der Modellliste, {1} wird verwendet)",
   "Prompts.ProviderUnavailableFormat": "{0} (nicht verfügbar)",
   "Prompts.ProviderWarning": "Aktivieren Sie einen Anbieter in den Erweiterungen: API-Schlüssel hinterlegen oder bei einer authentifizierten CLI anmelden.",
   "Prompts.SaveFailed": "Prompt-Aktionen konnten nicht gespeichert werden: {0}",

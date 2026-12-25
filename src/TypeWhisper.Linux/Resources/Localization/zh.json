@@ -1166,6 +1166,7 @@
   "Prompts.NoProvider": "未配置LLM提供商",
   "Prompts.NoProviderConfigure": "没有可用的AI提供商。请在“扩展”中配置API密钥或登录已认证的CLI。",
   "Prompts.Provider": "提供商",
+  "Prompts.ModelNotListedFormat": "{0}（不在模型列表中，将使用{1}）",
   "Prompts.ProviderUnavailableFormat": "{0}（不可用）",
   "Prompts.ProviderWarning": "请在“扩展”中启用提供商：添加API密钥或登录已认证的CLI。",
   "Prompts.SaveFailed": "无法保存你的提示词操作：{0}",
