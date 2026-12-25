@@ -1141,6 +1141,59 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         };
     }
 
+    private const string CohereTranscribe2Migration = "cohere-transcribe-2";
+    private const string CoherePluginId = "com.typewhisper.cohere";
+    private const string Cohere032026 = "cohere-transcribe-03-2026";
+    private const string CohereTranscribe2 = "cohere-transcribe-2.0";
+
+    /// <summary>
+    ///     Moves saved Cohere Transcribe 03-2026 selections to Cohere Transcribe 2 once. 03-2026
+    ///     stays selectable, so the move is recorded in <see cref="AppSettings.CompletedModelMigrations" />
+    ///     and a later choice of it sticks.
+    /// </summary>
+    public void ApplyOneTimeModelMoves(IProfileService profiles)
+    {
+        if (_settings.Current.CompletedModelMigrations.Contains(CohereTranscribe2Migration, StringComparer.Ordinal))
+            return;
+
+        // Profiles first: the marker is written last, so a failure repeats the move on the next start.
+        foreach (var profile in profiles.Profiles)
+        {
+            var moved = MoveCohere032026(profile.TranscriptionModelOverride, engineId: null);
+            if (!string.Equals(moved, profile.TranscriptionModelOverride, StringComparison.Ordinal))
+                profiles.UpdateProfile(profile with { TranscriptionModelOverride = moved });
+        }
+
+        _settings.Update(current =>
+            current with
+            {
+                SelectedModelId = MoveCohere032026(current.SelectedModelId, engineId: null),
+                FileTranscriptionModelOverride = MoveCohere032026(
+                    current.FileTranscriptionModelOverride,
+                    current.FileTranscriptionEngineOverride
+                ),
+                WatchFolderModelOverride = MoveCohere032026(
+                    current.WatchFolderModelOverride,
+                    current.WatchFolderEngineOverride
+                ),
+                CompletedModelMigrations = [.. current.CompletedModelMigrations, CohereTranscribe2Migration],
+            }
+        );
+    }
+
+    // Overrides may name the model bare, with the engine in a separate field.
+    private static string? MoveCohere032026(string? modelId, string? engineId)
+    {
+        if (modelId == GetPluginModelId(CoherePluginId, Cohere032026))
+            return GetPluginModelId(CoherePluginId, CohereTranscribe2);
+
+        return modelId == Cohere032026
+               && (string.Equals(engineId, CoherePluginId, StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(engineId, "cohere", StringComparison.OrdinalIgnoreCase))
+            ? CohereTranscribe2
+            : modelId;
+    }
+
     private static TranscriptionAccelerationPreference GetAccelerationPreference(string? value)
     {
         var normalized = AppSettings.NormalizeLocalModelAcceleration(value);

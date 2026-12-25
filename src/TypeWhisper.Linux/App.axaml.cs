@@ -1698,7 +1698,9 @@ public class App : Application
                 {
                     var modelManager = services.GetRequiredService<ModelManagerService>();
                     modelManager.MigrateSettings();
-                    ModelManagerService.MigrateProfiles(services.GetRequiredService<IProfileService>());
+                    var profiles = services.GetRequiredService<IProfileService>();
+                    ModelManagerService.MigrateProfiles(profiles);
+                    modelManager.ApplyOneTimeModelMoves(profiles);
                     return Task.CompletedTask;
                 },
                 Required: false
