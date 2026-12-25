@@ -2,16 +2,17 @@ using TypeWhisper.PluginSDK.Models;
 
 namespace TypeWhisper.Plugin.AssemblyAi;
 
+// AsyncModels is the async API's speech_models list: the model, then the one it falls back to for a detected
+// language it does not support. LiveLanguages is null when the model has no live sessions.
 internal sealed record AssemblyAiModel(
     string Id,
     string DisplayName,
     IReadOnlyList<string> Languages,
     DictionaryTermsBudget Budget,
-    AssemblyAiSyncLimits? Sync = null
-)
-{
-    internal bool IsPro => Id == AssemblyAiModels.DefaultId;
-}
+    IReadOnlyList<string> AsyncModels,
+    AssemblyAiSyncLimits? Sync = null,
+    IReadOnlyList<string>? LiveLanguages = null
+);
 
 // The Sync API rejects anything outside these limits, so such recordings go to the async API.
 internal sealed record AssemblyAiSyncLimits(
@@ -38,37 +39,53 @@ internal static class AssemblyAiModes
     internal static string Normalize(string? mode) => mode is not null && All.Contains(mode) ? mode : Live;
 }
 
+// The realtime models a live session can stream to; both take the same languages and dictionary terms.
+internal static class AssemblyAiLiveModels
+{
+    // Built for voice agents: the preview rarely changes once shown. $0.45/h.
+    internal const string RealtimeAgent = "assemblyai-stt-3-7-realtime-agent";
+    // Built for captions: cheaper, but the preview is revised more often while you speak. $0.30/h.
+    internal const string Realtime = "assemblyai-stt-3-7-realtime";
+
+    private static IReadOnlyList<string> All { get; } = [RealtimeAgent, Realtime];
+
+    // Saved before the setting existed: Realtime-Agent, the price Live had.
+    internal static string Normalize(string? model) => model is not null && All.Contains(model) ? model : RealtimeAgent;
+}
+
 internal static class AssemblyAiModels
 {
-    internal const string DefaultId = "universal-3-5-pro";
+    internal const string DefaultId = "assemblyai-stt-3-7";
     private const string Universal2Id = "universal-2";
-    // No longer accepted by the API; saved selections move to its successor.
-    private const string RetiredProId = "universal-3-pro";
+    // AssemblyAI deprecated both in favour of AssemblyAI-STT-3.7; saved selections move to it.
+    private static readonly IReadOnlyList<string> s_legacyDefaultIds = ["universal-3-5-pro", "universal-3-pro"];
 
-    // AssemblyAI's recommended real-time model; covers every Universal-3.5 Pro language.
-    internal const string ProStreamingModelId = "universal-3-6-pro";
-    private static readonly IReadOnlyList<string> s_multilingualStreamingLanguages = ["en", "es", "de", "fr", "pt", "it"];
+    // AssemblyAI-STT-3.7, its realtime models and the Sync API's Universal-3.6 Pro all take these.
+    private static readonly IReadOnlyList<string> s_stt37Languages =
+    [
+        "en", "es", "de", "fr", "it", "pt", "tr", "nl", "sv", "no", "da", "fi", "hi", "vi", "ar", "he", "ja",
+        "ur", "zh", "ko", "ca", "gl", "ru", "ro", "et", "fa", "yue", "af", "mr", "zu", "xh", "nn",
+    ];
 
     // Recorded audio counts each word of a phrase toward the term limit, so KeytermsFor caps total words.
     internal static IReadOnlyList<AssemblyAiModel> All { get; } =
     [
         new(
             DefaultId,
-            "Universal-3.5 Pro",
-            ["en", "es", "fr", "de", "it", "pt", "ar", "da", "nl", "fi", "he", "hi", "ja", "zh", "no", "sv", "tr", "vi"],
+            "AssemblyAI-STT-3.7",
+            s_stt37Languages,
             new DictionaryTermsBudget(MaxTerms: 1000, MaxWordsPerTerm: 6),
-            // Sync retired Universal-3.5 Pro in favour of 3.6 Pro.
+            [DefaultId, Universal2Id],
             new AssemblyAiSyncLimits(
                 "universal-3-6-pro",
-                [
-                    "en", "es", "de", "fr", "it", "pt", "tr", "nl", "sv", "no", "da", "fi", "hi", "vi", "ar", "he", "ja",
-                    "ur", "zh", "ko", "ca", "gl", "ru", "ro", "et", "fa", "yue", "af", "mr", "zu", "xh", "nn",
-                ],
+                s_stt37Languages,
                 TimeSpan.FromMinutes(20),
                 MaxBytes: 256L * 1024 * 1024,
                 MaxTerms: 100,
-                MaxTermCharacters: 8000)
+                MaxTermCharacters: 8000),
+            s_stt37Languages
         ),
+        // No live sessions: Universal-Streaming retires on 1 February 2027.
         new(
             Universal2Id,
             "Universal-2",
@@ -80,12 +97,13 @@ internal static class AssemblyAiModels
                 "no", "nn", "oc", "pa", "ps", "fa", "ro", "sa", "sr", "sn", "sd", "si", "sk", "sl", "so", "su", "sw",
                 "sv", "tl", "tg", "ta", "tt", "te", "th", "bo", "tk", "ur", "uz", "cy", "yi", "yo",
             ],
-            new DictionaryTermsBudget(MaxTerms: 200, MaxWordsPerTerm: 6)
+            new DictionaryTermsBudget(MaxTerms: 200, MaxWordsPerTerm: 6),
+            [Universal2Id]
         ),
     ];
 
     internal static AssemblyAiModel? Find(string? id) =>
-        All.FirstOrDefault(model => model.Id == (id == RetiredProId ? DefaultId : id));
+        All.FirstOrDefault(model => model.Id == (id is not null && s_legacyDefaultIds.Contains(id) ? DefaultId : id));
 
     internal static AssemblyAiModel Resolve(string? id) => Find(id) ?? All[0];
 
@@ -93,15 +111,6 @@ internal static class AssemblyAiModels
         string.IsNullOrWhiteSpace(language) || language.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase)
             ? null
             : language.Trim().ToLowerInvariant();
-
-    internal static bool IsEnglish(string language) =>
-        language == "en" || language.StartsWith("en-", StringComparison.Ordinal) || language.StartsWith("en_", StringComparison.Ordinal);
-
-    // Universal-Streaming covers six languages; Auto and other languages use recorded audio.
-    internal static bool SupportsStreamingLanguage(AssemblyAiModel model, string? language) =>
-        model.IsPro
-        || (NormalizeLanguage(language) is { } code
-            && (IsEnglish(code) || s_multilingualStreamingLanguages.Contains(BaseLanguage(code))));
 
     internal static string BaseLanguage(string language) => language.Split('-', '_')[0];
 }
