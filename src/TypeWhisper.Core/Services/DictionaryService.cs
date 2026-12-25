@@ -262,7 +262,21 @@ public sealed partial class DictionaryService : IDictionaryService
         return ApplyCorrectionsCore(text, recordUsage: false);
     }
 
+    public IReadOnlyList<string> PreviewSegmentCorrections(IReadOnlyList<string> segments)
+    {
+        var texts = segments.ToArray();
+        ApplyCorrectionsCore(texts, recordUsage: false);
+        return texts;
+    }
+
     private string ApplyCorrectionsCore(string text, bool recordUsage)
+    {
+        string[] texts = [text];
+        ApplyCorrectionsCore(texts, recordUsage);
+        return texts[0];
+    }
+
+    private void ApplyCorrectionsCore(string[] texts, bool recordUsage)
     {
         var corrections = ReadEntries()
                 .Where(e =>
@@ -277,98 +291,111 @@ public sealed partial class DictionaryService : IDictionaryService
 
         // Accumulate usage increments and persist once at the end to avoid N file writes per dictation.
         var usedCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-        var lengthLimit = 4L * text.Length + CorrectionGrowthAllowance;
+        var lengthLimits = Array.ConvertAll(texts, text => 4L * text.Length + CorrectionGrowthAllowance);
         var clock = Stopwatch.StartNew();
 
+        // Rule by rule, so a spent budget drops the lowest-priority rules rather than the last texts.
         foreach (var entry in corrections)
         {
-            if (clock.Elapsed >= s_correctionBudget)
+            for (var index = 0; index < texts.Length && clock.Elapsed < s_correctionBudget; index++)
             {
-                break;
-            }
-
-            var comparison = entry.CaseSensitive
-                ? StringComparison.Ordinal
-                : StringComparison.OrdinalIgnoreCase;
-
-            // Regex patterns need not appear literally in the input.
-            if (!entry.IsRegex && !text.Contains(entry.Original, comparison))
-            {
-                continue;
-            }
-
-            // MatchEvaluator overload: prevents "$1"/"$&" in user replacements from being
-            // interpreted as regex substitution tokens; also counts each match individually.
-            var replacement = entry.ExpandEscapes ? ExpandReplacementEscapes(entry.Replacement!) : entry.Replacement!;
-            var swallowCommandPunctuation = !entry.IsRegex
-                && replacement.Length > 0
-                && (replacement.Contains('\r') || replacement.Contains('\n'))
-                && replacement.All(char.IsWhiteSpace);
-            var patternKey = (entry.Original, entry.CaseSensitive, entry.IsRegex, swallowCommandPunctuation);
-            if (_suspendedPatterns.ContainsKey(patternKey))
-            {
-                continue;
-            }
-
-            var matchCount = 0;
-            var growth = 0L;
-            string replaced;
-            // A broken or slow rule must not prevent the remaining corrections from running.
-            try
-            {
-                replaced = GetCorrectionRegex(patternKey).Replace(
-                    text,
-                    match =>
-                    {
-                        // The output so far only grows, so this stops early, e.g. for a pattern matching between every character.
-                        if (match.Index + growth + replacement.Length > lengthLimit)
-                        {
-                            throw new CorrectionTooLongException();
-                        }
-
-                        growth += replacement.Length - match.Length;
-
-                        matchCount++;
-                        return replacement;
-                    }
-                );
-            }
-            catch (ArgumentException) when (entry.IsRegex)
-            {
-                continue;
-            }
-            catch (RegexMatchTimeoutException)
-            {
-                // A live preview's provisional text doesn't set the rule aside for the final one.
-                if (recordUsage)
+                if (!TryApplyCorrection(entry, ref texts[index], lengthLimits[index], recordUsage, usedCounts))
                 {
-                    _suspendedPatterns.TryAdd(patternKey, 0);
+                    break;
                 }
-
-                continue;
             }
-            catch (CorrectionTooLongException)
-            {
-                // The text keeps its state from before this rule.
-                continue;
-            }
-            if (matchCount == 0 || replaced.Length > lengthLimit || string.Equals(replaced, text, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            text = replaced;
-            usedCounts[entry.Id] = usedCounts.TryGetValue(entry.Id, out var prior)
-                ? prior + matchCount
-                : matchCount;
         }
 
         if (recordUsage && usedCounts.Count > 0)
         {
             IncrementUsageCounts(usedCounts);
         }
+    }
 
-        return text;
+    /// <returns><c>false</c> when the rule must not run on further texts.</returns>
+    private bool TryApplyCorrection(
+        DictionaryEntry entry,
+        ref string text,
+        long lengthLimit,
+        bool recordUsage,
+        Dictionary<string, int> usedCounts
+    )
+    {
+        var comparison = entry.CaseSensitive
+            ? StringComparison.Ordinal
+            : StringComparison.OrdinalIgnoreCase;
+
+        // Regex patterns need not appear literally in the input.
+        if (!entry.IsRegex && !text.Contains(entry.Original, comparison))
+        {
+            return true;
+        }
+
+        // MatchEvaluator overload: prevents "$1"/"$&" in user replacements from being
+        // interpreted as regex substitution tokens; also counts each match individually.
+        var replacement = entry.ExpandEscapes ? ExpandReplacementEscapes(entry.Replacement!) : entry.Replacement!;
+        var swallowCommandPunctuation = !entry.IsRegex
+            && replacement.Length > 0
+            && (replacement.Contains('\r') || replacement.Contains('\n'))
+            && replacement.All(char.IsWhiteSpace);
+        var patternKey = (entry.Original, entry.CaseSensitive, entry.IsRegex, swallowCommandPunctuation);
+        if (_suspendedPatterns.ContainsKey(patternKey))
+        {
+            return false;
+        }
+
+        var matchCount = 0;
+        var growth = 0L;
+        string replaced;
+        // A broken or slow rule must not prevent the remaining corrections from running.
+        try
+        {
+            replaced = GetCorrectionRegex(patternKey).Replace(
+                text,
+                match =>
+                {
+                    // The output so far only grows, so this stops early, e.g. for a pattern matching between every character.
+                    if (match.Index + growth + replacement.Length > lengthLimit)
+                    {
+                        throw new CorrectionTooLongException();
+                    }
+
+                    growth += replacement.Length - match.Length;
+
+                    matchCount++;
+                    return replacement;
+                }
+            );
+        }
+        catch (ArgumentException) when (entry.IsRegex)
+        {
+            return false;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // A live preview's provisional text doesn't set the rule aside for the final one.
+            if (recordUsage)
+            {
+                _suspendedPatterns.TryAdd(patternKey, 0);
+            }
+
+            return false;
+        }
+        catch (CorrectionTooLongException)
+        {
+            // The text keeps its state from before this rule.
+            return true;
+        }
+        if (matchCount == 0 || replaced.Length > lengthLimit || string.Equals(replaced, text, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        text = replaced;
+        usedCounts[entry.Id] = usedCounts.TryGetValue(entry.Id, out var prior)
+            ? prior + matchCount
+            : matchCount;
+        return true;
     }
 
     // Expansion is apply-time only so stored/exported values stay literal.

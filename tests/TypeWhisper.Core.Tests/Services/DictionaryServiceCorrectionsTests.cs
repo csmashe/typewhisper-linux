@@ -295,4 +295,32 @@ public sealed class DictionaryServiceCorrectionsTests : IDisposable
         // Each rule may take 250 ms, so the one-second budget leaves some of the eight unrun.
         Assert.InRange(_sut.SuspendedCorrectionCount, 1, 6);
     }
+
+    [Fact]
+    public void PreviewSegmentCorrections_SharesOneBudgetAndCorrectsEverySegmentByPriority()
+    {
+        _sut.AddEntry(new DictionaryEntry
+        {
+            Id = "first", EntryType = DictionaryEntryType.Correction,
+            Original = "teh", Replacement = "the", Priority = 1,
+        });
+        _sut.AddEntries(Enumerable.Range(0, 8).Select(index => new DictionaryEntry
+        {
+            Id = "slow" + index, EntryType = DictionaryEntryType.Correction,
+            Original = "(a+)+" + new string('$', index + 1), Replacement = "b", IsRegex = true,
+        }));
+        _sut.AddEntry(new DictionaryEntry
+        {
+            Id = "last", EntryType = DictionaryEntryType.Correction,
+            Original = "adn", Replacement = "and", Priority = -1,
+        });
+        var tail = new string('a', 40) + "!";
+
+        var result = _sut.PreviewSegmentCorrections(["teh adn " + tail, "adn teh " + tail]);
+
+        // The slow rules spend the budget, so only the rule before them runs, on every segment.
+        Assert.Equal(["the adn " + tail, "adn the " + tail], result);
+        Assert.Equal(0, _sut.SuspendedCorrectionCount);
+        Assert.All(_sut.Entries, entry => Assert.Equal(0, entry.UsageCount));
+    }
 }
