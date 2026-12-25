@@ -56,6 +56,13 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     private readonly Lock _fileOperationGate = new();
     private readonly Dictionary<string, ModelFileOperation> _fileOperations = [];
 
+    // Tagged rather than wrapped, so callers keep seeing the plugin's own exception.
+    private static readonly ConditionalWeakTable<Exception, object> s_downloadFailures = [];
+
+    /// <summary>Whether <paramref name="exception" /> came from downloading a model, not from loading it.</summary>
+    public static bool IsDownloadFailure(Exception exception) =>
+        exception is ModelDownloadCanceledException || s_downloadFailures.TryGetValue(exception, out _);
+
     private sealed record ModelFileOperation(
         CancellationTokenSource? Download,
         Task<ModelFileOperationOutcome> Completion);
@@ -443,9 +450,10 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 ClearStatus(modelId);
                 throw new ModelDownloadCanceledException(ex);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (Exception) when (cancellationToken.IsCancellationRequested)
             {
-                // Caller-requested cancellation: GetStatus re-derives from the artifact state.
+                // Caller-requested cancellation, whatever the plugin threw: GetStatus re-derives
+                // from the artifact state.
                 ClearStatus(modelId);
                 throw;
             }
@@ -453,6 +461,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             {
                 // Includes an OperationCanceledException nobody requested: per the SDK
                 // cancellation-origin contract that is a dependency fault and records Failed.
+                s_downloadFailures.AddOrUpdate(ex, ex);
                 outcome = new ModelFileOperationOutcome(false, ex);
                 SetStatus(modelId, ModelStatus.Failed(ex.Message));
                 throw;

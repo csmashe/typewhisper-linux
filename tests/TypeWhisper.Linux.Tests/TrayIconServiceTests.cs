@@ -75,6 +75,34 @@ public sealed class TrayIconServiceTests
     }
 
     [Fact]
+    public void Recorder_mark_shows_until_the_recording_ends()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((file, _) => file == "gdbus", "(<true>,)\n");
+        using var sut = new TrayIconService(runner);
+        sut.Initialize();
+
+        sut.SetRecorderRecording(true);
+        Assert.True(sut.IsRecorderMarkShown);
+
+        sut.SetRecorderRecording(false);
+        Assert.False(sut.IsRecorderMarkShown);
+    }
+
+    [Fact]
+    public void Recorder_mark_set_before_initialization_is_kept()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((file, _) => file == "gdbus", "(<true>,)\n");
+        using var sut = new TrayIconService(runner);
+
+        sut.SetRecorderRecording(true);
+        sut.Initialize();
+
+        Assert.True(sut.IsRecorderMarkShown);
+    }
+
+    [Fact]
     public void Tray_is_available_when_a_host_is_registered()
     {
         var runner = new FakeProcessRunner();
