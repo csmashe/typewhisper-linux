@@ -754,6 +754,76 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
+    [Theory]
+    [InlineData(null, HttpStatusCode.OK)]
+    [InlineData("none", HttpStatusCode.OK)]
+    [InlineData("same-origin", HttpStatusCode.OK)]
+    [InlineData("Same-Origin", HttpStatusCode.OK)]
+    [InlineData("same-site", HttpStatusCode.Forbidden)]
+    [InlineData("cross-site", HttpStatusCode.Forbidden)]
+    [InlineData("bogus", HttpStatusCode.Forbidden)]
+    [InlineData("", HttpStatusCode.Forbidden)]
+    public async Task RequestsOtherPagesTriggerAreForbidden(string? fetchSite, HttpStatusCode expected)
+    {
+        using var fixture = new ApiFixture();
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/v1/status");
+        if (fetchSite is not null)
+        {
+            request.Headers.TryAddWithoutValidation("Sec-Fetch-Site", fetchSite);
+        }
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(expected, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("GET")]
+    [InlineData("OPTIONS")]
+    public async Task CrossSiteRequestsAreForbiddenBeforeAuthAndPreflight(string method)
+    {
+        using var fixture = new ApiFixture();
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: false);
+        using var request = new HttpRequestMessage(new HttpMethod(method), "/v1/status");
+        request.Headers.Add("Sec-Fetch-Site", "cross-site");
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task DocsStayReachableFromALinkOnAnotherSite()
+    {
+        using var fixture = new ApiFixture();
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: false);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/docs");
+        request.Headers.Add("Sec-Fetch-Site", "cross-site");
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task BrowserExtensionWithCrossSiteFetchMetadataIsStillAdmitted()
+    {
+        using var fixture = new ApiFixture();
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/v1/status");
+        request.Headers.Add("Origin", "moz-extension://8d1f0c2e-1111-2222-3333-444455556666");
+        request.Headers.Add("Sec-Fetch-Site", "cross-site");
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
     [Fact]
     public async Task StatusAndCapabilitiesReportBrowserContextSupport()
     {
@@ -2177,7 +2247,7 @@ public sealed class HttpApiUnixSocketTests
     }
 
     [Fact]
-    public async Task LocalFileEndpointRejectedFallbackProbeReturnsStableReason()
+    public async Task LocalFileEndpointRejectedFallbackProbeReturnsUnreadableFile()
     {
         using var fixture = new ApiFixture(
             audioProbeResult: new ProcessRunOutcome(
@@ -2200,16 +2270,7 @@ public sealed class HttpApiUnixSocketTests
 
         using var response = await client.PostAsync("/v1/transcribe/local-file", content);
 
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        Assert.Equal(
-            "Unsupported format",
-            json.RootElement.GetProperty("error").GetString()
-        );
-        Assert.Equal(
-            "unsupported_audio_format",
-            json.RootElement.GetProperty("reason").GetString()
-        );
+        await AssertUnreadableLocalFileAsync(response);
         var invocation = Assert.Single(fixture.ProcessRunner.SupervisorInvocations);
         Assert.Equal("ffmpeg", invocation.Command.FileName);
         Assert.Equal(audioPath, invocation.Command.Arguments[4]);
@@ -2294,17 +2355,81 @@ public sealed class HttpApiUnixSocketTests
 
         using var response = await client.PostAsync("/v1/transcribe/local-file", content);
 
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        Assert.Equal(
-            "Not a regular file",
-            json.RootElement.GetProperty("error").GetString()
-        );
-        Assert.Equal(
-            "not_a_regular_file",
-            json.RootElement.GetProperty("reason").GetString()
-        );
+        await AssertUnreadableLocalFileAsync(response);
         Assert.Empty(fixture.ProcessRunner.SupervisorInvocations);
+    }
+
+    [Theory]
+    [InlineData("missing.wav")]
+    [InlineData("directory.wav")]
+    [InlineData("unreadable.wav")]
+    public async Task LocalFileEndpointGivesOneAnswerForEveryUnusableFile(string name)
+    {
+        using var fixture = new ApiFixture(
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited,
+                1,
+                [],
+                "Permission denied"u8.ToArray(),
+                ProcessOutputStatus.Complete,
+                null
+            )
+        );
+        fixture.Start();
+        var directory = Path.GetDirectoryName(fixture.CreateSupportedAudioFile())!;
+        var path = Path.Join(directory, name);
+        switch (name)
+        {
+            case "directory.wav":
+                Directory.CreateDirectory(path);
+                break;
+            case "unreadable.wav":
+                File.WriteAllBytes(path, [1, 2, 3]);
+#pragma warning disable CA1416 // TypeWhisper.Linux.Tests targets the Linux host.
+                File.SetUnixFileMode(path, UnixFileMode.None);
+#pragma warning restore CA1416
+                break;
+        }
+
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { path }),
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        await AssertUnreadableLocalFileAsync(response);
+    }
+
+    [Fact]
+    public async Task LocalFileEndpointChecksTheModelBeforeTheFile()
+    {
+        var engine = new UnconfiguredCloudTranscriptionEngine();
+        using var fixture = new ApiFixture(transcriptionEngine: engine);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { path = "/nonexistent/clip.wav", engine = engine.ProviderId }),
+            Encoding.UTF8,
+            "application/json");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        await AssertProviderNotConfiguredAsync(response);
+    }
+
+    private static async Task AssertUnreadableLocalFileAsync(HttpResponseMessage response)
+    {
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        using var json = JsonDocument.Parse(body);
+        Assert.Equal("audio_file_unreadable", json.RootElement.GetProperty("reason").GetString());
+        Assert.Equal(
+            "The audio file could not be read or decoded. Use an existing, readable audio or video file.",
+            json.RootElement.GetProperty("error").GetString());
+        Assert.DoesNotContain("Permission denied", body, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -2348,7 +2473,7 @@ public sealed class HttpApiUnixSocketTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task UndecodableAudioReturnsBadRequestAndServerKeepsAnswering(bool upload)
+    public async Task UndecodableAudioIsRefusedAndServerKeepsAnswering(bool upload)
     {
         using var fixture = new ApiFixture(
             audioProbeResult: new ProcessRunOutcome(
@@ -2376,12 +2501,20 @@ public sealed class HttpApiUnixSocketTests
 
         using var response = await client.PostAsync(upload ? "/v1/transcribe" : "/v1/transcribe/local-file", content);
 
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         var body = await response.Content.ReadAsStringAsync();
-        using var json = JsonDocument.Parse(body);
-        Assert.Equal("Audio could not be decoded", json.RootElement.GetProperty("error").GetString());
-        Assert.Equal("audio_decode_failed", json.RootElement.GetProperty("reason").GetString());
         Assert.DoesNotContain("Invalid data", body);
+        if (upload)
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            using var json = JsonDocument.Parse(body);
+            Assert.Equal("Audio could not be decoded", json.RootElement.GetProperty("error").GetString());
+            Assert.Equal("audio_decode_failed", json.RootElement.GetProperty("reason").GetString());
+        }
+        else
+        {
+            await AssertUnreadableLocalFileAsync(response);
+        }
+
         using var status = await client.GetAsync("/v1/status");
         Assert.Equal(HttpStatusCode.OK, status.StatusCode);
     }
@@ -2403,14 +2536,36 @@ public sealed class HttpApiUnixSocketTests
         var audioPath = fixture.CreateAudioFile("extensionless-audio");
         using var client = fixture.CreateTcpClient(withBearer: true);
 
+        using var content = new StringContent(
+            $$"""{"path":{{JsonSerializer.Serialize(audioPath)}}}""",
+            Encoding.UTF8,
+            "application/json"
+        );
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.NotEqual(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var invocations = fixture.ProcessRunner.SupervisorInvocations;
+        Assert.True(invocations.Count >= 2, "the probe should pass and the conversion run");
+        Assert.Equal("ffmpeg", invocations[0].Command.FileName);
+        Assert.Contains("-frames:a", invocations[0].Command.Arguments);
+    }
+
+    [Fact]
+    public async Task LocalFileEndpointRejectsOptionsBeforeProbingTheFile()
+    {
+        using var fixture = new ApiFixture();
+        fixture.Start();
+        var audioPath = fixture.CreateAudioFile("extensionless-audio");
+        using var client = fixture.CreateTcpClient(withBearer: true);
+
         var error = await PostLocalFileForErrorAsync(
             client,
             $$"""{"path":{{JsonSerializer.Serialize(audioPath)}},"task":"invalid"}"""
         );
 
         Assert.Contains("Invalid task", error, StringComparison.Ordinal);
-        var invocation = Assert.Single(fixture.ProcessRunner.SupervisorInvocations);
-        Assert.Equal("ffmpeg", invocation.Command.FileName);
+        Assert.Empty(fixture.ProcessRunner.SupervisorInvocations);
     }
 
     [Fact]
