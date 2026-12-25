@@ -1192,6 +1192,8 @@
   "RecentTranscriptions.SearchPlaceholder": "Поиск",
   "RecentTranscriptions.Title": "Недавние транскрипции",
   "RecentTranscriptions.Typed": "Недавняя транскрипция введена.",
+  "Recorder.ApiStartedBody": "TypeWhisper записывает микрофон. Остановите запись в разделе «Диктофон».",
+  "Recorder.ApiStartedTitle": "Другое приложение начало запись",
   "Recorder.Capture": "Захват",
   "Recorder.InputLevel": "Уровень входа",
   "Recorder.Pause": "Пауза",

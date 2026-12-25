@@ -1192,6 +1192,8 @@
   "RecentTranscriptions.SearchPlaceholder": "搜索",
   "RecentTranscriptions.Title": "最近的转录",
   "RecentTranscriptions.Typed": "已输入最近的转录。",
+  "Recorder.ApiStartedBody": "TypeWhisper 正在录制麦克风。可在录音机中停止。",
+  "Recorder.ApiStartedTitle": "另一个应用开始了录音",
   "Recorder.Capture": "录制",
   "Recorder.InputLevel": "输入电平",
   "Recorder.Pause": "暂停",
