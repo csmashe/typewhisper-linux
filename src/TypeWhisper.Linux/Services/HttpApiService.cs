@@ -1487,6 +1487,26 @@ public sealed partial class HttpApiService : IDisposable
                 ct
             );
         }
+        catch (Exception ex) when (
+            !ct.IsCancellationRequested
+            && ModelManagerService.IsDownloadFailure(ex)
+            && DescribeDownloadFailure(ex) is not null)
+        {
+            Trace.WriteLine($"[HttpApiService] Model download failed: {ex}");
+            await WriteJsonAsync(
+                response,
+                503,
+                Serialize(
+                    new
+                    {
+                        error = DescribeDownloadFailure(ex),
+                        reason = "model_download_failed",
+                    }
+                ),
+                GetAllowedOrigin(context.Request),
+                ct
+            );
+        }
         catch (Exception ex)
         {
             Trace.WriteLine($"[HttpApiService] Request failed: {ex}");
@@ -1506,6 +1526,26 @@ public sealed partial class HttpApiService : IDisposable
             await response.CompleteAsync();
         }
     }
+
+    // Plugin messages can name local paths and URLs, so callers get a fixed text per kind of failure.
+    // Null: not a recognized kind.
+    private static string? DescribeDownloadFailure(Exception ex) =>
+        ex switch
+        {
+            // ENOSPC and EDQUOT; .NET reports the errno as the HResult.
+            IOException { HResult: 28 or 122 } => "The model download failed: there is not enough disk space.",
+            HttpRequestException { StatusCode: { } status } =>
+                $"The model download failed: the server answered HTTP {(int)status}.",
+            HttpRequestException or HttpIOException or EndOfStreamException
+                or IOException { InnerException: SocketException } =>
+                "The model download failed: the connection to the server failed or was interrupted.",
+            TimeoutException or OperationCanceledException { InnerException: TimeoutException } =>
+                "The model download failed: the server stopped responding.",
+            OperationCanceledException => "The model download was stopped before it finished.",
+            InvalidDataException =>
+                "The model download failed: the downloaded files did not pass verification. Please retry the download.",
+            _ => null,
+        };
 
     private static (int, string) HandleCapabilities()
     {
@@ -2231,7 +2271,7 @@ public sealed partial class HttpApiService : IDisposable
         {
             lease = await _models.AcquireTranscriptionAsync(modelId, cancellationToken: ct);
         }
-        catch (InvalidOperationException)
+        catch (InvalidOperationException ex) when (!ModelManagerService.IsDownloadFailure(ex))
         {
             return (503, Serialize(new { error = "No model loaded" }));
         }
