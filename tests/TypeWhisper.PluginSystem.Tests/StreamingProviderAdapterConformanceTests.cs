@@ -9,6 +9,7 @@ using System.Threading.Channels;
 using TypeWhisper.Plugin.AssemblyAi;
 using TypeWhisper.Plugin.Deepgram;
 using TypeWhisper.Plugin.ElevenLabs;
+using TypeWhisper.Plugin.FishAudio;
 using TypeWhisper.Plugin.Gemini;
 using TypeWhisper.Plugin.Gladia;
 using TypeWhisper.Plugin.Meta;
@@ -48,6 +49,7 @@ public sealed class StreamingProviderAdapterConformanceTests
             "OpenAI",
             "Gemini",
             "Zoom",
+            "Fish Audio",
         ];
 
     private static IWebSocketSessionAdapter CreateMigratedAdapter(string provider) =>
@@ -146,6 +148,8 @@ public sealed class StreamingProviderAdapterConformanceTests
             .GetConnectionOptionsAsync(CancellationToken.None);
         var xai = await new XaiWebSocketAdapter("xai-key", "de", [])
             .GetConnectionOptionsAsync(CancellationToken.None);
+        var fishAudio = await new FishAudioWebSocketAdapter("fish-key", new FishAudioStreamRequest(["de"], []))
+            .GetConnectionOptionsAsync(CancellationToken.None);
         var openAi = await new OpenAiRealtimeWebSocketAdapter(
                 OpenAiRealtimeStreamingSession.OpenAiRealtimeEndpoint,
                 OpenAiRealtimeStreamingSession.CreateRealtimeHeaders("openai-key"),
@@ -177,6 +181,8 @@ public sealed class StreamingProviderAdapterConformanceTests
             speechmatics.Headers!["Authorization"]
         );
         Assert.Equal("Bearer xai-key", xai.Headers!["Authorization"]);
+        Assert.Equal("Bearer fish-key", fishAudio.Headers!["Authorization"]);
+        Assert.Equal("transcribe-stream-2", fishAudio.Headers["model"]);
         Assert.Equal("Bearer openai-key", openAi.Headers!["Authorization"]);
 
         var zoom = await new ZoomWebSocketAdapter("zoom-key", new ZoomRequest(ZoomModels.MultilingualId, null, []))
@@ -378,6 +384,18 @@ public sealed class StreamingProviderAdapterConformanceTests
             provider,
             transport
         );
+        if (provider == "Fish Audio")
+        {
+            // Fish Audio sends MessagePack in binary frames, not JSON text.
+            transport.EnqueueBinary(FishAudioMessage(("type", "error"), ("error_type", "rejected"), ("recoverable", false)));
+            await WaitForFaultAsync(pump);
+            var fishAudioException = await Assert.ThrowsAnyAsync<InvalidOperationException>(
+                () => pump.FinalizeAsync(CancellationToken.None).WaitAsync(s_timeout)
+            );
+            Assert.Contains("rejected", fishAudioException.Message, StringComparison.OrdinalIgnoreCase);
+            return;
+        }
+
         var error = provider switch
         {
             "Soniox" => """{"error_message":"rejected"}""",
@@ -697,6 +715,7 @@ public sealed class StreamingProviderAdapterConformanceTests
             "Gladia" => new GladiaWebSocketAdapter(new HttpClient(), "key", null, []),
             "xAI" => new XaiWebSocketAdapter("key", null, []),
             "Zoom" => new ZoomWebSocketAdapter("key", new ZoomRequest(ZoomModels.MultilingualId, null, [])),
+            "Fish Audio" => new FishAudioWebSocketAdapter("key", new FishAudioStreamRequest([], [])),
             _ => new OpenAiRealtimeWebSocketAdapter(
                 OpenAiRealtimeStreamingSession.OpenAiRealtimeEndpoint,
                 OpenAiRealtimeStreamingSession.CreateRealtimeHeaders("key"),
@@ -753,6 +772,17 @@ public sealed class StreamingProviderAdapterConformanceTests
                 transport.EnqueueText("""{"type":"session.updated"}""");
                 return await starting.WaitAsync(s_timeout);
             }
+            case "Fish Audio":
+            {
+                var starting = WebSocketSessionPump.StartConnectedAsync(
+                    adapter,
+                    transport,
+                    CancellationToken.None
+                );
+                await FirstSentOrStartFailureAsync(starting, transport);
+                transport.EnqueueBinary(FishAudioMessage(("type", "session_started")));
+                return await starting.WaitAsync(s_timeout);
+            }
             case "Gemini":
             {
                 var starting = WebSocketSessionPump.StartConnectedAsync(
@@ -789,6 +819,9 @@ public sealed class StreamingProviderAdapterConformanceTests
 
         return pump;
     }
+
+    private static byte[] FishAudioMessage(params (string Key, object? Value)[] entries) =>
+        FishAudioMessagePack.Encode(entries.ToDictionary(entry => entry.Key, entry => entry.Value));
 
     private static async Task AssertCloseBeforeTerminalFailsAsync(
         IWebSocketSessionAdapter adapter
