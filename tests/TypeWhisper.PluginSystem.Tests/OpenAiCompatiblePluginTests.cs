@@ -899,6 +899,138 @@ public sealed class OpenAiCompatiblePluginTests
             };
         }));
 
+    [Theory]
+    [InlineData("https://api.example.com/v1/models", true)]
+    [InlineData("wss://api.example.com/v1/realtime", true)]
+    [InlineData("http://localhost:11434/v1/models", true)]
+    [InlineData("http://127.0.0.1:11434/v1/models", true)]
+    [InlineData("http://[::1]:11434/v1/models", true)]
+    [InlineData("ws://localhost:8080/v1/realtime", true)]
+    [InlineData("http://192.168.1.5:11434/v1/models", false)]
+    [InlineData("http://service.local:1234/v1/models", false)]
+    [InlineData("ws://192.168.1.5:8080/v1/realtime", false)]
+    public void ApiKey_IsSentOnlyOverTlsOrToThisComputer(string url, bool sendsKey)
+    {
+        var uri = new Uri(url);
+        Assert.Equal(sendsKey, OpenAiCompatiblePlugin.AuthenticationHeaders(uri, "secret-key").ContainsKey("Authorization"));
+        Assert.Equal(sendsKey, OpenAiCompatiblePlugin.SendsApiKeyTo(uri));
+        Assert.Equal(!sendsKey, OpenAiCompatiblePlugin.WithholdsApiKey(uri, "secret-key"));
+        Assert.False(OpenAiCompatiblePlugin.WithholdsApiKey(uri, null));
+    }
+
+    [Fact]
+    public void AzureKeyHeader_FollowsTheSameTransportRule()
+    {
+        Assert.Equal("secret-key",
+            OpenAiCompatiblePlugin.AuthenticationHeaders(new Uri("https://demo.openai.azure.com/v1/models"), "secret-key")["api-key"]);
+        Assert.Empty(OpenAiCompatiblePlugin.AuthenticationHeaders(new Uri("http://demo.openai.azure.com/v1/models"), "secret-key"));
+    }
+
+    [Theory]
+    [InlineData(false, "chat-completions", false)]
+    [InlineData(false, "chat-completions", true)]
+    [InlineData(false, "responses", false)]
+    [InlineData(true, "chat-completions", false)]
+    [InlineData(true, "chat-completions", true)]
+    [InlineData(true, "responses", false)]
+    public async Task HttpServerOnAnotherComputer_GetsEveryRequestWithoutTheKey(bool profile, string api, bool streaming)
+    {
+        var paths = new List<string>();
+        // ReSharper disable once ParameterOnlyUsedForPreconditionCheck.Local -- asserting on the outgoing body is the point of this test.
+        using var client = new HttpClient(new CapturingHandler((request, body) =>
+        {
+            Assert.DoesNotContain("lan-key", request.Headers.ToString());
+            Assert.DoesNotContain("lan-key", body ?? "");
+            paths.Add(request.RequestUri!.AbsolutePath);
+            if (request.Method == HttpMethod.Get)
+                return ModelCatalogResponse("m1");
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(request.RequestUri.AbsolutePath.EndsWith("/audio/transcriptions", StringComparison.Ordinal)
+                    ? """{"text":"heard"}"""
+                    : api == "responses" ? """{"output_text":"ok"}"""
+                    : streaming ? "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    : """{"choices":[{"message":{"content":"ok"}}]}"""),
+            };
+        }));
+        var host = new TestPluginHostServices { Localization = OpenAiCompatibleLocalization() };
+        host.SetSetting("baseUrl", "http://192.168.1.5:11434");
+        host.SetSetting("selectedModel", "m1");
+        host.SetSetting("textApi", api);
+        host.Secrets["api-key"] = "lan-key";
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+        ILlmProviderRole llm = sut;
+        ITranscriptionEngineRole stt = sut;
+        if (profile)
+        {
+            Assert.True((await sut.SetItemsAsync("profiles", [ProfileItem("LAN", "http://192.168.1.5:11434",
+                apiKey: "lan-key", model: "m1", llmModel: "m1", textApi: api)])).IsSuccess);
+            llm = Assert.Single(sut.AdditionalLlmProviders);
+            stt = Assert.Single(sut.AdditionalTranscriptionEngines);
+        }
+        else
+        {
+            var validation = (await sut.ValidateAsync())!;
+            Assert.True(validation.IsSuccess);
+            Assert.Equal(host.Localization.GetString("Settings.ConnectionOkWithoutKey", 1), validation.Message);
+        }
+
+        Assert.Equal(["ok"], await ProcessTextOptionsAsync(llm, streaming));
+        Assert.Equal("heard", (await stt.TranscribeAsync([], null, false, null, CancellationToken.None)).Text);
+        Assert.Contains("/v1/audio/transcriptions", paths);
+    }
+
+    [Theory]
+    [InlineData("lan-key", HttpStatusCode.Unauthorized, "Settings.ApiKeyWithheldRejected")]
+    [InlineData("lan-key", HttpStatusCode.Forbidden, "Settings.ApiKeyWithheldRejected")]
+    [InlineData("lan-key", HttpStatusCode.InternalServerError, "Settings.CouldNotConnect")]
+    [InlineData(null, HttpStatusCode.Unauthorized, "Settings.CouldNotConnect")]
+    public async Task Validate_RejectedWithoutTheWithheldKey_NamesTheReason(string? key, HttpStatusCode status, string expectedKey)
+    {
+        using var client = new HttpClient(new CapturingHandler((_, _) => new HttpResponseMessage(status)));
+        var host = new TestPluginHostServices { Localization = OpenAiCompatibleLocalization() };
+        host.SetSetting("baseUrl", "http://192.168.1.5:11434");
+        if (key is not null)
+            host.Secrets["api-key"] = key;
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+
+        var validation = (await sut.ValidateAsync())!;
+
+        Assert.False(validation.IsSuccess);
+        Assert.Equal(host.Localization.GetString(expectedKey), validation.Message);
+    }
+
+    [Theory]
+    [InlineData("http://localhost:11434")]
+    [InlineData("https://api.example.com")]
+    public async Task LocalAndTlsServers_StillReceiveTheKey(string baseUrl)
+    {
+        var seen = new List<string?>();
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            seen.Add(request.Headers.Authorization?.Parameter);
+            return request.Method == HttpMethod.Get
+                ? ModelCatalogResponse("m1")
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"choices":[{"message":{"content":"ok"}}]}""") };
+        }));
+        var host = new TestPluginHostServices { Localization = OpenAiCompatibleLocalization() };
+        host.SetSetting("baseUrl", baseUrl);
+        host.Secrets["api-key"] = "saved-key";
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+
+        var validation = (await sut.ValidateAsync())!;
+        await sut.ProcessAsync("system", "user", "m1", CancellationToken.None);
+
+        Assert.Equal(host.Localization.GetString("Settings.ConnectionOk", 1), validation.Message);
+        Assert.Equal(["saved-key", "saved-key"], seen);
+    }
+
+    private static PluginLocalization OpenAiCompatibleLocalization() =>
+        new(Path.Join(PluginCatalogTestData.PluginsDirectory, "TypeWhisper.Plugin.OpenAiCompatible"), "en");
+
     private static async Task<List<string>> ProcessTextOptionsAsync(ILlmProviderRole role, bool streaming)
     {
         if (!streaming)
@@ -1781,13 +1913,13 @@ public sealed class OpenAiCompatiblePluginTests
                 {
                     Id = "  openai-compatible-a  ",
                     Name = "Padded",
-                    BaseUrl = "http://padded.example.com",
+                    BaseUrl = "https://padded.example.com",
                 },
                 new()
                 {
                     Id = exactId,
                     Name = "Exact",
-                    BaseUrl = "http://exact.example.com",
+                    BaseUrl = "https://exact.example.com",
                 },
             }
         );

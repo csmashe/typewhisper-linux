@@ -288,6 +288,73 @@ public sealed class WebhookDeliveryTests : IDisposable
     }
 
     [Fact]
+    public async Task UrlUnreadableAtActivation_IsDeliveredOnceTheSecretStoreRecovers()
+    {
+        var host = new FakeHost(_tempDir);
+        var saved = await ActivatePluginAsync(host);
+        Assert.True((await saved.SetItemsAsync(CollectionKey, [Item("Hook", SecretUrl)])).IsSuccess);
+        await saved.DeactivateAsync();
+        var delivered = new List<string>();
+        var handler = new ScriptedHandler((request, _) =>
+        {
+            lock (delivered)
+                delivered.Add(request.RequestUri!.AbsoluteUri);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+        host.LoadSecretException = new IOException("keyring locked");
+        var plugin = await ActivatePluginAsync(host, handler);
+
+        await plugin.Service!.SendWebhooksAsync(Event());
+        await plugin.Service.SendWebhooksAsync(Event());
+        Assert.Equal(0, handler.CallCount);
+        Assert.Single(host.Logs, text => text.Contains("could not be read from the secret store"));
+
+        host.LoadSecretException = null;
+        await plugin.Service.SendWebhooksAsync(Event());
+        // Kept from the first read: the secret is not read again.
+        host.LoadSecretException = new IOException("keyring locked");
+        await plugin.Service.SendWebhooksAsync(Event());
+
+        Assert.Equal([SecretUrl, SecretUrl], delivered);
+        Assert.Equal(SecretUrl, Assert.Single(await plugin.GetItemsAsync(CollectionKey)).Values["url"]);
+    }
+
+    [Fact]
+    public async Task WebhookDisabledWhileItsUrlIsRead_IsNotSent()
+    {
+        var host = new FakeHost(_tempDir);
+        var saved = await ActivatePluginAsync(host);
+        Assert.True((await saved.SetItemsAsync(CollectionKey, [Item("Hook", SecretUrl)])).IsSuccess);
+        await saved.DeactivateAsync();
+        host.LoadSecretException = new IOException("keyring locked");
+        var handler = new ScriptedHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        var plugin = await ActivatePluginAsync(host, handler);
+        host.LoadSecretException = null;
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.LoadGate = () =>
+        {
+            readStarted.TrySetResult();
+            return releaseRead.Task;
+        };
+
+        var send = plugin.Service!.SendWebhooksAsync(Event());
+        try
+        {
+            await readStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            plugin.Service.ReplaceAll(plugin.Service.SnapshotWebhooks().Select(config => config with { IsEnabled = false }));
+        }
+        finally
+        {
+            releaseRead.TrySetResult();
+        }
+        await send;
+
+        Assert.Equal(0, handler.CallCount);
+        Assert.Empty(plugin.Service.SnapshotDeliveryLog());
+    }
+
+    [Fact]
     public async Task Failure_LogsNeitherUrlNorHeaderNorExceptionText()
     {
         var host = new FakeHost(_tempDir) { Secrets = { ["ref"] = "Bearer super-secret" } };
@@ -745,10 +812,17 @@ public sealed class WebhookDeliveryTests : IDisposable
             return Task.CompletedTask;
         }
 
-        public Task<string?> LoadSecretAsync(string key)
+        public Exception? LoadSecretException { get; set; }
+        public Func<Task>? LoadGate { get; set; }
+
+        public async Task<string?> LoadSecretAsync(string key)
         {
+            if (LoadGate is not null)
+                await LoadGate();
+            if (LoadSecretException is not null)
+                throw LoadSecretException;
             lock (Secrets)
-                return Task.FromResult(Secrets.GetValueOrDefault(key));
+                return Secrets.GetValueOrDefault(key);
         }
 
         public Task DeleteSecretAsync(string key)
