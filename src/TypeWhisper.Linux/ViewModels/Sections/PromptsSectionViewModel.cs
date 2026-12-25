@@ -924,7 +924,7 @@ public partial class PromptsSectionViewModel : ObservableObject
 
     // Keeps a saved selection selectable after the provider behind it disappears, so a refresh
     // never silently rewrites the user's choice.
-    private static void ReplaceProviderOptions(
+    private void ReplaceProviderOptions(
         ObservableCollection<ProviderOption> options,
         IReadOnlyList<ProviderOption> resolvedOptions,
         string placeholderLabel,
@@ -950,15 +950,28 @@ public partial class PromptsSectionViewModel : ObservableObject
     private string? ResolveSelection(string? value) =>
         LlmSelectionMigration.Migrate(value, _pluginManager.LlmProviders);
 
-    private static ProviderOption MissingSelectionOption(string value)
+    private ProviderOption MissingSelectionOption(string value)
     {
+        if (value.Split(':', 3) is not ["plugin", var selectionId, var modelId]
+            || _pluginManager.LlmProviders.FirstOrDefault(p => p.GetLlmSelectionId() == selectionId)
+                is not { IsAvailable: true } provider
+            || provider.ModelForUnlistedSelection(modelId) is not { Length: > 0 } used)
+        {
+            return new ProviderOption(
+                value,
+                Loc.Instance.GetString(
+                    "Prompts.ProviderUnavailableFormat",
+                    PromptProcessingService.DescribeSelection(value)
+                ),
+                true
+            );
+        }
+
+        var label = $"{provider.ProviderName} / {modelId}";
+        var usedName = provider.SupportedModels.FirstOrDefault(m => m.Id == used)?.DisplayName ?? used;
         return new ProviderOption(
             value,
-            Loc.Instance.GetString(
-                "Prompts.ProviderUnavailableFormat",
-                PromptProcessingService.DescribeSelection(value)
-            ),
-            true
+            used == modelId ? label : Loc.Instance.GetString("Prompts.ModelNotListedFormat", label, usedName)
         );
     }
 

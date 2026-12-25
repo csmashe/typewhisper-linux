@@ -47,18 +47,12 @@ internal sealed class ElevenLabsStreamingSession : IStreamingSession, IStreaming
         remove => _pump.TranscriptReceived -= value;
     }
 
-    public static async Task<ElevenLabsStreamingSession> ConnectAsync(
-        string apiKey,
-        string realtimeModelId,
-        string? language,
-        bool noVerbatim,
+    internal static async Task<ElevenLabsStreamingSession> ConnectAsync(
+        ElevenLabsWebSocketAdapter adapter,
         CancellationToken ct
     )
     {
-        var pump = await WebSocketSessionPump.ConnectAsync(
-            new ElevenLabsWebSocketAdapter(apiKey, realtimeModelId, language, noVerbatim),
-            ct
-        );
+        var pump = await WebSocketSessionPump.ConnectAsync(adapter, ct);
         return new ElevenLabsStreamingSession(pump);
     }
 
@@ -69,7 +63,12 @@ internal sealed class ElevenLabsStreamingSession : IStreamingSession, IStreaming
 
     public ValueTask DisposeAsync() => _pump.DisposeAsync();
 
-    internal static Uri BuildRealtimeUri(string realtimeModelId, string? language, bool noVerbatim)
+    internal static Uri BuildRealtimeUri(
+        string realtimeModelId,
+        string? language,
+        bool noVerbatim,
+        bool multilangMode = false
+    )
     {
         var query = new List<string>
         {
@@ -83,6 +82,10 @@ internal sealed class ElevenLabsStreamingSession : IStreamingSession, IStreaming
 
         if (!string.IsNullOrWhiteSpace(language))
             query.Add($"language_code={Uri.EscapeDataString(language)}");
+
+        // Scribe v2 Realtime rejects it.
+        if (multilangMode)
+            query.Add("multilang_mode=true");
 
         return new Uri(
             "wss://api.elevenlabs.io/v1/speech-to-text/realtime?"
@@ -286,7 +289,8 @@ internal sealed class ElevenLabsWebSocketAdapter(
     string apiKey,
     string realtimeModelId,
     string? language,
-    bool noVerbatim
+    bool noVerbatim,
+    bool multilangMode = false
 ) : IWebSocketSessionAdapter
 {
     private readonly MemoryStream _audioBuffer = new();
@@ -318,7 +322,8 @@ internal sealed class ElevenLabsWebSocketAdapter(
                 ElevenLabsStreamingSession.BuildRealtimeUri(
                     realtimeModelId,
                     language,
-                    noVerbatim
+                    noVerbatim,
+                    multilangMode
                 ),
                 headers
             )

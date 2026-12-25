@@ -10,6 +10,7 @@ using TypeWhisper.Plugin.CloudflareAsr;
 using TypeWhisper.Plugin.Cohere;
 using TypeWhisper.Plugin.Deepgram;
 using TypeWhisper.Plugin.ElevenLabs;
+using TypeWhisper.Plugin.FishAudio;
 using TypeWhisper.Plugin.Gemini;
 using TypeWhisper.Plugin.Gladia;
 using TypeWhisper.Plugin.GoogleCloudStt;
@@ -27,6 +28,7 @@ using TypeWhisper.Plugin.Speechmatics;
 using TypeWhisper.Plugin.Voxtral;
 using TypeWhisper.Plugin.WhisperCpp;
 using TypeWhisper.Plugin.Xai;
+using TypeWhisper.Plugin.Zoom;
 using GigaAmPlugin = GigaAm::TypeWhisper.Plugin.GigaAm.GigaAmPlugin;
 using SherpaOnnxPlugin = SherpaOnnx::TypeWhisper.Plugin.SherpaOnnx.SherpaOnnxPlugin;
 
@@ -270,6 +272,7 @@ public sealed class BundledTranscriptionLanguageConformanceTests
             new CoherePlugin(),
             new DeepgramPlugin(),
             new ElevenLabsPlugin(),
+            new FishAudioPlugin(),
             new GeminiPlugin(),
             new GigaAmPlugin(),
             new GladiaPlugin(),
@@ -289,6 +292,7 @@ public sealed class BundledTranscriptionLanguageConformanceTests
             new VoxtralPlugin(),
             new WhisperCppPlugin(),
             new XaiPlugin(),
+            new ZoomPlugin(),
         };
 
         foreach (var role in roles.Where(role => role.SelectedModelId is null))

@@ -11,6 +11,7 @@ using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.Cerebras;
 
@@ -54,6 +55,7 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
         new([DefaultModelId, "qwen-3.8-27b", "zai-glm-4.7", "kimi-k2.7-code"], StringComparer.Ordinal);
 
     private readonly HttpClient _httpClient;
+    private readonly ModelCatalogAutoRefresh _modelRefresh;
     private readonly Lock _catalogLock = new();
     private IPluginHostServices? _host;
     private bool _streamResponses = true;
@@ -64,13 +66,16 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
     private long _catalogGeneration;
 
     public CerebrasPlugin()
-        : this(new HttpClient())
+        : this(new HttpClient(), refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
-    internal CerebrasPlugin(HttpClient httpClient)
+    // The refresh is off by default here, so tests never reach Cerebras.
+    internal CerebrasPlugin(
+        HttpClient httpClient, bool refreshModelsAutomatically = false, TimeProvider? clock = null)
     {
         _httpClient = httpClient;
+        _modelRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
     }
 
     public string PluginId => "com.typewhisper.cerebras";
@@ -89,6 +94,8 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
         lock (_catalogLock)
             SetCatalog(LoadSavedCatalog(host, ApiKey));
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsAvailable})");
+        StartModelRefreshIfStale();
+        _modelRefresh.StartRechecks(StartModelRefreshIfStale);
     }
 
     public Task DeactivateAsync()
@@ -99,6 +106,9 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
             _host = null;
         }
 
+        // The host is gone, so an hourly check still running starts nothing after this.
+        _modelRefresh.StopRechecks();
+        _modelRefresh.Cancel();
         return Task.CompletedTask;
     }
 
@@ -106,6 +116,10 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
     public bool IsAvailable => !string.IsNullOrEmpty(ApiKey);
 
     public IReadOnlyList<PluginModelInfo> SupportedModels { get; private set; } = s_fallbackModels;
+
+    // Used while the list lacks the saved model, which applies again once a later list offers it.
+    // ReSharper disable once ReturnTypeCanBeNotNullable -- matches the interface contract.
+    public string? ModelForUnlistedSelection(string modelId) => SupportedModels[0].Id;
 
     // Discovery is bounded as a whole, not only by the HTTP client timeout.
     internal TimeSpan ModelDiscoveryDeadline { get; init; } = TimeSpan.FromSeconds(60);
@@ -207,24 +221,28 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
                 await host.StoreSecretAsync("api-key", normalized);
         }
 
-        if (!string.Equals(ApiKey, normalized, StringComparison.Ordinal))
+        var changed = !string.Equals(ApiKey, normalized, StringComparison.Ordinal);
+        if (changed)
         {
             lock (_catalogLock)
             {
                 _catalogGeneration++;
                 ApiKey = normalized;
-                SetCatalog(host is null ? [] : LoadSavedCatalog(host, normalized));
+                SetCatalog(host is null ? null : LoadSavedCatalog(host, normalized));
+                _modelRefresh.Cancel();
             }
         }
 
         host?.NotifyCapabilitiesChanged();
+        if (changed)
+            StartModelRefreshIfStale();
     }
 
     // A catalog saved for a different key is ignored.
-    private static List<string> LoadSavedCatalog(IPluginHostServices host, string? apiKey) =>
+    private static CerebrasModelCatalog? LoadSavedCatalog(IPluginHostServices host, string? apiKey) =>
         host.GetSetting<CerebrasModelCatalog>(FetchedModelsSettingKey) is { } saved && saved.Owner == Fingerprint(apiKey)
-            ? NormalizeModels(saved.Models ?? [])
-            : [];
+            ? saved with { Models = NormalizeModels(saved.Models ?? []) }
+            : null;
 
     internal static string Fingerprint(string? apiKey) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"TypeWhisper.Cerebras.catalog/1\n{apiKey}")));
@@ -298,13 +316,46 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
         new(Loc.L("Errors.ModelCatalogInvalid"),
             PluginRequestFailureKind.OutputIncomplete, isTransient: false);
 
+    /// <summary>
+    ///     Reloads a list that is a day old or has no date, so a retired model drops off without anyone
+    ///     validating the key. Runs on activation, after a key change and hourly on a timer thread.
+    /// </summary>
+    private void StartModelRefreshIfStale()
+    {
+        lock (_catalogLock)
+        {
+            if (_host is not { } host || ApiKey is not { Length: > 0 } apiKey
+                || !_modelRefresh.IsStale(ModelsFetchedAt))
+            {
+                return;
+            }
+
+            var generation = _catalogGeneration;
+            _modelRefresh.Start(
+                async ct => TryCommitCatalog(await FetchModelsAsync(apiKey, ct), generation, apiKey, automatic: true, ct),
+                ex => host.Log(
+                    PluginLogLevel.Warning,
+                    $"Cerebras model list refresh failed ({(ex as PluginRequestException)?.FailureKind.ToString() ?? ex.GetType().Name}). Keeping the current list."));
+        }
+    }
+
+    /// <summary>When the current list was fetched; null for the built-in list or one saved without a date.</summary>
+    internal DateTimeOffset? ModelsFetchedAt { get; private set; }
+
+    // Tests await it.
+    internal Task ModelRefreshTask => _modelRefresh.Current;
+
     // Commits only when no key change or deactivation happened since the refresh began.
-    private bool TryCommitCatalog(List<string> models, long generation, string apiKey)
+    // A background result is also dropped once it was cancelled, e.g. by a validation loading the same list.
+    private bool TryCommitCatalog(
+        List<string> models, long generation, string apiKey, bool automatic = false, CancellationToken ct = default)
     {
         IPluginHostServices host;
+        bool changed;
         lock (_catalogLock)
         {
             if (_host is null
+                || (automatic && ct.IsCancellationRequested)
                 || generation != _catalogGeneration
                 || !string.Equals(ApiKey, apiKey, StringComparison.Ordinal))
             {
@@ -313,24 +364,45 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
 
             host = _host;
             // Persist first so a failed write leaves the live catalog untouched.
-            host.SetSetting(FetchedModelsSettingKey, new CerebrasModelCatalog(Fingerprint(apiKey), models));
-            SetCatalog(models);
+            var catalog = new CerebrasModelCatalog(Fingerprint(apiKey), models, _modelRefresh.UtcNow);
+            host.SetSetting(FetchedModelsSettingKey, catalog);
+            var previous = SupportedModels;
+            SetCatalog(catalog);
+            changed = !previous.SequenceEqual(SupportedModels);
+            // A refresh the hourly check started meanwhile must not replace this list.
+            if (!automatic)
+                _modelRefresh.Cancel();
         }
 
-        host.NotifyCapabilitiesChanged();
+        if (changed || !automatic)
+            host.NotifyCapabilitiesChanged();
         return true;
     }
 
-    // Caller holds _catalogLock. The default leads so blank-model requests keep using it.
-    private void SetCatalog(List<string> models)
+    // Caller holds _catalogLock. The built-in models lead in their order, so blank-model requests and
+    // a saved model the list lacks use the first one the account offers.
+    private void SetCatalog(CerebrasModelCatalog? catalog)
     {
+        var models = catalog?.Models ?? [];
+        ModelsFetchedAt = models.Count == 0 ? null : catalog?.FetchedAtUtc;
         SupportedModels = models.Count == 0
             ? s_fallbackModels
             : models
-                .OrderBy(id => id == DefaultModelId ? 0 : 1)
+                .OrderBy(FallbackRank)
                 .ThenBy(id => id, StringComparer.Ordinal)
                 .Select(id => new PluginModelInfo(id, s_knownDisplayNames.GetValueOrDefault(id, id)))
                 .ToList();
+    }
+
+    private static int FallbackRank(string id)
+    {
+        for (var i = 0; i < s_fallbackModels.Count; i++)
+        {
+            if (s_fallbackModels[i].Id == id)
+                return i;
+        }
+
+        return s_fallbackModels.Count;
     }
 
     private static List<string> NormalizeModels(IEnumerable<string?> models) =>
@@ -347,6 +419,7 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
 
     public void Dispose()
     {
+        _modelRefresh.Dispose();
         _httpClient.Dispose();
     }
 
@@ -454,7 +527,12 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
 
         long generation;
         lock (_catalogLock)
+        {
             generation = _catalogGeneration;
+            // This loads the same list, unless the key changed meanwhile.
+            if (ApiKey == apiKey)
+                _modelRefresh.Cancel();
+        }
 
         List<string> models;
         try
@@ -471,10 +549,10 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ModelRefreshFailed", ex.Message));
         }
 
-        return TryCommitCatalog(models, generation, apiKey)
+        return TryCommitCatalog(models, generation, apiKey, ct: ct)
             ? new PluginSettingsValidationResult(true, Loc.L("Settings.ApiKeyValidFetchedModels", models.Count))
             : new PluginSettingsValidationResult(false, Loc.L("Settings.ModelRefreshStale"));
     }
 }
 
-internal sealed record CerebrasModelCatalog(string? Owner, List<string>? Models);
+internal sealed record CerebrasModelCatalog(string? Owner, List<string>? Models, DateTimeOffset? FetchedAtUtc = null);
