@@ -16,11 +16,12 @@ public sealed class ModelSettingsMigrationTests : IDisposable
         if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, true);
     }
 
-    [Fact]
-    public void MigrateSettings_MovesRetiredAssemblyAiProSelectionsToUniversal35Pro()
+    [Theory]
+    [InlineData("plugin:com.typewhisper.assemblyai:universal-3-pro")]
+    [InlineData("plugin:com.typewhisper.assemblyai:universal-3-5-pro")]
+    public void MigrateSettings_MovesRetiredAssemblyAiProSelectionsToStt37(string retired)
     {
-        const string retired = "plugin:com.typewhisper.assemblyai:universal-3-pro";
-        const string current = "plugin:com.typewhisper.assemblyai:universal-3-5-pro";
+        const string current = "plugin:com.typewhisper.assemblyai:assemblyai-stt-3-7";
         var settings = TestPluginManagerFactory.CreateSettings(new AppSettings
         {
             SelectedModelId = retired,
@@ -34,6 +35,24 @@ public sealed class ModelSettingsMigrationTests : IDisposable
         Assert.Equal(current, settings.Object.Current.SelectedModelId);
         Assert.Equal(current, settings.Object.Current.FileTranscriptionModelOverride);
         Assert.Equal("plugin:com.typewhisper.assemblyai:universal-2", settings.Object.Current.WatchFolderModelOverride);
+    }
+
+    [Fact]
+    public void MigrateSettings_MovesBareRetiredAssemblyAiOverridesOnlyForTheAssemblyAiEngine()
+    {
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings
+        {
+            FileTranscriptionEngineOverride = "assemblyai",
+            FileTranscriptionModelOverride = "universal-3-5-pro",
+            WatchFolderEngineOverride = "com.typewhisper.openai-compatible",
+            WatchFolderModelOverride = "universal-3-pro",
+        });
+        using var models = new ModelManagerService(TestPluginManagerFactory.Create(), settings.Object);
+
+        models.MigrateSettings();
+
+        Assert.Equal("assemblyai-stt-3-7", settings.Object.Current.FileTranscriptionModelOverride);
+        Assert.Equal("universal-3-pro", settings.Object.Current.WatchFolderModelOverride);
     }
 
     [Theory]
@@ -65,6 +84,7 @@ public sealed class ModelSettingsMigrationTests : IDisposable
         var profiles = new List<Profile>
         {
             new() { Id = "voxtral", Name = "Voxtral", TranscriptionModelOverride = "plugin:com.typewhisper.voxtral:voxtral-mini-latest" },
+            new() { Id = "assemblyai", Name = "AssemblyAI", TranscriptionModelOverride = "plugin:com.typewhisper.assemblyai:universal-3-5-pro" },
             new() { Id = "kept", Name = "Kept", TranscriptionModelOverride = "plugin:com.typewhisper.voxtral:voxtral-small-transcribe-3-0" },
             new() { Id = "global", Name = "Global" },
         };
@@ -75,9 +95,9 @@ public sealed class ModelSettingsMigrationTests : IDisposable
 
         ModelManagerService.MigrateProfiles(service.Object);
 
-        var profile = Assert.Single(updated);
-        Assert.Equal("voxtral", profile.Id);
-        Assert.Equal("plugin:com.typewhisper.voxtral:voxtral-mini-transcribe-3-0", profile.TranscriptionModelOverride);
+        Assert.Equal(["voxtral", "assemblyai"], updated.Select(static profile => profile.Id));
+        Assert.Equal("plugin:com.typewhisper.voxtral:voxtral-mini-transcribe-3-0", updated[0].TranscriptionModelOverride);
+        Assert.Equal("plugin:com.typewhisper.assemblyai:assemblyai-stt-3-7", updated[1].TranscriptionModelOverride);
     }
 
     private const string Cohere032026 = "plugin:com.typewhisper.cohere:cohere-transcribe-03-2026";

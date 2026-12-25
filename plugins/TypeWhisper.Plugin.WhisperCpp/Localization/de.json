@@ -5,6 +5,7 @@
   "Settings.ThresholdSet": "Schwellenwert auf {0} gesetzt.",
   "Settings.ThresholdInvalid": "Der Schwellenwert für Sprachlosigkeit muss eine Zahl zwischen 0.0 und 1.0 sein.",
   "Errors.TranslationUnsupported": "{0} kann nicht ins Englische übersetzen. Wählen Sie ein mehrsprachiges Modell außer Turbo, zum Beispiel Small oder Medium.",
+  "Errors.DownloadStalled": "Der Server hat {0} Sekunden lang keine Daten gesendet, deshalb wurde der Modell-Download abgebrochen. Bitte starten Sie den Download erneut.",
   "Provider.DisplayName": "Lokal (whisper.cpp)",
   "Manifest.Name": "whisper.cpp (Lokal)",
   "Manifest.Description": "Offline-Transkription über whisper.cpp mit Whisper.net"

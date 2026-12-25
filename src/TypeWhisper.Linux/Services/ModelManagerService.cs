@@ -56,6 +56,13 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     private readonly Lock _fileOperationGate = new();
     private readonly Dictionary<string, ModelFileOperation> _fileOperations = [];
 
+    // Tagged rather than wrapped, so callers keep seeing the plugin's own exception.
+    private static readonly ConditionalWeakTable<Exception, object> s_downloadFailures = [];
+
+    /// <summary>Whether <paramref name="exception" /> came from downloading a model, not from loading it.</summary>
+    public static bool IsDownloadFailure(Exception exception) =>
+        exception is ModelDownloadCanceledException || s_downloadFailures.TryGetValue(exception, out _);
+
     private sealed record ModelFileOperation(
         CancellationTokenSource? Download,
         Task<ModelFileOperationOutcome> Completion);
@@ -443,9 +450,10 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 ClearStatus(modelId);
                 throw new ModelDownloadCanceledException(ex);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (Exception) when (cancellationToken.IsCancellationRequested)
             {
-                // Caller-requested cancellation: GetStatus re-derives from the artifact state.
+                // Caller-requested cancellation, whatever the plugin threw: GetStatus re-derives
+                // from the artifact state.
                 ClearStatus(modelId);
                 throw;
             }
@@ -453,6 +461,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             {
                 // Includes an OperationCanceledException nobody requested: per the SDK
                 // cancellation-origin contract that is a dependency fault and records Failed.
+                s_downloadFailures.AddOrUpdate(ex, ex);
                 outcome = new ModelFileOperationOutcome(false, ex);
                 SetStatus(modelId, ModelStatus.Failed(ex.Message));
                 throw;
@@ -1062,10 +1071,12 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             {
                 SelectedModelId = MigrateModelId(current.SelectedModelId),
                 FileTranscriptionModelOverride = MigrateOverrideModelId(
-                    current.FileTranscriptionModelOverride
+                    current.FileTranscriptionModelOverride,
+                    current.FileTranscriptionEngineOverride
                 ),
                 WatchFolderModelOverride = MigrateOverrideModelId(
-                    current.WatchFolderModelOverride
+                    current.WatchFolderModelOverride,
+                    current.WatchFolderEngineOverride
                 ),
             }
         );
@@ -1100,8 +1111,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             "plugin:com.typewhisper.voxtral:mistral-whisper"
                 or "plugin:com.typewhisper.voxtral:voxtral-mini-latest" =>
                 GetPluginModelId("com.typewhisper.voxtral", "voxtral-mini-transcribe-3-0"),
-            "plugin:com.typewhisper.assemblyai:universal-3-pro" =>
-                GetPluginModelId("com.typewhisper.assemblyai", "universal-3-5-pro"),
+            "plugin:com.typewhisper.assemblyai:universal-3-pro"
+                or "plugin:com.typewhisper.assemblyai:universal-3-5-pro" =>
+                GetPluginModelId("com.typewhisper.assemblyai", "assemblyai-stt-3-7"),
             _ => modelId,
         };
     }
@@ -1109,17 +1121,22 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     /// <summary>
     ///     Unlike the global selection, overrides are (engine, model) pairs, so only
     ///     fully-qualified legacy IDs are rewritten: a bare "mistral-whisper" may belong
-    ///     to a different engine (e.g. an OpenAI-compatible custom model).
+    ///     to a different engine (e.g. an OpenAI-compatible custom model), unless
+    ///     <paramref name="engineId" /> names the engine it belongs to.
     /// </summary>
-    private static string? MigrateOverrideModelId(string? modelId)
+    private static string? MigrateOverrideModelId(string? modelId, string? engineId = null)
     {
+        var assemblyAi = string.Equals(engineId, "assemblyai", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(engineId, "com.typewhisper.assemblyai", StringComparison.OrdinalIgnoreCase);
         return modelId switch
         {
+            "universal-3-pro" or "universal-3-5-pro" when assemblyAi => "assemblyai-stt-3-7",
             "plugin:com.typewhisper.voxtral:mistral-whisper"
                 or "plugin:com.typewhisper.voxtral:voxtral-mini-latest" =>
                 GetPluginModelId("com.typewhisper.voxtral", "voxtral-mini-transcribe-3-0"),
-            "plugin:com.typewhisper.assemblyai:universal-3-pro" =>
-                GetPluginModelId("com.typewhisper.assemblyai", "universal-3-5-pro"),
+            "plugin:com.typewhisper.assemblyai:universal-3-pro"
+                or "plugin:com.typewhisper.assemblyai:universal-3-5-pro" =>
+                GetPluginModelId("com.typewhisper.assemblyai", "assemblyai-stt-3-7"),
             _ => modelId,
         };
     }

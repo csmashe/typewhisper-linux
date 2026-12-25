@@ -56,5 +56,6 @@
         <Project Path="plugins/TypeWhisper.Plugin.Webhook/TypeWhisper.Plugin.Webhook.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.WhisperCpp/TypeWhisper.Plugin.WhisperCpp.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.Xai/TypeWhisper.Plugin.Xai.csproj"/>
+        <Project Path="plugins/TypeWhisper.Plugin.Zoom/TypeWhisper.Plugin.Zoom.csproj"/>
     </Folder>
 </Solution>
