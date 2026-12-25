@@ -115,8 +115,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         using var request = CreateRequest(HttpMethod.Post, $"{BaseUrl}/v1/messages", ApiKey!);
         request.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
-        using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-            _httpClient, request, HttpCompletionOption.ResponseContentRead, ct, ErrorFormatter(modelId));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, modelId, ct);
         var responseBody = await response.Content.ReadAsStringAsync(ct);
 
         return ParseMessage(responseBody);
@@ -156,8 +155,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
 
         // ResponseHeadersRead so deltas surface as they arrive instead of
         // buffering the whole SSE body (the batch path reads the body to a string).
-        using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-            _httpClient, request, HttpCompletionOption.ResponseHeadersRead, ct, ErrorFormatter(modelId));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseHeadersRead, modelId, ct);
 
         await using var stream = await OpenAiApiHelper.ReadBodyWithErrorHandlingAsync(
             () => response.Content.ReadAsStreamAsync(ct), ct);
@@ -176,6 +174,56 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         request.Headers.Add("x-api-key", apiKey);
         request.Headers.Add("anthropic-version", AnthropicVersion);
         return request;
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, HttpCompletionOption completionOption, string? modelId, CancellationToken ct)
+    {
+        var formatError = ErrorFormatter(modelId);
+        var unscopedKey = false;
+        try
+        {
+            return await OpenAiApiHelper.SendWithErrorHandlingAsync(
+                _httpClient, request, completionOption, ct, (response, body) =>
+                {
+                    unscopedKey = response.StatusCode == HttpStatusCode.BadRequest && IsUnscopedKeyError(body);
+                    return formatError(response, body);
+                });
+        }
+        catch (PluginRequestException ex) when (unscopedKey)
+        {
+            throw new PluginRequestException(
+                Loc.L("Errors.UnscopedApiKey"), PluginRequestFailureKind.Configuration, ex.HttpStatusCode, innerException: ex);
+        }
+    }
+
+    /// <summary>
+    ///     Whether Anthropic refused the request because the key belongs to the whole organization
+    ///     (<c>sk-ant-usr-...</c>) instead of a workspace. Such a key needs an <c>anthropic-workspace-id</c>
+    ///     header, which TypeWhisper does not send.
+    /// </summary>
+    internal static bool IsUnscopedKeyError(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("error", out var error)
+                && error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("type", out var type)
+                && type.ValueKind == JsonValueKind.String
+                && type.GetString() == "invalid_request_error"
+                && error.TryGetProperty("message", out var message)
+                && message.ValueKind == JsonValueKind.String
+                && message.GetString() is { } text
+                && (text.Contains("anthropic-workspace-id", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("not scoped to a workspace", StringComparison.OrdinalIgnoreCase));
+        }
+        // GetString throws InvalidOperationException on an unpaired surrogate escape.
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return false;
+        }
     }
 
     // A Messages 404 means the model isn't available to this account, e.g. a retired one.
@@ -486,8 +534,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
             var uri = $"{BaseUrl}/v1/models?limit={ModelPageLimit}"
                 + (cursor is null ? "" : "&after_id=" + Uri.EscapeDataString(cursor));
             using var request = CreateRequest(HttpMethod.Get, uri, apiKey);
-            using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-                _httpClient, request, HttpCompletionOption.ResponseContentRead, ct, ErrorFormatter(null));
+            using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, null, ct);
             var body = await response.Content.ReadAsStringAsync(ct);
 
             if (!TryParseModelPage(body, models, out var hasMore, out var lastId))
@@ -709,6 +756,10 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
                                                     or PluginRequestFailureKind.Permission)
         {
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyRejected"));
+        }
+        catch (PluginRequestException ex) when (ex.FailureKind == PluginRequestFailureKind.Configuration)
+        {
+            return new PluginSettingsValidationResult(false, ex.Message);
         }
         catch (PluginRequestException ex)
         {
