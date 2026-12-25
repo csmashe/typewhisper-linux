@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using Moq;
 using TypeWhisper.Plugin.WhisperCpp;
@@ -97,6 +98,101 @@ public sealed class WhisperCppModelDownloadTests : IDisposable
         Assert.Contains("larger than expected", ex.Message);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DownloadWithoutData_FailsLeavesNoFileAndCanBeRetried(bool beforeResponse)
+    {
+        var payload = RandomNumberGenerator.GetBytes(200_000);
+        using var plugin = await ActivatedPluginAsync();
+        plugin.DownloadStallLimit = TimeSpan.FromMilliseconds(200);
+        plugin.ExpectedModelArtifact = _ => (payload.Length, Convert.ToHexStringLower(SHA256.HashData(payload)));
+        plugin.OpenModelDownloadAsync = async (_, ct) =>
+        {
+            if (beforeResponse)
+                await Task.Delay(Timeout.Infinite, ct);
+            return new PacedStream(payload[..100_000], TimeSpan.Zero, silentAtEnd: true);
+        };
+
+        var ex = await Assert.ThrowsAsync<TimeoutException>(() =>
+            plugin.DownloadModelAsync("tiny", null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.StartsWith("The server sent no data for ", ex.Message);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Join(_root, "Models")));
+
+        plugin.OpenModelDownloadAsync = (_, _) => Task.FromResult<Stream>(new MemoryStream(payload));
+        await plugin.DownloadModelAsync("tiny", null, CancellationToken.None);
+        Assert.True(plugin.IsModelDownloaded("tiny"));
+    }
+
+    [Fact]
+    public async Task CancelingASilentDownload_IsNotReportedAsAStall()
+    {
+        using var plugin = await ActivatedPluginAsync();
+        using var cancel = new CancellationTokenSource();
+        plugin.OpenModelDownloadAsync = (_, _) =>
+            Task.FromResult<Stream>(new PacedStream(new byte[100_000], TimeSpan.Zero, silentAtEnd: true));
+        // ReSharper disable once AccessToDisposedClosure -- the download reports only while the test awaits it.
+        var progress = new SynchronousProgress(_ => cancel.CancelAfter(50));
+
+        // ReSharper disable once MethodSupportsCancellation -- with the token, WaitAsync itself would throw.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            plugin.DownloadModelAsync("tiny", progress, cancel.Token).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Join(_root, "Models")));
+    }
+
+    [Fact]
+    public async Task SlowDownloadThatKeepsReceivingData_OutlastsTheStallLimit()
+    {
+        var payload = RandomNumberGenerator.GetBytes(25_000);
+        using var plugin = await ActivatedPluginAsync();
+        plugin.DownloadStallLimit = TimeSpan.FromSeconds(2);
+        plugin.ExpectedModelArtifact = _ => (payload.Length, Convert.ToHexStringLower(SHA256.HashData(payload)));
+        plugin.OpenModelDownloadAsync = (_, _) =>
+            Task.FromResult<Stream>(new PacedStream(payload, TimeSpan.FromMilliseconds(100), silentAtEnd: false));
+        var elapsed = Stopwatch.StartNew();
+
+        await plugin.DownloadModelAsync("tiny", null, CancellationToken.None);
+
+        Assert.True(elapsed.Elapsed > plugin.DownloadStallLimit);
+        Assert.True(plugin.IsModelDownloaded("tiny"));
+    }
+
+    [Fact]
+    public async Task SlowLocalSetupAfterTheResponse_IsNotReportedAsAStall()
+    {
+        var payload = RandomNumberGenerator.GetBytes(200_000);
+        using var plugin = await ActivatedPluginAsync();
+        plugin.DownloadStallLimit = TimeSpan.FromSeconds(1);
+        plugin.OpenModelDownloadAsync = (_, _) => Task.FromResult<Stream>(new MemoryStream(payload));
+        plugin.ExpectedModelArtifact = _ =>
+        {
+            // Runs between the response and the first read, where the temp file is created.
+            Thread.Sleep(TimeSpan.FromSeconds(1.5));
+            return (payload.Length, Convert.ToHexStringLower(SHA256.HashData(payload)));
+        };
+
+        await plugin.DownloadModelAsync("tiny", null, CancellationToken.None);
+
+        Assert.True(plugin.IsModelDownloaded("tiny"));
+    }
+
+    [Fact]
+    public async Task DataArrivingAsTheStallLimitExpires_IsKeptAndTheDownloadContinues()
+    {
+        var payload = RandomNumberGenerator.GetBytes(200_000);
+        using var plugin = await ActivatedPluginAsync();
+        plugin.DownloadStallLimit = TimeSpan.FromMilliseconds(50);
+        plugin.ExpectedModelArtifact = _ => (payload.Length, Convert.ToHexStringLower(SHA256.HashData(payload)));
+        plugin.OpenModelDownloadAsync = (_, _) => Task.FromResult<Stream>(
+            new LateHandoverStream(payload, TimeSpan.FromMilliseconds(200)));
+
+        await plugin.DownloadModelAsync("tiny", null, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(payload, await File.ReadAllBytesAsync(Path.Join(_root, "Models", "ggml-tiny.bin")));
+    }
+
     private async Task<InvalidDataException> DownloadAsync(byte[] served, long expectedBytes, string expectedSha256)
     {
         using var plugin = await ActivatedPluginAsync();
@@ -119,6 +215,36 @@ public sealed class WhisperCppModelDownloadTests : IDisposable
         var plugin = new WhisperCppPlugin { SpaceProbe = _ => long.MaxValue };
         await plugin.ActivateAsync(host.Object);
         return plugin;
+    }
+
+    /// <summary>Serves 1,000 bytes per <paramref name="pause" />, then ends or stays silent until canceled.</summary>
+    private sealed class PacedStream(byte[] payload, TimeSpan pause, bool silentAtEnd) : MemoryStream(payload)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (silentAtEnd && Position == Length)
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            await Task.Delay(pause, cancellationToken);
+            return Read(buffer.Span[..Math.Min(buffer.Length, 1000)]);
+        }
+    }
+
+    /// <summary>
+    /// Has data ready from each read, but only hands it over after <paramref name="handover" />.
+    /// Like an HTTP connection, it is closed for good if a read's token is canceled before then.
+    /// </summary>
+    private sealed class LateHandoverStream(byte[] payload, TimeSpan handover) : MemoryStream(payload)
+    {
+        private bool _closed;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_closed)
+                throw new IOException("The connection was closed.");
+            Thread.Sleep(handover);
+            _closed = cancellationToken.IsCancellationRequested;
+            return ValueTask.FromResult(Read(buffer.Span));
+        }
     }
 
     private sealed class SynchronousProgress(Action<double> report) : IProgress<double>
