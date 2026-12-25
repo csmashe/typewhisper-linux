@@ -838,6 +838,12 @@
           "TypeWhisper.PluginSDK": "[0.19.0, )"
         }
       },
+      "typewhisper.plugin.zoom": {
+        "type": "Project",
+        "dependencies": {
+          "TypeWhisper.PluginSDK": "[0.19.0, )"
+        }
+      },
       "typewhisper.pluginsdk": {
         "type": "Project"
       },

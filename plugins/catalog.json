@@ -326,6 +326,14 @@
       "platforms": ["linux"],
       "rids": ["linux-x64"],
       "sdkAbi": "net10.0"
+    },
+    {
+      "id": "com.typewhisper.zoom",
+      "projectPath": "plugins/TypeWhisper.Plugin.Zoom/TypeWhisper.Plugin.Zoom.csproj",
+      "releaseSlug": "zoom",
+      "platforms": ["linux"],
+      "rids": ["linux-x64"],
+      "sdkAbi": "net10.0"
     }
   ]
 }

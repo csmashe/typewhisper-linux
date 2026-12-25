@@ -22,6 +22,8 @@ public sealed class TrayIconService : IDisposable
     private NativeMenuItem? _pasteLastMenuItem;
     private NativeMenuItem? _settingsMenuItem;
     private bool _iconsRegistered;
+    private WindowIcon? _appIcon;
+    private WindowIcon? _recordingIcon;
     private TrayIcon? _trayIcon;
     private TrayIcons? _trayIcons;
 
@@ -58,12 +60,13 @@ public sealed class TrayIconService : IDisposable
         }
 
         var available = ProbeTrayAvailable();
-        if (available != IsTrayAvailable)
+        if (available == IsTrayAvailable)
         {
-            IsTrayAvailable = available;
-            AvailabilityChanged?.Invoke(this, EventArgs.Empty);
+            return available;
         }
 
+        IsTrayAvailable = available;
+        AvailabilityChanged?.Invoke(this, EventArgs.Empty);
         return available;
     }
 
@@ -98,9 +101,11 @@ public sealed class TrayIconService : IDisposable
 
         try
         {
+            _appIcon = LoadIcon("typewhisper-32.png", "typewhisper.ico");
             _trayIcon = new TrayIcon
             {
-                ToolTipText = "TypeWhisper", IsVisible = true, Menu = BuildMenu(), Icon = LoadIcon(),
+                ToolTipText = "TypeWhisper", IsVisible = true, Menu = BuildMenu(),
+                Icon = TrayIconImage(),
             };
             _trayIcon.Clicked += (_, _) => ShowSettingsRequested?.Invoke(this, EventArgs.Empty);
 
@@ -121,10 +126,29 @@ public sealed class TrayIconService : IDisposable
         }
     }
 
-    // ReSharper disable once UnusedMember.Global  public API surface (dynamic tray tooltip update); not currently called in-tree
-    public void UpdateTooltip(string text)
+    /// <summary>Whether the tray shows the Recorder's record button in place of the app icon.</summary>
+    internal bool IsRecorderMarkShown { get; private set; }
+
+    /// <summary>
+    ///     Shows a red record button while the Recorder captures audio. The tooltip stays fixed:
+    ///     Avalonia publishes it as the SNI Id, which hosts key per-item visibility on. UI thread only.
+    /// </summary>
+    public void SetRecorderRecording(bool recording)
     {
-        _trayIcon?.ToolTipText = text;
+        if (_disposed || recording == IsRecorderMarkShown)
+        {
+            return;
+        }
+
+        IsRecorderMarkShown = recording;
+        _trayIcon?.Icon = TrayIconImage();
+    }
+
+    private WindowIcon? TrayIconImage()
+    {
+        return IsRecorderMarkShown
+            ? _recordingIcon ??= LoadIcon("typewhisper-recording-64.png", null) ?? _appIcon
+            : _appIcon;
     }
 
     /// <summary>
@@ -187,13 +211,11 @@ public sealed class TrayIconService : IDisposable
             ]
             : [];
 
-    private static WindowIcon? LoadIcon()
+    private static WindowIcon? LoadIcon(string pngName, string? icoName)
     {
-        // 32x32 PNG is preferred; most SNI hosts downscale cleanly from there.
-        // Fall back to the .ico if the PNG is missing.
+        // Most SNI hosts downscale cleanly from the PNG. Fall back to the .ico if the PNG is missing.
         var baseDir = AppContext.BaseDirectory;
-        var png = Path.Join(baseDir, "Resources", "typewhisper-32.png");
-        var ico = Path.Join(baseDir, "Resources", "typewhisper.ico");
+        var png = Path.Join(baseDir, "Resources", pngName);
 
         try
         {
@@ -202,6 +224,7 @@ public sealed class TrayIconService : IDisposable
                 return new WindowIcon(png);
             }
 
+            var ico = icoName is null ? null : Path.Join(baseDir, "Resources", icoName);
             if (File.Exists(ico))
             {
                 return new WindowIcon(ico);
@@ -209,7 +232,7 @@ public sealed class TrayIconService : IDisposable
 
             // Last resort: embedded Avalonia asset (single-file publish path).
             return new WindowIcon(
-                AssetLoader.Open(new Uri("avares://typewhisper/Resources/typewhisper-32.png"))
+                AssetLoader.Open(new Uri("avares://typewhisper/Resources/" + pngName))
             );
         }
         catch (Exception ex)

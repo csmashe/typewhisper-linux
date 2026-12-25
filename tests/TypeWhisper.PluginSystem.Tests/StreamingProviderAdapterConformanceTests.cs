@@ -18,6 +18,7 @@ using TypeWhisper.Plugin.SmallestAi;
 using TypeWhisper.Plugin.Soniox;
 using TypeWhisper.Plugin.Speechmatics;
 using TypeWhisper.Plugin.Xai;
+using TypeWhisper.Plugin.Zoom;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.WebSockets;
 
@@ -47,6 +48,7 @@ public sealed class StreamingProviderAdapterConformanceTests
             "xAI",
             "OpenAI",
             "Gemini",
+            "Zoom",
             "Fish Audio",
         ];
 
@@ -160,7 +162,7 @@ public sealed class StreamingProviderAdapterConformanceTests
             .GetConnectionOptionsAsync(CancellationToken.None);
 
         Assert.Equal("assembly-key", assembly.Headers!["Authorization"]);
-        Assert.Contains("speech_model=universal-3-6-pro", assembly.Uri.Query);
+        Assert.Contains("speech_model=assemblyai-stt-3-7-realtime-agent", assembly.Uri.Query);
         Assert.Contains("language_codes=%5B%22de%22%5D", assembly.Uri.Query);
         Assert.Equal("Token deepgram-key", deepgram.Headers!["Authorization"]);
         Assert.Contains("language=multi", deepgram.Uri.Query);
@@ -182,6 +184,12 @@ public sealed class StreamingProviderAdapterConformanceTests
         Assert.Equal("Bearer fish-key", fishAudio.Headers!["Authorization"]);
         Assert.Equal("transcribe-stream-2", fishAudio.Headers["model"]);
         Assert.Equal("Bearer openai-key", openAi.Headers!["Authorization"]);
+
+        var zoom = await new ZoomWebSocketAdapter("zoom-key", new ZoomRequest(ZoomModels.MultilingualId, null, []))
+            .GetConnectionOptionsAsync(CancellationToken.None);
+        Assert.Equal("wss://api.zoom.us/v2/aiservices/scribe/live", zoom.Uri.ToString());
+        Assert.Equal("Bearer zoom-key", zoom.Headers!["Authorization"]);
+        Assert.Equal(["live-asr"], zoom.SubProtocols!);
     }
 
     [Fact]
@@ -706,6 +714,7 @@ public sealed class StreamingProviderAdapterConformanceTests
                 "key", new Uri(SpeechmaticsPlugin.AvailableRegions[0].RealtimeUrl), "en", "enhanced", []),
             "Gladia" => new GladiaWebSocketAdapter(new HttpClient(), "key", null, []),
             "xAI" => new XaiWebSocketAdapter("key", null, []),
+            "Zoom" => new ZoomWebSocketAdapter("key", new ZoomRequest(ZoomModels.MultilingualId, null, [])),
             "Fish Audio" => new FishAudioWebSocketAdapter("key", new FishAudioStreamRequest([], [])),
             _ => new OpenAiRealtimeWebSocketAdapter(
                 OpenAiRealtimeStreamingSession.OpenAiRealtimeEndpoint,
@@ -725,7 +734,7 @@ public sealed class StreamingProviderAdapterConformanceTests
     {
         var adapter = CreateAdditionalProviderAdapter(provider);
 
-        // Speechmatics and xAI gate readiness on a provider signal, so they need it
+        // Speechmatics, xAI and Zoom gate readiness on a provider signal, so they need it
         // scripted while start is still in flight -- the shared StartAsync can't do that.
         switch (provider)
         {
@@ -748,6 +757,19 @@ public sealed class StreamingProviderAdapterConformanceTests
                     CancellationToken.None
                 );
                 transport.EnqueueText("""{"type":"transcript.created"}""");
+                return await starting.WaitAsync(s_timeout);
+            }
+            case "Zoom":
+            {
+                var starting = WebSocketSessionPump.StartConnectedAsync(
+                    adapter,
+                    transport,
+                    CancellationToken.None
+                );
+                // session.update goes out only after session.created, and audio only after session.updated.
+                transport.EnqueueText("""{"type":"session.created"}""");
+                await FirstSentOrStartFailureAsync(starting, transport);
+                transport.EnqueueText("""{"type":"session.updated"}""");
                 return await starting.WaitAsync(s_timeout);
             }
             case "Fish Audio":
