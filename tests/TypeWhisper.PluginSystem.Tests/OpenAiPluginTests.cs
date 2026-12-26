@@ -226,7 +226,7 @@ public partial class OpenAiPluginTests
         host.SetSetting("selectedModel", "gpt-4o-transcribe");
         using var client = new HttpClient(new CapturingHandler((_, _) => Task.FromResult(
             JsonResponse(JsonSerializer.Serialize(new { data = new[] { new { id = fetchedId } } })))));
-        using var sut = new OpenAiPlugin(client);
+        using var sut = new OpenAiPlugin(client, clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(host);
         host.SettingWrites.Clear();
         var notifications = host.NotifyCapabilitiesChangedCount;
@@ -395,7 +395,7 @@ public partial class OpenAiPluginTests
     [InlineData("gpt-realtime-whisper", false)]
     public async Task SupportsLanguageHints_FollowsSelectedModel(string model, bool expected)
     {
-        using var sut = new OpenAiPlugin();
+        using var sut = new OpenAiPlugin(new HttpClient(), clock: s_beforeTranscriptionShutdown);
         var host = new TestPluginHostServices
         {
             Secrets =
@@ -423,7 +423,7 @@ public partial class OpenAiPluginTests
                 fields.Add((part.Headers.ContentDisposition!.Name!.Trim('"'), await part.ReadAsStringAsync()));
             return JsonResponse("""{"text":"hello","language":"en"}""");
         }));
-        using var sut = new OpenAiPlugin(client);
+        using var sut = new OpenAiPlugin(client, clock: s_beforeTranscriptionShutdown);
         var host = new TestPluginHostServices
         {
             Secrets =
@@ -455,7 +455,7 @@ public partial class OpenAiPluginTests
             requests.Add(request);
             return Task.FromResult(JsonResponse("""{"text":"hello","language":"en"}"""));
         }));
-        using var sut = new OpenAiPlugin(client);
+        using var sut = new OpenAiPlugin(client, clock: s_beforeTranscriptionShutdown);
         var host = new TestPluginHostServices
         {
             Secrets =
@@ -528,7 +528,7 @@ public partial class OpenAiPluginTests
         SetChatGptPlanRegistration(host);
         host.Secrets["api-key"] = "sk-test";
         host.Secrets["oauth-access-token"] = "access";
-        using var sut = new OpenAiPlugin(client);
+        using var sut = new OpenAiPlugin(client, clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(host);
         Assert.Equal("gpt-future", sut.SelectedLlmModelId);
         await sut.RefreshModelCatalogAsync();
@@ -754,7 +754,7 @@ public partial class OpenAiPluginTests
         host.SetSetting("selectedModel", "whisper-1");
 
         using var httpClient = new HttpClient(handler);
-        var sut = new OpenAiPlugin(httpClient);
+        var sut = new OpenAiPlugin(httpClient, clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(host);
 
         var models = await sut.RefreshAvailableLlmModelsAsync();
@@ -1070,7 +1070,7 @@ public partial class OpenAiPluginTests
                 fields.Add((part.Headers.ContentDisposition!.Name!.Trim('"'), await part.ReadAsStringAsync()));
             return JsonResponse("""{"text":"hello","language":"en"}""");
         }));
-        using var sut = new OpenAiPlugin(client);
+        using var sut = new OpenAiPlugin(client, clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(new TestPluginHostServices { Secrets = { ["api-key"] = "sk-test" } });
         sut.SelectModel(model);
 
@@ -1343,7 +1343,7 @@ public partial class OpenAiPluginTests
         host.Secrets["api-key"] = "sk-test";
         host.SettingWrites.Clear();
 
-        using var sut = new OpenAiPlugin();
+        using var sut = new OpenAiPlugin(new HttpClient(), clock: s_beforeTranscriptionShutdown);
         var exception = await Record.ExceptionAsync(() => sut.ActivateAsync(host));
 
         Assert.Null(exception);
@@ -1367,7 +1367,7 @@ public partial class OpenAiPluginTests
         host.Secrets["api-key"] = "sk-test";
         host.SettingWrites.Clear();
 
-        using var sut = new OpenAiPlugin();
+        using var sut = new OpenAiPlugin(new HttpClient(), clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(host);
 
         Assert.All(sut.SupportedModels, model => Assert.Equal(model.Id.Trim(), model.Id));
@@ -1550,7 +1550,7 @@ public partial class OpenAiPluginTests
             });
         host.SetSetting("selectedModel", "gpt-live-transcribe-2026-07-28");
 
-        var sut = new OpenAiPlugin();
+        var sut = new OpenAiPlugin(new HttpClient(), clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(host);
 
         Assert.Equal(
@@ -1590,7 +1590,7 @@ public partial class OpenAiPluginTests
         };
         host.SetSetting("selectedModel", "whisper-1");
 
-        var sut = new OpenAiPlugin();
+        var sut = new OpenAiPlugin(new HttpClient(), clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(host);
 
         Assert.Equal("whisper-1", sut.SelectedModelId);
@@ -1805,10 +1805,10 @@ public partial class OpenAiPluginTests
         var sut = new OpenAiPlugin();
         await sut.ActivateAsync(host);
 
-        sut.SelectVoice("nova");
+        sut.SelectVoice("coral");
         sut.SelectLlmModel("gpt-4o");
 
-        Assert.Equal("nova", host.GetSetting<string>("selectedVoice"));
+        Assert.Equal("coral", host.GetSetting<string>("selectedVoice"));
         Assert.Equal("gpt-4o", host.GetSetting<string>("selectedLLMModel"));
         Assert.Equal(0, host.NotifyCapabilitiesChangedCount);
     }
@@ -1978,22 +1978,43 @@ public partial class OpenAiPluginTests
     }
 
     [Fact]
-    public void TtsConfiguration_UsesMiniTtsPcmAndDefaultVoice()
+    public void TtsConfiguration_UsesRealtimeModelPcmAndDefaultVoice()
     {
         Assert.Equal("marin", OpenAiTtsConfiguration.DefaultVoiceId);
-        Assert.Equal(13, OpenAiTtsConfiguration.AvailableVoices.Count);
+        Assert.Equal(10, OpenAiTtsConfiguration.AvailableVoices.Count);
         Assert.Contains(OpenAiTtsConfiguration.AvailableVoices, voice => voice.Id == "cedar");
+        Assert.DoesNotContain(OpenAiTtsConfiguration.AvailableVoices, voice => voice.Id is "fable" or "nova" or "onyx");
+        Assert.Equal(
+            "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini",
+            OpenAiTtsConfiguration.RealtimeUri.ToString());
 
-        var body = OpenAiTtsConfiguration.CreateRequestBody(
-            text: "Hallo Welt",
-            voice: null,
-            instructions: "Speak calmly.");
+        using var session = JsonDocument.Parse(
+            OpenAiTtsConfiguration.CreateSessionUpdatePayload(voice: null, instructions: " Speak calmly. "));
+        var root = session.RootElement;
+        Assert.Equal("session.update", root.GetProperty("type").GetString());
+        var config = root.GetProperty("session");
+        Assert.Equal("realtime", config.GetProperty("type").GetString());
+        Assert.Equal(["audio"], config.GetProperty("output_modalities").EnumerateArray().Select(m => m.GetString()));
+        var instructions = config.GetProperty("instructions").GetString()!;
+        Assert.StartsWith(OpenAiTtsConfiguration.ReadAloudInstructions, instructions);
+        Assert.EndsWith("never which words you say: Speak calmly.", instructions);
+        var audio = config.GetProperty("audio");
+        Assert.Equal(JsonValueKind.Null, audio.GetProperty("input").GetProperty("turn_detection").ValueKind);
+        var output = audio.GetProperty("output");
+        Assert.Equal("marin", output.GetProperty("voice").GetString());
+        Assert.Equal("audio/pcm", output.GetProperty("format").GetProperty("type").GetString());
+        Assert.Equal(24_000, output.GetProperty("format").GetProperty("rate").GetInt32());
 
-        Assert.Equal("gpt-4o-mini-tts", body["model"].GetString());
-        Assert.Equal("marin", body["voice"].GetString());
-        Assert.Equal("Hallo Welt", body["input"].GetString());
-        Assert.Equal("Speak calmly.", body["instructions"].GetString());
-        Assert.Equal("pcm", body["response_format"].GetString());
+        using var plain = JsonDocument.Parse(OpenAiTtsConfiguration.CreateSessionUpdatePayload("coral", "  "));
+        Assert.Equal(
+            OpenAiTtsConfiguration.ReadAloudInstructions,
+            plain.RootElement.GetProperty("session").GetProperty("instructions").GetString());
+
+        using var item = JsonDocument.Parse(OpenAiTtsConfiguration.CreateTextItemPayload("Hallo Welt"));
+        Assert.Equal("conversation.item.create", item.RootElement.GetProperty("type").GetString());
+        var content = Assert.Single(item.RootElement.GetProperty("item").GetProperty("content").EnumerateArray());
+        Assert.Equal("input_text", content.GetProperty("type").GetString());
+        Assert.Equal("Hallo Welt", content.GetProperty("text").GetString());
     }
 
     [Theory]
@@ -2076,7 +2097,7 @@ public partial class OpenAiPluginTests
         };
         host.SetSetting("selectedLLMModel", "stale-model");
         host.SetSetting("selectedModel", "whisper-1");
-        var sut = new OpenAiPlugin(httpClient);
+        var sut = new OpenAiPlugin(httpClient, clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(host);
 
         var models = await sut.RefreshAvailableLlmModelsAsync(CancellationToken.None);
@@ -2930,13 +2951,13 @@ public partial class OpenAiPluginTests
     public async Task SetSettingValueAsync_RoundTripsAuthModeModelVoiceAndInstructions()
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "sk-test" } };
-        var sut = new OpenAiPlugin();
+        var sut = new OpenAiPlugin(new HttpClient(), clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(host);
 
         await sut.SetSettingValueAsync("authMode", "chatgpt");
         await sut.SetSettingValueAsync("selectedModel", "gpt-4o-transcribe");
         await sut.SetSettingValueAsync("reasoningEffort", "high");
-        await sut.SetSettingValueAsync("selectedVoice", "nova");
+        await sut.SetSettingValueAsync("selectedVoice", "coral");
         await sut.SetSettingValueAsync("ttsInstructions", "Speak calmly.");
         await sut.SetSettingValueAsync("forgetChatGptLogin", "true");
 
@@ -2944,8 +2965,8 @@ public partial class OpenAiPluginTests
         Assert.Equal(OpenAiAuthMode.ChatGpt, sut.AuthMode);
         Assert.Equal("gpt-4o-transcribe", await sut.GetSettingValueAsync("selectedModel"));
         Assert.Equal("high", await sut.GetSettingValueAsync("reasoningEffort"));
-        Assert.Equal("nova", await sut.GetSettingValueAsync("selectedVoice"));
-        Assert.Equal("nova", sut.SelectedVoiceId);
+        Assert.Equal("coral", await sut.GetSettingValueAsync("selectedVoice"));
+        Assert.Equal("coral", sut.SelectedVoiceId);
         Assert.Equal("Speak calmly.", await sut.GetSettingValueAsync("ttsInstructions"));
         Assert.Equal("true", await sut.GetSettingValueAsync("forgetChatGptLogin"));
     }
@@ -3086,71 +3107,18 @@ public partial class OpenAiPluginTests
     }
 
     [Fact]
-    public async Task SpeakAsync_PostsAudioSpeechRequestAndUsesHostPcmPlayback()
-    {
-        var handler = new CapturingHandler((request, body) =>
-        {
-            Assert.Equal(HttpMethod.Post, request.Method);
-            Assert.Equal("https://api.openai.com/v1/audio/speech", request.RequestUri?.ToString());
-            Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
-            Assert.Equal("sk-live", request.Headers.Authorization?.Parameter);
-
-            using var doc = JsonDocument.Parse(body ?? throw new InvalidOperationException("Missing body"));
-            var root = doc.RootElement;
-            Assert.Equal("gpt-4o-mini-tts", root.GetProperty("model").GetString());
-            Assert.Equal("nova", root.GetProperty("voice").GetString());
-            Assert.Equal("Read this", root.GetProperty("input").GetString());
-            Assert.Equal("pcm", root.GetProperty("response_format").GetString());
-
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new ByteArrayContent([0, 1, 2, 3]),
-            });
-        });
-
-        using var httpClient = new HttpClient(handler);
-        var playback = new RecordingPcmPlaybackService();
-        var host = new TestPluginHostServices
-        {
-            PcmPlayback = playback,
-            Secrets = { ["api-key"] = "sk-live" },
-        };
-        var sut = new OpenAiPlugin(httpClient);
-        await sut.ActivateAsync(host);
-        sut.SelectVoice("nova");
-
-        var session = await sut.SpeakAsync(new TtsSpeakRequest("Read this", "en"), CancellationToken.None);
-
-        Assert.NotNull(session);
-        var playbackRequest = Assert.Single(playback.Requests);
-        Assert.Equal([0, 1, 2, 3], playbackRequest.Payload.ToArray());
-        Assert.Equal(24_000, playbackRequest.SampleRate);
-        Assert.Equal(1, playbackRequest.Channels);
-        Assert.Equal(PcmSampleFormat.Signed16LittleEndian, playbackRequest.Format);
-    }
-
-    [Fact]
     public async Task SpeakAsync_SkipsNetworkRequestWhenNoPlayerAvailable()
     {
-        var requestCount = 0;
-        var handler = new CapturingHandler((_, _) =>
-        {
-            requestCount++;
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new ByteArrayContent([0, 1, 2, 3]),
-            });
-        });
-
-        using var httpClient = new HttpClient(handler);
+        var transport = new ScriptedWebSocketTransport(connected: false);
+        using var httpClient = new HttpClient();
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "sk-live" } };
-        var sut = new OpenAiPlugin(httpClient);
+        var sut = new OpenAiPlugin(httpClient, new ScriptedWebSocketTransportFactory(transport));
         await sut.ActivateAsync(host);
 
         var session = await sut.SpeakAsync(new TtsSpeakRequest("Read this", "en"), CancellationToken.None);
 
         Assert.False(session.IsActive);
-        Assert.Equal(0, requestCount);
+        Assert.Null(transport.ConnectionOptions);
     }
 
     [Fact]

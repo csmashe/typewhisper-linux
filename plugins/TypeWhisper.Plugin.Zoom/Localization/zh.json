@@ -1,0 +1,17 @@
+{
+  "Settings.ApiKey": "API密钥",
+  "Settings.ApiKeyDescription": "在 zoom.ai 的 Configure > API Keys 中创建密钥。Zoom 以 Build Credits 计费。验证会检查密钥，不发送音频，也不消耗额度。",
+  "Settings.TranscriptionModel": "转录模型",
+  "Settings.ModelDescription": "Scribe Multilingual 支持英语、德语、西班牙语、法语、意大利语、葡萄牙语、日语、韩语、中文和阿拉伯语，未设置语言时会自动识别；它不使用词典术语。Scribe Single Language 按听写语言使用 Zoom 对应的模型，并使用词典术语，支持除韩语外的相同语言；没有听写语言时由 Scribe Multilingual 识别。Scribe English Pro 是 Zoom 最准确的英语模型，使用词典术语；其他语言交给 Scribe Multilingual。",
+  "Settings.TranscriptionMode": "转录",
+  "Settings.TranscriptionModeDescription": "实时：说话时将听写流式发送到 Zoom 并显示实时文字；最终文字通常在停止后半秒内就绪。录音、文件和没有实时文字的听写在结束时发送。录音后：停止时将每段录音发送到 Zoom；文字通常约一秒就绪。此时 Zoom 不显示实时文字，除非开启了“在线批量实时预览”，它会在说话时也发送录音。",
+  "Settings.TranscriptionMode.Live": "实时（说话时流式传输）",
+  "Settings.TranscriptionMode.Batch": "录音后",
+  "Settings.EnterApiKey": "请先输入API密钥。",
+  "Settings.ApiKeyValid": "连接已验证。API密钥有效。",
+  "Settings.ApiKeyInvalid": "API密钥无效。",
+  "Settings.CheckFailed": "无法检查API密钥：{0}",
+  "Settings.NotConfiguredApiKeyRequired": "插件未配置。需要API密钥。",
+  "Manifest.Name": "Zoom Scribe",
+  "Manifest.Description": "使用 Zoom Scribe 的云端转录：支持十种语言的多语言模型、使用词典术语的单语言模型、English Pro，以及听写实时流式传输。需要 Zoom AI Services 的 API 密钥。"
+}
