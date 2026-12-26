@@ -68,6 +68,13 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private ProfileAutoEnterMode _editAutoEnterMode = ProfileAutoEnterMode.SpokenCommand;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasTargetApp), nameof(IsTargetAppInvalid))]
+    private string _editTargetApp = "";
+
+    [ObservableProperty]
+    private bool _editTargetAppSubmitWithoutFieldCheck;
+
+    [ObservableProperty]
     private CleanupLevel? _editCleanupLevelOverride;
 
     [ObservableProperty]
@@ -523,6 +530,10 @@ public partial class ProfilesSectionViewModel : ObservableObject
         }
     }
 
+    public bool HasTargetApp => !string.IsNullOrWhiteSpace(EditTargetApp);
+
+    public bool IsTargetAppInvalid => HasTargetApp && !ProfileTargetApp.IsValid(EditTargetApp);
+
     public ProfileAutoEnterModeOption? SelectedAutoEnterModeOption
     {
         get => AutoEnterModeOptions.FirstOrDefault(o => o.Value == EditAutoEnterMode);
@@ -660,6 +671,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
             EditCleanupLevelOverride = null;
             EditDeveloperFormattingOverride = null;
             EditAutoEnterMode = ProfileAutoEnterMode.SpokenCommand;
+            EditTargetApp = "";
+            EditTargetAppSubmitWithoutFieldCheck = false;
             EditScreenContextOverride = null;
             EditClipboardContextOverride = null;
             EditPriority = 0;
@@ -685,6 +698,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
         EditCleanupLevelOverride = value.CleanupLevelOverride;
         EditDeveloperFormattingOverride = value.DeveloperFormattingOverride;
         EditAutoEnterMode = value.AutoEnterMode;
+        EditTargetApp = value.TargetAppProcessName ?? "";
+        EditTargetAppSubmitWithoutFieldCheck = value.TargetAppSubmitWithoutFieldCheck;
         EditScreenContextOverride = value.ScreenContextOverride;
         EditClipboardContextOverride = value.ClipboardContextOverride;
         EditPriority = value.Priority;
@@ -834,11 +849,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
     [RelayCommand]
     private void SaveProfile()
     {
-        if (SelectedProfile is null || string.IsNullOrWhiteSpace(EditName))
+        if (SelectedProfile is null || string.IsNullOrWhiteSpace(EditName) || IsTargetAppInvalid)
         {
             return;
         }
 
+        var targetApp = HasTargetApp ? EditTargetApp.Trim() : null;
         var promptActionId = string.IsNullOrWhiteSpace(EditPromptActionId)
             ? null
             : EditPromptActionId.Trim();
@@ -893,6 +909,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
             CleanupLevelOverride = EditCleanupLevelOverride,
             DeveloperFormattingOverride = EditDeveloperFormattingOverride,
             AutoEnterMode = EditAutoEnterMode,
+            TargetAppProcessName = targetApp,
+            TargetAppSubmitWithoutFieldCheck = targetApp is not null && EditTargetAppSubmitWithoutFieldCheck,
             ScreenContextOverride = EditScreenContextOverride,
             ClipboardContextOverride = EditClipboardContextOverride,
             Priority = EditPriority,
@@ -1480,7 +1498,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
             var action in _promptActions
                 .Actions.Where(action => !action.IsManualOnly)
                 .OrderBy(action => action.SortOrder)
-                .ThenBy(action => action.Name)
+                .ThenBy(action => action.Name, StringComparer.CurrentCulture)
         )
         {
             PromptActionOptions.Add(new PromptActionOption(action.Id, action.Name));

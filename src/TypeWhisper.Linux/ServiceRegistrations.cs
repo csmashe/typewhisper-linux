@@ -135,6 +135,8 @@ internal static class ServiceRegistrations
         // learning service arms a tracking window after each qualifying insertion.
         services.AddSingleton<AtSpiEventClient>();
         services.AddSingleton<IAtSpiEventClient>(sp => sp.GetRequiredService<AtSpiEventClient>());
+        // Checks a profile's target app for a focused password field; independent of correction learning.
+        services.AddSingleton<IFocusedFieldProbe>(_ => new AtSpiFocusedFieldProbe());
         // Event-driven paste confirmation for TextInsertionService's clipboard restore.
         // Read-only over the AT-SPI client: it never starts the listeners itself, so the
         // insertion path is unchanged unless correction learning already turned them on.
