@@ -287,11 +287,11 @@ internal static class ResilientDownloader
 ///     half-open socket. Distinct from a user cancellation, which surfaces as an
 ///     <see cref="OperationCanceledException" />.
 /// </summary>
-internal sealed class DownloadStalledException(string message) : Exception(message);
+internal sealed class DownloadStalledException(string message) : TimeoutException(message);
 
 /// <summary>
 ///     Thrown when the body ended before a server-declared total length
 ///     (Content-Length on a 200, Content-Range total on a 206), or when neither
 ///     a total nor a caller verifier can establish completeness.
 /// </summary>
-internal sealed class DownloadIncompleteException(string message) : Exception(message);
+internal sealed class DownloadIncompleteException(string message) : EndOfStreamException(message);

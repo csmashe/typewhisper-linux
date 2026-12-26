@@ -10,6 +10,7 @@ using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.Claude;
 
@@ -25,6 +26,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
     private const string FetchedModelsSettingKey = "fetchedModels";
+    private const string ModelsFetchedAtSettingKey = "modelsFetchedAtUtc";
     private const int ModelPageLimit = 1000;
     private const int MaxModelPages = 20;
     private const int MaxModelIdLength = 256;
@@ -41,6 +43,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
     ];
 
     private readonly HttpClient _httpClient;
+    private readonly ModelCatalogAutoRefresh _modelRefresh;
     private readonly Lock _catalogLock = new();
     private IPluginHostServices? _host;
     private bool _streamResponses = true;
@@ -48,14 +51,22 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
     // Bumped on key change or deactivation so an in-flight refresh cannot commit.
     private long _catalogGeneration;
 
+    // Above zero while a new key is stored; ApiKey is still the old one, so no list may be saved.
+    private int _pendingKeyChanges;
+
     public ClaudePlugin()
-        : this(new HttpClient { Timeout = TimeSpan.FromSeconds(60) })
+        : this(
+            new HttpClient { Timeout = TimeSpan.FromSeconds(60) },
+            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
-    internal ClaudePlugin(HttpClient httpClient)
+    // The refresh is off by default here, so tests never reach Anthropic.
+    internal ClaudePlugin(
+        HttpClient httpClient, bool refreshModelsAutomatically = false, TimeProvider? clock = null)
     {
         _httpClient = httpClient;
+        _modelRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
     }
 
     public string PluginId => "com.typewhisper.claude";
@@ -68,8 +79,15 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         ApiKey = await host.LoadSecretAsync("api-key");
         _streamResponses = host.GetSetting<bool?>(LlmStreamingSettings.StreamResponsesSettingKey) ?? true;
         lock (_catalogLock)
-            SetCatalog(NormalizeModels(host.GetSetting<List<ClaudeModel>>(FetchedModelsSettingKey) ?? []));
+        {
+            SetCatalog(
+                NormalizeModels(host.GetSetting<List<ClaudeModel>>(FetchedModelsSettingKey) ?? []),
+                host.GetSetting<DateTimeOffset?>(ModelsFetchedAtSettingKey));
+        }
+
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured})");
+        StartModelRefreshIfStale();
+        _modelRefresh.StartRechecks(StartModelRefreshIfStale);
     }
 
     public Task DeactivateAsync()
@@ -80,6 +98,9 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
             _host = null;
         }
 
+        // The host is gone, so an hourly check still running starts nothing after this.
+        _modelRefresh.StopRechecks();
+        _modelRefresh.Cancel();
         return Task.CompletedTask;
     }
 
@@ -87,6 +108,10 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
     public bool IsAvailable => IsConfigured;
 
     public IReadOnlyList<PluginModelInfo> SupportedModels { get; private set; } = s_fallbackModels;
+
+    // Anthropic accepts aliases its model list omits, so a saved model is sent as saved. A retired
+    // one gets the 404 message that asks for another model.
+    public string? ModelForUnlistedSelection(string modelId) => IsModelId(modelId) ? modelId : null;
 
     // Discovery is bounded as a whole, not just per page.
     internal TimeSpan ModelDiscoveryDeadline { get; init; } = TimeSpan.FromSeconds(60);
@@ -115,8 +140,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         using var request = CreateRequest(HttpMethod.Post, $"{BaseUrl}/v1/messages", ApiKey!);
         request.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
-        using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-            _httpClient, request, HttpCompletionOption.ResponseContentRead, ct, ErrorFormatter(modelId));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, modelId, ct);
         var responseBody = await response.Content.ReadAsStringAsync(ct);
 
         return ParseMessage(responseBody);
@@ -156,8 +180,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
 
         // ResponseHeadersRead so deltas surface as they arrive instead of
         // buffering the whole SSE body (the batch path reads the body to a string).
-        using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-            _httpClient, request, HttpCompletionOption.ResponseHeadersRead, ct, ErrorFormatter(modelId));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseHeadersRead, modelId, ct);
 
         await using var stream = await OpenAiApiHelper.ReadBodyWithErrorHandlingAsync(
             () => response.Content.ReadAsStreamAsync(ct), ct);
@@ -178,11 +201,63 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         return request;
     }
 
+    private async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, HttpCompletionOption completionOption, string? modelId, CancellationToken ct)
+    {
+        var formatError = ErrorFormatter(modelId);
+        var unscopedKey = false;
+        try
+        {
+            return await OpenAiApiHelper.SendWithErrorHandlingAsync(
+                _httpClient, request, completionOption, ct, (response, body) =>
+                {
+                    unscopedKey = response.StatusCode == HttpStatusCode.BadRequest && IsUnscopedKeyError(body);
+                    return formatError(response, body);
+                });
+        }
+        catch (PluginRequestException ex) when (unscopedKey)
+        {
+            throw new PluginRequestException(
+                Loc.L("Errors.UnscopedApiKey"), PluginRequestFailureKind.Configuration, ex.HttpStatusCode, innerException: ex);
+        }
+    }
+
+    /// <summary>
+    ///     Whether Anthropic refused the request because the key belongs to the whole organization
+    ///     (<c>sk-ant-usr-...</c>) instead of a workspace. Such a key needs an <c>anthropic-workspace-id</c>
+    ///     header, which TypeWhisper does not send.
+    /// </summary>
+    internal static bool IsUnscopedKeyError(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("error", out var error)
+                && error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("type", out var type)
+                && type.ValueKind == JsonValueKind.String
+                && type.GetString() == "invalid_request_error"
+                && error.TryGetProperty("message", out var message)
+                && message.ValueKind == JsonValueKind.String
+                && message.GetString() is { } text
+                && (text.Contains("anthropic-workspace-id", StringComparison.OrdinalIgnoreCase)
+                    || text.Contains("not scoped to a workspace", StringComparison.OrdinalIgnoreCase));
+        }
+        // GetString throws InvalidOperationException on an unpaired surrogate escape.
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
     // A Messages 404 means the model isn't available to this account, e.g. a retired one.
     private Func<HttpResponseMessage, string, string> ErrorFormatter(string? modelId) =>
         (errorResponse, _) =>
         {
-            _host?.Log(PluginLogLevel.Error, $"Anthropic API error {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}");
+            // A model list failure is shown by the validation, or logged as a warning by the daily refresh.
+            if (modelId is not null)
+                _host?.Log(PluginLogLevel.Error, $"Anthropic API error {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}");
             return modelId is not null && errorResponse.StatusCode == HttpStatusCode.NotFound
                 ? Loc.L("Errors.ModelNotFound", modelId)
                 : $"Anthropic API returned {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}";
@@ -433,28 +508,53 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         var normalized = string.IsNullOrEmpty(trimmed) ? null : trimmed;
         var changed = !string.Equals(ApiKey, normalized, StringComparison.Ordinal);
 
-        // A discovered catalog belongs to the account that fetched it. Clear it before the new
-        // key takes effect, so a failed write keeps the old key and catalog together.
+        // A discovered catalog belongs to the account that fetched it. Clear the saved one first and
+        // switch keys last, so a failed write keeps the old key and never pairs it with another list.
         if (changed)
         {
             lock (_catalogLock)
             {
+                _host?.SetSetting<DateTimeOffset?>(ModelsFetchedAtSettingKey, null);
                 _host?.SetSetting(FetchedModelsSettingKey, new List<ClaudeModel>());
                 _catalogGeneration++;
-                ApiKey = normalized;
-                SetCatalog([]);
+                _pendingKeyChanges++;
+                _modelRefresh.Cancel();
             }
         }
 
-        if (_host is not null)
+        try
         {
-            if (string.IsNullOrEmpty(trimmed))
-                await _host.DeleteSecretAsync("api-key");
-            else
-                await _host.StoreSecretAsync("api-key", trimmed);
+            if (_host is not null)
+            {
+                if (string.IsNullOrEmpty(trimmed))
+                    await _host.DeleteSecretAsync("api-key");
+                else
+                    await _host.StoreSecretAsync("api-key", trimmed);
+            }
 
-            _host.NotifyCapabilitiesChanged();
+            if (changed)
+            {
+                lock (_catalogLock)
+                {
+                    _catalogGeneration++;
+                    ApiKey = normalized;
+                    SetCatalog([], null);
+                    _modelRefresh.Cancel();
+                }
+            }
         }
+        finally
+        {
+            if (changed)
+            {
+                lock (_catalogLock)
+                    _pendingKeyChanges--;
+            }
+        }
+
+        _host?.NotifyCapabilitiesChanged();
+        if (changed)
+            StartModelRefreshIfStale();
     }
 
     /// <summary>
@@ -486,8 +586,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
             var uri = $"{BaseUrl}/v1/models?limit={ModelPageLimit}"
                 + (cursor is null ? "" : "&after_id=" + Uri.EscapeDataString(cursor));
             using var request = CreateRequest(HttpMethod.Get, uri, apiKey);
-            using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-                _httpClient, request, HttpCompletionOption.ResponseContentRead, ct, ErrorFormatter(null));
+            using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, null, ct);
             var body = await response.Content.ReadAsStringAsync(ct);
 
             if (!TryParseModelPage(body, models, out var hasMore, out var lastId))
@@ -567,13 +666,47 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         new("Anthropic returned an empty, invalid or incomplete model catalog.",
             PluginRequestFailureKind.OutputIncomplete, isTransient: false);
 
-    // Commits only when no key change or deactivation happened since the refresh began.
-    private bool TryCommitCatalog(List<ClaudeModel> models, long generation, string apiKey)
+    /// <summary>
+    ///     Reloads a list that is a day old or has no date, so a retired model drops off without anyone
+    ///     validating the key. Runs on activation, after a key change and hourly on a timer thread.
+    /// </summary>
+    private void StartModelRefreshIfStale()
+    {
+        lock (_catalogLock)
+        {
+            if (_host is not { } host || ApiKey is not { Length: > 0 } apiKey || !ValidateApiKeyFormat(apiKey)
+                || !_modelRefresh.IsStale(ModelsFetchedAt))
+            {
+                return;
+            }
+
+            var generation = _catalogGeneration;
+            _modelRefresh.Start(
+                async ct => TryCommitCatalog(await FetchModelsAsync(apiKey, ct), generation, apiKey, automatic: true, ct),
+                ex => host.Log(
+                    PluginLogLevel.Warning,
+                    $"Claude model list refresh failed ({(ex as PluginRequestException)?.FailureKind.ToString() ?? ex.GetType().Name}). Keeping the current list."));
+        }
+    }
+
+    /// <summary>When the current list was fetched; null for the built-in list or one saved without a date.</summary>
+    internal DateTimeOffset? ModelsFetchedAt { get; private set; }
+
+    // Tests await it.
+    internal Task ModelRefreshTask => _modelRefresh.Current;
+
+    // Commits only when no key change or deactivation is under way or happened since the refresh began.
+    // A background result is also dropped once it was cancelled, e.g. by a validation loading the same list.
+    private bool TryCommitCatalog(
+        List<ClaudeModel> models, long generation, string apiKey, bool automatic = false, CancellationToken ct = default)
     {
         IPluginHostServices host;
+        bool changed;
         lock (_catalogLock)
         {
             if (_host is null
+                || (automatic && ct.IsCancellationRequested)
+                || _pendingKeyChanges > 0
                 || generation != _catalogGeneration
                 || !string.Equals(ApiKey, apiKey, StringComparison.Ordinal))
             {
@@ -583,17 +716,26 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
             host = _host;
             // Persist first so a failed write leaves the live catalog untouched.
             host.SetSetting(FetchedModelsSettingKey, models);
-            SetCatalog(models);
+            var fetchedAt = _modelRefresh.UtcNow;
+            host.SetSetting<DateTimeOffset?>(ModelsFetchedAtSettingKey, fetchedAt);
+            var previous = SupportedModels;
+            SetCatalog(models, fetchedAt);
+            changed = !previous.SequenceEqual(SupportedModels);
+            // A refresh the hourly check started meanwhile must not replace this list.
+            if (!automatic)
+                _modelRefresh.Cancel();
         }
 
-        host.NotifyCapabilitiesChanged();
+        if (changed || !automatic)
+            host.NotifyCapabilitiesChanged();
         return true;
     }
 
     // Caller holds _catalogLock. The upstream default leads whenever the account offers it;
     // otherwise the account's own (newest-first) order is kept.
-    private void SetCatalog(List<ClaudeModel> models)
+    private void SetCatalog(List<ClaudeModel> models, DateTimeOffset? fetchedAt)
     {
+        ModelsFetchedAt = models.Count == 0 ? null : fetchedAt;
         SupportedModels = models.Count == 0
             ? s_fallbackModels
             : models
@@ -627,6 +769,7 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
 
     public void Dispose()
     {
+        _modelRefresh.Dispose();
         _httpClient.Dispose();
     }
 
@@ -698,7 +841,12 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
 
         long generation;
         lock (_catalogLock)
+        {
             generation = _catalogGeneration;
+            // This loads the same list, unless the key changed meanwhile.
+            if (ApiKey == apiKey)
+                _modelRefresh.Cancel();
+        }
 
         List<ClaudeModel> models;
         try
@@ -710,12 +858,16 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         {
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyRejected"));
         }
+        catch (PluginRequestException ex) when (ex.FailureKind == PluginRequestFailureKind.Configuration)
+        {
+            return new PluginSettingsValidationResult(false, ex.Message);
+        }
         catch (PluginRequestException ex)
         {
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ModelRefreshFailed", ex.Message));
         }
 
-        return TryCommitCatalog(models, generation, apiKey)
+        return TryCommitCatalog(models, generation, apiKey, ct: ct)
             ? new PluginSettingsValidationResult(true, Loc.L("Settings.ApiKeyValidFetchedModels", models.Count))
             : new PluginSettingsValidationResult(false, Loc.L("Settings.ModelRefreshStale"));
     }

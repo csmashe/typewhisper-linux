@@ -4,6 +4,7 @@
 // and JSON settings binding; the analyzer cannot see those consumers, so these .Global inspections misfire.
 
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -22,28 +23,34 @@ public sealed class CoherePlugin
 {
     private const string BaseUrl = "https://api.cohere.com/compatibility";
     private const string TranscriptionUrl = "https://api.cohere.com/v2/audio/transcriptions";
-    private const string TranscriptionModelId = "cohere-transcribe-03-2026";
+    private const string Transcribe2ModelId = "cohere-transcribe-2.0";
+    private const string Transcribe2NanoModelId = "cohere-transcribe-2.0-nano";
+    private const string Transcribe032026ModelId = "cohere-transcribe-03-2026";
+    private const string AutoLanguage = "auto";
 
     // Cohere's documented 25 MB limit, read as decimal megabytes to stay on the safe side.
     private const int MaxUploadBytes = 25_000_000;
 
-    // Cohere Transcribe's documented languages; it cannot detect the language itself.
+    // Cohere Transcribe's documented languages, the same for every model.
     private static readonly IReadOnlyList<string> s_transcriptionLanguages =
         ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
 
     private static readonly IReadOnlyList<PluginModelInfo> s_transcriptionModels =
     [
-        new(TranscriptionModelId, "Cohere Transcribe")
+        new(Transcribe2ModelId, "Cohere Transcribe 2")
         {
             IsRecommended = true,
             LanguageCount = s_transcriptionLanguages.Count,
         },
+        new(Transcribe2NanoModelId, "Cohere Transcribe 2 Nano") { LanguageCount = s_transcriptionLanguages.Count },
+        new(Transcribe032026ModelId, "Cohere Transcribe 03-2026") { LanguageCount = s_transcriptionLanguages.Count },
     ];
 
     private readonly HttpClient _httpClient;
     private IPluginHostServices? _host;
     private string? _apiKey;
     private bool _streamResponses = true;
+    private volatile string _selectedModelId = Transcribe2ModelId;
 
     public CoherePlugin()
         : this(new HttpClient { Timeout = TimeSpan.FromSeconds(120) })
@@ -80,9 +87,10 @@ public sealed class CoherePlugin
     public string ProviderDisplayName => "Cohere";
     public bool IsConfigured => IsAvailable;
     public IReadOnlyList<PluginModelInfo> TranscriptionModels => s_transcriptionModels;
-    public string SelectedModelId => TranscriptionModelId;
+    public string SelectedModelId => _selectedModelId;
     public bool SupportsTranslation => false;
-    public LanguageSelectionSupport AutomaticDetectionSupport => LanguageSelectionSupport.Unsupported;
+    public LanguageSelectionSupport AutomaticDetectionSupport =>
+        DetectsLanguage(_selectedModelId) ? LanguageSelectionSupport.Supported : LanguageSelectionSupport.Unsupported;
     public LanguageSelectionSupport ExplicitSelectionSupport => LanguageSelectionSupport.Supported;
     public IReadOnlyList<string> SupportedLanguages => s_transcriptionLanguages;
 
@@ -152,9 +160,20 @@ public sealed class CoherePlugin
 
     public void SelectModel(string modelId)
     {
-        if (modelId != TranscriptionModelId)
+        if (!IsKnownModel(modelId))
             throw new ArgumentException($"Unknown model: {modelId}");
+        if (modelId == _selectedModelId)
+            return;
+
+        // The host saves the choice and selects it again on every model load.
+        _selectedModelId = modelId;
+        _host?.NotifyCapabilitiesChanged();
     }
+
+    private static bool IsKnownModel(string modelId) => s_transcriptionModels.Any(model => model.Id == modelId);
+
+    // 03-2026 rejects language=auto, verbose_json (400) and transcript_mode (422); the others take all three.
+    private static bool DetectsLanguage(string modelId) => modelId != Transcribe032026ModelId;
 
     public async Task<PluginTranscriptionResult> TranscribeAsync(
         byte[] wavAudio,
@@ -167,8 +186,9 @@ public sealed class CoherePlugin
         if (translate)
             throw new NotSupportedException("Translation is not supported by the Cohere plugin.");
 
-        // Defense in depth: the host invoker already rejects Auto and folds regional tags to base codes.
-        var languageCode = ResolveTranscriptionLanguage(language);
+        var model = _selectedModelId;
+        // Defense in depth: the host invoker already rejects Auto for 03-2026 and folds regional tags to base codes.
+        var languageCode = ResolveTranscriptionLanguage(model, language);
 
         if (!IsAvailable)
             throw new PluginRequestException(Loc.L("Settings.ApiKeyNotConfigured"), PluginRequestFailureKind.Configuration);
@@ -178,8 +198,15 @@ public sealed class CoherePlugin
 
         // Cohere rejects the upload unless every text field precedes the file part.
         using var content = new MultipartFormDataContent();
-        content.Add(new StringContent(TranscriptionModelId), "model");
+        content.Add(new StringContent(model), "model");
         content.Add(new StringContent(languageCode), "language");
+        if (DetectsLanguage(model))
+        {
+            content.Add(new StringContent("clean"), "transcript_mode");
+            content.Add(new StringContent("verbose_json"), "response_format");
+            content.Add(new StringContent("word"), "timestamp_granularities[]");
+        }
+
         var file = new ByteArrayContent(wavAudio);
         file.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
         content.Add(file, "file", "audio.wav");
@@ -192,19 +219,18 @@ public sealed class CoherePlugin
         var json = await OpenAiApiHelper.ReadBodyWithErrorHandlingAsync(
             () => response.Content.ReadAsStringAsync(ct), ct);
 
-        // Cohere returns only the text, so the duration comes from the WAV header.
-        return new PluginTranscriptionResult(
-            ParseTranscriptionText(json),
-            DetectedLanguage: null,
-            CalculateWavDurationSeconds(wavAudio)
-        );
+        return ParseTranscription(json, wavAudio);
     }
 
-    private string ResolveTranscriptionLanguage(string? language)
+    private string ResolveTranscriptionLanguage(string model, string? language)
     {
         var trimmed = language?.Trim();
-        if (string.IsNullOrEmpty(trimmed) || trimmed.Equals("auto", StringComparison.OrdinalIgnoreCase))
-            throw new LanguageSelectionNotSupportedException(ProviderId, TranscriptionModelId, LanguageSelection.Automatic);
+        if (string.IsNullOrEmpty(trimmed) || trimmed.Equals(AutoLanguage, StringComparison.OrdinalIgnoreCase))
+        {
+            return DetectsLanguage(model)
+                ? AutoLanguage
+                : throw new LanguageSelectionNotSupportedException(ProviderId, model, LanguageSelection.Automatic);
+        }
 
         var baseCode = trimmed.Split('-', '_')[0].ToLowerInvariant();
         return s_transcriptionLanguages.Contains(baseCode)
@@ -212,24 +238,103 @@ public sealed class CoherePlugin
             : throw new NotSupportedException($"Cohere Transcribe does not support the language '{trimmed}'.");
     }
 
-    private static string ParseTranscriptionText(string json)
+    // Cohere reports no detected language, so none is returned.
+    private static PluginTranscriptionResult ParseTranscription(string json, byte[] wavAudio)
     {
+        JsonDocument doc;
         try
         {
-            using var doc = JsonDocument.Parse(json);
-            if (
-                doc.RootElement.ValueKind == JsonValueKind.Object
-                && doc.RootElement.TryGetProperty("text", out var text)
-                && text.ValueKind == JsonValueKind.String
-            )
-                return text.GetString()!.Trim();
+            doc = JsonDocument.Parse(json);
         }
         catch (JsonException ex)
         {
             throw InvalidTranscriptionResponse(ex);
         }
 
-        throw InvalidTranscriptionResponse(null);
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (
+                root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("text", out var text)
+                || text.ValueKind != JsonValueKind.String
+            )
+                throw InvalidTranscriptionResponse(null);
+
+            // verbose_json carries the duration; the plain answer has only the text.
+            return new PluginTranscriptionResult(
+                text.GetString()!.Trim(),
+                DetectedLanguage: null,
+                Seconds(root, "duration") ?? CalculateWavDurationSeconds(wavAudio)
+            )
+            {
+                Segments = ParseSegments(root),
+                TokenTimings = ParseWords(root),
+            };
+        }
+    }
+
+    // A malformed word or segment is skipped: the text is complete without its times.
+    private static List<VocabularyTokenTiming> ParseWords(JsonElement root)
+    {
+        if (!root.TryGetProperty("words", out var words) || words.ValueKind != JsonValueKind.Array)
+            return [];
+
+        var timings = new List<VocabularyTokenTiming>();
+        foreach (var word in words.EnumerateArray())
+        {
+            if (TimedText(word, "word") is var (text, start, end))
+                timings.Add(new VocabularyTokenTiming(text, start, end));
+        }
+
+        return timings;
+    }
+
+    private static List<PluginTranscriptionSegment> ParseSegments(JsonElement root)
+    {
+        if (!root.TryGetProperty("segments", out var segments) || segments.ValueKind != JsonValueKind.Array)
+            return [];
+
+        var result = new List<PluginTranscriptionSegment>();
+        foreach (var segment in segments.EnumerateArray())
+        {
+            if (TimedText(segment, "text") is var (text, start, end))
+                result.Add(new PluginTranscriptionSegment(text, start, end));
+        }
+
+        return result;
+    }
+
+    private static (string Text, double Start, double End)? TimedText(JsonElement element, string textProperty)
+    {
+        if (
+            element.ValueKind != JsonValueKind.Object
+            || !element.TryGetProperty(textProperty, out var value)
+            || value.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(value.GetString())
+            || Seconds(element, "start") is not { } start
+            || Seconds(element, "end") is not { } end
+            || end < start
+        )
+            return null;
+
+        return (value.GetString()!.Trim(), start, end);
+    }
+
+    // Cohere sends the duration as a string ("3.779") and word times as numbers; accept both.
+    private static double? Seconds(JsonElement element, string name)
+    {
+        if (!element.TryGetProperty(name, out var value))
+            return null;
+
+        double? parsed = value.ValueKind switch
+        {
+            JsonValueKind.Number when value.TryGetDouble(out var number) => number,
+            JsonValueKind.String when double.TryParse(
+                value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var text) => text,
+            _ => null,
+        };
+        return parsed is { } seconds && double.IsFinite(seconds) && seconds >= 0 ? seconds : null;
     }
 
     private static PluginRequestException InvalidTranscriptionResponse(Exception? inner) =>
