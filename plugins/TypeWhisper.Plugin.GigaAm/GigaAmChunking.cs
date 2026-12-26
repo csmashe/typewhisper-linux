@@ -1,3 +1,5 @@
+using TypeWhisper.PluginSDK;
+
 namespace TypeWhisper.Plugin.GigaAm;
 
 /// <summary>Cuts long recordings into chunks the model handles well and joins their transcripts.</summary>
@@ -111,6 +113,59 @@ internal static class GigaAmChunking
         }
 
         return char.ToLowerInvariant(text[0]) + text[1..];
+    }
+
+    /// <summary>
+    ///     Times the words of a chunk's final text, each starting with a space. A word spans its
+    ///     letters and digits only, because the model may emit the punctuation after a pause;
+    ///     punctuation that stands alone joins the word before it. Empty when the pieces don't
+    ///     spell the text.
+    /// </summary>
+    internal static IReadOnlyList<VocabularyTokenTiming> Words(
+        string text,
+        IReadOnlyList<GigaAmPiece> pieces,
+        double offsetSeconds
+    )
+    {
+        var characters = pieces
+            .SelectMany(piece => piece.Text.Select(character => (Character: character, Piece: piece)))
+            .Where(item => !char.IsWhiteSpace(item.Character))
+            .ToArray();
+        var words = new List<VocabularyTokenTiming>();
+        var next = 0;
+        foreach (var word in text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var end = next + word.Length;
+            // Continuing may have changed the first letter's case.
+            if (
+                end > characters.Length
+                || !characters[next..end]
+                    .Select(item => char.ToLowerInvariant(item.Character))
+                    .SequenceEqual(word.Select(char.ToLowerInvariant))
+            )
+            {
+                return [];
+            }
+
+            var spoken = characters[next..end]
+                .Where(item => char.IsLetterOrDigit(item.Character))
+                .Select(item => item.Piece)
+                .ToArray();
+            next = end;
+            if (spoken.Length == 0 && words.Count > 0)
+            {
+                words[^1] = words[^1] with { Text = $"{words[^1].Text} {word}" };
+                continue;
+            }
+
+            var first = spoken.Length > 0 ? spoken[0] : characters[end - word.Length].Piece;
+            var last = spoken.Length > 0 ? spoken[^1] : first;
+            words.Add(
+                new VocabularyTokenTiming(" " + word, offsetSeconds + first.Start, offsetSeconds + last.End)
+            );
+        }
+
+        return next == characters.Length ? words : [];
     }
 
     /// <summary>Appends a chunk transcript, separated by one space.</summary>

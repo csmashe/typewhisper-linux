@@ -4,10 +4,16 @@ using TypeWhisper.Plugins.Shared.Onnx;
 
 namespace TypeWhisper.Plugin.GigaAm;
 
+/// <summary>A vocabulary piece and the seconds into the chunk at which the model emitted it.</summary>
+internal readonly record struct GigaAmPiece(string Text, double Start, double End);
+
+/// <summary>A chunk's text and the pieces it was joined from.</summary>
+internal sealed record GigaAmTranscript(string Text, IReadOnlyList<GigaAmPiece> Pieces);
+
 /// <summary>Transcribes one chunk of 16 kHz mono audio.</summary>
 internal interface IGigaAmRecognizer : IDisposable
 {
-    string Transcribe(float[] samples, CancellationToken cancellationToken);
+    GigaAmTranscript Transcribe(float[] samples, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -66,19 +72,31 @@ internal sealed class GigaAmRuntime : IGigaAmRecognizer
         }
     }
 
-    public string Transcribe(float[] samples, CancellationToken cancellationToken)
+    public GigaAmTranscript Transcribe(float[] samples, CancellationToken cancellationToken)
     {
         if (samples.Length == 0)
         {
-            return "";
+            return new GigaAmTranscript("", []);
         }
 
         // The feature extractor does not center its frames, so very short input would yield none.
-        var (features, featureFrames) = ExtractFeatures(PadToMinimumDuration(samples));
+        var padded = PadToMinimumDuration(samples);
+        var (features, featureFrames) = ExtractFeatures(padded);
         cancellationToken.ThrowIfCancellationRequested();
         var (encoded, dimension, frames) = Encode(features, featureFrames);
         cancellationToken.ThrowIfCancellationRequested();
-        return _vocabulary.Text(DecodeGreedy(encoded, dimension, frames, cancellationToken));
+        var tokens = DecodeGreedy(encoded, dimension, frames, cancellationToken);
+        var frameSeconds = padded.Length / (double)SampleRate / Math.Max(1, frames);
+        return new GigaAmTranscript(
+            _vocabulary.Text(tokens.Select(token => token.Id)),
+            [
+                .. tokens.Select(token => new GigaAmPiece(
+                    _vocabulary.Piece(token.Id),
+                    token.Frame * frameSeconds,
+                    (token.Frame + 1) * frameSeconds
+                )),
+            ]
+        );
     }
 
     internal static float[] PadToMinimumDuration(float[] samples)
@@ -157,7 +175,7 @@ internal sealed class GigaAmRuntime : IGigaAmRecognizer
         return (frameMajor, dimension, frames);
     }
 
-    private int[] DecodeGreedy(
+    private List<(int Id, int Frame)> DecodeGreedy(
         float[] encoded,
         int dimension,
         int frames,
@@ -172,7 +190,7 @@ internal sealed class GigaAmRuntime : IGigaAmRecognizer
         // joint network keeps predicting blanks.
         Prediction? prediction = null;
         var frameVector = new float[dimension];
-        var tokens = new List<int>();
+        var tokens = new List<(int Id, int Frame)>();
         var emittedThisFrame = 0;
         for (var frame = 0; frame < frames; )
         {
@@ -182,7 +200,7 @@ internal sealed class GigaAmRuntime : IGigaAmRecognizer
             var token = Argmax(RunJoint(frameVector, prediction.DecoderOutput));
             if (token != blank)
             {
-                tokens.Add(token);
+                tokens.Add((token, frame));
                 lastToken = token;
                 hidden = prediction.Hidden;
                 cell = prediction.Cell;
@@ -199,7 +217,7 @@ internal sealed class GigaAmRuntime : IGigaAmRecognizer
             emittedThisFrame = 0;
         }
 
-        return [.. tokens];
+        return tokens;
     }
 
     private Prediction RunDecoder(int token, float[] hidden, float[] cell)

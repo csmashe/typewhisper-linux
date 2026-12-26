@@ -63,4 +63,10 @@ internal static class PluginManagerTestAccess
             );
         field.SetValue(pluginManager, engines.ToList());
     }
+
+    // ReSharper disable once UnusedMember.Global -- used from the Linux tests only.
+    public static void SetDiarizationProviders(
+        PluginManager pluginManager,
+        IReadOnlyList<IAudioDiarizationProvider> providers
+    ) => SetField(pluginManager, "_diarizationProviders", providers.ToList());
 }

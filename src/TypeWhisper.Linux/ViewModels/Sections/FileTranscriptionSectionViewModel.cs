@@ -57,6 +57,10 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
     [ObservableProperty]
     private bool _isProcessing;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggleLabelSpeakers))]
+    private bool _labelSpeakers;
+
     private bool _isProcessingQueue;
 
     [ObservableProperty]
@@ -122,12 +126,20 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
         _settings.SettingsChanged += settingsValue =>
             Dispatcher.UIThread.Post(() => RefreshFromSettings(settingsValue));
         _watchFolder.StateChanged += (_, _) => Dispatcher.UIThread.Post(SyncWatchFolderState);
+        // A model download or a plugin toggle changes whether speakers can be labelled.
+        _pluginManager.PluginStateChanged += (_, _) => Dispatcher.UIThread.Post(RefreshSpeakerDiarizationState);
         // Item status texts and the queue summary are resolved into stored strings,
         // so re-resolve them when the user switches UI language at runtime.
         Loc.Instance.LanguageChanged += (_, _) => OnLanguageChanged();
     }
 
     public ObservableCollection<FileTranscriptionQueueItemViewModel> Items { get; } = [];
+
+    public bool IsSpeakerDiarizationReady =>
+        _pluginManager.DiarizationProviders.Any(provider => provider.AreDiarizationModelsInstalled);
+
+    // Without a model the switch only turns off, so a saved choice can still be cleared.
+    public bool CanToggleLabelSpeakers => IsSpeakerDiarizationReady || LabelSpeakers;
 
     public ObservableCollection<WatchFolderHistoryItem> WatchFolderHistory { get; } = [];
 
@@ -393,16 +405,9 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
                     item.DetectedLanguage = result.RawResult.DetectedLanguage;
                     item.ProcessingTime = result.RawResult.ProcessingTime;
                     item.AudioDuration = result.RawResult.Duration;
+                    item.SpeakerLabelWarning = result.SpeakerLabelWarning;
                     item.RefreshExportState();
-                    SetStatus(
-                        item,
-                        FileTranscriptionQueueItemStatus.Completed,
-                        Loc.Instance.GetString(
-                            "FileTranscription.DoneIn",
-                            result.RawResult.ProcessingTime,
-                            result.RawResult.Duration
-                        )
-                    );
+                    SetStatus(item, FileTranscriptionQueueItemStatus.Completed, item.CompletedStatusText());
                 }
                 catch (Exception) when (
                     item.Cancellation.Token.IsCancellationRequested
@@ -458,7 +463,8 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
             CleanSettingValue(FileTranscriptionModelOverride),
             Language: null,
             task,
-            s.GetLanguageHints()
+            s.GetLanguageHints(),
+            s.FileTranscriptionLabelSpeakers
         );
     }
 
@@ -603,7 +609,8 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
                 result.RawResult.ProcessingTime,
                 result.RawResult.Segments,
                 CleanSettingValue(_settings.Current.WatchFolderEngineOverride),
-                CleanSettingValue(_settings.Current.WatchFolderModelOverride)
+                CleanSettingValue(_settings.Current.WatchFolderModelOverride),
+                result.SpeakerLabelWarning
             );
         }
         finally
@@ -669,7 +676,8 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
             CleanSettingValue(s.WatchFolderEngineOverride),
             CleanSettingValue(s.WatchFolderModelOverride),
             s.WatchFolderLanguage,
-            TranscriptionTask.Transcribe
+            TranscriptionTask.Transcribe,
+            LabelSpeakers: s.FileTranscriptionLabelSpeakers
         );
     }
 
@@ -724,6 +732,7 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
         _isLoadingSettings = true;
         FileTranscriptionEngineOverride = settings.FileTranscriptionEngineOverride;
         FileTranscriptionModelOverride = settings.FileTranscriptionModelOverride;
+        LabelSpeakers = settings.FileTranscriptionLabelSpeakers;
         WatchFolderPath = settings.WatchFolderPath;
         WatchFolderOutputPath = settings.WatchFolderOutputPath;
         WatchFolderOutputFormat = string.IsNullOrWhiteSpace(settings.WatchFolderOutputFormat)
@@ -749,6 +758,17 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
     partial void OnFileTranscriptionModelOverrideChanged(string? value)
     {
         SaveFileTranscriptionSettings();
+    }
+
+    partial void OnLabelSpeakersChanged(bool value)
+    {
+        SaveFileTranscriptionSettings();
+    }
+
+    private void RefreshSpeakerDiarizationState()
+    {
+        OnPropertyChanged(nameof(IsSpeakerDiarizationReady));
+        OnPropertyChanged(nameof(CanToggleLabelSpeakers));
     }
 
     partial void OnWatchFolderPathChanged(string? value)
@@ -805,6 +825,7 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
                     FileTranscriptionEngineOverride
                 ),
                 FileTranscriptionModelOverride = CleanSettingValue(FileTranscriptionModelOverride),
+                FileTranscriptionLabelSpeakers = LabelSpeakers,
             }
         );
     }

@@ -14,6 +14,8 @@ ONNX Runtime 1.24.1 on the CPU, the same package the Parakeet CTC and Supertonic
 
 Recordings longer than 20 seconds are cut at the quietest 200 ms near an even split. If a cut falls mid-sentence, the next chunk starts lowercase instead of with GigaAM's sentence capital. Tokens are joined like SentencePiece; unlike onnx-asr's detokenizer, the space before dashes and opening quotes is kept (`Европа — …`).
 
+Each chunk is one segment. The result also times every word, from the encoder frames that emitted its letters, so **Label speakers** can split a chunk in which several people speak.
+
 ## Live test
 
 `GigaAmLiveModelTests` runs the real model when both variables are set and skips otherwise:

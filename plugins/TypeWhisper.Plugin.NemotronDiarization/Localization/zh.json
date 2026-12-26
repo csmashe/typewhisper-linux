@@ -1,0 +1,23 @@
+{
+  "Manifest.Name": "NVIDIA Nemotron Diarization",
+  "Manifest.Description": "使用 NVIDIA Nemotron 3 Diarization 进行本地说话人分离：识别录音中谁在何时说话，最多 8 位说话人。通过 ONNX Runtime 在 CPU 上运行，音频不会离开你的电脑。",
+  "Diarization.ModelMissing": "请先在“插件”中本插件的设置里下载 Nemotron 说话人分离模型。",
+  "Diarization.Failed": "说话人分离失败：{0}",
+  "Diarization.Inactive": "Nemotron 说话人分离插件未启用。",
+  "Settings.Context": "上下文",
+  "Settings.ContextDescription": "模型每一步读取的音频长度。长上下文占用更多内存，适合说话人变化较少的长录音。",
+  "Settings.ContextFast": "快速 · 2.9 秒步长",
+  "Settings.ContextLong": "长上下文 · 30 秒步长",
+  "Settings.Ready": "说话人分离模型已下载并可用。",
+  "Settings.DownloadAction": "下载模型",
+  "Settings.DownloadActionDescription": "下载并校验 NVIDIA Nemotron 3 Diarization 模型（{0} MB）。中断的下载会继续。",
+  "Settings.Downloading": "正在下载...",
+  "Settings.DownloadComplete": "下载完成。现在可以标注说话人。",
+  "Settings.DownloadCancelled": "下载已取消。",
+  "Settings.RemoveAction": "删除模型",
+  "Settings.RemoveActionDescription": "删除已下载的模型。设置会保留。",
+  "Settings.RemoveConfirmation": "删除 Nemotron 说话人分离模型？在重新下载之前无法标注说话人。",
+  "Settings.Removed": "模型已删除。",
+  "Settings.RemoveCancelled": "删除已取消。",
+  "Settings.Error": "错误：{0}"
+}

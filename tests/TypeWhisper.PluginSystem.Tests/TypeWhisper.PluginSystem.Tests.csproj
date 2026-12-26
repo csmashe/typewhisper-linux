@@ -29,6 +29,8 @@
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.CloudflareAsr\TypeWhisper.Plugin.CloudflareAsr.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Cohere\TypeWhisper.Plugin.Cohere.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Deepgram\TypeWhisper.Plugin.Deepgram.csproj"/>
+        <!-- Aliased: its linked plugins/Shared copies would otherwise clash with ParakeetCtc's. -->
+        <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.NemotronDiarization\TypeWhisper.Plugin.NemotronDiarization.csproj" Aliases="Nemotron"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.ElevenLabs\TypeWhisper.Plugin.ElevenLabs.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.FileMemory\TypeWhisper.Plugin.FileMemory.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.FillerWords\TypeWhisper.Plugin.FillerWords.csproj"/>

@@ -21,7 +21,11 @@ public sealed record VocabularyRescoringOutcome(
     bool Eligible,
     bool Applied,
     string? Error
-);
+)
+{
+    /// <summary>The accepted replacements in the input text's coordinates; <see cref="Text" /> applies them.</summary>
+    public IReadOnlyList<VocabularyReplacement> Replacements { get; init; } = [];
+}
 
 public interface IVocabularyRescoringService
 {

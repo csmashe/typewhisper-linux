@@ -1,0 +1,12 @@
+{
+  "id": "com.typewhisper.nemotron-diarization",
+  "name": "NVIDIA Nemotron Diarization",
+  "version": "1.0.0",
+  "minHostVersion": "0.20.0",
+  "author": "TypeWhisper",
+  "description": "Local speaker diarization with NVIDIA Nemotron 3 Diarization: tells who spoke when in a recording, for up to 8 speakers. Runs on the CPU with ONNX Runtime; the audio never leaves your computer.",
+  "networkAccess": "local",
+  "categories": ["utility"],
+  "assemblyName": "TypeWhisper.Plugin.NemotronDiarization.dll",
+  "pluginClass": "TypeWhisper.Plugin.NemotronDiarization.NemotronDiarizationPlugin"
+}

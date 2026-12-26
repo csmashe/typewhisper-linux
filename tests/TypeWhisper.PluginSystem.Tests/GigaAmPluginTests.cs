@@ -453,10 +453,10 @@ public sealed class GigaAmPluginTests : IDisposable
         public string? PreprocessorPath { get; init; }
         public bool Disposed { get; private set; }
 
-        public string Transcribe(float[] samples, CancellationToken cancellationToken)
+        public GigaAmTranscript Transcribe(float[] samples, CancellationToken cancellationToken)
         {
             Lengths.Add(samples.Length);
-            return transcribe(samples);
+            return new GigaAmTranscript(transcribe(samples), []);
         }
 
         public void Dispose() => Disposed = true;
