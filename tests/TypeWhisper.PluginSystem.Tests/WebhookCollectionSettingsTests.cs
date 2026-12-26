@@ -122,7 +122,7 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
     // with a host whose Localization resolves the plugin's real en.json so the
     // embedded webhook name / reason appears in the failure message, exactly as
     // it does in production.
-    private async Task<WebhookPlugin> ActivatedPluginAsync()
+    private async Task<WebhookPlugin> ActivatedPluginAsync(string language = "en")
     {
         var plugin = new WebhookPlugin();
         plugin.SetDataDirectory(_tempDir);
@@ -134,7 +134,7 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
         var host = new Mock<IPluginHostServices>();
         host.SetupGet(h => h.EventBus).Returns(Mock.Of<IPluginEventBus>());
         host.SetupGet(h => h.PluginDataDirectory).Returns(_tempDir);
-        host.SetupGet(h => h.Localization).Returns(new PluginLocalization(pluginDir, "en"));
+        host.SetupGet(h => h.Localization).Returns(new PluginLocalization(pluginDir, language));
 
         await plugin.ActivateAsync(host.Object);
         return plugin;
@@ -165,18 +165,63 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
         Assert.Contains("MethodHook", bad.Message);
     }
 
-    [Fact]
-    public async Task ValidationFailure_MalformedHeaderLine_Fails()
+    [Theory]
+    [InlineData(
+        "Authorization Bearer my-secret-key",
+        "Webhook 'HeaderHook': header line 3 is missing a ':' separator."
+    )]
+    [InlineData(": my-secret-key", "Webhook 'HeaderHook': header line 3 has an empty name.")]
+    [InlineData(
+        "my-secret-key: <stored securely>",
+        "Webhook 'HeaderHook': header line 3 has no stored value to keep; enter its real value."
+    )]
+    public async Task ValidationFailure_HeaderLine_IsNamedByNumberWithoutItsText(
+        string line,
+        string expected
+    )
     {
         var plugin = await ActivatedPluginAsync();
 
         var bad = await plugin.SetItemsAsync(
             CollectionKey,
-            [Item("HeaderHook", headers: "ThisLineHasNoColon")]
+            [Item("HeaderHook", headers: $"X-Valid: value\n\n{line}")]
         );
 
         Assert.False(bad.IsSuccess);
-        Assert.Contains("HeaderHook", bad.Message);
+        Assert.DoesNotContain("my-secret-key", bad.Message);
+        Assert.Equal(expected, bad.Message);
+    }
+
+    [Theory]
+    [InlineData("de")]
+    [InlineData("es")]
+    [InlineData("ja")]
+    [InlineData("ru")]
+    [InlineData("zh")]
+    public async Task ValidationFailure_HeaderLine_HidesItsTextInEveryLanguage(string language)
+    {
+        var plugin = await ActivatedPluginAsync(language);
+
+        foreach (
+            var line in new[]
+            {
+                "Authorization Bearer my-secret-key",
+                ": my-secret-key",
+                "my-secret-key: <stored securely>",
+            }
+        )
+        {
+            var bad = await plugin.SetItemsAsync(
+                CollectionKey,
+                [Item("HeaderHook", headers: $"X-Valid: value\n\n{line}")]
+            );
+
+            Assert.False(bad.IsSuccess);
+            Assert.DoesNotContain("my-secret-key", bad.Message);
+            Assert.DoesNotContain("Authorization", bad.Message);
+            Assert.Contains("HeaderHook", bad.Message);
+            Assert.Contains("3", bad.Message);
+        }
     }
 
     [Fact]

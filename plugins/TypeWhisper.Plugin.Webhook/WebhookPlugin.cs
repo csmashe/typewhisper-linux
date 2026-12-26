@@ -1249,7 +1249,7 @@ public sealed class WebhookPlugin
             var method = rawMethod.ToUpperInvariant();
 
             var headersText = Get(item, "headers") ?? "";
-            if (!TryParseHeaders(headersText, out var headers, out var headerError, Loc))
+            if (!TryParseHeaders(headersText, out var headers, out var headerLines, out var headerError, Loc))
                 return Fail(label, headerError);
 
             var enabled = !TryGetBool(item, "enabled", out var parsed) || parsed;
@@ -1294,7 +1294,8 @@ public sealed class WebhookPlugin
                         ProfileFilter = profiles,
                         IsEnabled = enabled,
                     },
-                    headers
+                    headers,
+                    headerLines
                 )
             );
         }
@@ -1381,7 +1382,10 @@ public sealed class WebhookPlugin
                         {
                             return Fail(
                                 parsedItem.Config.Name,
-                                Loc.L("Settings.HeaderPlaceholderWithoutStoredValue", header.Key)
+                                Loc.L(
+                                    "Settings.HeaderPlaceholderWithoutStoredValue",
+                                    parsedItem.HeaderLines[header.Key]
+                                )
                             );
                         }
 
@@ -1610,7 +1614,8 @@ public sealed class WebhookPlugin
 
     private sealed record ParsedWebhookItem(
         WebhookConfig Config,
-        Dictionary<string, string> HeaderValues
+        Dictionary<string, string> HeaderValues,
+        Dictionary<string, int> HeaderLines
     );
 
     private sealed record PendingUrlWrite(int Index, string Reference, string Url, bool KeepsPlaintext);
@@ -1680,23 +1685,28 @@ public sealed class WebhookPlugin
 
     /// <summary>
     /// Parses multiline header text. Each non-blank line is split on the first
-    /// <c>:</c> only. Returns false with an error message when a line is malformed.
+    /// <c>:</c> only. Returns false with an error message when a line is malformed;
+    /// the message must not contain the line, which may hold a secret.
     /// </summary>
     internal static bool TryParseHeaders(
         string? text,
         out Dictionary<string, string> headers,
+        out Dictionary<string, int> headerLines,
         out string error,
         IPluginLocalization? loc = null
     )
     {
         headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        headerLines = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         error = "";
 
         if (string.IsNullOrWhiteSpace(text))
             return true;
 
+        var lineNumber = 0;
         foreach (var rawLine in text.Split('\n'))
         {
+            lineNumber++;
             var line = rawLine.Trim();
             if (line.Length == 0)
                 continue;
@@ -1704,18 +1714,19 @@ public sealed class WebhookPlugin
             var colon = line.IndexOf(':');
             if (colon < 0)
             {
-                error = loc.L("Settings.HeaderMissingSeparator", line);
+                error = loc.L("Settings.HeaderMissingSeparator", lineNumber);
                 return false;
             }
 
             var key = line[..colon].Trim();
             if (key.Length == 0)
             {
-                error = loc.L("Settings.HeaderEmptyName", line);
+                error = loc.L("Settings.HeaderEmptyName", lineNumber);
                 return false;
             }
 
             headers[key] = line[(colon + 1)..].Trim();
+            headerLines[key] = lineNumber;
         }
 
         return true;
