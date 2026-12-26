@@ -137,4 +137,7 @@ public interface IDictionaryService
     int ImportFromCsv(string csv);
 
     event Action? EntriesChanged;
+
+    /// <summary>Correction usage changed without an edit to the rules or vocabulary.</summary>
+    event Action? UsageChanged;
 }
