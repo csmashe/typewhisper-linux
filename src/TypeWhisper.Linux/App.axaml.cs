@@ -1299,6 +1299,23 @@ public class App : Application
             Debug.WriteLine($"[App] Tray dispose failed: {ex.Message}");
         }
 
+        // A native decoder may still hold the model lease after cancellation.
+        var watchFolderDrained = true;
+        try
+        {
+            if (services.GetService<WatchFolderService>() is { } watcher)
+            {
+                watchFolderDrained = await Task.Run(watcher.QuiesceAsync)
+                    .WaitAsync(s_shutdownQuiesceBudget)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            watchFolderDrained = false;
+            Debug.WriteLine($"[App] Watch folder shutdown failed: {ex.GetType().Name}");
+        }
+
         var recorder = services.GetService<RecorderSectionViewModel>();
         var recorderDrained = true;
         try
@@ -1409,17 +1426,17 @@ public class App : Application
             Debug.WriteLine($"[App] Playback dispose failed: {ex.Message}");
         }
 
-        var shutdownDecision = ApplyHttpApiDrainResult(httpApiDrained, recorderDrained);
+        var shutdownDecision = ApplyHttpApiDrainResult(httpApiDrained, recorderDrained, watchFolderDrained);
         if (!shutdownDecision.DisposeDependencies)
         {
-            // Fail fast into process exit after a recorder or HTTP drain failure and after
+            // Fail fast into process exit after a worker drain failure and after
             // reaping the default-device watcher and playback. Deliberately skip dictation,
             // audio, and model cleanup; Program observes SkipProviderDisposal and skips the
             // provider too, so those DI-owned dependencies are not disposed underneath the
-            // recorder workflow or admitted HTTP handler that outlived its drain budget.
+            // recorder, watch folder or HTTP handler that outlived its drain budget.
             // Audio and media are still restored: nothing else will.
             Debug.WriteLine(
-                "[App] Recorder or HTTP API drain failed; skipping dependent and provider disposal before process exit."
+                "[App] Recorder, watch folder or HTTP API drain failed; skipping dependent and provider disposal before process exit."
             );
             RestoreAudioAndMedia(services);
             return;
@@ -1510,10 +1527,11 @@ public class App : Application
 
     internal static ShutdownDisposalDecision ApplyHttpApiDrainResult(
         bool httpApiDrained,
-        bool recorderDrained
+        bool recorderDrained,
+        bool watchFolderDrained = true
     )
     {
-        var drainsSettled = httpApiDrained && recorderDrained;
+        var drainsSettled = httpApiDrained && recorderDrained && watchFolderDrained;
         var decision = new ShutdownDisposalDecision(
             DisposeDependencies: drainsSettled,
             SkipProviderDisposal: !drainsSettled

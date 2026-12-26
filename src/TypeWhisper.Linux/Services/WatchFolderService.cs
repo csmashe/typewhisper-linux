@@ -251,6 +251,14 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         StopAsync().ConfigureAwait(false).GetAwaiter().GetResult();
     }
 
+    // Retired workers keep their file reservation until the handler releases its model lease.
+    // Closing the service prevents a new run between this check and model disposal.
+    internal async Task<bool> QuiesceAsync()
+    {
+        await DisposeAsync().ConfigureAwait(false);
+        return _activeFiles.IsEmpty;
+    }
+
     public async Task StopAsync()
     {
         await _lifecycleGate.WaitAsync().ConfigureAwait(false);
