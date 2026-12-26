@@ -374,7 +374,7 @@ public sealed partial class RecordingNotificationService : IDisposable
         // Prefer installer-dropped icon theme path; then bundled resource;
         // last resort a themed name notification daemons resolve from the icon theme.
         var installed = Path.Join(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            XdgPaths.ResolveDataHome(),
             "icons",
             "hicolor",
             "128x128",

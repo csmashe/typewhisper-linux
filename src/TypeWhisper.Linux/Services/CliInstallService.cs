@@ -512,12 +512,10 @@ public sealed class CliInstallService
         bool binaryOwned
     )
     {
-        var launcherExists = launcherEntry != LauncherEntryClassification.Absent;
-        var launcherOwned = launcherEntry == LauncherEntryClassification.Owned;
-        var installed = launcherOwned && binaryOwned;
+        var installed = launcherEntry == LauncherEntryClassification.Owned && binaryOwned;
         var inPath = IsDirectoryInPath(launcherDirectory);
 
-        (string Key, object?[] Args) status = launcherExists && !launcherOwned
+        (string Key, object?[] Args) status = launcherEntry == LauncherEntryClassification.Foreign
             ? ("General.CliStatusForeignEntry", [launcherPath])
             : FileExistsWithExactName(installPath) && !binaryOwned
                 ? ("General.CliStatusForeignEntry", [installPath])
@@ -555,15 +553,16 @@ public sealed class CliInstallService
             var classification = _managedFiles.Probe(
                 BuildLauncherSpec(launcherPath, installPath)
             );
-            if (classification == ManagedFileClassification.Absent)
+            return classification switch
             {
-                return LauncherEntryClassification.Absent;
-            }
-
-            return classification is ManagedFileClassification.CurrentOwned
-                    or ManagedFileClassification.StaleOwned
-                ? LauncherEntryClassification.Owned
-                : LauncherEntryClassification.Foreign;
+                ManagedFileClassification.Absent => LauncherEntryClassification.Absent,
+                ManagedFileClassification.StaleOwned
+                    when IsRelocatedLauncher(File.ReadAllText(launcherPath), launcherPath, installPath)
+                    => LauncherEntryClassification.Relocated,
+                ManagedFileClassification.CurrentOwned or ManagedFileClassification.StaleOwned
+                    => LauncherEntryClassification.Owned,
+                _ => LauncherEntryClassification.Foreign,
+            };
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -605,7 +604,8 @@ public sealed class CliInstallService
             }
 
             var contents = File.ReadAllText(launcherPath);
-            return (
+            return IsRelocatedLauncher(contents, launcherPath, installPath)
+                || (
                     HasMarkedOwnershipHeader(contents)
                     || IsLegacyOwnedLauncher(contents, installPath)
                 )
@@ -661,10 +661,12 @@ public sealed class CliInstallService
             OwnershipProbe = bytes => HasMarkedOwnershipHeader(
                 System.Text.Encoding.UTF8.GetString(bytes.Span)
             ),
-            LegacyOwnershipProbe = bytes => IsLegacyOwnedLauncher(
-                System.Text.Encoding.UTF8.GetString(bytes.Span),
-                installPath
-            ),
+            LegacyOwnershipProbe = bytes =>
+            {
+                var contents = System.Text.Encoding.UTF8.GetString(bytes.Span);
+                return IsLegacyOwnedLauncher(contents, installPath)
+                       || IsRelocatedLauncher(contents, launcherPath, installPath);
+            },
         };
     }
 
@@ -688,6 +690,25 @@ public sealed class CliInstallService
                 LauncherOwnershipMarker,
                 StringComparison.Ordinal
             );
+    }
+
+    // The profile moved but the launcher in ~/.local/bin stayed behind. Only accept
+    // the exact script we generated when the old directory is gone and the CLI moved.
+    private static bool IsRelocatedLauncher(string contents, string launcherPath, string installPath)
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var oldProfile = Path.Join(home, "TypeWhisper");
+        if (!Path.IsPathRooted(home)
+            || launcherPath != Path.Join(DefaultLauncherDirectory(), CliFileName)
+            || !File.Exists(installPath)
+            || Path.Exists(oldProfile))
+        {
+            return false;
+        }
+
+        var oldPath = Path.Join(oldProfile, "Cli", CliFileName);
+        return IsLegacyOwnedLauncher(contents, oldPath)
+               || contents == BuildLauncherScript(oldPath);
     }
 
     private static bool IsLegacyOwnedLauncher(string contents, string installPath)
@@ -793,6 +814,7 @@ public sealed class CliInstallService
     {
         Absent,
         Owned,
+        Relocated,
         Foreign,
     }
 }

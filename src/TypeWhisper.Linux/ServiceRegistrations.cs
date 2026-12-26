@@ -56,6 +56,12 @@ internal static class ServiceRegistrations
             }
         }
 
+        if (Program.MisplacedProfileWarning is { } profileWarning
+            && errorLog.Entries.All(e => e.Message != profileWarning))
+        {
+            errorLog.AddEntry(profileWarning);
+        }
+
         services.AddSingleton<IErrorLogService>(errorLog);
         services.AddSingleton(sp =>
             new UiOperationGuard(

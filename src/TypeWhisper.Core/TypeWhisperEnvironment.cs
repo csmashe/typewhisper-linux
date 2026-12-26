@@ -4,8 +4,13 @@ namespace TypeWhisper.Core;
 
 public static class TypeWhisperEnvironment
 {
+    // DoNotVerify: the default option returns an empty string for a folder that does not exist yet,
+    // which would make every path below relative to the current folder.
     public static string BasePath { get; } = Path.Join(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        Environment.GetFolderPath(
+            Environment.SpecialFolder.LocalApplicationData,
+            Environment.SpecialFolderOption.DoNotVerify
+        ),
         "TypeWhisper"
     );
 
