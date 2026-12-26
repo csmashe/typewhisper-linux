@@ -311,7 +311,8 @@ public sealed partial class SherpaOnnxPlugin
                 (1_961_918, "c5e356c0638515539c196bca5da724fcf35a91fceaf1a2204c2a7193adc21059"),
                 (13_585, "c812aa17410d17b1b8c12f499d5359d6d9bd7395729bc7a7e1742aaa21f2b7df")
             ),
-            SherpaModelFamily.Qwen3Asr
+            SherpaModelFamily.Qwen3Asr,
+            WritesLanguageTag: true
         ),
     ];
 
@@ -1381,6 +1382,7 @@ public sealed partial class SherpaOnnxPlugin
                     return stream.Result.Text;
                 },
                 languageName,
+                model.WritesLanguageTag,
                 retryLanguage => _host?.Log(
                     PluginLogLevel.Info,
                     $"[SherpaOnnx] A window held only the \"language {retryLanguage}\" marker; decoded it again in {retryLanguage}."
@@ -1407,50 +1409,75 @@ public sealed partial class SherpaOnnxPlugin
             : throw new NotSupportedException($"Qwen3-ASR does not support the language '{language}'.");
     }
 
-    // With no language set, Rumble-2-Flash sometimes stops right after its language marker on
-    // short clips ("language German", "language Chinese。"). Decoding with that language as a
-    // hint is stable, so such a window is decoded once more with it.
+    // With no language set, Rumble-2-Flash sometimes stops right after its language tag
+    // ("language German", "language Croatian"). Decoding with that language as a hint is stable,
+    // so such a window is decoded once more with it. "language None" is its tag for no speech.
     internal static string DecodeQwenWithLanguageRetry(
         Func<string?, string> decode,
         string? languageName,
+        bool writesLanguageTag,
         Action<string>? onRetry = null
     )
     {
         var raw = decode(languageName);
-        // The period form needs no language set; with one, a spoken "language English." stays.
-        if (languageName is not null)
+        // With a language set, Rumble writes no tag either, so a spoken "language English." stays.
+        if (languageName is not null || !writesLanguageTag)
             return QwenLanguageMarker().Replace(raw, "").Trim();
-        if (s_qwenLanguageOnlyMarker.Match(raw) is not { Success: true } tagOnly)
-            return StripQwenLanguageMarkers(raw);
+        if (s_rumbleTagOnly.Match(raw) is not { Success: true } tagOnly)
+            return StripRumbleLanguageTags(raw);
         var hint = tagOnly.Groups["name"].Value;
+        if (hint == NoSpeechName)
+            return "";
         onRetry?.Invoke(hint);
         var retried = decode(hint);
-        return s_qwenLanguageOnlyMarker.IsMatch(retried) ? "" : StripQwenLanguageMarkers(retried);
+        // The hinted text can itself start with a spoken "language Python", so only a repeat of the tag goes.
+        if (s_rumbleTagOnly.Match(retried).Groups["name"].Value is var repeated
+            && (repeated == hint || repeated == NoSpeechName))
+            return "";
+        return RumbleLeadingTag().Match(retried).Groups["name"].Value == hint
+            ? StripRumbleLanguageTags(retried)
+            : QwenLanguageMarker().Replace(retried, "").Trim();
     }
 
-    // sherpa-onnx removes the "language X<asr_text>" prefix the 0.6B model writes, but the 1.7B
-    // export leaves it in some windows, sometimes mid-window. Rumble-2-Flash runs without its
-    // control tokens and, with no language set, ends the marker with a period instead
-    // ("language German. Es …", "language Chinese。你好"); that form goes only where a sentence starts.
-    internal static string StripQwenLanguageMarkers(string text) =>
-        s_qwenSentenceLanguageMarker.Replace(QwenLanguageMarker().Replace(text, ""), "").Trim();
+    // Rumble-2-Flash runs without its control tokens, so its tag is plain text. The one that opens
+    // the window goes whatever language it names; mid-window, where the words could be spoken, only
+    // "language German." with a listed name goes, and only where a sentence starts.
+    internal static string StripRumbleLanguageTags(string text) =>
+        s_rumbleSentenceTag.Replace(QwenLanguageMarker().Replace(RumbleLeadingTag().Replace(text, ""), ""), "").Trim();
 
+    // sherpa-onnx removes the "language X<asr_text>" prefix the 0.6B model writes, but the 1.7B
+    // export leaves it in some windows, sometimes mid-window.
     [GeneratedRegex(@"(?:language\s+[A-Za-z]+(?:\s[A-Za-z]+)?\s*)?<asr_text>", RegexOptions.CultureInvariant)]
     private static partial Regex QwenLanguageMarker();
 
-    // Only the names the models report, so "language Python." stays text.
+    private const string NoSpeechName = "None";
+
     private static readonly string s_qwenLanguageNamePattern =
         string.Join("|", s_qwenLanguageNames.Values.Select(Regex.Escape));
 
-    private static readonly Regex s_qwenSentenceLanguageMarker = new(
+    // What Rumble attaches to the name: "Hebrew-speaking Hebrew", a stray vowel sign ("Arabicَ،"),
+    // the Korean ending of "in Korean" ("Korean어로"), then one separator. An opening quote, "¿" or
+    // "¡" belongs to the words.
+    private const string RumbleTagEnd =
+        @"(?:-speaking(?:\s+\k<name>)?)?\p{M}*(?:언?어로?(?!\p{L}))?(?:[.。]+|[,،，!！?？:：;；।-])?";
+
+    [GeneratedRegex(
+        @"^\s*(?:language\s+[A-Za-z]+(?:\s[A-Za-z]+)?\s*<asr_text>|language\s+(?<name>[A-Z][a-z]+)" + RumbleTagEnd + @")\s*",
+        RegexOptions.CultureInvariant
+    )]
+    private static partial Regex RumbleLeadingTag();
+
+    private static readonly Regex s_rumbleSentenceTag = new(
         @"(?<=^\s*|[.!?]\s+|[。！？]\s*)language\s+(?:" + s_qwenLanguageNamePattern + @")[.。]\s*",
         RegexOptions.CultureInvariant
     );
 
-    // A window that holds nothing but the marker, which Rumble sometimes repeats
-    // ("language English language English").
-    private static readonly Regex s_qwenLanguageOnlyMarker = new(
-        @"^(?:\s*language\s+(?<name>" + s_qwenLanguageNamePattern + @")\s*(?:[.。]|<asr_text>)?)+\s*$",
+    // A window that holds nothing but the tag, which Rumble sometimes repeats
+    // ("language English language English") or follows with the Korean word for "language".
+    private static readonly Regex s_rumbleTagOnly = new(
+        @"^\s*language\s+(?<name>[A-Z][a-z]+)" + RumbleTagEnd + @"(?:\s*언어[.。]?)?\s*(?:<asr_text>)?"
+        + @"(?:\s*language\s+(?:\k<name>|" + NoSpeechName + "|" + s_qwenLanguageNamePattern + ")" + RumbleTagEnd
+        + @"\s*(?:<asr_text>)?)*\s*$",
         RegexOptions.CultureInvariant
     );
 
@@ -2329,6 +2356,8 @@ public sealed partial class SherpaOnnxPlugin
         SherpaModelFamily Family = SherpaModelFamily.Transducer,
         // Automatic detection is unreliable for this model, so the host asks for a language.
         bool RequiresExplicitLanguage = false,
+        // With no language set, this model opens each window with "language <Name>" as plain text.
+        bool WritesLanguageTag = false,
         // The transcribe.cpp GGUF the Vulkan path runs; null for models that stay on sherpa-onnx.
         ModelFileDefinition? GpuFile = null
     );
