@@ -1,6 +1,6 @@
 # Parakeet CTC vocabulary add-on
 
-A regular bundled TypeWhisper Linux plugin, discovered by `PluginLoader` from its own top-level plugin directory. Activation prepares the required acoustic model and tokenizer automatically. The host's `VocabularyRescoringService` invokes it after local Parakeet transcriptions when the Dictionary's **Enable acoustic dictionary boosting** setting is on. It uses enabled vocabulary terms and the main recognizer's token timings.
+A regular bundled TypeWhisper Linux plugin, discovered by `PluginLoader` from its own top-level plugin directory. Activation prepares the required acoustic model and tokenizer automatically: in the background when the app starts, so a missing model never holds up other plugins, and before the plugin counts as on when the user switches it on. The host's `VocabularyRescoringService` invokes it after local Parakeet transcriptions when the Dictionary's **Enable acoustic dictionary boosting** setting is on. It uses enabled vocabulary terms and the main recognizer's token timings.
 
 ## Automatic model setup
 
@@ -12,7 +12,7 @@ The installer fetches the archive from `https://github.com/k2-fsa/sherpa-onnx/re
 
 Assets are staged beside `PluginAssetDirectory/model`. The archive has a 512 MiB download cap; the tokenizer has a 16 MiB cap. These are safety limits, not estimated download sizes. Only the two expected archive files are extracted, with bounded lengths and rejected traversal/link entries. Cancellation and a ten-minute setup limit remove staging files. A receipt records the verified source hashes and installed file hashes; subsequent activation checks these hashes and skips networking when the assets remain valid. Downloaded assets remain on disk after deactivation and package uninstall. Existing unmanaged files are retained in a sibling backup when verified assets are published.
 
-An explicit `ModelDirectory` remains a read-only asset override: supply `model.int8.onnx`, `tokens.txt` and `tokenizer.json` yourself. Automatic setup never rewrites that directory. Missing or mismatched files prevent activation. Assets live under `PluginAssetDirectory/model`; the host may redirect the plugin asset directory to custom model storage. Failed setup can be retried by activating vocabulary rescoring again.
+An explicit `ModelDirectory` remains a read-only asset override: supply `model.int8.onnx`, `tokens.txt` and `tokenizer.json` yourself. Automatic setup never rewrites that directory. Missing or mismatched files keep vocabulary rescoring unavailable. Assets live under `PluginAssetDirectory/model`; the host may redirect the plugin asset directory to custom model storage. A failed setup is written to the error log and retried at the next app start, or when the plugin is switched off and on.
 
 ## Boundaries
 

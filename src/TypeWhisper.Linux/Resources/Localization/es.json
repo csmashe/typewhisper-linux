@@ -573,6 +573,7 @@
   "Dictionary.AcousticBoostingStatusActive": "Activo con el modelo local Parakeet.",
   "Dictionary.AcousticBoostingStatusEngine": "Inactivo: requiere un modelo local Parakeet, Ultra o TDT (actual: {0}).",
   "Dictionary.AcousticBoostingStatusNoPlugin": "El complemento Parakeet CTC Vocabulary no está activado.",
+  "Dictionary.AcousticBoostingStatusNotReady": "El modelo Parakeet CTC aún no está listo. Si la descarga falló, el motivo aparece en Acerca de > Registro de errores; desactiva el complemento y vuelve a activarlo para reintentarlo.",
   "Dictionary.AcousticBoostingStatusNoTerms": "No hay términos activos que comprobar.",
   "Dictionary.ActiveBoostingTerms": "{0} término(s) activo(s) disponible(s) para la mejora",
   "Dictionary.Add": "+ Añadir",

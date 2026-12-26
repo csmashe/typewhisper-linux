@@ -385,10 +385,13 @@ public sealed class DictionarySectionViewModelTests : IDisposable
             Loc.Instance["Dictionary.AcousticBoostingStatusNoPlugin"],
             sut.AcousticBoostingStatusText
         );
-        PluginManagerTestAccess.SetVocabularyRescorers(
-            _plugins,
-            [new FakeVocabularyRescorerPlugin()]
+        var rescorer = new FakeVocabularyRescorerPlugin { IsReady = false };
+        PluginManagerTestAccess.SetVocabularyRescorers(_plugins, [rescorer]);
+        Assert.Equal(
+            Loc.Instance["Dictionary.AcousticBoostingStatusNotReady"],
+            sut.AcousticBoostingStatusText
         );
+        rescorer.IsReady = true;
         Assert.Equal(
             Loc.Instance.GetString(
                 "Dictionary.AcousticBoostingStatusEngine",

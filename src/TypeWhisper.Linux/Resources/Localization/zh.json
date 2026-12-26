@@ -573,6 +573,7 @@
   "Dictionary.AcousticBoostingStatusActive": "已通过本地Parakeet模型启用。",
   "Dictionary.AcousticBoostingStatusEngine": "未启用：需要本地Parakeet模型（Ultra或TDT）（当前：{0}）。",
   "Dictionary.AcousticBoostingStatusNoPlugin": "Parakeet CTC Vocabulary插件未启用。",
+  "Dictionary.AcousticBoostingStatusNotReady": "Parakeet CTC模型尚未就绪。如果下载失败，可在“关于”>“错误日志”中查看原因；关闭插件再重新打开即可重试。",
   "Dictionary.AcousticBoostingStatusNoTerms": "没有可比对的活动词条。",
   "Dictionary.ActiveBoostingTerms": "{0}个活动词条可用于增强",
   "Dictionary.Add": "+添加",
