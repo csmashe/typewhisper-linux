@@ -2,8 +2,10 @@
 // ReSharper disable MethodHasAsyncOverload -- synchronous File.Read/WriteAllText is deliberate in these test assertions; the async overload would only add await noise with no benefit off the hot path.
 using System.Collections.Concurrent;
 using System.Text.Json;
+using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Tests;
 using Xunit;
 
@@ -715,6 +717,102 @@ public sealed class WatchFolderServiceTests : IDisposable
         Assert.All(processed, item => Assert.True(File.Exists(item.OutputPath)));
         Assert.False(File.Exists(wavPath));
         Assert.False(File.Exists(mp3Path));
+    }
+
+    [Theory]
+    [InlineData(WatchFolderOutputFormat.Markdown, "", "")]
+    [InlineData(WatchFolderOutputFormat.PlainText, " \n\t", " ")]
+    [InlineData(WatchFolderOutputFormat.Srt, "", "")]
+    [InlineData(WatchFolderOutputFormat.Srt, "", null)]
+    [InlineData(WatchFolderOutputFormat.Srt, "Hello", "")]
+    [InlineData(WatchFolderOutputFormat.Vtt, " ", " ")]
+    [InlineData(WatchFolderOutputFormat.Vtt, "Hello", " ")]
+    public async Task DeleteSource_WhenNoTextIsRecognized_KeepsRecordingAndDoesNotRetryAfterRestart(
+        WatchFolderOutputFormat format,
+        string text,
+        string? cueText
+    )
+    {
+        var watchPath = Path.Join(_tempDir, "watch");
+        var outputPath = Path.Join(_tempDir, "output");
+        var dataPath = Path.Join(_tempDir, "data");
+        Directory.CreateDirectory(watchPath);
+        var emptyPath = Path.Join(watchPath, "a-silent.wav");
+        File.WriteAllBytes(emptyPath, [1, 2, 3]);
+        var options = new WatchFolderOptions(watchPath, outputPath, format, DeleteSource: true);
+        var transcribed = new ConcurrentQueue<string>();
+
+        await using (var service = new WatchFolderService(dataPath))
+        {
+            var item = Assert.Single(
+                await StartAndWaitForProcessedItemsAsync(service, 1, options, Transcribe)
+            );
+
+            Assert.True(File.Exists(emptyPath), "The recording was deleted.");
+            Assert.True(item.ShowsWarning, item.ErrorMessage);
+            Assert.Equal(Loc.Instance["FileTranscription.NoTextRecognized"], item.ErrorMessage);
+            Assert.Empty(item.OutputPath);
+            Assert.Empty(Directory.EnumerateFiles(outputPath));
+        }
+
+        // Files are handled in name order, so a retry of the first would come before this one.
+        var spokenPath = Path.Join(watchPath, "b-spoken.wav");
+        File.WriteAllBytes(spokenPath, [4, 5, 6]);
+        await using var restarted = new WatchFolderService(dataPath);
+        await StartAndWaitForProcessedItemsAsync(restarted, 1, options, Transcribe);
+
+        Assert.Equal(["a-silent.wav", "b-spoken.wav"], transcribed);
+        Assert.True(File.Exists(emptyPath));
+        Assert.False(File.Exists(spokenPath));
+        return;
+
+        Task<WatchFolderTranscriptionResult> Transcribe(
+            WatchFolderTranscriptionRequest request,
+            CancellationToken ct
+        )
+        {
+            var isEmpty = request.FilePath == emptyPath;
+            transcribed.Enqueue(Path.GetFileName(request.FilePath));
+            return Task.FromResult(
+                CreateResult(request) with
+                {
+                    Text = isEmpty ? text : "Hello",
+                    Segments = isEmpty && cueText is null
+                        ? []
+                        : [new TranscriptionSegment(isEmpty ? cueText! : "Hello", 0, 1)],
+                }
+            );
+        }
+    }
+
+    [Fact]
+    public async Task DeleteSource_WhenOnlyCuesHaveText_WritesSubtitlesAndDeletesRecording()
+    {
+        var watchPath = Path.Join(_tempDir, "watch");
+        var outputPath = Path.Join(_tempDir, "output");
+        Directory.CreateDirectory(watchPath);
+        var sourcePath = Path.Join(watchPath, "meeting.wav");
+        File.WriteAllBytes(sourcePath, [1, 2, 3]);
+
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "data"));
+        var item = Assert.Single(
+            await StartAndWaitForProcessedItemsAsync(
+                service,
+                1,
+                new WatchFolderOptions(watchPath, outputPath, WatchFolderOutputFormat.Srt, DeleteSource: true),
+                (request, _) => Task.FromResult(
+                    CreateResult(request) with
+                    {
+                        Text = "",
+                        Segments = [new TranscriptionSegment("Hello", 0, 1)],
+                    }
+                )
+            )
+        );
+
+        Assert.Null(item.ErrorMessage);
+        Assert.Contains("Hello", File.ReadAllText(item.OutputPath), StringComparison.Ordinal);
+        Assert.False(File.Exists(sourcePath));
     }
 
     [Fact]
@@ -1688,7 +1786,12 @@ public sealed class WatchFolderServiceTests : IDisposable
         StartAndWaitForProcessedItemsAsync(
             WatchFolderService service,
             int expectedCount,
-            WatchFolderOptions options
+            WatchFolderOptions options,
+            Func<
+                WatchFolderTranscriptionRequest,
+                CancellationToken,
+                Task<WatchFolderTranscriptionResult>
+            >? transcribe = null
         )
     {
         var completion = new TaskCompletionSource<bool>(
@@ -1708,7 +1811,7 @@ public sealed class WatchFolderServiceTests : IDisposable
         service.FileProcessed += OnFileProcessed;
         try
         {
-            service.Start(options, TranscribeAsync);
+            service.Start(options, transcribe ?? TranscribeAsync);
             await completion.Task.WaitAsync(TimeSpan.FromSeconds(15));
             return items.ToList();
         }

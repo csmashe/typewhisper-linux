@@ -90,6 +90,14 @@
       "sdkAbi": "net10.0"
     },
     {
+      "id": "com.typewhisper.fish-audio",
+      "projectPath": "plugins/TypeWhisper.Plugin.FishAudio/TypeWhisper.Plugin.FishAudio.csproj",
+      "releaseSlug": "fish-audio",
+      "platforms": ["linux"],
+      "rids": ["linux-x64"],
+      "sdkAbi": "net10.0"
+    },
+    {
       "id": "com.typewhisper.gemini",
       "projectPath": "plugins/TypeWhisper.Plugin.Gemini/TypeWhisper.Plugin.Gemini.csproj",
       "releaseSlug": "gemini",
@@ -324,6 +332,14 @@
       "id": "com.typewhisper.xai",
       "projectPath": "plugins/TypeWhisper.Plugin.Xai/TypeWhisper.Plugin.Xai.csproj",
       "releaseSlug": "xai",
+      "platforms": ["linux"],
+      "rids": ["linux-x64"],
+      "sdkAbi": "net10.0"
+    },
+    {
+      "id": "com.typewhisper.zoom",
+      "projectPath": "plugins/TypeWhisper.Plugin.Zoom/TypeWhisper.Plugin.Zoom.csproj",
+      "releaseSlug": "zoom",
       "platforms": ["linux"],
       "rids": ["linux-x64"],
       "sdkAbi": "net10.0"

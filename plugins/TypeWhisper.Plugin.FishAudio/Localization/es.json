@@ -1,0 +1,16 @@
+{
+  "Settings.ApiKey": "Clave de API",
+  "Settings.ApiKeyDescription": "Crea una clave en fish.audio, en API Keys. Fish Audio cobra la transcripción de tu crédito de API.",
+  "Settings.TranscriptionMode": "Transcripción",
+  "Settings.TranscriptionModeDescription": "En directo envía los dictados a Transcribe Stream 2 mientras hablas y muestra una vista previa en directo; el texto final suele estar listo una fracción de segundo después de parar. Las grabaciones, los archivos y los dictados sin vista previa van a Transcribe 2 Pro cuando terminan. Después de grabar envía cada grabación a Transcribe 2 Pro al parar y no transmite a Fish Audio en directo.",
+  "Settings.ModeLive": "En directo",
+  "Settings.ModeBatch": "Después de grabar",
+  "Settings.EnterApiKey": "Introduce primero una clave de API.",
+  "Settings.ApiKeyValid": "La clave de API es válida.",
+  "Settings.ApiKeyInvalid": "Fish Audio rechazó la clave de API.",
+  "Settings.ApiKeyNoSpeechScope": "Esta clave de API no puede usar la transcripción. Dale el ámbito stt:write en fish.audio.",
+  "Settings.CheckFailed": "No se pudo comprobar la clave de API: {0}",
+  "Settings.NotConfigured": "Configura primero una clave de API de Fish Audio.",
+  "Manifest.Name": "Fish Audio",
+  "Manifest.Description": "Transcripción en la nube con Fish Audio: Transcribe 2 Pro para grabaciones y archivos, Transcribe Stream 2 para dictado en directo, en 29 idiomas con términos de diccionario. Requiere una clave de API de Fish Audio."
+}
