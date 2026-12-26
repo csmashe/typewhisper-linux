@@ -103,51 +103,26 @@ public static class Program
         {
             var socketPath = SocketPathResolver.ResolveControlSocketPath();
             BootTrace.Stage("SocketPathResolver.ResolveControlSocketPath");
-            if (action.Kind == CliActionKind.BareToggle)
+            if (HandOff(socketPath, action) is { } exitCode)
             {
-                if (ControlSocketClient.TrySendToggle(socketPath, out var probeError))
+                return exitCode;
+            }
+
+            if (canMoveProfile)
+            {
+                // An older instance may have started without our XDG_RUNTIME_DIR.
+                var olderSocket = Path.Join(misplacedProfile!.Folder, "Runtime", "control.sock");
+                if (olderSocket != socketPath && HandOff(olderSocket, action) is { } olderExitCode)
                 {
-                    // No window will map; clear the launcher's busy cursor.
-                    LinuxStartupNotification.NotifyComplete();
-                    return 0;
+                    return olderExitCode;
                 }
 
-                if (!string.IsNullOrEmpty(probeError))
+                // A socket that survived the stale-socket probe may still be in use.
+                if (File.Exists(olderSocket))
                 {
-                    Trace.WriteLine($"[Program] Control socket probe: {probeError}");
                     StartupCancellation.NotifyUnverifiedInstance();
                     return 1;
                 }
-
-                BootTrace.Stage("ControlSocketClient.TrySendToggle (no live peer)");
-            }
-            else if (action.Page is { } page)
-            {
-                if (SettingsPageCommand.TryHandOff(socketPath, page, out var handOffExitCode))
-                {
-                    // The running instance raises its own window; clear the launcher's busy cursor.
-                    LinuxStartupNotification.NotifyComplete();
-                    return handOffExitCode;
-                }
-
-                // No peer answered. One that binds from here on is handed the page by App when
-                // this launch loses the bind, so skip the probe below that would exit without it.
-                BootTrace.Stage("SettingsPageCommand.TryHandOff (no live peer)");
-            }
-            else if (ControlSocketClient.IsLivePeer(socketPath))
-            {
-                Console.Error.WriteLine("TypeWhisper is already running.");
-                LinuxStartupNotification.NotifyComplete(); // clear launcher's busy cursor
-                return 0;
-            }
-            else if (File.Exists(socketPath))
-            {
-                StartupCancellation.NotifyUnverifiedInstance();
-                return 1;
-            }
-            else
-            {
-                BootTrace.Stage("ControlSocketClient.IsLivePeer (none)");
             }
         }
         catch (Exception ex)
@@ -160,25 +135,6 @@ public static class Program
 
         if (misplacedProfile is not null)
         {
-            if (canMoveProfile)
-            {
-                // The probe above misses an older instance that runs without this launch's XDG_RUNTIME_DIR.
-                var olderSocket = Path.Join(misplacedProfile.Folder, "Runtime", "control.sock");
-                if (ControlSocketClient.IsLivePeer(olderSocket))
-                {
-                    Console.Error.WriteLine("TypeWhisper is already running.");
-                    LinuxStartupNotification.NotifyComplete();
-                    return 0;
-                }
-
-                // The probe removes a stale socket, so one that is left may still be in use.
-                if (File.Exists(olderSocket))
-                {
-                    StartupCancellation.NotifyUnverifiedInstance();
-                    return 1;
-                }
-            }
-
             SocketPathResolver.UnmovedProfileFolder = null;
             MisplacedProfileWarning = misplacedProfile.Move();
             if (canMoveProfile && !TryCreateDataFolder())
@@ -339,6 +295,59 @@ public static class Program
         BootTrace.Initialize();
         BootTrace.Stage($"local data reset ({result.Status}, {result.RemainingCount} left)");
         return true;
+    }
+
+    // A null result means there is no running instance and GUI startup should proceed.
+    private static int? HandOff(string socketPath, CliAction action)
+    {
+        if (action.Kind == CliActionKind.BareToggle)
+        {
+            if (ControlSocketClient.TrySendToggle(socketPath, out var probeError))
+            {
+                // No window will map; clear the launcher's busy cursor.
+                LinuxStartupNotification.NotifyComplete();
+                return 0;
+            }
+
+            if (!string.IsNullOrEmpty(probeError))
+            {
+                Trace.WriteLine($"[Program] Control socket probe: {probeError}");
+                StartupCancellation.NotifyUnverifiedInstance();
+                return 1;
+            }
+
+            BootTrace.Stage("ControlSocketClient.TrySendToggle (no live peer)");
+        }
+        else if (action.Page is { } page)
+        {
+            if (SettingsPageCommand.TryHandOff(socketPath, page, out var handOffExitCode))
+            {
+                // The running instance raises its own window; clear the launcher's busy cursor.
+                LinuxStartupNotification.NotifyComplete();
+                return handOffExitCode;
+            }
+
+            // No peer answered. One that binds from here on is handed the page by App when
+            // this launch loses the bind, so skip the probe below that would exit without it.
+            BootTrace.Stage("SettingsPageCommand.TryHandOff (no live peer)");
+        }
+        else if (ControlSocketClient.IsLivePeer(socketPath))
+        {
+            Console.Error.WriteLine("TypeWhisper is already running.");
+            LinuxStartupNotification.NotifyComplete(); // clear launcher's busy cursor
+            return 0;
+        }
+        else if (File.Exists(socketPath))
+        {
+            StartupCancellation.NotifyUnverifiedInstance();
+            return 1;
+        }
+        else
+        {
+            BootTrace.Stage("ControlSocketClient.IsLivePeer (none)");
+        }
+
+        return null;
     }
 
     private static int ReportUnusableDataFolder(string reason)

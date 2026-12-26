@@ -91,6 +91,8 @@ public sealed class MisplacedProfileTests : IDisposable
         CreateProfile(Path.Join(_home, "elsewhere"));
         Directory.CreateSymbolicLink(Profile, Path.Join(_home, "elsewhere"));
 
+        Assert.Null(MisplacedProfile.Find(DataFolder));
+        File.WriteAllText(Path.Join(_home, "elsewhere", "secret-protection.key"), "");
         AssertStays("it is a link");
     }
 
@@ -126,6 +128,25 @@ public sealed class MisplacedProfileTests : IDisposable
         if (settings is not null)
         {
             File.WriteAllText(Path.Join(Profile, "settings.json"), settings);
+        }
+
+        Assert.Null(MisplacedProfile.Find(DataFolder));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnObstacleDoesNotIdentifyAnotherProgramsFolderAsAProfile(bool destinationExists)
+    {
+        CreateProfile(Profile);
+        File.WriteAllText(Path.Join(Profile, "settings.json"), "{}");
+        if (destinationExists)
+        {
+            Directory.CreateDirectory(DataFolder);
+        }
+        else
+        {
+            File.CreateSymbolicLink(Path.Join(Profile, "link"), Path.Join(_home, "elsewhere"));
         }
 
         Assert.Null(MisplacedProfile.Find(DataFolder));

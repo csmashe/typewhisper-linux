@@ -38,6 +38,17 @@ internal sealed record MisplacedProfile(string Folder, string DataFolder, string
         string? obstacle;
         try
         {
+            var linked = folder.LinkTarget is not null;
+            var owned = SocketPathResolver.IsOwnedByCurrentUser(folder.FullName);
+            // Never open settings through an unsafe folder or a symlink just to identify it.
+            var identified = !linked && owned && settings.LinkTarget is null
+                             && SocketPathResolver.IsOwnedByCurrentUser(settings.FullName)
+                             && HasTypeWhisperSettings(settings);
+            if (!identified && !hasKey)
+            {
+                return null;
+            }
+
             if (Path.Exists(dataFolder))
             {
                 return ResolveLink(folder.FullName) == ResolveLink(dataFolder)
@@ -46,22 +57,19 @@ internal sealed record MisplacedProfile(string Folder, string DataFolder, string
             }
 
             obstacle =
-                folder.LinkTarget is not null ? "it is a link"
-                : !SocketPathResolver.IsOwnedByCurrentUser(folder.FullName) ? "it belongs to another user"
+                linked ? "it is a link"
+                : !owned ? "it belongs to another user"
                 : folder.EnumerateFileSystemInfos().Any(entry => entry.LinkTarget is not null) ? "it contains a link"
+                : !identified ? "its settings.json could not be read"
                 : null;
-            if (obstacle is null && !HasTypeWhisperSettings(settings))
-            {
-                if (!hasKey)
-                {
-                    return null;
-                }
-
-                obstacle = "its settings.json could not be read";
-            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (!hasKey)
+            {
+                return null;
+            }
+
             obstacle = ex.Message;
         }
 
