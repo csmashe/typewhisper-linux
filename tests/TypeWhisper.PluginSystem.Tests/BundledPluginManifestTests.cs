@@ -33,7 +33,10 @@ public sealed class BundledPluginManifestTests
     [Fact]
     public void AllBundledManifests_DeclareCompleteNormalizedMetadata()
     {
-        foreach (var path in ManifestPaths())
+        var manifestPaths = ManifestPaths();
+
+        Assert.NotEmpty(manifestPaths);
+        foreach (var path in manifestPaths)
         {
             var json = File.ReadAllText(path);
             using var document = JsonDocument.Parse(json);
