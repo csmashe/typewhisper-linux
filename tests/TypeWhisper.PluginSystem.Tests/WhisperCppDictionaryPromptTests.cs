@@ -273,6 +273,10 @@ public partial class WhisperCppPluginTests
     [InlineData("Left.", "[Music]")]
     [InlineData("No.", "[BLANK_AUDIO]")]
     [InlineData("Don't.", "[BLANK_AUDIO]")]
+    [InlineData("[MUSIC] No.", "[BLANK_AUDIO]")]
+    [InlineData("*Click* No.", "[BLANK_AUDIO]")]
+    [InlineData("No !", "[BLANK_AUDIO]")]
+    [InlineData("(sighs) Don't. [MUSIC]", "[BLANK_AUDIO]")]
     public async Task ASingleWordIsKeptWithoutASecondDecode(string spoken, string plain)
     {
         var (decode, prompts) = FakeDecoder(spoken, plain, withPromptTokens: 2, withPromptTokenProbability: 0.5);

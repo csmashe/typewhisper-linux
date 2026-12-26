@@ -60,9 +60,11 @@ internal static partial class DictionaryPromptEcho
     /// <summary>Whether the transcript contains anything besides punctuation, whitespace and non-speech markers.</summary>
     internal static bool HasWords(string? text) => SpokenWords(text).Count > 0;
 
-    // By whitespace, so "Don't" is one word.
+    // Count whitespace-delimited words so "Don't" stays together. Annotations and
+    // detached punctuation do not turn a short answer into a sentence.
     private static bool IsSingleWord(string text) =>
-        HasWords(text) && text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length == 1;
+        WithoutAnnotations(text).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Count(part => part.EnumerateRunes().Any(Rune.IsLetterOrDigit)) == 1;
 
     private static bool Resembles(string word, string promptWord) =>
         string.Equals(word, promptWord, StringComparison.OrdinalIgnoreCase)
@@ -85,7 +87,10 @@ internal static partial class DictionaryPromptEcho
     }
 
     private static List<string> SpokenWords(string? text) =>
-        Words(text is null ? null : SoundRegex().Replace(NonSpeechMarkerRegex().Replace(text, " "), " "));
+        Words(text is null ? null : WithoutAnnotations(text));
+
+    private static string WithoutAnnotations(string text) =>
+        SoundRegex().Replace(NonSpeechMarkerRegex().Replace(text, " "), " ");
 
     // NFC, so a precomposed and a decomposed "é" compare equal. Runes, so supplementary letters such as "𠮷"
     // count; combining marks keep Indic and Thai words whole.
