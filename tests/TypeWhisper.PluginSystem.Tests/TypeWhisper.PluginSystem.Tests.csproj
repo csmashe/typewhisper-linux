@@ -28,6 +28,8 @@
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Claude\TypeWhisper.Plugin.Claude.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.CloudflareAsr\TypeWhisper.Plugin.CloudflareAsr.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Cohere\TypeWhisper.Plugin.Cohere.csproj"/>
+        <!-- Aliased: its linked plugins/Shared copies would otherwise clash with the other plugins' copies. -->
+        <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.CohereTranscribe\TypeWhisper.Plugin.CohereTranscribe.csproj" Aliases="CohereTranscribe"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Deepgram\TypeWhisper.Plugin.Deepgram.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.ElevenLabs\TypeWhisper.Plugin.ElevenLabs.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.FileMemory\TypeWhisper.Plugin.FileMemory.csproj"/>

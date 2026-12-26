@@ -1,0 +1,5 @@
+{
+  "Provider.DisplayName": "Cohere Transcribe（本地）",
+  "Manifest.Name": "Cohere Transcribe（本地）",
+  "Manifest.Description": "使用 Cohere Transcribe 2 离线语音转文字，支持 14 种语言。通过本地 CrispASR 运行时在 CPU、NVIDIA CUDA 或 Vulkan 上运行。"
+}

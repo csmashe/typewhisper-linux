@@ -1,3 +1,4 @@
+extern alias CohereTranscribe;
 extern alias GigaAm;
 extern alias SherpaOnnx;
 
@@ -25,6 +26,7 @@ using TypeWhisper.Plugin.Voxtral;
 using TypeWhisper.Plugin.WhisperCpp;
 using TypeWhisper.Plugin.Xai;
 using TypeWhisper.Plugin.Zoom;
+using CohereTranscribePlugin = CohereTranscribe::TypeWhisper.Plugin.CohereTranscribe.CohereTranscribePlugin;
 using GigaAmPlugin = GigaAm::TypeWhisper.Plugin.GigaAm.GigaAmPlugin;
 using SherpaOnnxPlugin = SherpaOnnx::TypeWhisper.Plugin.SherpaOnnx.SherpaOnnxPlugin;
 
@@ -47,10 +49,10 @@ public sealed class BundledTranscriptionLanguageConformanceTests
         var roles = CreateBundledRoles();
         try
         {
-            Assert.Equal(24, roles.Count);
-            Assert.Equal(24, roles.Select(role => role.ProviderId).Distinct().Count());
+            Assert.Equal(25, roles.Count);
+            Assert.Equal(25, roles.Select(role => role.ProviderId).Distinct().Count());
 
-            // Role-independent, so assert once rather than 24 times inside the loop below.
+            // Role-independent, so assert once rather than 25 times inside the loop below.
             Assert.False(LanguageSelection.TryParse("", out _));
             Assert.False(LanguageSelection.TryParse("   ", out _));
             foreach (var raw in s_invalidInputs)
@@ -245,6 +247,7 @@ public sealed class BundledTranscriptionLanguageConformanceTests
             new AssemblyAiPlugin(),
             new CloudflareAsrPlugin(),
             new CoherePlugin(),
+            new CohereTranscribePlugin(),
             new DeepgramPlugin(),
             new ElevenLabsPlugin(),
             new FishAudioPlugin(),

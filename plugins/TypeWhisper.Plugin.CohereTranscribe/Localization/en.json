@@ -1,0 +1,5 @@
+{
+  "Provider.DisplayName": "Cohere Transcribe (Local)",
+  "Manifest.Name": "Cohere Transcribe (Local)",
+  "Manifest.Description": "Offline speech-to-text with Cohere Transcribe 2 in 14 languages. Runs on the CPU, NVIDIA CUDA or Vulkan through a local CrispASR runtime."
+}

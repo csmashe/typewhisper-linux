@@ -66,6 +66,8 @@ public class CudaRuntimeProvisionerTests
 
         // And the profile now reports satisfied (marker + cached sonames).
         Assert.True(provisioner.IsProfileSatisfied(CudaRuntimeProfile.WhisperCublas));
+        // A child process finds every library in the cache.
+        Assert.Equal([provisioner.CacheDirectory], provisioner.LibraryDirectories(CudaRuntimeProfile.WhisperCublas));
     }
 
     [Fact]

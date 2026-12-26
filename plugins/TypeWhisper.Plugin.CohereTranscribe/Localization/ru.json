@@ -1,0 +1,5 @@
+{
+  "Provider.DisplayName": "Cohere Transcribe (локально)",
+  "Manifest.Name": "Cohere Transcribe (локально)",
+  "Manifest.Description": "Офлайн-распознавание речи с Cohere Transcribe 2 на 14 языках. Работает на процессоре, NVIDIA CUDA или Vulkan через локальную среду CrispASR."
+}

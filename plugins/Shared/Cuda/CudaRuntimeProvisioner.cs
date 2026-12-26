@@ -47,6 +47,7 @@ public enum CudaRuntimeProfile
 // half can't run in CI), injected into the plugins via their SetCudaDependenciesForTests
 // seam. The download/extract/marker/prune logic is still exercised directly through the
 // internal DownloadAndExtractAsync / ExtractSharedObjects / PruneStaleBundles members.
+// ReSharper disable once ClassWithVirtualMembersNeverInherited.Global -- the Whisper and Sherpa tests subclass it; the Cohere Transcribe copy of this file has no subclass.
 public class CudaRuntimeProvisioner
 {
     // Bump when the wheel set/versions change; stale sibling dirs are pruned so a
@@ -122,6 +123,10 @@ public class CudaRuntimeProvisioner
     private static readonly CudaWheel[] s_onnxRuntimeWheels =
         [s_cudaRuntime, s_cublas, s_cufft, s_curand, s_nvrtc, s_cudnn];
 
+    // The dynamic linker searches these without LD_LIBRARY_PATH.
+    private static readonly string[] s_defaultLinkerDirectories =
+        ["/usr/lib64", "/lib64", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu"];
+
     private static readonly string[] s_systemLibraryDirectories = BuildSystemLibraryDirectories();
 
     // CUDA 12.x toolkit locations (matching the host's preflight search) plus the
@@ -140,7 +145,7 @@ public class CudaRuntimeProvisioner
             dirs.Add($"/usr/local/cuda-12.{minor}/lib64");
             dirs.Add($"/usr/local/cuda-12.{minor}/targets/x86_64-linux/lib");
         }
-        dirs.AddRange(["/usr/lib64", "/lib64", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu"]);
+        dirs.AddRange(s_defaultLinkerDirectories);
         return dirs.ToArray();
     }
 
@@ -220,6 +225,7 @@ public class CudaRuntimeProvisioner
     // ReSharper disable once ConvertToAutoPropertyWhenPossible -- the backing field is the real member, read throughout this class; this is a read-only test seam over it.
     internal string LegacyMigrationDisabledPathForTests =>
         _legacyMigrationDisabledPath;
+    // ReSharper disable once AutoPropertyCanBeMadeGetOnly.Global -- tests set it through the Whisper and Sherpa copies of this file, not the Cohere Transcribe one.
     internal TimeSpan MaintenanceLockTimeoutForTests { get; init; } =
         s_defaultMaintenanceLockTimeout;
 
@@ -274,6 +280,27 @@ public class CudaRuntimeProvisioner
     /// </summary>
     public bool IsProfileSatisfied(CudaRuntimeProfile profile) =>
         WheelsFor(profile).All(IsWheelSatisfied);
+
+    /// <summary>
+    ///     The folders a child process needs on <c>LD_LIBRARY_PATH</c> for the profile's libraries: each folder outside
+    ///     the linker's default search where one was resolved, such as a completed cache or a toolkit under
+    ///     /usr/local/cuda that ldconfig does not know. A child cannot use the absolute paths this process preloads.
+    /// </summary>
+    public IReadOnlyList<string> LibraryDirectories(CudaRuntimeProfile profile)
+    {
+        var directories = new List<string>();
+        foreach (var wheel in WheelsFor(profile))
+        foreach (var soname in wheel.RequiredSonames)
+        {
+            if (ResolveLibraryPath(wheel, soname) is { } path
+                && Path.GetDirectoryName(path) is { } directory
+                && !s_defaultLinkerDirectories.Contains(directory)
+                && !directories.Contains(directory))
+                directories.Add(directory);
+        }
+
+        return directories;
+    }
 
     /// <summary>
     ///     Ensures every CUDA library the <paramref name="profile" /> needs is on
