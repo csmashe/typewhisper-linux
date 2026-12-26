@@ -28,6 +28,7 @@
         <Project Path="plugins/TypeWhisper.Plugin.FillerWords/TypeWhisper.Plugin.FillerWords.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.FileMemory/TypeWhisper.Plugin.FileMemory.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.Fireworks/TypeWhisper.Plugin.Fireworks.csproj"/>
+        <Project Path="plugins/TypeWhisper.Plugin.FishAudio/TypeWhisper.Plugin.FishAudio.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.Gemini/TypeWhisper.Plugin.Gemini.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.GemmaLocal/TypeWhisper.Plugin.GemmaLocal.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.Gladia/TypeWhisper.Plugin.Gladia.csproj"/>
@@ -56,5 +57,6 @@
         <Project Path="plugins/TypeWhisper.Plugin.Webhook/TypeWhisper.Plugin.Webhook.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.WhisperCpp/TypeWhisper.Plugin.WhisperCpp.csproj"/>
         <Project Path="plugins/TypeWhisper.Plugin.Xai/TypeWhisper.Plugin.Xai.csproj"/>
+        <Project Path="plugins/TypeWhisper.Plugin.Zoom/TypeWhisper.Plugin.Zoom.csproj"/>
     </Folder>
 </Solution>

@@ -1,0 +1,17 @@
+{
+  "Settings.ApiKey": "Clave de API",
+  "Settings.ApiKeyDescription": "Crea una clave en zoom.ai, en Configure > API Keys. Zoom factura el uso en Build Credits. Validar comprueba la clave sin enviar audio ni gastar créditos.",
+  "Settings.TranscriptionModel": "Modelo de transcripción",
+  "Settings.ModelDescription": "Scribe Multilingual entiende inglés, alemán, español, francés, italiano, portugués, japonés, coreano, chino y árabe, y detecta el idioma cuando no hay ninguno elegido; no usa términos del diccionario. Scribe Single Language usa el modelo de Zoom para el idioma del dictado, con términos del diccionario, en los mismos idiomas salvo el coreano; sin idioma de dictado, Scribe Multilingual lo detecta. Scribe English Pro es el modelo de inglés más preciso de Zoom, con términos del diccionario; los demás idiomas van a Scribe Multilingual.",
+  "Settings.TranscriptionMode": "Transcripción",
+  "Settings.TranscriptionModeDescription": "En directo transmite los dictados a Zoom mientras hablas y muestra el texto en directo; el texto final suele estar listo medio segundo después de parar. Las grabaciones, los archivos y los dictados sin texto en directo se envían al terminar. Después de grabar envía cada grabación a Zoom al parar; el texto suele estar listo en un segundo. Zoom no muestra texto en directo, salvo que actives la Vista previa en vivo por lotes en línea, que también envía la grabación mientras hablas.",
+  "Settings.TranscriptionMode.Live": "En directo (transmite mientras hablas)",
+  "Settings.TranscriptionMode.Batch": "Después de grabar",
+  "Settings.EnterApiKey": "Primero introduce una clave de API.",
+  "Settings.ApiKeyValid": "Conexión comprobada. La clave de API es válida.",
+  "Settings.ApiKeyInvalid": "La clave de API no es válida.",
+  "Settings.CheckFailed": "No se pudo comprobar la clave de API: {0}",
+  "Settings.NotConfiguredApiKeyRequired": "Plugin sin configurar. Se requiere una clave de API.",
+  "Manifest.Name": "Zoom Scribe",
+  "Manifest.Description": "Transcripción en la nube con Zoom Scribe: un modelo multilingüe para diez idiomas, modelos de un solo idioma con términos del diccionario, English Pro y transmisión en directo para dictados. Requiere una clave de API de Zoom AI Services."
+}
