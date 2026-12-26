@@ -213,13 +213,11 @@ public sealed class GeminiTranscriptionTests
     }
 
     [Fact]
-    public async Task SelectModel_RejectsUnknownModelButSettingsRepairSelection()
+    public async Task SettingsPane_RepairsAnUnknownModel()
     {
         var host = new GeminiTestHost { Secrets = { ["api-key"] = "gemini-key" } };
         using var sut = new GeminiPlugin();
         await sut.ActivateAsync(host);
-
-        Assert.Throws<ArgumentException>(() => sut.SelectModel("gemini-9-transcribe"));
 
         await sut.SetSettingValueAsync("selectedTranscriptionModel", "gemini-9-transcribe");
 

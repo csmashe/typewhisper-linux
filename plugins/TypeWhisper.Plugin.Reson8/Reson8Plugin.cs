@@ -172,6 +172,18 @@ public sealed partial class Reson8Plugin
     public void SelectModel(string modelId)
     {
         var normalized = NormalizeModelId(modelId);
+        lock (_catalogLock)
+        {
+            // An API call that names only the engine selects the model in use, which may only stand in for the saved one.
+            if (normalized != _selectedModelId && normalized == EffectiveModelId)
+                return;
+        }
+
+        SaveModel(normalized);
+    }
+
+    private void SaveModel(string normalized)
+    {
         bool capabilitiesChanged;
         lock (_catalogLock)
         {
@@ -531,14 +543,29 @@ public sealed partial class Reson8Plugin
 
     public async Task SetSettingValueAsync(string key, string? value, CancellationToken ct = default)
     {
+        try
+        {
+            await SaveSettingAsync(key, value);
+        }
+        catch
+        {
+            // The pane stops at the first failure, so a new key may still be paired with the previous server.
+            _modelRefresh.Cancel();
+            throw;
+        }
+    }
+
+    private async Task SaveSettingAsync(string key, string? value)
+    {
         switch (key)
         {
             case ApiKeySecretName:
                 await SetApiKeyAsync(value ?? string.Empty);
                 break;
             case SelectedModelSettingName:
+                // The pane shows the saved model, so the default chosen here is a real choice.
                 if (!string.IsNullOrWhiteSpace(value))
-                    SelectModel(value);
+                    SaveModel(NormalizeModelId(value));
                 break;
             case CustomBaseUrlSettingName:
                 SetCustomBaseUrl(value);

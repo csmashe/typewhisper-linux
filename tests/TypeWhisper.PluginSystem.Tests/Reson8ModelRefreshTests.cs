@@ -70,10 +70,35 @@ public sealed class Reson8ModelRefreshTests
         // The pane writes back what it shows, which must stay the saved model.
         Assert.Equal("custom-a", await sut.GetSettingValueAsync("selectedModel"));
 
+        // An API call with only "engine" loads the default that stands in, which is not a choice.
+        using (var app = new SavedModelManager(sut, "custom-a"))
+        {
+            Assert.Equal(Reson8Plugin.DefaultModelId, await app.AcquireAsync());
+            Assert.Equal(Reson8Plugin.DefaultModelId, await app.AcquireInUseAsync());
+        }
+
+        Assert.Equal("custom-a", host.GetSetting<string>("selectedModel"));
+
         offered = "custom-a";
         clock.Advance(TimeSpan.FromHours(24));
         await sut.ModelRefreshTask;
         Assert.Equal("custom-a", sut.SelectedModelId);
+    }
+
+    [Fact]
+    public async Task SettingsPane_CanReplaceAnUnavailableModelWithTheDefault()
+    {
+        var host = NewHost();
+        host.SetSetting("selectedModel", "custom-a");
+        using var sut = CreatePlugin(
+            new ListHandler(request => Task.FromResult(IsCustom(request) ? Custom("custom-b") : Listed())),
+            new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        await sut.ModelRefreshTask;
+
+        await sut.SetSettingValueAsync("selectedModel", Reson8Plugin.DefaultModelId);
+
+        Assert.Equal(Reson8Plugin.DefaultModelId, host.GetSetting<string>("selectedModel"));
     }
 
     [Theory]
@@ -129,6 +154,34 @@ public sealed class Reson8ModelRefreshTests
             [CustomList, ModelList, "proxy.example.test/v1/custom-model key-b", "proxy.example.test/v1/model key-b"],
             handler.Requests);
         Assert.NotNull(sut.ModelListsFetchedAt);
+    }
+
+    [Theory]
+    [InlineData("customBaseURL", "https://proxy.example.test")]
+    [InlineData("customAuthHeader", "X-Changed")]
+    // Saved between the key and the URL, which the pane then never reaches.
+    [InlineData("fillerMode", "clean")]
+    public async Task FailedSave_CancelsTheRefreshTheNewKeyScheduled(string failing, string value)
+    {
+        var clock = new SteppingClock(s_start);
+        var host = NewHost();
+        var handler = new ListHandler(request => Task.FromResult(IsCustom(request) ? Custom("custom-a") : Listed()));
+        using var sut = CreatePlugin(handler, clock);
+        await sut.ActivateAsync(host);
+        await sut.ModelRefreshTask;
+
+        await sut.SetSettingValueAsync("api-key", "key-b");
+        host.FailingSettingKey = failing;
+        await Assert.ThrowsAsync<IOException>(() => sut.SetSettingValueAsync(failing, value));
+        await AdvancePastSettleDelayAsync(sut, clock);
+        Assert.Equal([CustomList, ModelList], handler.Requests);
+
+        // A key saved on its own still refreshes.
+        await sut.SetSettingValueAsync("api-key", "key-c");
+        await AdvancePastSettleDelayAsync(sut, clock);
+        Assert.Equal(
+            [CustomList, ModelList, "api.reson8.dev/v1/custom-model key-c", "api.reson8.dev/v1/model key-c"],
+            handler.Requests);
     }
 
     [Theory]

@@ -1418,6 +1418,90 @@ public sealed class HttpApiUnixSocketTests
         }
     }
 
+    [Theory]
+    [InlineData("test-fallback", "retired", "Unknown model for engine test-fallback: retired")]
+    [InlineData(null, "retired", "Unknown model: retired")]
+    [InlineData(null, "plugin:test-fallback:retired", "Unknown model: plugin:test-fallback:retired")]
+    public async Task LocalFileEndpointRejectsAnUnlistedModelTheEngineWouldReplace(
+        string? engineId, string model, string expected)
+    {
+        var engine = new FallbackTranscriptionEngine();
+        using var fixture = new ApiFixture(
+            transcriptionEngine: engine,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { path = fixture.CreateSupportedAudioFile(), engine = engineId, model }),
+            Encoding.UTF8,
+            "application/json");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(expected, json.RootElement.GetProperty("error").GetString());
+        Assert.Equal(0, engine.Calls);
+    }
+
+    [Fact]
+    public async Task LocalFileEndpointRunsAnUnlistedModelTheEngineAccepts()
+    {
+        var engine = new FallbackTranscriptionEngine { RunsUnlistedModels = true };
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.GetEnabledTerms()).Returns([]);
+        var pipeline = new Mock<IPostProcessingPipeline>();
+        pipeline.Setup(service => service.ProcessAsync(It.IsAny<string>(), It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PostProcessingResult { Text = "transcribed" });
+        using var fixture = new ApiFixture(
+            transcriptionEngine: engine,
+            dictionary: dictionary.Object,
+            pipeline: pipeline.Object,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = new StringContent(
+            JsonSerializer.Serialize(
+                new { path = fixture.CreateSupportedAudioFile(), language = "en", model = "plugin:test-fallback:custom" }),
+            Encoding.UTF8,
+            "application/json");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("custom", engine.SelectedModelId);
+        Assert.Equal(1, engine.Calls);
+    }
+
+    // Accepts any model. It runs its only listed one instead, like the cloud plugins whose lists refresh
+    // themselves, or the named one, like a custom server.
+    private sealed class FallbackTranscriptionEngine : ITranscriptionEngineRole
+    {
+        public int Calls { get; private set; }
+        public string PluginId => "test-fallback";
+        public string ProviderId => "test-fallback";
+        public string ProviderDisplayName => "Test fallback";
+        public bool IsConfigured => true;
+        public bool RunsUnlistedModels { get; init; }
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("test", "Test")];
+        public string SelectedModelId { get; private set; } = "test";
+        public bool SupportsTranslation => false;
+
+        public void SelectModel(string modelId)
+        {
+            if (RunsUnlistedModels)
+                SelectedModelId = modelId;
+        }
+        public Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult(new PluginTranscriptionResult("transcribed", "en", 1));
+        }
+    }
+
     [Fact]
     public async Task LocalFileEndpointClipsDictionaryPromptToEngineBudget()
     {
