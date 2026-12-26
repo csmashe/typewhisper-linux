@@ -689,6 +689,33 @@ public sealed class CohereTranscribePluginTests : IDisposable
     }
 
     [Theory]
+    [InlineData(200)]
+    [InlineData(500)]
+    public async Task CancellingTheWaitForTheCpuRetrysLogStopsCrispAsr(int status)
+    {
+        using var cancel = new CancellationTokenSource();
+        var requests = 0;
+        var crisp = new ScriptedCrispAsr(launch =>
+        {
+            if (++requests == 1)
+                return new ScriptedAnswer(NoSegments, [AllocationFailed]);
+            return launch.OnVulkan
+                ? new ScriptedAnswer(Hello)
+                // ReSharper disable once AccessToDisposedClosure -- the server answers only while this test waits for it.
+                : new ScriptedAnswer(Hello, LogsEnd: false, Status: status, Answered: cancel.Cancel);
+        });
+        using var plugin = await VulkanPluginAsync(crisp, CohereModelCatalog.Q4KModelId);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => plugin.TranscribeAsync([1, 2], "en", false, null, cancel.Token));
+        Assert.Equal("Not loaded", plugin.AccelerationStatus.DisplayText);
+        var result = await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None);
+
+        Assert.Equal("hello world", result.Text);
+        Assert.Equal(["vulkan", "cpu", "vulkan"], crisp.Backends);
+    }
+
+    [Theory]
     [InlineData("ggml_backend_cuda_buffer_type_alloc_buffer: allocating 2.56 MiB on device 0: cudaMalloc failed: out of memory", true)]
     [InlineData("ggml_backend_buft_alloc_buffer_n_default: failed to allocate CUDA0 buffer of size 2686976", true)]
     [InlineData("ggml_backend_cpu_buffer_type_alloc_buffer: failed to allocate buffer of size 1212416", true)]
@@ -1150,11 +1177,15 @@ public sealed class CohereTranscribePluginTests : IDisposable
     /// <param name="Lines">What CrispASR logs during the request; it is read after the answer.</param>
     /// <param name="LinesBefore">What it logs just before the request.</param>
     /// <param name="LogsEnd">Whether it logs the end of the request.</param>
+    /// <param name="Status">The HTTP status of the answer.</param>
+    /// <param name="Answered">Runs shortly after the answer was sent.</param>
     private sealed record ScriptedAnswer(
         string? Json,
         string[]? Lines = null,
         string[]? LinesBefore = null,
-        bool LogsEnd = true
+        bool LogsEnd = true,
+        int Status = 200,
+        Action? Answered = null
     );
 
     /// <summary>Starts sessions that answer like <c>crispasr --server</c>, as the script says.</summary>
@@ -1233,8 +1264,10 @@ public sealed class CohereTranscribePluginTests : IDisposable
                     }
 
                     Log(received);
+                    context.Response.StatusCode = answer.Status;
                     context.Response.Close(Encoding.UTF8.GetBytes(answer.Json), false);
                     await Task.Delay(100);
+                    answer.Answered?.Invoke();
                     Log(answer.Lines ?? []);
                     if (answer.LogsEnd)
                         Log("crispasr-server: transcribed 6.5s audio in 0.04s (164.9x realtime), format=verbose_json");

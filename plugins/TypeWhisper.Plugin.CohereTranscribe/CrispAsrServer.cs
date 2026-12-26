@@ -214,7 +214,7 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
             using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_http, request, deadline.Token)
                 .ConfigureAwait(false);
             var result = ParseResponse(await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false));
-            return await IsLostAsync(result, backend, log).ConfigureAwait(false)
+            return await IsLostAsync(result, backend, log, ct).ConfigureAwait(false)
                 ? throw Lost(backend, log)
                 : result;
         }
@@ -232,7 +232,7 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
         {
             // Closes the output, so everything CrispASR logged is read before StopAsync drops the session.
             _session?.Terminate();
-            await ReadToEndAsync(log).ConfigureAwait(false);
+            await ReadToEndAsync(log, ct).ConfigureAwait(false);
             // The caller restarts the server and retries once.
             await StopAsync().ConfigureAwait(false);
             if (log.AllocationFailure is not null)
@@ -241,7 +241,7 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
         }
         catch (PluginRequestException ex) when (ex.FailureKind == PluginRequestFailureKind.ServerError)
         {
-            await ReadToEndAsync(log).ConfigureAwait(false);
+            await ReadToEndAsync(log, ct).ConfigureAwait(false);
             if (log.AllocationFailure is not null)
                 throw Lost(backend, log);
             throw;
@@ -254,13 +254,18 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
     ///     drops only the failed parts and returns no segments for silence, so just its log tells. Without a complete
     ///     log its answer counts as lost, except for text from the CPU, which nothing could replace.
     /// </summary>
-    private async Task<bool> IsLostAsync(PluginTranscriptionResult result, CrispAsrBackend backend, RequestLog log)
+    private async Task<bool> IsLostAsync(
+        PluginTranscriptionResult result,
+        CrispAsrBackend backend,
+        RequestLog log,
+        CancellationToken ct
+    )
     {
         var isTranscribe2 = _family == CohereModelFamily.Transcribe2;
         if (isTranscribe2 && result is not { Text: "", Segments.Count: 0, DurationSeconds: > 0.01 })
             return false;
 
-        var complete = await ReadToEndAsync(log).ConfigureAwait(false);
+        var complete = await ReadToEndAsync(log, ct).ConfigureAwait(false);
         if (!complete)
             _log(PluginLogLevel.Warning, $"CrispASR on {backend} did not log the end of a transcription, so text may be missing.");
         return isTranscribe2
@@ -270,17 +275,22 @@ internal sealed partial class CrispAsrServer : ICrispAsrServer
 
     /// <summary>
     ///     Waits for the request's last log line, which can be read after the answer it belongs to. False when it did
-    ///     not come.
+    ///     not come. Cancelling stops CrispASR here, because a caller in a catch block has no handler for it.
     /// </summary>
-    private async Task<bool> ReadToEndAsync(RequestLog log)
+    private async Task<bool> ReadToEndAsync(RequestLog log, CancellationToken ct)
     {
         try
         {
-            await Task.WhenAny(log.Ended, _outputPump).WaitAsync(s_requestLogTimeout).ConfigureAwait(false);
+            await Task.WhenAny(log.Ended, _outputPump).WaitAsync(s_requestLogTimeout, ct).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
             // The caller decides what an incomplete log means.
+        }
+        catch (OperationCanceledException)
+        {
+            await StopAsync().ConfigureAwait(false);
+            throw;
         }
 
         return log.Ended.IsCompleted;
