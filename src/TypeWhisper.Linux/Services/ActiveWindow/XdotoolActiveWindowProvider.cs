@@ -90,29 +90,61 @@ public sealed class XdotoolActiveWindowProvider : IActiveWindowProvider, IAppWin
         return exitCode == 0;
     }
 
-    // Searches the app's processes first, then its window class for apps whose process carries another name.
+    // Searches the app's processes first, then its window class for apps whose process carries another name. A
+    // visible window wins over one that is minimized or, where the window manager unmaps those, on another workspace.
     async Task<string?> IAppWindowLocator.TryFindAppWindowAsync(TargetAppMatcher app, CancellationToken ct)
     {
         var searches = app.FindProcessIds()
-            .Select(pid => (string[])["search", "--onlyvisible", "--pid", pid.ToString(CultureInfo.InvariantCulture)])
-            .Append(["search", "--onlyvisible", "--classname", app.ExactNamePattern()])
-            .Append(["search", "--onlyvisible", "--class", app.ExactNamePattern()]);
+            .Select(pid => (string[])["--pid", pid.ToString(CultureInfo.InvariantCulture)])
+            .Append(["--classname", app.ExactNamePattern()])
+            .Append(["--class", app.ExactNamePattern()])
+            .ToList();
         foreach (var search in searches)
         {
-            var output = await RunXdotoolAsync(search, ct).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(output))
+            if (await FindWindowAsync(app, ["search", "--onlyvisible", .. search], false, ct).ConfigureAwait(false) is { } visible)
+            {
+                return visible;
+            }
+        }
+
+        foreach (var search in searches)
+        {
+            if (await FindWindowAsync(app, ["search", .. search], true, ct).ConfigureAwait(false) is { } hidden)
+            {
+                return hidden;
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<string?> FindWindowAsync(
+        TargetAppMatcher app,
+        string[] search,
+        bool requireWorkspace,
+        CancellationToken ct
+    )
+    {
+        var output = await RunXdotoolAsync(search, ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return null;
+        }
+
+        // xdotool lists windows bottom to top, so the last one is the front-most.
+        foreach (var windowId in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Reverse())
+        {
+            // Only windows the window manager handles have a workspace; toolkit helpers and closed windows don't.
+            if (requireWorkspace
+                && string.IsNullOrWhiteSpace(await RunXdotoolAsync(["get_desktop_for_window", windowId], ct).ConfigureAwait(false)))
             {
                 continue;
             }
 
-            // xdotool lists windows bottom to top, so the last one is the front-most.
-            foreach (var windowId in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Reverse())
+            var pidText = await RunXdotoolAsync(["getwindowpid", windowId], ct).ConfigureAwait(false);
+            if (int.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out var pid) && app.IsOwned(pid))
             {
-                var pidText = await RunXdotoolAsync(["getwindowpid", windowId], ct).ConfigureAwait(false);
-                if (int.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out var pid) && app.IsOwned(pid))
-                {
-                    return windowId;
-                }
+                return windowId;
             }
         }
 

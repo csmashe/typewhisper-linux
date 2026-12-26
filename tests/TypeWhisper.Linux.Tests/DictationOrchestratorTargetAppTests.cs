@@ -110,6 +110,32 @@ public sealed class DictationOrchestratorTargetAppTests
         Assert.Equal("browser", windows.Active);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PasswordFieldTakingTheFocusDuringDelivery_GetsNeitherTextNorEnter(bool beforePaste)
+    {
+        var windows = new Windows { Active = "game", AppWindow = "chat" };
+        var probe = new Probe();
+        var (sut, platform) = Create(windows, probe: probe);
+        Action moveFocus = () => probe.Field = FocusedField.Password;
+        if (beforePaste)
+        {
+            platform.OnClipboardRead = moveFocus;
+        }
+        else
+        {
+            platform.AfterPaste = moveFocus;
+        }
+
+        var (insertion, _, _) = await DeliverAsync(sut, Profile(), "gg ", pressEnter: true);
+
+        Assert.Equal(beforePaste ? InsertionResult.CopiedToClipboard : InsertionResult.Pasted, insertion);
+        Assert.Equal(beforePaste ? 0 : 1, platform.Pastes);
+        Assert.Equal(0, platform.Enters);
+        Assert.Equal("game", windows.Active);
+    }
+
     [Fact]
     public async Task AutoPasteOff_OnlyCopiesAndLeavesTheWindowsAlone()
     {
@@ -141,7 +167,11 @@ public sealed class DictationOrchestratorTargetAppTests
         return new Profile { Id = "chat", Name = "Chat", TargetAppProcessName = "discord" };
     }
 
-    private static (DictationOrchestrator Sut, RecordingPlatform Platform) Create(Windows windows, bool autoPaste = true)
+    private static (DictationOrchestrator Sut, RecordingPlatform Platform) Create(
+        Windows windows,
+        bool autoPaste = true,
+        IFocusedFieldProbe? probe = null
+    )
     {
         var sut = (DictationOrchestrator)RuntimeHelpers.GetUninitializedObject(typeof(DictationOrchestrator));
         var settings = new Mock<ISettingsService>();
@@ -151,7 +181,7 @@ public sealed class DictationOrchestratorTargetAppTests
         Set(sut, "_textInsertion", new TextInsertionService(platform));
         Set(sut, "_targetApps", new TargetAppSwitcher(
             () => new TargetAppBackend(windows, windows), () => null, () => false,
-            app => new TargetAppMatcher(app, "/nonexistent-proc"), (_, _) => Task.CompletedTask));
+            app => new TargetAppMatcher(app, "/nonexistent-proc"), (_, _) => Task.CompletedTask, focusedField: probe));
         return (sut, platform);
     }
 
@@ -173,6 +203,16 @@ public sealed class DictationOrchestratorTargetAppTests
             .GetMethod("DeliverToTargetAppAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
             .Invoke(sut, [context, "discord", text, pressEnter, CancellationToken.None])!;
         return await task;
+    }
+
+    private sealed class Probe : IFocusedFieldProbe
+    {
+        public FocusedField Field { get; set; } = FocusedField.Editable;
+
+        public Task<FocusedField> CheckAsync(int? processId, string? windowTitle, bool waitForFocus, CancellationToken ct)
+        {
+            return Task.FromResult(Field);
+        }
     }
 
     private sealed class Windows : IActiveWindowProvider, IAppWindowLocator

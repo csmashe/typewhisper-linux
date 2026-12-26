@@ -80,6 +80,23 @@ public sealed class TargetAppWindowLocatorTests : IDisposable
         Assert.Equal("12", SwayActiveWindowProvider.FindAppWindow(tree.RootElement, Matcher("discord")));
     }
 
+    [Theory]
+    [InlineData("[20,10,11]", "10")]
+    [InlineData("[20,11,10]", "11")]
+    [InlineData("[20,12,11,10]", "12")]
+    public void Sway_TakesTheAppsWindowUsedLast(string focus, string expected)
+    {
+        using var tree = JsonDocument.Parse($$"""
+            {"id":1,"focus":[2],"nodes":[{"id":2,"focus":{{focus}},"nodes":[
+              {"id":10,"pid":{{DiscordPid}},"app_id":"discord","visible":true},
+              {"id":11,"pid":{{DiscordPid}},"app_id":"discord","visible":true},
+              {"id":20,"pid":{{ElectronPid}},"app_id":"game","visible":true}],
+             "floating_nodes":[{"id":12,"pid":{{DiscordPid}},"app_id":"discord","visible":true}]}]}
+            """);
+
+        Assert.Equal(expected, SwayActiveWindowProvider.FindAppWindow(tree.RootElement, Matcher("discord")));
+    }
+
     [Fact]
     public void Sway_FallsBackToAHiddenWindow()
     {
@@ -179,6 +196,31 @@ public sealed class TargetAppWindowLocatorTests : IDisposable
         IAppWindowLocator xdotool = new XdotoolActiveWindowProvider(runner);
 
         Assert.Equal("42", await xdotool.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Xdotool_FindsAWindowOnAnotherWorkspaceButNoUnmanagedOne()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((_, args) => args is ["search", "--pid", "100"], "41\n42\n43\n");
+        runner.RespondWith((_, args) => args is ["get_desktop_for_window", "42"], "1");
+        runner.RespondWith((_, args) => args[0] == "getwindowpid", DiscordPid.ToString());
+        IAppWindowLocator xdotool = new XdotoolActiveWindowProvider(runner);
+
+        Assert.Equal("42", await xdotool.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Xdotool_PrefersAVisibleWindowOverOneOnAnotherWorkspace()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((_, args) => args is ["search", "--onlyvisible", "--class", _], "41");
+        runner.RespondWith((_, args) => args is ["search", "--pid", "100"], "42");
+        runner.RespondWith((_, args) => args[0] == "get_desktop_for_window", "1");
+        runner.RespondWith((_, args) => args[0] == "getwindowpid", DiscordPid.ToString());
+        IAppWindowLocator xdotool = new XdotoolActiveWindowProvider(runner);
+
+        Assert.Equal("41", await xdotool.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
     }
 
     [Fact]

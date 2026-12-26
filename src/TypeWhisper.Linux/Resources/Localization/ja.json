@@ -1068,7 +1068,7 @@
   "Profiles.AutoEnterNever": "しない",
   "Profiles.AutoEnterAlways": "常に",
   "Profiles.TargetApp": "送信先アプリ",
-  "Profiles.TargetAppHint": "空欄にすると、ディクテーションした場所に挿入します。指定すると、TypeWhisper はこのアプリのウィンドウを前面に出してテキストを挿入し、上の設定どおりに Enter を押してから元のウィンドウに戻ります。たとえば、ゲームを前面に出したまま Discord にチャットを送れます。X11、kdotool を使う KDE Plasma、Sway、Hyprland で動作します。それ以外の環境やアプリが開いていない場合は何も挿入せず、テキストはクリップボードに残ります。",
+  "Profiles.TargetAppHint": "空欄にすると、ディクテーションした場所に挿入します。指定すると、TypeWhisper はこのアプリのウィンドウを前面に出してテキストを挿入し、上の設定どおりに Enter を押してから元のウィンドウに戻ります。たとえば、ゲームを前面に出したまま Discord にチャットを送れます。X11、kdotool を使う KDE Plasma、Sway、Hyprland で動作します。それ以外の環境やアプリが開いていない場合は何も挿入せず、テキストはクリップボードに残ります。アプリ内でパスワード欄にフォーカスがある場合も、テキストはクリップボードに残ります。TypeWhisper がパスワード欄を認識できるのは、アクセシビリティに対応したアプリだけです。それ以外のアプリでは、テキストはアプリ内のフォーカスがある場所に挿入されます。",
   "Profiles.TargetAppPlaceholder": "ディクテーションした場所（既定）",
   "Profiles.TargetAppInvalid": "アプリのプロセス名（discord など）をパスなしで入力してください。",
   "Profiles.TargetAppSubmitWithoutFieldCheck": "テキスト欄を確認できなくても Enter を押す",

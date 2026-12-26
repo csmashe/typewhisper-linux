@@ -269,7 +269,8 @@ public sealed partial class DictationOrchestrator : IDisposable
         IUsageStatisticsService? usageStatistics = null,
         SpokenFormattingStrategyResolver? spokenFormattingResolver = null,
         SpokenFormattingService? spokenFormatting = null,
-        IDiagnosticsReporter? diagnostics = null
+        IDiagnosticsReporter? diagnostics = null,
+        IFocusedFieldProbe? focusedField = null
     )
     {
         _diagnostics = diagnostics;
@@ -298,7 +299,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 {
                     return _recordingSession;
                 }
-            }
+            },
+            focusedField: focusedField
         );
         _profiles = profiles;
         _promptActions = promptActions;

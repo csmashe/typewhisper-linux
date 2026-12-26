@@ -1068,7 +1068,7 @@
   "Profiles.AutoEnterNever": "Nie",
   "Profiles.AutoEnterAlways": "Immer",
   "Profiles.TargetApp": "An App senden",
-  "Profiles.TargetAppHint": "Leer lassen, um dort einzufügen, wo du diktierst. Sonst holt TypeWhisper das Fenster dieser App nach vorne, fügt den Text dort ein, drückt die Eingabetaste wie oben eingestellt und wechselt zurück in das Fenster, in dem du warst – zum Beispiel, um Chatnachrichten an Discord zu senden, während ein Spiel im Vordergrund ist. Funktioniert unter X11, KDE Plasma mit kdotool, Sway und Hyprland; anderswo oder wenn die App nicht geöffnet ist, wird nichts eingefügt und der Text bleibt in der Zwischenablage.",
+  "Profiles.TargetAppHint": "Leer lassen, um dort einzufügen, wo du diktierst. Sonst holt TypeWhisper das Fenster dieser App nach vorne, fügt den Text dort ein, drückt die Eingabetaste wie oben eingestellt und wechselt zurück in das Fenster, in dem du warst – zum Beispiel, um Chatnachrichten an Discord zu senden, während ein Spiel im Vordergrund ist. Funktioniert unter X11, KDE Plasma mit kdotool, Sway und Hyprland; anderswo oder wenn die App nicht geöffnet ist, wird nichts eingefügt und der Text bleibt in der Zwischenablage. Auch wenn in der App ein Passwortfeld fokussiert ist, bleibt der Text in der Zwischenablage. TypeWhisper erkennt Passwortfelder nur in Apps mit Barrierefreiheitsunterstützung; in anderen Apps geht der Text dorthin, wo der Fokus der App liegt.",
   "Profiles.TargetAppPlaceholder": "Wo du diktierst (Standard)",
   "Profiles.TargetAppInvalid": "Gib den Prozessnamen der App ein, etwa discord, ohne Pfad.",
   "Profiles.TargetAppSubmitWithoutFieldCheck": "Eingabetaste auch ohne bestätigtes Textfeld drücken",

@@ -165,7 +165,7 @@ public sealed class SwayActiveWindowProvider : IActiveWindowProvider, IAppWindow
         return exit == 0;
     }
 
-    // A visible window wins over one on a hidden workspace or in the scratchpad.
+    // A visible window wins over one on a hidden workspace or in the scratchpad, then the one used last.
     internal static string? FindAppWindow(JsonElement root, TargetAppMatcher app)
     {
         string? hidden = null;
@@ -204,6 +204,7 @@ public sealed class SwayActiveWindowProvider : IActiveWindowProvider, IAppWindow
         return hidden;
     }
 
+    // Children in the order Sway reports in "focus", the one used last first.
     private static IEnumerable<JsonElement> EnumerateNodes(JsonElement node)
     {
         if (node.ValueKind != JsonValueKind.Object)
@@ -212,18 +213,26 @@ public sealed class SwayActiveWindowProvider : IActiveWindowProvider, IAppWindow
         }
 
         yield return node;
-        foreach (var children in (string[])["nodes", "floating_nodes"])
+        var focusOrder = node.TryGetProperty("focus", out var focus) && focus.ValueKind == JsonValueKind.Array
+            ? focus.EnumerateArray().Select(id => id.ToString()).ToList()
+            : [];
+        var children = ((string[])["nodes", "floating_nodes"])
+            .Select(name => node.TryGetProperty(name, out var list) ? list : default)
+            .Where(list => list.ValueKind == JsonValueKind.Array)
+            .SelectMany(list => list.EnumerateArray())
+            .OrderBy(child => FocusRank(child, focusOrder));
+        foreach (var descendant in children.SelectMany(EnumerateNodes))
         {
-            if (!node.TryGetProperty(children, out var list) || list.ValueKind != JsonValueKind.Array)
-            {
-                continue;
-            }
-
-            foreach (var descendant in list.EnumerateArray().SelectMany(EnumerateNodes))
-            {
-                yield return descendant;
-            }
+            yield return descendant;
         }
+    }
+
+    private static int FocusRank(JsonElement child, List<string> focusOrder)
+    {
+        var rank = child.ValueKind == JsonValueKind.Object && child.TryGetProperty("id", out var id)
+            ? focusOrder.IndexOf(id.ToString())
+            : -1;
+        return rank < 0 ? int.MaxValue : rank;
     }
 
     private static JsonElement? FindFocusedNode(JsonElement node)

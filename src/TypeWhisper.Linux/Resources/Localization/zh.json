@@ -1068,7 +1068,7 @@
   "Profiles.AutoEnterNever": "从不",
   "Profiles.AutoEnterAlways": "始终",
   "Profiles.TargetApp": "发送到应用",
-  "Profiles.TargetAppHint": "留空则插入到你听写的位置。否则 TypeWhisper 会将此应用的窗口切换到前台，在那里插入文本，按上方设置按回车，然后返回你原来所在的窗口，例如在游戏处于前台时向 Discord 发送聊天消息。适用于 X11、装有 kdotool 的 KDE Plasma、Sway 和 Hyprland；在其他环境或应用未打开时不会插入任何内容，文本保留在剪贴板中。",
+  "Profiles.TargetAppHint": "留空则插入到你听写的位置。否则 TypeWhisper 会将此应用的窗口切换到前台，在那里插入文本，按上方设置按回车，然后返回你原来所在的窗口，例如在游戏处于前台时向 Discord 发送聊天消息。适用于 X11、装有 kdotool 的 KDE Plasma、Sway 和 Hyprland；在其他环境或应用未打开时不会插入任何内容，文本保留在剪贴板中。如果应用中获得焦点的是密码框，文本同样保留在剪贴板中。TypeWhisper 只能在支持辅助功能的应用中识别密码框；在其他应用中，文本会插入到应用当前的焦点位置。",
   "Profiles.TargetAppPlaceholder": "听写的位置（默认）",
   "Profiles.TargetAppInvalid": "请输入应用的进程名，例如 discord，不含路径。",
   "Profiles.TargetAppSubmitWithoutFieldCheck": "未确认文本框时也按回车",

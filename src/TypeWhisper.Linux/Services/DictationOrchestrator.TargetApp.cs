@@ -55,7 +55,7 @@ public sealed partial class DictationOrchestrator
                     TargetWindowTitle: null,
                     autoEnter,
                     strategy,
-                    TargetStillFocused: () => _targetApps.IsStillInFrontAsync(activation, CancellationToken.None)
+                    TargetStillFocused: () => _targetApps.CanStillInsertAsync(activation, CancellationToken.None)
                 )
             ).ConfigureAwait(false);
             return (insertion, null, pressEnter && !autoEnter);

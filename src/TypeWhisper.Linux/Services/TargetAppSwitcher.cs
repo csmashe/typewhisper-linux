@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services.ActiveWindow;
 
 namespace TypeWhisper.Linux.Services;
@@ -27,7 +28,7 @@ internal enum TargetAppOutcome
 
 /// <param name="WindowId">The target window, as the backend's snapshots report it.</param>
 /// <param name="ReturnToWindowId">The window to go back to afterwards; null when there is none.</param>
-/// <param name="FieldConfirmed">Whether AT-SPI saw an editable field take the focus in the target window.</param>
+/// <param name="FieldConfirmed">Whether AT-SPI reported an editable field with the focus in the target window.</param>
 internal sealed record TargetAppActivation(
     TargetAppOutcome Outcome,
     string App,
@@ -54,7 +55,8 @@ internal sealed class TargetAppSwitcher(
     Func<bool> isAnotherSessionRecording,
     Func<string, TargetAppMatcher>? matcherFactory = null,
     Func<TimeSpan, CancellationToken, Task>? delay = null,
-    Func<int>? recordingSession = null
+    Func<int>? recordingSession = null,
+    IFocusedFieldProbe? focusedField = null
 )
 {
     private static readonly TimeSpan s_lookupBudget = TimeSpan.FromSeconds(2);
@@ -152,6 +154,19 @@ internal sealed class TargetAppSwitcher(
                && !isAnotherSessionRecording();
     }
 
+    /// <summary>
+    ///     <see cref="IsStillInFrontAsync" />, and the focus hasn't moved to a password field or one that can't be
+    ///     checked. Asks the app only once, so it adds no wait for apps that report no focus.
+    /// </summary>
+    public async Task<bool> CanStillInsertAsync(TargetAppActivation activation, CancellationToken ct)
+    {
+        // The window comes last: it has to be right at the moment of the keystrokes.
+        return activation.Backend is not null
+               && await ProbeFocusedFieldAsync(activation, false, ct).ConfigureAwait(false)
+                   is not (FocusedField.Password or FocusedField.Unchecked)
+               && await IsStillInFrontAsync(activation, ct).ConfigureAwait(false);
+    }
+
     /// <summary>Returns to the window the user came from, unless they moved on or started another dictation meanwhile. Never throws.</summary>
     public async Task ReturnAsync(TargetAppActivation activation)
     {
@@ -209,9 +224,10 @@ internal sealed class TargetAppSwitcher(
         return false;
     }
 
-    // Waits briefly for a focus change into the target, then confirms an editable field that is not a password
-    // field. A focused field whose role can't be read is refused, since it may be a password field. Without AT-SPI
-    // or a focused field nothing is confirmed, so the caller presses Enter only where the profile allows it.
+    // Confirms an editable field that is not a password field. Asks the target first, since focus events need
+    // correction learning and GTK4 stops sending them. A focused field that can't be checked is refused, since it
+    // may be a password field. An app that exposes nothing still gets the text, but unconfirmed, so the caller
+    // presses Enter only where the profile allows it.
     private async Task<TargetAppActivation> CheckFieldAsync(
         TargetAppActivation activation,
         IAtSpiEventClient? atSpi,
@@ -219,6 +235,19 @@ internal sealed class TargetAppSwitcher(
         CancellationToken ct
     )
     {
+        // ReSharper disable once SwitchStatementMissingSomeEnumCasesNoDefault -- NotFound goes on to the focus events below.
+        switch (await ProbeFocusedFieldAsync(activation, true, ct).ConfigureAwait(false))
+        {
+            case FocusedField.Password:
+                return PasswordFieldFocused(activation);
+            case FocusedField.Unchecked:
+                return FieldNotChecked(activation);
+            case FocusedField.Editable:
+                return activation with { FieldConfirmed = true };
+            case FocusedField.NotEditable:
+                return activation;
+        }
+
         if (atSpi is null)
         {
             return activation;
@@ -252,11 +281,9 @@ internal sealed class TargetAppSwitcher(
         switch (password)
         {
             case true:
-                Trace.WriteLine($"[TargetApp] '{activation.App}' has a password field focused.");
-                return activation with { Outcome = TargetAppOutcome.PasswordField };
+                return PasswordFieldFocused(activation);
             case null:
-                Trace.WriteLine($"[TargetApp] '{activation.App}' has a focused field whose role can't be read.");
-                return activation with { Outcome = TargetAppOutcome.FieldUnchecked };
+                return FieldNotChecked(activation);
         }
 
         try
@@ -272,13 +299,45 @@ internal sealed class TargetAppSwitcher(
         }
     }
 
+    private static TargetAppActivation PasswordFieldFocused(TargetAppActivation activation)
+    {
+        Trace.WriteLine($"[TargetApp] '{activation.App}' has a password field focused.");
+        return activation with { Outcome = TargetAppOutcome.PasswordField };
+    }
+
+    private static TargetAppActivation FieldNotChecked(TargetAppActivation activation)
+    {
+        Trace.WriteLine($"[TargetApp] '{activation.App}' has a focused field that couldn't be checked.");
+        return activation with { Outcome = TargetAppOutcome.FieldUnchecked };
+    }
+
+    private async Task<FocusedField> ProbeFocusedFieldAsync(TargetAppActivation activation, bool waitForFocus, CancellationToken ct)
+    {
+        // A target the user already left is caught by the focus check before the keystrokes.
+        if (focusedField is null
+            || await ActiveWindowAsync(activation.Backend!, ct).ConfigureAwait(false) is not { } window
+            || window.WindowId != activation.WindowId)
+        {
+            return FocusedField.NotFound;
+        }
+
+        var field = await focusedField.CheckAsync(window.ProcessId, window.Title, waitForFocus, ct).ConfigureAwait(false);
+        Trace.WriteLine($"[TargetApp] Focused field in '{activation.App}': {field}.");
+        return field;
+    }
+
     private static async Task<string?> ActiveWindowIdAsync(TargetAppBackend windows, CancellationToken ct)
+    {
+        return (await ActiveWindowAsync(windows, ct).ConfigureAwait(false))?.WindowId;
+    }
+
+    private static async Task<ActiveWindowSnapshot?> ActiveWindowAsync(TargetAppBackend windows, CancellationToken ct)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromMilliseconds(500));
         try
         {
-            return (await windows.Provider.TryGetActiveWindowAsync(budget.Token).ConfigureAwait(false))?.WindowId;
+            return await windows.Provider.TryGetActiveWindowAsync(budget.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
