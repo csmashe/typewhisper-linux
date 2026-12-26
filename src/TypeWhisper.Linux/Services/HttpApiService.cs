@@ -2995,7 +2995,17 @@ public sealed partial class HttpApiService : IDisposable
             return (400, Serialize(new { error = "Invalid JSON body" }));
         }
 
-        _dictionary.SetTerms(payload.Terms, payload.Replace ?? false);
+        if (payload.Terms is null)
+        {
+            return (400, Serialize(new { error = "Missing required field: terms" }));
+        }
+
+        if (payload.Terms.Any(term => term is null))
+        {
+            return (400, Serialize(new { error = "Each item in terms must be a string" }));
+        }
+
+        _dictionary.SetTerms(payload.Terms!, payload.Replace ?? false);
         var terms = _dictionary.GetEnabledTerms();
         return (200, Serialize(new { terms, count = terms.Count }));
     }
@@ -3636,4 +3646,4 @@ public sealed partial class HttpApiService : IDisposable
     }
 }
 
-internal sealed record DictionaryTermsRequest(IReadOnlyList<string> Terms, bool? Replace);
+internal sealed record DictionaryTermsRequest(IReadOnlyList<string?>? Terms, bool? Replace);

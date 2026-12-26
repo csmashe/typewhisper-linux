@@ -26,6 +26,28 @@ namespace TypeWhisper.Linux.Tests;
 
 public sealed class HttpApiUnixSocketTests
 {
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"terms\":null}")]
+    [InlineData("{\"term\":\"x\"}")]
+    [InlineData("{\"terms\":[null]}")]
+    [InlineData("{\"terms\":[\"first\",null],\"replace\":true}")]
+    public async Task PutDictionaryTerms_RejectsMissingOrNullTermsWithoutChangingDictionary(string body)
+    {
+        var dictionary = new Mock<IDictionaryService>(MockBehavior.Strict);
+        using var fixture = new ApiFixture(dictionary: dictionary.Object);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = new StringContent(body, Encoding.UTF8, "application/json");
+
+        using var response = await client.PutAsync("/v1/dictionary/terms", content);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Contains("terms", json.RootElement.GetProperty("error").GetString(), StringComparison.OrdinalIgnoreCase);
+        dictionary.VerifyNoOtherCalls();
+    }
+
     [Fact]
     public async Task TextProcessRoute_IsListedAndRequiresBearer()
     {
