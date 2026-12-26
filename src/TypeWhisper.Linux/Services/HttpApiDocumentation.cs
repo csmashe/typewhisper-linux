@@ -39,7 +39,11 @@ internal static class HttpApiDocumentation
         typewhisper-cli transcribe &lt;file&gt;
         typewhisper-cli --help</code></pre>
         <h2>Endpoints</h2>
-        <p>Recorder sessions save a WAV file and do not transcribe it automatically.</p>
+        <p>Recorder sessions save a WAV file and do not transcribe it automatically. If the file cannot be written,
+        POST /v1/recorder/stop returns 500 with <code>reason</code> no_permission, disk_full or other. While TypeWhisper
+        keeps the audio, GET /v1/recorder/status reports state idle and <code>unsaved_recording</code> true. The next
+        POST /v1/recorder/start first tries to save it again, which sets that session to completed. If that fails too, it
+        returns 409 and records nothing until the recording is saved or discarded on the Recorder page.</p>
         <table><thead><tr><th>Method</th><th>Path</th><th>Description</th></tr></thead><tbody>
         {{ENDPOINTS}}
         </tbody></table>

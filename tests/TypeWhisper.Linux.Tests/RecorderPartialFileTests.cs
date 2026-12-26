@@ -91,7 +91,7 @@ public sealed class RecorderPartialFileTests : IDisposable
     }
 
     [Fact]
-    public async Task FailedSave_IsRecoveredByTheNextStartEvenAfterAnotherRecording()
+    public async Task FailedSave_IsRecoveredByTheNextStart()
     {
         using var audio = Audio();
         using var recorder = Recorder(audio);
@@ -108,18 +108,15 @@ public sealed class RecorderPartialFileTests : IDisposable
             File.SetUnixFileMode(_directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
 
-        await recorder.StartAsync();
-        audio.ProcessAudioBufferForTest([0.3f, -0.3f]);
-        var next = await recorder.StopAsync();
-        Assert.NotNull(next);
-        Assert.Equal(2, RecorderWavSegments.SampleCount(await File.ReadAllBytesAsync(next.FilePath)));
+        using var nextAudio = Audio();
+        using var next = Recorder(nextAudio);
+        Assert.Empty(next.RecoverInterrupted());
 
-        var recovered = Assert.Single(recorder.RecoverInterrupted());
+        // ReSharper disable once DisposeOnUsingVariable -- quitting is the scenario; the using covers an early failure.
+        recorder.Dispose();
+        var recovered = Assert.Single(next.RecoverInterrupted());
         Assert.Equal(3, RecorderWavSegments.SampleCount(await File.ReadAllBytesAsync(recovered.FilePath)));
-        Assert.Equal(
-            new[] { next.FilePath, recovered.FilePath }.Order(),
-            Directory.GetFiles(_directory).Order()
-        );
+        Assert.Equal(recovered.FilePath, Assert.Single(Directory.GetFiles(_directory)));
     }
 
     [Theory]

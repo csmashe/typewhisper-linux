@@ -75,12 +75,33 @@ internal sealed class RecorderPartialFile : IDisposable
                 var wav = new byte[_file.Length];
                 _file.Position = 0;
                 _file.ReadExactly(wav);
-                var filePath = RecorderFileNamer.CommitPartialFile(_directory, DateTime.Now, _file);
-                CloseLocked();
-                return (filePath, wav);
+                return (CommitLocked(_file), wav);
             }
-            catch (Exception ex) when (ex is IOException and not AtomicFileWriteIndeterminateCommitException
-                                           or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                FailLocked(ex);
+                return null;
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Writes the whole recording into the file and saves it, or returns null. A full disk then only
+    ///     needs room for the part that is missing, and what does fit is there for the next start.
+    /// </summary>
+    public string? TrySave(byte[] wav)
+    {
+        lock (_sync)
+        {
+            try
+            {
+                _file ??= Create();
+                _file.Position = 0;
+                _file.Write(wav);
+                _file.SetLength(wav.Length);
+                return CommitLocked(_file);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 FailLocked(ex);
                 return null;
@@ -93,7 +114,7 @@ internal sealed class RecorderPartialFile : IDisposable
     {
         try
         {
-            File.Delete(_path);
+            Discard();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -101,6 +122,23 @@ internal sealed class RecorderPartialFile : IDisposable
         }
 
         Dispose();
+    }
+
+    /// <summary>Makes sure the next start finds nothing to recover, or throws and leaves the file as it is.</summary>
+    public void Discard()
+    {
+        try
+        {
+            File.Delete(_path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // In a read-only folder. The next start removes an empty file instead of recovering it.
+            lock (_sync)
+            {
+                _file?.SetLength(0);
+            }
+        }
     }
 
     /// <summary>Closes the file but leaves it for the next start to recover.</summary>
@@ -278,6 +316,22 @@ internal sealed class RecorderPartialFile : IDisposable
             file.Dispose();
             throw;
         }
+    }
+
+    private string CommitLocked(FileStream file)
+    {
+        string filePath;
+        try
+        {
+            filePath = RecorderFileNamer.CommitPartialFile(_directory, DateTime.Now, file);
+        }
+        catch (AtomicFileWriteIndeterminateCommitException ex)
+        {
+            filePath = ex.PublishedPath;
+        }
+
+        CloseLocked();
+        return filePath;
     }
 
     private void FailLocked(Exception ex)

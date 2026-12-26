@@ -688,6 +688,22 @@ public sealed class AudioRecordingService : IDisposable
         );
     }
 
+    /// <summary>Frees the audio of a stopped capture, unless a newer one already replaced it.</summary>
+    internal void ReleaseCapturedAudio(AudioCaptureSession session)
+    {
+        lock (_sampleLock)
+        {
+            if (!ReferenceEquals(_sampleChunksOwner, session))
+            {
+                return;
+            }
+
+            _sampleChunks.Clear();
+            _sampleCount = 0;
+            _sampleChunksOwner = null;
+        }
+    }
+
     internal byte[]? GetCurrentBuffer(AudioCaptureSession session)
     {
         lock (_captureLock)
