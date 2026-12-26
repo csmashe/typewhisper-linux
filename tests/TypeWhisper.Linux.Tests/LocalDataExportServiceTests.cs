@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.UserData;
 using TypeWhisper.Tests;
@@ -33,6 +34,37 @@ public sealed class LocalDataExportServiceTests : IDisposable
         {
             // Best-effort cleanup for temp test directories.
         }
+    }
+
+    [Fact]
+    public async Task Shutdown_CancelsExportAndWaitsForBothPartialFilesToBeRemoved()
+    {
+        Write("Data/history.json", "[]");
+        await File.WriteAllTextAsync(_destination, "previous");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new LocalDataExportService(_dataDir, _ =>
+        {
+            entered.TrySetResult();
+            release.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+        });
+        await using var provider = new ServiceCollection().AddSingleton(service).BuildServiceProvider();
+        var export = service.ExportAsync(_destination, new LocalDataExportOptions(true));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var shutdown = App.TearDownAsync(provider);
+        try
+        {
+            Assert.False(shutdown.IsCompleted);
+        }
+        finally
+        {
+            release.SetResult();
+        }
+
+        await shutdown.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(_destination)!, "*.tmp"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => export);
+        Assert.Equal("previous", await File.ReadAllTextAsync(_destination));
     }
 
     [Fact]

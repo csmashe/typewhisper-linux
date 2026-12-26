@@ -91,6 +91,9 @@ public sealed class LocalDataExportService
 
     private readonly string _basePath;
     private readonly Action<string>? _beforeOpen;
+    private readonly Lock _gate = new();
+    private readonly Dictionary<Task, CancellationTokenSource> _exports = [];
+    private bool _stopping;
 
     public LocalDataExportService()
         : this(TypeWhisperEnvironment.BasePath) { }
@@ -104,12 +107,48 @@ public sealed class LocalDataExportService
     /// <summary>Writes the archive to <paramref name="destination" />.</summary>
     /// <exception cref="ArgumentException">The destination is inside the data folder.</exception>
     /// <exception cref="OperationCanceledException">Canceled; nothing is left at the destination.</exception>
-    public Task<LocalDataExportResult> ExportAsync(
+    public async Task<LocalDataExportResult> ExportAsync(
         string destination,
         LocalDataExportOptions options,
         IProgress<LocalDataExportProgress>? progress = null,
         CancellationToken cancellationToken = default
-    ) => Task.Run(() => Export(destination, options, progress, cancellationToken), cancellationToken);
+    )
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task<LocalDataExportResult> export;
+        lock (_gate)
+        {
+            if (_stopping)
+                throw new OperationCanceledException();
+
+            var token = cancellation.Token;
+            export = Task.Run(() => Export(destination, options, progress, token), token);
+            _exports.Add(export, cancellation);
+        }
+
+        try
+        {
+            return await export.ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+                _exports.Remove(export);
+        }
+    }
+
+    // Wait for the workers themselves so cleanup does not depend on a UI continuation.
+    internal Task StopAsync()
+    {
+        lock (_gate)
+        {
+            _stopping = true;
+            foreach (var cancellation in _exports.Values)
+                cancellation.Cancel();
+
+            return Task.WhenAll(_exports.Keys);
+        }
+    }
 
     private LocalDataExportResult Export(
         string destination,

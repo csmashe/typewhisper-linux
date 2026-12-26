@@ -1262,6 +1262,22 @@ public class App : Application
     {
         try
         {
+            if (services.GetService<LocalDataExportService>() is { } exports)
+            {
+                await exports.StopAsync().WaitAsync(s_shutdownQuiesceBudget);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected when shutdown interrupted an export.
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[App] Data export shutdown failed: {ex.GetType().Name}");
+        }
+
+        try
+        {
             services.GetRequiredService<SentryTelemetryService>().Shutdown();
         }
         catch (Exception ex)
