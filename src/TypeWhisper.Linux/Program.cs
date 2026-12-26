@@ -306,20 +306,7 @@ public static class Program
         var builder = AppBuilder
             .Configure<App>()
             .UsePlatformDetect()
-            .With(
-                new X11PlatformOptions
-                {
-                    // Set TYPEWHISPER_DISABLE_IME=1 to suppress noisy IBus DBus errors.
-                    EnableIme = !IsImeDisabled(),
-                    // GLX first: it's the only X11 backend that reliably picks an ARGB framebuffer
-                    // for the transparent overlay window. EGL on X11/Mesa typically returns RGB-only
-                    // (giving a black box behind the overlay). GLX on Mesa/XWayland and NVIDIA hybrid
-                    // throws a per-frame SynchronizationLockException from GlxContext.RestoreContext.Dispose,
-                    // but only after rendering — transparency works and the log noise is filtered by
-                    // SuppressGlxRenderExceptionLogSink. EGL is the fallback if GLX init fails.
-                    RenderingMode = [X11RenderingMode.Glx, X11RenderingMode.Egl, X11RenderingMode.Software],
-                }
-            )
+            .With(CreateX11PlatformOptions())
 #if DEBUG
             .WithDeveloperTools()
 #endif
@@ -351,6 +338,24 @@ public static class Program
         BootTrace.Stage("ServiceProvider built");
         return provider;
     }
+
+    internal static X11PlatformOptions CreateX11PlatformOptions() =>
+        new()
+        {
+            // Set TYPEWHISPER_DISABLE_IME=1 to suppress noisy IBus DBus errors.
+            EnableIme = !IsImeDisabled(),
+            // GLX first: it's the only X11 backend that reliably picks an ARGB framebuffer
+            // for the transparent overlay window. EGL on X11/Mesa typically returns RGB-only
+            // (giving a black box behind the overlay). GLX on Mesa/XWayland and NVIDIA hybrid
+            // throws a per-frame SynchronizationLockException from GlxContext.RestoreContext.Dispose,
+            // but only after rendering — transparency works and the log noise is filtered by
+            // SuppressGlxRenderExceptionLogSink. EGL is the fallback if GLX init fails.
+            RenderingMode = [X11RenderingMode.Glx, X11RenderingMode.Egl, X11RenderingMode.Software],
+            // Avalonia turns a logout into a window close, and the main window cancels closes,
+            // which cancels the logout (KDE: "Logout canceled by ''"). The session's SIGTERM
+            // already runs the normal quit.
+            EnableSessionManagement = false,
+        };
 
     private static bool IsImeDisabled()
     {
