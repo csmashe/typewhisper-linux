@@ -2279,6 +2279,18 @@ public sealed partial class HttpApiService : IDisposable
         await using (lease)
         {
             var plugin = lease.Plugin;
+            // An engine may accept a model it doesn't list and run its default instead. Checked once
+            // selected, because other engines run an unlisted model as named.
+            if (!string.IsNullOrWhiteSpace(opts.Model)
+                && ModelManagerService.IsPluginModel(opts.Model)
+                && resolvedModelId is not null
+                && ModelManagerService.ParsePluginModelId(resolvedModelId).ModelId is var namedModel
+                && plugin.SelectedModelId != namedModel
+                && plugin.TranscriptionModels.All(candidate => candidate.Id != namedModel))
+            {
+                throw new HttpApiRequestException(404, $"Unknown model: {opts.Model}");
+            }
+
             // Not ignored like dictation's global setting: an explicit task gets refused. Checked
             // here because the engine flag reflects the requested model only once leased.
             if (opts.Task == TranscriptionTask.Translate && !CanTranslate(plugin))

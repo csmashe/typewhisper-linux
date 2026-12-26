@@ -91,11 +91,23 @@ public sealed class FileTranscriptionLanguageHintsTests
         }
     }
 
+    [Fact]
+    public async Task ModelOverrideTheEngineNoLongerLists_IsPassedToTheEngine()
+    {
+        var engine = new TimedTranscriptionEngine("type whisper");
+
+        await ProcessAsync("type whisper", EnglishOutputVariant.AsTranscribed, new FakeVocabularyRescorerPlugin(), engine,
+            new FileTranscriptionProcessOptions(engine.ProviderId, "retired"));
+
+        Assert.Equal("retired", engine.RequestedModel);
+    }
+
     private static async Task<(FileTranscriptionProcessResult Result, Mock<IPostProcessingPipeline> Pipeline)> ProcessAsync(
         string engineText,
         EnglishOutputVariant englishOutputVariant,
         FakeVocabularyRescorerPlugin rescorer,
-        TimedTranscriptionEngine? engine = null
+        TimedTranscriptionEngine? engine = null,
+        FileTranscriptionProcessOptions? options = null
     )
     {
         using var plugins = TestPluginManagerFactory.Create(transcriptionEngines: [engine ?? new TimedTranscriptionEngine(engineText)]);
@@ -163,7 +175,7 @@ public sealed class FileTranscriptionLanguageHintsTests
         try
         {
             await File.WriteAllBytesAsync(path, [0]);
-            var result = await processor.ProcessAsync(path, _ => { }, null, CancellationToken.None);
+            var result = await processor.ProcessAsync(path, _ => { }, options, CancellationToken.None);
             return (result, pipeline);
         }
         finally
@@ -186,7 +198,9 @@ public sealed class FileTranscriptionLanguageHintsTests
         public bool SupportsStructuredDictionaryTerms => Structured;
         public string? LastPrompt { get; private set; }
 
-        public void SelectModel(string modelId) { }
+        public string? RequestedModel { get; private set; }
+
+        public void SelectModel(string modelId) => RequestedModel = modelId;
 
         public Task<PluginTranscriptionResult> TranscribeAsync(
             byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct)

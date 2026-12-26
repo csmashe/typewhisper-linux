@@ -6,6 +6,8 @@ using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.ViewModels.Sections;
+using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.Tests;
 using Xunit;
 
@@ -59,6 +61,40 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
         var option = Assert.Single(sut.ModelOptions);
         Assert.Null(option.Value);
         Assert.Equal("Use global default", option.Label);
+    }
+
+    [Fact]
+    public void SavingAProfile_KeepsAModelItsEngineNoLongerLists()
+    {
+        const string retired = "plugin:test-engine:retired";
+        var service = CreateProfileService();
+        service.AddProfile(new Profile { Id = "docs", Name = "Docs", TranscriptionModelOverride = retired });
+        var engine = new Mock<ITranscriptionEngineRole>();
+        engine.SetupGet(role => role.PluginId).Returns("test-engine");
+        engine.SetupGet(role => role.ProviderDisplayName).Returns("Test engine");
+        engine.SetupGet(role => role.TranscriptionModels).Returns([new PluginModelInfo("listed", "Listed")]);
+        using var pluginManager = CreatePluginManager();
+        PluginManagerTestAccess.SetTranscriptionEngines(pluginManager, [engine.Object]);
+        var sut = new ProfilesSectionViewModel(
+            service,
+            CreateActiveWindowService().Object,
+            pluginManager,
+            new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")),
+            _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(),
+            new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(),
+            _uiOperations
+        );
+
+        sut.SelectedProfile = sut.Profiles.Single();
+        Assert.Equal("Test engine — retired", sut.SelectedModelOption?.Label);
+        sut.EditName = "Docs 2";
+        sut.SaveProfileCommand.Execute(null);
+
+        var profile = Assert.Single(service.Profiles);
+        Assert.Equal("Docs 2", profile.Name);
+        Assert.Equal(retired, profile.TranscriptionModelOverride);
     }
 
     [Fact]

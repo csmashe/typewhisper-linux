@@ -2059,7 +2059,7 @@ public class SonioxPluginTests
         Assert.Equal("stt-async-v7", sut.CaptureSettings().AsyncModelId);
         Assert.Equal(1, host.NotifyCapabilitiesChangedCount);
 
-        time.Now += SonioxPlugin.s_catalogMaximumAge;
+        time.Now += TimeSpan.FromHours(24);
         await sut.TranscribeAsync([1, 2, 3], null, translate: false, prompt: null, CancellationToken.None);
         await sut.CatalogRefreshTask;
         await sut.LastCleanupTask;
@@ -2181,6 +2181,214 @@ public class SonioxPluginTests
         Assert.Equal(2, modelRequests);
         Assert.Equal("eu", sut.CurrentCatalog?.Region);
     }
+
+    [Fact]
+    public async Task Activation_LoadsAStaleListWithoutWaitingForADictation()
+    {
+        var clock = new SteppingClock(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));
+        var catalogHosts = new List<string>();
+        using var sut = CreateRefreshingPlugin(clock, catalogHosts, out var host);
+
+        await sut.ActivateAsync(host);
+        await sut.CatalogRefreshTask;
+
+        Assert.Equal(["api.soniox.com"], catalogHosts);
+        Assert.Equal(clock.GetUtcNow(), sut.CurrentCatalog?.FetchedAt);
+        Assert.Equal("stt-async-v7", sut.CaptureSettings().AsyncModelId);
+    }
+
+    [Fact]
+    public async Task Activation_WithAListFromToday_MakesNoRequest()
+    {
+        var clock = new SteppingClock(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));
+        var catalogHosts = new List<string>();
+        using var sut = CreateRefreshingPlugin(clock, catalogHosts, out var host);
+        host.SetSetting(SonioxPlugin.CatalogSettingKey, FreshCatalog("us", clock.GetUtcNow() - TimeSpan.FromHours(23)));
+
+        await sut.ActivateAsync(host);
+        await sut.CatalogRefreshTask;
+
+        Assert.Empty(catalogHosts);
+    }
+
+    [Fact]
+    public async Task RegionChange_LoadsTheNewRegionsListRightAway()
+    {
+        var clock = new SteppingClock(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));
+        var catalogHosts = new List<string>();
+        using var sut = CreateRefreshingPlugin(clock, catalogHosts, out var host);
+        host.SetSetting(SonioxPlugin.CatalogSettingKey, FreshCatalog("us", clock.GetUtcNow()));
+        await sut.ActivateAsync(host);
+
+        await sut.SetSettingValueAsync("region", "eu");
+        await sut.CatalogRefreshTask;
+
+        Assert.Equal(["api.eu.soniox.com"], catalogHosts);
+        Assert.Equal("eu", sut.CurrentCatalog?.Region);
+    }
+
+    [Fact]
+    public async Task KeyChange_LoadsTheListRightAwayEvenWhenItIsFresh()
+    {
+        var clock = new SteppingClock(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));
+        var catalogHosts = new List<string>();
+        using var sut = CreateRefreshingPlugin(clock, catalogHosts, out var host);
+        host.SetSetting(SonioxPlugin.CatalogSettingKey, FreshCatalog("us", clock.GetUtcNow()));
+        await sut.ActivateAsync(host);
+
+        await sut.SetApiKeyAsync("other-key");
+        await sut.CatalogRefreshTask;
+
+        Assert.Equal(["api.soniox.com"], catalogHosts);
+        Assert.Equal("stt-async-v7", sut.CaptureSettings().AsyncModelId);
+    }
+
+    [Fact]
+    public async Task HourlyCheck_ReloadsAListThatAgedWhileActive_AndStopsOnDeactivation()
+    {
+        var clock = new SteppingClock(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));
+        var catalogHosts = new List<string>();
+        using var sut = CreateRefreshingPlugin(clock, catalogHosts, out var host);
+        host.SetSetting(SonioxPlugin.CatalogSettingKey, FreshCatalog("us", clock.GetUtcNow() - TimeSpan.FromHours(23.5)));
+
+        await sut.ActivateAsync(host);
+        await sut.CatalogRefreshTask;
+        Assert.Empty(catalogHosts);
+        Assert.Equal(1, clock.ActiveTimerCount);
+
+        clock.Advance(TimeSpan.FromHours(1));
+        await sut.CatalogRefreshTask;
+        Assert.Equal(["api.soniox.com"], catalogHosts);
+
+        await sut.DeactivateAsync();
+        Assert.Equal(0, clock.ActiveTimerCount);
+    }
+
+    [Fact]
+    public async Task Deactivation_DropsAListThatArrivesLate()
+    {
+        var clock = new SteppingClock(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new AsyncCapturingHandler(async (_, _, _) =>
+        {
+            started.TrySetResult();
+            // Ignores cancellation, so the list arrives after deactivation.
+            await release.Task;
+            return JsonResponse(CatalogJson);
+        });
+        using var httpClient = new HttpClient(handler);
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "soniox-key" } };
+        var sut = new SonioxPlugin(
+            httpClient, pollDelay: TimeSpan.Zero, maxPollAttempts: 2, timeProvider: clock, backgroundCatalogRefresh: true);
+        await sut.ActivateAsync(host);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var deactivation = sut.DeactivateAsync();
+        release.TrySetResult();
+        await deactivation.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Null(sut.CurrentCatalog);
+        Assert.Null(host.GetSetting<SonioxCatalog>(SonioxPlugin.CatalogSettingKey));
+    }
+
+    [Fact]
+    public async Task HourlyCheck_DoesNotStartASecondRefreshWhileTheManualRequestIsPending()
+    {
+        var clock = new SteppingClock(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var handler = new AsyncCapturingHandler(async (_, _, ct) =>
+        {
+            if (Interlocked.Increment(ref requests) > 1)
+                return JsonResponse(CatalogJson);
+
+            started.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return JsonResponse(CatalogJson);
+        });
+        using var httpClient = new HttpClient(handler);
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "soniox-key" } };
+        host.SetSetting(SonioxPlugin.CatalogSettingKey, FreshCatalog("us", clock.GetUtcNow() - TimeSpan.FromHours(23.5)));
+        using var sut = new SonioxPlugin(
+            httpClient, pollDelay: TimeSpan.Zero, maxPollAttempts: 2, timeProvider: clock, backgroundCatalogRefresh: true);
+        await sut.ActivateAsync(host);
+
+        var manual = sut.RefreshCatalogAsync(CancellationToken.None);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        clock.Advance(TimeSpan.FromHours(1));
+        await sut.CatalogRefreshTask.WaitAsync(TimeSpan.FromSeconds(10));
+        release.TrySetResult();
+        await manual;
+
+        Assert.Equal(1, requests);
+        clock.Advance(TimeSpan.FromHours(24));
+        await sut.CatalogRefreshTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, requests);
+    }
+
+    [Fact]
+    public async Task RefreshModelsAction_KeepsItsListWhenAnOlderBackgroundListArrivesLater()
+    {
+        var clock = new SteppingClock(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));
+        var backgroundStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBackground = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var handler = new AsyncCapturingHandler(async (_, _, _) =>
+        {
+            if (Interlocked.Increment(ref requests) > 1)
+                return JsonResponse(CatalogJson);
+
+            backgroundStarted.TrySetResult();
+            // Ignores cancellation, so the activation's list arrives after the button's.
+            await releaseBackground.Task;
+            return JsonResponse("""
+                { "models": [
+                  { "id": "stt-rt-v6", "transcription_mode": "real_time" },
+                  { "id": "stt-async-v6", "transcription_mode": "async" }
+                ] }
+                """);
+        });
+        using var httpClient = new HttpClient(handler);
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "soniox-key" } };
+        using var sut = new SonioxPlugin(
+            httpClient, pollDelay: TimeSpan.Zero, maxPollAttempts: 2, timeProvider: clock, backgroundCatalogRefresh: true);
+        await sut.ActivateAsync(host);
+        var backgroundRefresh = sut.CatalogRefreshTask;
+        await backgroundStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var result = await sut.ExecuteSettingsActionAsync(SonioxPlugin.RefreshModelsActionId, CancellationToken.None);
+        releaseBackground.TrySetResult();
+        await backgroundRefresh.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal("stt-async-v7", sut.CaptureSettings().AsyncModelId);
+        var saved = host.GetSetting<SonioxCatalog>(SonioxPlugin.CatalogSettingKey);
+        Assert.Contains(saved!.SttModels, model => model.Id == "stt-async-v7");
+    }
+
+    private static SonioxPlugin CreateRefreshingPlugin(
+        SteppingClock clock, List<string> catalogHosts, out TestPluginHostServices host)
+    {
+        var handler = new AsyncCapturingHandler((request, _, _) =>
+        {
+            lock (catalogHosts)
+                catalogHosts.Add(request.RequestUri!.Host);
+            return Task.FromResult(JsonResponse(CatalogJson));
+        });
+        host = new TestPluginHostServices { Secrets = { ["api-key"] = "soniox-key" } };
+        return new SonioxPlugin(
+            new HttpClient(handler), pollDelay: TimeSpan.Zero, maxPollAttempts: 2, timeProvider: clock,
+            backgroundCatalogRefresh: true);
+    }
+
+    private static SonioxCatalog FreshCatalog(string region, DateTimeOffset fetchedAt) =>
+        new(region, fetchedAt,
+        [
+            new SonioxSttModel("stt-rt-v6", null, SonioxModels.RealtimeMode),
+            new SonioxSttModel("stt-async-v6", null, SonioxModels.AsyncMode),
+        ]);
 
     private sealed class ManualTimeProvider(DateTimeOffset now) : TimeProvider
     {
