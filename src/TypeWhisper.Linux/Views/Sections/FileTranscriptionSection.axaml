@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="using:TypeWhisper.Linux.Controls"
              xmlns:vm="using:TypeWhisper.Linux.ViewModels.Sections"
              xmlns:svc="using:TypeWhisper.Linux.Services"
              xmlns:loc="using:TypeWhisper.Linux.Services.Localization"
@@ -358,16 +359,22 @@
                                         Command="{Binding ClearWatchFolderOutputPathCommand}" />
                             </StackPanel>
 
-                            <TextBox Grid.Row="2"
-                                     Grid.Column="0"
-                                     AutomationProperties.Name="{loc:Str FileTranscription.OutputFormatHint}"
-                                     Text="{Binding WatchFolderOutputFormat}"
-                                     PlaceholderText="{loc:Str FileTranscription.OutputFormatHint}" />
-                            <TextBox Grid.Row="2"
-                                     Grid.Column="1"
-                                     AutomationProperties.Name="{loc:Str FileTranscription.LanguagePlaceholder}"
-                                     Text="{Binding WatchFolderLanguage}"
-                                     PlaceholderText="{loc:Str FileTranscription.LanguagePlaceholder}" />
+                            <Grid Grid.Row="2" Grid.ColumnSpan="2" ColumnDefinitions="*,*" ColumnSpacing="12">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="{loc:Str FileTranscription.OutputFormatHint}" TextWrapping="Wrap" />
+                                    <ComboBox AutomationProperties.Name="{loc:Str FileTranscription.OutputFormatHint}"
+                                              ItemsSource="{Binding WatchFormats}"
+                                              SelectedItem="{Binding SelectedWatchFormat}"
+                                              HorizontalAlignment="Stretch" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Spacing="4">
+                                    <TextBlock Text="{loc:Str FileTranscription.LanguagePlaceholder}" TextWrapping="Wrap" />
+                                    <controls:SearchableComboBox AutomationProperties.Name="{loc:Str FileTranscription.LanguagePlaceholder}"
+                                                                 ItemsSource="{Binding WatchLanguages}"
+                                                                 SelectedItem="{Binding SelectedWatchLanguage}"
+                                                                 HorizontalAlignment="Stretch" />
+                                </StackPanel>
+                            </Grid>
 
                             <CheckBox Grid.Row="3"
                                       Grid.Column="0"
