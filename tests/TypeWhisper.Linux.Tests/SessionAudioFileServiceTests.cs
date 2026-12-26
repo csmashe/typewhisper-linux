@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
@@ -74,6 +75,163 @@ public sealed class SessionAudioFileServiceTests : IDisposable
 
         Assert.False(File.Exists(first));
         Assert.False(File.Exists(second));
+    }
+
+    [Fact]
+    public void ApplyRetention_DamagedHistory_KeepsItsAudioAfterANewListIsSaved()
+    {
+        var old = SaveDamagedHistoryWithCapture();
+        var history = new HistoryService(HistoryPath, _audioDirectory);
+        history.PurgeOldRecords(TimeSpan.FromDays(90));
+        new SessionAudioFileService(_audioDirectory, history).ApplyRetention(30);
+        Assert.True(File.Exists(old));
+
+        // The next start loads the empty list that replaced the damaged file.
+        Assert.Equal("[]", File.ReadAllText(HistoryPath));
+        new SessionAudioFileService(_audioDirectory, new HistoryService(HistoryPath, _audioDirectory)).ApplyRetention(30);
+
+        Assert.True(File.Exists(old));
+    }
+
+    [Theory]
+    [InlineData(HistoryRetentionMode.Forever, 0, 30, true)]
+    [InlineData(HistoryRetentionMode.Duration, 90 * 24 * 60, 30, true)]
+    [InlineData(HistoryRetentionMode.Duration, 24 * 60, 30, false)]
+    [InlineData(HistoryRetentionMode.UntilAppCloses, 0, 30, false)]
+    [InlineData(HistoryRetentionMode.Forever, 0, 1, false)]
+    [InlineData(HistoryRetentionMode.Forever, 0, -1, false)]
+    public void ApplyRetention_AudioOfMissingEntries_ExpiresWithTheRetentionSettings(
+        HistoryRetentionMode mode, int historyMinutes, int recoveryDays, bool kept)
+    {
+        var damaged = SaveDamagedHistoryWithCapture();
+        var history = new HistoryService(HistoryPath, _audioDirectory);
+        history.PurgeOldRecords(TimeSpan.FromDays(90));
+        var service = new SessionAudioFileService(_audioDirectory, history);
+        var unsaved = service.SaveDictationCapture([2]);
+        // Newer than the damaged copy, so only the mark can keep it.
+        File.SetLastWriteTimeUtc(
+            Assert.Single(Directory.GetFiles(_audioDirectory, "history.json.broken-*")), DateTime.UtcNow.AddDays(-2).AddSeconds(1));
+        Assert.True(SessionAudioFileService.KeepUnsavedCapture(unsaved));
+        File.SetLastWriteTimeUtc(unsaved, DateTime.UtcNow.AddDays(-2).AddMinutes(1));
+
+        service.ApplyRetention(AppSettings.Default with
+        {
+            HistoryRetentionMode = mode,
+            HistoryRetentionMinutes = historyMinutes,
+            DictationRecoveryRetentionDays = recoveryDays,
+        });
+
+        Assert.Equal(kept, File.Exists(damaged));
+        Assert.Equal(kept, File.Exists(unsaved));
+    }
+
+    [Theory]
+    [InlineData(HistoryRetentionMode.Forever, 0, true)]
+    [InlineData(HistoryRetentionMode.Duration, 90 * 24 * 60, true)]
+    [InlineData(HistoryRetentionMode.Duration, 24 * 60, false)]
+    [InlineData(HistoryRetentionMode.UntilAppCloses, 0, false)]
+    public void ApplyRetention_UnreadableHistory_KeepsCapturesWithinTheHistoryRetention(
+        HistoryRetentionMode mode, int historyMinutes, bool kept)
+    {
+        File.WriteAllText(HistoryPath, "[]");
+        var service = new SessionAudioFileService(_audioDirectory, new HistoryService(HistoryPath, _audioDirectory));
+        var path = service.SaveDictationCapture([1]);
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-2));
+
+        using (new FileStream(HistoryPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            service.ApplyRetention(AppSettings.Default with
+            {
+                HistoryRetentionMode = mode, HistoryRetentionMinutes = historyMinutes,
+            });
+        }
+
+        Assert.Equal(kept, File.Exists(path));
+    }
+
+    [Fact]
+    public void ApplyRetention_DamagedCopy_DoesNotKeepLaterDiscardedCaptures_NorAnyOnceRemoved()
+    {
+        var old = SaveDamagedHistoryWithCapture();
+        var history = new HistoryService(HistoryPath, _audioDirectory);
+        history.PurgeOldRecords(TimeSpan.FromDays(90));
+        var service = new SessionAudioFileService(_audioDirectory, history);
+        var discarded = service.SaveDictationCapture([2]);
+        File.SetLastWriteTimeUtc(discarded, DateTime.UtcNow.AddMinutes(1));
+
+        service.ApplyRetention(AppSettings.Default);
+
+        Assert.True(File.Exists(old));
+        Assert.False(File.Exists(discarded));
+
+        File.Delete(Assert.Single(Directory.GetFiles(_audioDirectory, "history.json.broken-*")));
+        service.ApplyRetention(AppSettings.Default);
+
+        Assert.False(File.Exists(old));
+    }
+
+    [Fact]
+    public void ApplyRetention_SameDamageTwice_KeepsRecordingsMadeInBetween()
+    {
+        SaveDamagedHistoryWithCapture();
+        new HistoryService(HistoryPath, _audioDirectory).PurgeOldRecords(TimeSpan.FromDays(90));
+        File.SetLastWriteTimeUtc(
+            Assert.Single(Directory.GetFiles(_audioDirectory, "history.json.broken-*")), DateTime.UtcNow.AddDays(-3));
+        var between = SaveDamagedHistoryWithCapture();
+        new HistoryService(HistoryPath, _audioDirectory).PurgeOldRecords(TimeSpan.FromDays(90));
+
+        new SessionAudioFileService(_audioDirectory, new HistoryService(HistoryPath, _audioDirectory))
+            .ApplyRetention(AppSettings.Default);
+
+        Assert.True(File.Exists(between));
+    }
+
+    [Fact]
+    public void ReadOnlyCapture_IsStillDeletedWithItsEntry()
+    {
+        var history = new HistoryService(HistoryPath, _audioDirectory);
+        var path = new SessionAudioFileService(_audioDirectory, history).SaveDictationCapture([1]);
+        Assert.True(SessionAudioFileService.KeepUnsavedCapture(path));
+        history.AddRecord(new TranscriptionRecord
+        {
+            Id = "test", Timestamp = DateTime.UtcNow, RawText = "", FinalText = "", AudioFileName = Path.GetFileName(path),
+        });
+
+        history.ClearAll();
+
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    [SupportedOSPlatform("linux")]
+    public void KeepUnsavedCapture_NeedsNoNewDirectoryEntry()
+    {
+        var service = new SessionAudioFileService(_audioDirectory);
+        var path = service.SaveDictationCapture([1]);
+        var mode = File.GetUnixFileMode(_audioDirectory);
+        // Like a full disk, a read-only folder refuses a rename or a marker file.
+        File.SetUnixFileMode(_audioDirectory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            Assert.True(SessionAudioFileService.KeepUnsavedCapture(path));
+        }
+        finally
+        {
+            File.SetUnixFileMode(_audioDirectory, mode);
+        }
+
+        new SessionAudioFileService(_audioDirectory, new HistoryService(HistoryPath)).ApplyRetention(AppSettings.Default);
+        Assert.True(File.Exists(path));
+    }
+
+    private string HistoryPath => Path.Join(_audioDirectory, "history.json");
+
+    private string SaveDamagedHistoryWithCapture()
+    {
+        var path = new SessionAudioFileService(_audioDirectory).SaveDictationCapture([1]);
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-2));
+        File.WriteAllText(HistoryPath, "[{\"Id\":\"cut");
+        return path;
     }
 
     [Fact]

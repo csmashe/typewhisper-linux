@@ -149,6 +149,14 @@
                            Foreground="{DynamicResource TwTextSecondaryBrush}" VerticalAlignment="Center" />
             </WrapPanel>
 
+            <Border Background="{DynamicResource TwWarningSubtleBrush}"
+                    BorderBrush="{DynamicResource TwWarningBorderBrush}"
+                    BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,8"
+                    IsVisible="{Binding HasFileProblem}">
+                <SelectableTextBlock Text="{Binding FileProblemText}" TextWrapping="Wrap" FontSize="12"
+                                     Foreground="{DynamicResource TwWarningTextBrush}" />
+            </Border>
+
             <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,10">
                 <TextBlock Text="{Binding Notice}" IsVisible="{Binding HasNotice}"
                            Foreground="{DynamicResource TwTextSecondaryBrush}" FontSize="11.5" TextWrapping="Wrap" Margin="0,0,8,0" />

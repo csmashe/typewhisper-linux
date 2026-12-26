@@ -2243,12 +2243,12 @@ public sealed class HttpApiUnixSocketTests
     {
         var history = new Mock<IHistoryService>();
         history
-            .SetupGet(service => service.Records)
+            .Setup(service => service.SearchWithStatus(""))
             .Returns(() =>
             {
                 entered.Set();
                 release.Wait(TimeSpan.FromSeconds(10));
-                return [];
+                return ([], null);
             });
         return history;
     }
@@ -2270,13 +2270,13 @@ public sealed class HttpApiUnixSocketTests
         using var release = new ManualResetEventSlim();
         var history = new Mock<IHistoryService>();
         history
-            .SetupGet(service => service.Records)
+            .Setup(service => service.SearchWithStatus(""))
             // ReSharper disable AccessToDisposedClosure -- the finally block awaits both in-flight requests, so the callback is done before these leave scope.
             .Returns(() =>
             {
                 entered.Signal();
                 release.Wait(TimeSpan.FromSeconds(5));
-                return [];
+                return ([], null);
             });
         // ReSharper restore AccessToDisposedClosure
 
@@ -2315,13 +2315,13 @@ public sealed class HttpApiUnixSocketTests
         using var release = new ManualResetEventSlim();
         var history = new Mock<IHistoryService>();
         history
-            .SetupGet(service => service.Records)
+            .Setup(service => service.SearchWithStatus(""))
             // ReSharper disable AccessToDisposedClosure -- the finally block releases and observes the parked request before the gates leave scope.
             .Returns(() =>
             {
                 entered.Set();
                 release.Wait(TimeSpan.FromSeconds(5));
-                return [];
+                return ([], null);
             });
         // ReSharper restore AccessToDisposedClosure
 
@@ -2392,13 +2392,13 @@ public sealed class HttpApiUnixSocketTests
         using var release = new ManualResetEventSlim();
         var history = new Mock<IHistoryService>();
         history
-            .SetupGet(service => service.Records)
+            .Setup(service => service.SearchWithStatus(""))
             // ReSharper disable AccessToDisposedClosure -- the finally releases and observes the request before the gates leave scope.
             .Returns(() =>
             {
                 entered.Set();
                 release.Wait(TimeSpan.FromSeconds(5));
-                return [];
+                return ([], null);
             });
         // ReSharper restore AccessToDisposedClosure
 
@@ -3002,14 +3002,88 @@ public sealed class HttpApiUnixSocketTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HistoryListing_DamagedHistory_AddsAWarningToTheNormalAnswer(bool damaged)
+    {
+        var history = new Mock<IHistoryService>();
+        var problem = damaged ? new HistoryFileProblem(IsUnreadable: false, "/data/history.json.broken-1", DateTime.UtcNow) : null;
+        history.Setup(service => service.SearchWithStatus("")).Returns(([], problem));
+        using var fixture = new ApiFixture(history: history);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+
+        using var response = await client.GetAsync("/v1/history");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(0, json.RootElement.GetProperty("total").GetInt32());
+        Assert.Equal(damaged, json.RootElement.TryGetProperty("warning", out _));
+    }
+
+    [Theory]
+    [InlineData("/v1/history", 1)]
+    [InlineData("/v1/history?q=final", 1)]
+    [InlineData("/v1/history?q=missing", 0)]
+    public async Task HistoryListing_ReadThatFailsOnce_IsNotAnsweredAsEmpty(string url, int expected)
+    {
+        var directory = TestPaths.CreateTempDirectory("TypeWhisper.HistoryReadFailsOnce");
+        try
+        {
+            var path = Path.Join(directory, "history.json");
+            new HistoryService(path).AddRecord(new TranscriptionRecord
+            {
+                Id = "existing", Timestamp = DateTime.UtcNow, RawText = "raw", FinalText = "final",
+            });
+            await using var unreadable = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            var errorLog = new Mock<IErrorLogService>();
+            errorLog.SetupGet(log => log.Entries).Returns([]);
+            // The first failed read is logged, so every read after it succeeds.
+            errorLog.Setup(log => log.AddEntry(It.IsAny<string>(), It.IsAny<string>())).Callback(unreadable.Dispose);
+            var real = new HistoryService(path, errorLog: errorLog.Object);
+            var history = new Mock<IHistoryService>();
+            history.Setup(service => service.SearchWithStatus(It.IsAny<string>())).Returns<string>(real.SearchWithStatus);
+            using var fixture = new ApiFixture(history: history);
+            fixture.Start();
+            using var client = fixture.CreateTcpClient(withBearer: true);
+
+            using var failed = await client.GetAsync(url);
+            using var next = await client.GetAsync(url);
+
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+            Assert.Equal(HttpStatusCode.OK, next.StatusCode);
+            using var json = JsonDocument.Parse(await next.Content.ReadAsStringAsync());
+            Assert.Equal(expected, json.RootElement.GetProperty("total").GetInt32());
+        }
+        finally
+        {
+            TestPaths.DeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
+    public async Task HistoryListing_UnreadableHistory_IsNotAnsweredAsEmpty()
+    {
+        var history = new Mock<IHistoryService>();
+        history.Setup(service => service.SearchWithStatus(""))
+            .Returns(([], new HistoryFileProblem(IsUnreadable: true, "/data/history.json")));
+        using var fixture = new ApiFixture(history: history);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+
+        using var response = await client.GetAsync("/v1/history");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+    }
+
     [Fact]
     public async Task HistoryListing_SkipsRecordsThatDidNotSucceed()
     {
         var history = new Mock<IHistoryService>();
         history
-            .SetupGet(service => service.Records)
-            .Returns(
-            [
+            .Setup(service => service.SearchWithStatus(""))
+            .Returns(([
                 new TranscriptionRecord
                 {
                     Id = "ok", Timestamp = DateTime.UtcNow, RawText = "raw", FinalText = "kept final",
@@ -3019,7 +3093,7 @@ public sealed class HttpApiUnixSocketTests
                     Id = "failed", Timestamp = DateTime.UtcNow, RawText = "", FinalText = "",
                     Status = TranscriptionRecordStatus.TranscriptionFailed, FailureMessage = "dropped failure",
                 },
-            ]);
+            ], null));
 
         using var fixture = new ApiFixture(history: history);
         fixture.Start();
