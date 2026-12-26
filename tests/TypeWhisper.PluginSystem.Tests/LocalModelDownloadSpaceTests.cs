@@ -119,6 +119,92 @@ public sealed class LocalModelDownloadSpaceTests : IDisposable
             plugin.DownloadModelAsync("tiny", null, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WhisperPartialFilesLeftByACrash_AreRemoved(bool onActivation)
+    {
+        using var plugin = new WhisperCppPlugin();
+        if (!onActivation)
+            await plugin.ActivateAsync(Host().Object);
+        string[] abandoned =
+        [
+            WriteWhisperFile($"ggml-tiny.bin.{Guid.NewGuid():N}.tmp"),
+            WriteWhisperFile($"ggml-tiny.bin.{Guid.NewGuid():N}.tmp"),
+            WriteWhisperFile($"ggml-large-v3-q5_0.bin.{Guid.NewGuid():N}.tmp"),
+        ];
+
+        if (onActivation)
+        {
+            await plugin.ActivateAsync(Host().Object);
+        }
+        else
+        {
+            plugin.SpaceProbe = _ => 0;
+            await DownloadSpaceAssert.ThrowsInsufficientSpaceAsync(() =>
+                plugin.DownloadModelAsync("base", null, CancellationToken.None));
+        }
+
+        Assert.All(abandoned, path => Assert.False(File.Exists(path), path));
+    }
+
+    [Fact]
+    public async Task WhisperPartialCleanup_KeepsEveryOtherFile()
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var linkTarget = Path.Join(_root, "elsewhere.bin");
+        await File.WriteAllBytesAsync(linkTarget, [1]);
+        List<string> kept =
+        [
+            linkTarget,
+            WriteWhisperFile("ggml-tiny.bin"),
+            WriteWhisperFile("ggml-tiny.bin.tmp"),
+            WriteWhisperFile("ggml-tiny.bin.notes.tmp"),
+            WriteWhisperFile($"ggml-tiny.bin.{id}"),
+            WriteWhisperFile($"ggml-tiny.bin.{id}.tmp.bak"),
+            WriteWhisperFile($"ggml-tiny.bin.{id}.partial"),
+            WriteWhisperFile($"ggml-tiny.bin.{Guid.NewGuid():D}.tmp"),
+            WriteWhisperFile("ggml-tiny.bin.0F8FAD5BD9CB469FA16570867728950E.tmp"),
+            WriteWhisperFile($"ggml-tiny.bin.{new string('0', 32)}.tmp"),
+            WriteWhisperFile($"ggml-tiny.bin.copy.{id}.tmp"),
+            WriteWhisperFile($"my-ggml-tiny.bin.{id}.tmp"),
+            WriteWhisperFile($"ggml-custom.bin.{id}.tmp"),
+            WriteWhisperFile($"{id}.tmp"),
+            WriteWhisperFile(Path.Join("backup", $"ggml-tiny.bin.{id}.tmp")),
+            WriteWhisperFile(Path.Join("..", $"ggml-tiny.bin.{id}.tmp")),
+        ];
+        var link = Path.Join(_root, "Models", $"ggml-base.bin.{id}.tmp");
+        File.CreateSymbolicLink(link, linkTarget);
+        kept.Add(link);
+        using var plugin = new WhisperCppPlugin();
+
+        await plugin.ActivateAsync(Host().Object);
+
+        Assert.All(kept, path => Assert.True(File.Exists(path), path));
+    }
+
+    [Fact]
+    public async Task WhisperPartialCleanup_KeepsAFileAnotherCopyIsWriting()
+    {
+        var path = WriteWhisperFile($"ggml-tiny.bin.{Guid.NewGuid():N}.tmp");
+        using var plugin = new WhisperCppPlugin();
+        // The handle DownloadModelAsync holds, on a download that has received nothing for days.
+        await using (new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
+        {
+            await plugin.ActivateAsync(Host().Object);
+            Assert.True(File.Exists(path));
+        }
+
+        // Unlocked but recent: that copy may be about to rename it to the finished model.
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-23));
+        await plugin.ActivateAsync(Host().Object);
+        Assert.True(File.Exists(path));
+
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-25));
+        await plugin.ActivateAsync(Host().Object);
+        Assert.False(File.Exists(path));
+    }
+
     [Fact]
     public async Task GemmaDownload_InsufficientSpace_FailsBeforeRequest()
     {
@@ -161,6 +247,16 @@ public sealed class LocalModelDownloadSpaceTests : IDisposable
         );
         Assert.Equal(new byte[] { 1, 2, 3 }, await File.ReadAllBytesAsync(encoder));
         Assert.Equal([encoder], Directory.GetFiles(modelDir));
+    }
+
+    // Backdated, because the cleanup leaves files alone that were written within the last day.
+    private string WriteWhisperFile(string name)
+    {
+        var path = Path.GetFullPath(Path.Join(_root, "Models", name));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, [1, 2, 3]);
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-2));
+        return path;
     }
 
     private Mock<IPluginHostServices> Host()

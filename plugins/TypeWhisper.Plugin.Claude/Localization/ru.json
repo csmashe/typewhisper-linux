@@ -11,6 +11,7 @@
   "Settings.ModelRefreshFailed": "Не удалось загрузить модели Claude: {0} Сохранённый список моделей не изменён.",
   "Settings.ModelRefreshStale": "API-ключ изменился во время загрузки моделей. Выполните проверку ещё раз.",
   "Errors.ModelNotFound": "Claude не удалось найти модель {0}. Проверьте API-ключ в разделе «Расширения», чтобы обновить список моделей, затем выберите доступную модель.",
+  "Errors.UnscopedApiKey": "Этот API-ключ не привязан к рабочему пространству. Создайте в Claude Console ключ в рабочем пространстве, например Default.",
   "Manifest.Name": "Claude",
   "Manifest.Description": "LLM Anthropic Claude для обработки промптов"
 }

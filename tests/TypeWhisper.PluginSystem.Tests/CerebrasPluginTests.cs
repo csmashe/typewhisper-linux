@@ -216,13 +216,13 @@ public sealed class CerebrasPluginTests
     }
 
     [Fact]
-    public async Task ValidateAsync_CatalogWithoutDefaultIsSorted()
+    public async Task ValidateAsync_CatalogWithoutDefaultLeadsWithTheNextBuiltInModel()
     {
         using var sut = await ActivatedAsync(new CapturingHandler((_, _) =>
             Json("""{"data":[{"id":"qwen-3.8-27b"},{"id":"gemma-4-31b"}]}""")));
 
         Assert.True((await sut.ValidateAsync())!.IsSuccess);
-        Assert.Equal(["gemma-4-31b", "qwen-3.8-27b"], Ids(sut));
+        Assert.Equal(["qwen-3.8-27b", "gemma-4-31b"], Ids(sut));
     }
 
     [Theory]

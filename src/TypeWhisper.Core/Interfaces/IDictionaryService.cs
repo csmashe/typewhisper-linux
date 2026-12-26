@@ -43,6 +43,12 @@ public interface IDictionaryService
     /// </summary>
     string PreviewCorrections(string text);
 
+    /// <summary>
+    ///     Like <see cref="PreviewCorrections" /> for the segments of one transcription, which share
+    ///     one time budget. A rule that times out is skipped for the remaining segments.
+    /// </summary>
+    IReadOnlyList<string> PreviewSegmentCorrections(IReadOnlyList<string> segments);
+
     /// <summary>Comma-separated enabled terms for seeding an STT/LLM prompt, or <c>null</c> when there are none.</summary>
     // ReSharper disable once UnusedMemberInSuper.Global -- callers hold the concrete service today; kept so every implementer honors the prompt-seeding contract.
     string? GetTermsForPrompt();

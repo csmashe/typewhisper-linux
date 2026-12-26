@@ -45,6 +45,15 @@ public interface ILlmProviderRole
     // ReSharper disable once UnusedMemberInSuper.Global
     string? ResolveSavedModelId(string modelId) => null;
 
+    /// <summary>
+    ///     The model ID to send while <see cref="SupportedModels" /> lacks the saved one: the saved ID
+    ///     itself when the provider accepts models it does not list, or a substitute. Unlike
+    ///     <see cref="ResolveSavedModelId" />, the host keeps the saved selection, so it applies again
+    ///     once the list offers it. Null reports the model as missing.
+    /// </summary>
+    // ReSharper disable once UnusedMemberInSuper.Global
+    string? ModelForUnlistedSelection(string modelId) => null;
+
     /// <summary>Sends a chat completion request and returns the response text.</summary>
     Task<string> ProcessAsync(
         string systemPrompt,

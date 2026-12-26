@@ -54,7 +54,7 @@ public class ElevenLabsPluginTests
     }
 
     [Fact]
-    public async Task ActivateAsync_UsesScribeV2AsDefaultModel()
+    public async Task ActivateAsync_UsesScribeV3AsDefaultModel()
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "eleven-key" } };
 
@@ -63,13 +63,13 @@ public class ElevenLabsPluginTests
 
         Assert.Equal("com.typewhisper.elevenlabs", sut.PluginId);
         Assert.Equal("elevenlabs", sut.ProviderId);
-        Assert.Equal(ElevenLabsPlugin.DefaultModelId, sut.SelectedModelId);
+        Assert.Equal(ElevenLabsPlugin.ScribeV3ModelId, sut.SelectedModelId);
         Assert.Equal(
-            [ElevenLabsPlugin.DefaultModelId, ElevenLabsPlugin.MedicalModelId],
+            [ElevenLabsPlugin.ScribeV3ModelId, ElevenLabsPlugin.ScribeV2ModelId, ElevenLabsPlugin.MedicalModelId],
             sut.TranscriptionModels.Select(m => m.Id).ToArray()
         );
         Assert.Equal(
-            [ElevenLabsPlugin.DefaultModelId],
+            [ElevenLabsPlugin.ScribeV3ModelId],
             sut.TranscriptionModels.Where(m => m.IsRecommended).Select(m => m.Id).ToArray()
         );
         Assert.True(sut.IsConfigured);
@@ -275,7 +275,7 @@ public class ElevenLabsPluginTests
 
                 Assert.NotNull(body);
                 Assert.Contains("model_id", body);
-                Assert.Contains("scribe_v2", body);
+                AssertMultipartPart(body, "model_id", "scribe_v3");
                 Assert.Contains("language_code", body);
                 Assert.Contains("de", body);
                 Assert.Contains("keyterms", body);
@@ -444,7 +444,7 @@ public class ElevenLabsPluginTests
     }
 
     [Fact]
-    public async Task ActivateAsync_SavesARetiredModelAsScribeV2()
+    public async Task ActivateAsync_SavesARetiredModelAsScribeV3()
     {
         var host = new TestPluginHostServices();
         host.SetSetting("selectedModel", "scribe_v1");
@@ -452,8 +452,95 @@ public class ElevenLabsPluginTests
 
         await sut.ActivateAsync(host);
 
-        Assert.Equal(ElevenLabsPlugin.DefaultModelId, sut.SelectedModelId);
-        Assert.Equal(ElevenLabsPlugin.DefaultModelId, host.GetSetting<string>("selectedModel"));
+        Assert.Equal(ElevenLabsPlugin.ScribeV3ModelId, sut.SelectedModelId);
+        Assert.Equal(ElevenLabsPlugin.ScribeV3ModelId, host.GetSetting<string>("selectedModel"));
+    }
+
+    [Fact]
+    public async Task ActivateAsync_KeepsASavedScribeV2Selection()
+    {
+        var bodies = new List<string>();
+        using var httpClient = new HttpClient(new CapturingHandler((_, body) =>
+        {
+            bodies.Add(body!);
+            return JsonResponse("""{"text":"Hello"}""");
+        }));
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "eleven-key" } };
+        host.SetSetting("selectedModel", "scribe_v2");
+        using var sut = new ElevenLabsPlugin(httpClient);
+
+        await sut.ActivateAsync(host);
+
+        Assert.Equal(ElevenLabsPlugin.ScribeV2ModelId, sut.SelectedModelId);
+        Assert.Equal("scribe_v2", host.GetSetting<string>("selectedModel"));
+        Assert.True(sut.SupportsStreaming);
+        await sut.TranscribeAsync([1, 2, 3], null, false, null, CancellationToken.None);
+        AssertMultipartPart(Assert.Single(bodies), "model_id", "scribe_v2");
+    }
+
+    [Theory]
+    [InlineData("scribe_v3", "scribe_v3_live")]
+    [InlineData("scribe_v2", "scribe_v2_realtime")]
+    [InlineData("scribe_v2_medical", null)]
+    [InlineData("scribe_v1", null)]
+    public void RealtimeModelIdFor_MapsEachModelToItsLiveVariant(string modelId, string? expected)
+    {
+        Assert.Equal(expected, ElevenLabsPlugin.RealtimeModelIdFor(modelId));
+        Assert.Equal(modelId == "scribe_v3", ElevenLabsPlugin.SupportsMultilangMode(modelId));
+    }
+
+    [Theory]
+    [InlineData("scribe_v3", true, "scribe_v3_live", true)]
+    [InlineData("scribe_v3", false, "scribe_v3_live", false)]
+    [InlineData("scribe_v2", true, "scribe_v2_realtime", false)]
+    public async Task CreateStreamingAdapter_SendsMultilangModeOnlyToScribeV3Live(
+        string modelId, bool multilangMode, string expectedRealtimeModel, bool expectMultilang)
+    {
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "eleven-key" } };
+        using var sut = new ElevenLabsPlugin();
+        await sut.ActivateAsync(host);
+        await sut.SetSettingValueAsync("multilangMode", multilangMode ? "true" : "false");
+        await sut.SetSettingValueAsync("selectedModel", modelId);
+
+        var options = await sut.CreateStreamingAdapter("de").GetConnectionOptionsAsync(CancellationToken.None);
+        var uri = options.Uri.AbsoluteUri;
+
+        Assert.Contains($"model_id={expectedRealtimeModel}", uri);
+        Assert.Contains("language_code=de", uri);
+        Assert.Equal(expectMultilang, uri.Contains("multilang_mode=true", StringComparison.Ordinal));
+        Assert.DoesNotContain("multilang_mode=false", uri);
+    }
+
+    [Fact]
+    public async Task MultilangMode_DefaultsOffPersistsAndShowsOnlyForScribeV3()
+    {
+        var host = new TestPluginHostServices();
+        using var sut = new ElevenLabsPlugin();
+        await sut.ActivateAsync(host);
+
+        Assert.False(sut.MultilangMode);
+        Assert.Equal("false", await sut.GetSettingValueAsync("multilangMode"));
+        Assert.Contains(sut.GetSettingDefinitions(), d => d.Key == "multilangMode");
+
+        await sut.SetSettingValueAsync("multilangMode", "true");
+        Assert.True(host.GetSetting<bool>("multilangMode"));
+        Assert.Equal(0, host.NotifyCapabilitiesChangedCount);
+
+        // Both models stream, so only the field list changes; the notification reloads the settings page.
+        await sut.SetSettingValueAsync("selectedModel", ElevenLabsPlugin.ScribeV2ModelId);
+        Assert.Equal(1, host.NotifyCapabilitiesChangedCount);
+        Assert.DoesNotContain(sut.GetSettingDefinitions(), d => d.Key == "multilangMode");
+        Assert.Equal("true", await sut.GetSettingValueAsync("multilangMode"));
+
+        await sut.SetSettingValueAsync("selectedModel", ElevenLabsPlugin.MedicalModelId);
+        Assert.Equal(2, host.NotifyCapabilitiesChangedCount);
+        await sut.SetSettingValueAsync("selectedModel", ElevenLabsPlugin.ScribeV3ModelId);
+        Assert.Equal(3, host.NotifyCapabilitiesChangedCount);
+        Assert.Contains(sut.GetSettingDefinitions(), d => d.Key == "multilangMode");
+
+        using var reloaded = new ElevenLabsPlugin();
+        await reloaded.ActivateAsync(host);
+        Assert.True(reloaded.MultilangMode);
     }
 
     [Fact]
@@ -813,6 +900,7 @@ public class ElevenLabsPluginTests
         var uri = ElevenLabsStreamingSession.BuildRealtimeUri("scribe_v2_realtime", null, noVerbatim: false);
         Assert.Contains("no_verbatim=false", uri.AbsoluteUri);
         Assert.DoesNotContain("language_code=", uri.AbsoluteUri);
+        Assert.DoesNotContain("multilang_mode", uri.AbsoluteUri);
     }
 
     [Fact]
