@@ -959,6 +959,8 @@ public sealed class HttpApiUnixSocketTests
             Assert.Contains(route.Path, html);
             Assert.Contains(route.Description, html);
         }
+        Assert.DoesNotContain("{{", html);
+        Assert.DoesNotContain("queue is full", html);
         Assert.Contains("typewhisper-cli models", html);
         Assert.Contains("typewhisper-cli transcribe &lt;file&gt;", html);
         Assert.DoesNotContain("typewhisper models", html);
@@ -2264,47 +2266,109 @@ public sealed class HttpApiUnixSocketTests
     }
 
     [Fact]
-    public async Task ThirdConcurrentRequestGetsPinned429Response()
+    public async Task TwoRunningTranscriptions_RefuseMoreWorkButNotStopsOrReads()
     {
-        using var entered = new CountdownEvent(HttpApiService.MaxConcurrentRequests);
-        using var release = new ManualResetEventSlim();
-        var history = new Mock<IHistoryService>();
-        history
-            .SetupGet(service => service.Records)
-            // ReSharper disable AccessToDisposedClosure -- the finally block awaits both in-flight requests, so the callback is done before these leave scope.
-            .Returns(() =>
-            {
-                entered.Signal();
-                release.Wait(TimeSpan.FromSeconds(5));
-                return [];
-            });
-        // ReSharper restore AccessToDisposedClosure
-
-        using var fixture = new ApiFixture(history: history);
+        var engine = new ParkedTranscriptionEngine();
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.GetEnabledTerms()).Returns([]);
+        dictionary.Setup(service => service.GetCorrections()).Returns([]);
+        using var fixture = new ApiFixture(
+            transcriptionEngine: engine,
+            dictionary: dictionary.Object,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
         fixture.Start();
-        using var client = fixture.CreateTcpClient(withBearer: true);
-        var first = client.GetAsync("/v1/history");
-        var second = client.GetAsync("/v1/history");
+        using var tcp = fixture.CreateTcpClient(withBearer: true);
+        using var unix = fixture.CreateUnixClient(withBearer: true);
+        using var anonymous = fixture.CreateTcpClient(withBearer: false);
+        using var disconnect = new CancellationTokenSource();
+        // ReSharper disable MethodSupportsCancellation -- the token stands for the two parked clients going away; nothing else may be cancelled by it.
+        // One runs in the engine; the other waits for the transcription lease and holds its place too.
+        var running = new[] { Transcribe(tcp, disconnect.Token), Transcribe(unix, disconnect.Token) };
+        await engine.Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(async () => await StatusOfAsync(tcp, "PUT", "/v1/dictionary/terms") == 429);
 
-        try
+        foreach (var client in new[] { tcp, unix })
         {
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
-            using var third = await client.GetAsync("/v1/status");
-            var body = await third.Content.ReadAsStringAsync();
-
-            Assert.Equal(HttpStatusCode.TooManyRequests, third.StatusCode);
-            Assert.Equal("1", third.Headers.RetryAfter?.ToString());
-            using var json = JsonDocument.Parse(body);
-            Assert.Equal(
-                "Too many concurrent requests",
-                json.RootElement.GetProperty("error").GetString()
-            );
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/v1/status"));
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/v1/recorder/status"));
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/v1/dictionary/terms"));
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/docs"));
+            // Reached the handler, which has no recorder session to stop.
+            Assert.Equal(409, await StatusOfAsync(client, "POST", "/v1/recorder/stop"));
+            foreach (var (method, path) in new[]
+                     {
+                         ("POST", "/v1/transcribe"), ("POST", "/v1/transcribe/local-file"),
+                         ("POST", "/v1/models/load"), ("POST", "/v1/models/unload"), ("DELETE", "/v1/models"),
+                         ("POST", "/v1/text/process"), ("PUT", "/v1/dictionary/terms"),
+                         ("PUT", "/v1/browser/context"), ("GET", "/v1/nope"), ("PUT", "/v1/status"),
+                     })
+            {
+                Assert.Equal(429, await StatusOfAsync(client, method, path));
+            }
         }
-        finally
+
+        Assert.Equal(200, await StatusOfAsync(anonymous, "GET", "/docs"));
+        Assert.Equal(401, await StatusOfAsync(anonymous, "GET", "/v1/status"));
+        Assert.Equal(401, await StatusOfAsync(anonymous, "POST", "/v1/transcribe"));
+
+        using (var refused = await tcp.PostAsync("/v1/transcribe", new ByteArrayContent([1, 2, 3])))
         {
-            release.Set();
-            using var firstResponse = await first;
-            using var secondResponse = await second;
+            Assert.Equal("1", refused.Headers.RetryAfter?.ToString());
+            using var json = JsonDocument.Parse(await refused.Content.ReadAsStringAsync());
+            Assert.Equal("Too many concurrent requests", json.RootElement.GetProperty("error").GetString());
+        }
+
+        // Both clients go away, which must free both places.
+        await disconnect.CancelAsync();
+        foreach (var request in running)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+        }
+
+        await WaitUntilAsync(async () => await StatusOfAsync(tcp, "GET", "/v1/nope") == 404);
+        return;
+
+        static Task<HttpResponseMessage> Transcribe(HttpClient client, CancellationToken ct) =>
+            client.PostAsync("/v1/transcribe", new ByteArrayContent([1, 2, 3]), ct);
+
+        static async Task<int> StatusOfAsync(HttpClient client, string method, string path)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), path);
+            using var response = await client.SendAsync(request);
+            return (int)response.StatusCode;
+        }
+
+        static async Task WaitUntilAsync(Func<Task<bool>> condition)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (!await condition())
+            {
+                Assert.True(DateTime.UtcNow < deadline, "The condition was not met in time.");
+                await Task.Delay(20);
+            }
+        }
+        // ReSharper restore MethodSupportsCancellation
+    }
+
+    private sealed class ParkedTranscriptionEngine : ITranscriptionEngineRole
+    {
+        public string PluginId => "test-parked";
+        public string ProviderId => "test-parked";
+        public string ProviderDisplayName => "Test parked";
+        public bool IsConfigured => true;
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("test", "Test")];
+        public string SelectedModelId => "test";
+        public bool SupportsTranslation => false;
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void SelectModel(string modelId) { }
+        public async Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct)
+        {
+            Entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException("Only cancellation ends this transcription.");
         }
     }
 

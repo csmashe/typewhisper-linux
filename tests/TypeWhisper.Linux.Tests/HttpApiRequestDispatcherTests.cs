@@ -54,6 +54,79 @@ public class HttpApiRequestDispatcherTests
     }
 
     [Fact]
+    public async Task TryRun_LimitsEachGroupSeparately()
+    {
+        using var dispatcher = new HttpApiRequestDispatcher(1, shortRequestCapacity: 2);
+        var release = NewSignal();
+        var admitted = new List<Task>();
+        foreach (var (group, capacity) in new[]
+                 {
+                     (HttpApiRequestGroup.Work, 1),
+                     (HttpApiRequestGroup.Stop, 2),
+                     (HttpApiRequestGroup.Short, 2),
+                     (HttpApiRequestGroup.Public, 2),
+                 })
+        {
+            for (var i = 0; i < capacity; i++)
+            {
+                admitted.Add(AssertAdmitted(dispatcher.TryRun(group, _ => release.Task)));
+            }
+
+            Assert.Equal(
+                HttpApiDispatchStatus.CapacityExceeded,
+                dispatcher.TryRun(group, _ => release.Task).Status
+            );
+        }
+
+        release.SetResult();
+        await Task.WhenAll(admitted);
+    }
+
+    [Fact]
+    public async Task ReleasedSlot_IsReusedOnceWhileDrainStillWaitsForTheHandler()
+    {
+        using var dispatcher = new HttpApiRequestDispatcher(1, shortRequestCapacity: 1);
+        var releaseFirst = NewSignal();
+        var releaseNext = NewSignal();
+        var releasedEarly = AssertAdmitted(dispatcher.TryRun(HttpApiRequestGroup.Stop, async releaseSlot =>
+        {
+            releaseSlot();
+            releaseSlot();
+            await releaseFirst.Task;
+        }));
+        var next = AssertAdmitted(dispatcher.TryRun(HttpApiRequestGroup.Stop, _ => releaseNext.Task));
+        Assert.Equal(
+            HttpApiDispatchStatus.CapacityExceeded,
+            dispatcher.TryRun(HttpApiRequestGroup.Stop, _ => Task.CompletedTask).Status
+        );
+
+        releaseNext.SetResult();
+        await next;
+        Assert.False(await dispatcher.DrainAsync(TimeSpan.Zero));
+
+        releaseFirst.SetResult();
+        await releasedEarly;
+        Assert.True(await dispatcher.DrainAsync(TimeSpan.Zero));
+    }
+
+    [Theory]
+    [InlineData("POST", "/v1/dictation/stop", nameof(HttpApiRequestGroup.Stop))]
+    [InlineData("POST", "/v1/recorder/stop", nameof(HttpApiRequestGroup.Stop))]
+    [InlineData("POST", "/v1/dictation/start", nameof(HttpApiRequestGroup.Short))]
+    [InlineData("POST", "/v1/recorder/start", nameof(HttpApiRequestGroup.Short))]
+    [InlineData("GET", "/v1/status", nameof(HttpApiRequestGroup.Short))]
+    [InlineData("GET", "/docs", nameof(HttpApiRequestGroup.Public))]
+    [InlineData("POST", "/v1/transcribe", nameof(HttpApiRequestGroup.Work))]
+    [InlineData("POST", "/v1/transcribe/local-file", nameof(HttpApiRequestGroup.Work))]
+    [InlineData("PUT", "/v1/dictionary/terms", nameof(HttpApiRequestGroup.Work))]
+    [InlineData("GET", "/v1/unknown", nameof(HttpApiRequestGroup.Work))]
+    [InlineData("PUT", "/v1/status", nameof(HttpApiRequestGroup.Work))]
+    public void RoutesUseTheirGroupAndUnknownOnesTheStrictest(string method, string path, string expected)
+    {
+        Assert.Equal(expected, HttpApiRoutes.GroupOf(method, path).ToString());
+    }
+
+    [Fact]
     public async Task TryRun_HandlerFailureIsObservedAndDoesNotLeakSlot()
     {
         var errorObserved = new TaskCompletionSource<Exception>(

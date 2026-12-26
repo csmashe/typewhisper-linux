@@ -4,6 +4,8 @@ internal static class HttpApiDocumentation
 {
     public static string Html(int port) => Template
         .Replace("{{PORT}}", port.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        .Replace("{{MAX_WORK}}", HttpApiService.MaxConcurrentRequests.ToString(System.Globalization.CultureInfo.InvariantCulture))
+        .Replace("{{MAX_SHORT}}", HttpApiService.MaxConcurrentShortRequests.ToString(System.Globalization.CultureInfo.InvariantCulture))
         .Replace("{{ENDPOINTS}}", string.Join("\n", HttpApiRoutes.Descriptions.Select(route =>
             $"<tr><td>{route.Method}</td><td><code>{route.Path}</code></td><td>{System.Net.WebUtility.HtmlEncode(route.Description)}</td></tr>")));
 
@@ -98,7 +100,9 @@ internal static class HttpApiDocumentation
         <tr><td>413</td><td>Request body exceeds the upload or JSON limit.</td></tr>
         <tr><td>422</td><td>Subtitle output requires valid segment timestamps, or the local-file path is missing, not a regular file,
         unreadable, or not decodable (one answer for all, after the model and option checks).</td></tr>
-        <tr><td>429</td><td>Request queue is full.</td></tr>
+        <tr><td>429</td><td>Too many requests are running; nothing is queued, so retry after the Retry-After seconds.
+        Uploads, transcription, model and text work, requests with a JSON body, and unknown routes share {{MAX_WORK}} places.
+        Three other groups have {{MAX_SHORT}} places each: stopping dictation or the recorder; /docs and requests without a valid token; everything else.</td></tr>
         <tr><td>500</td><td>Unexpected server error.</td></tr>
         <tr><td>501</td><td>Requested translation is unavailable or unsupported.</td></tr>
         <tr><td>502</td><td>Translation did not preserve segment count, or the transcription provider rejected the request or its credentials.</td></tr>
