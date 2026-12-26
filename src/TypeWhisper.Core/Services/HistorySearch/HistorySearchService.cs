@@ -24,6 +24,16 @@ public sealed class HistorySearchService
     }
 
     /// <summary>
+    ///     Raised off the UI thread when the index has caught up with added or changed records, so the same search can
+    ///     find more.
+    /// </summary>
+    public event Action? IndexUpdated
+    {
+        add => _indexer.Updated += value;
+        remove => _indexer.Updated -= value;
+    }
+
+    /// <summary>
     ///     The records of <paramref name="records" /> that match <paramref name="query" />: those the index ranks, best
     ///     first, then the others that hold the query as written, in the order given. All records for a blank query.
     /// </summary>
@@ -39,6 +49,32 @@ public sealed class HistorySearchService
         var seen = found.Select(record => record.Id).ToHashSet(StringComparer.Ordinal);
         found.AddRange(records.Where(record => !seen.Contains(record.Id) && MatchesText(record, query)));
         return found;
+    }
+
+    /// <summary>The IDs of those of <paramref name="records" /> whose current text the index is still to take up.</summary>
+    public IReadOnlyCollection<string> AwaitingIndex(IEnumerable<TranscriptionRecord> records)
+    {
+        ArgumentNullException.ThrowIfNull(records);
+        if (!_indexer.IsEnabled)
+        {
+            return [];
+        }
+
+        try
+        {
+            var indexed = _index.ContentHashes();
+            return records
+                .Where(record => HistorySearchRecord.Indexes(record)
+                                 && (!indexed.TryGetValue(record.Id, out var hash)
+                                     || hash != HistorySearchRecord.HashOf(record)))
+                .Select(record => record.Id)
+                .ToArray();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _report("history-search.search-failed", ex);
+            return [];
+        }
     }
 
     /// <summary>Whether a record holds the query as written, ignoring case: the search History had before the index.</summary>

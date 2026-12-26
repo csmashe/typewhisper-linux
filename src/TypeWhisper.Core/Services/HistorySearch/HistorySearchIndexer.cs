@@ -65,6 +65,9 @@ public sealed class HistorySearchIndexer
     // Worker only: whether the running pass gave up, which its waiters learn. Unlike _stalled, no change clears it.
     private bool _passFailed;
 
+    // Worker only: whether records were written since Updated was last raised.
+    private bool _updated;
+
     // Worker only: the History clear the index last followed. Starts at none, so a clear before the first pass counts.
     private long _clears;
 
@@ -101,6 +104,12 @@ public sealed class HistorySearchIndexer
             Wake();
         };
     }
+
+    /// <summary>
+    ///     Raised on the worker once it rests after writing added or changed records, so an open search can run again.
+    ///     Removals are not announced: a search leaves removed records out by itself.
+    /// </summary>
+    public event Action? Updated;
 
     /// <summary>Whether searches may use the index: it is on and holds no text History has dropped.</summary>
     public bool IsEnabled => _enabled && !_stopped && !_deletionPending;
@@ -356,15 +365,37 @@ public sealed class HistorySearchIndexer
                 again = Stall();
             }
 
+            if (again)
+            {
+                continue;
+            }
+
             // Idle: nothing due, the index is off, a deletion waits for its next try, or the indexer gave up until the
             // next change. Its waiters learn which.
-            if (!again)
-            {
-                CompleteWaiters(pass, Failure());
-            }
+            RaiseUpdated();
+            CompleteWaiters(pass, Failure());
         }
 
         CompleteWaiters();
+    }
+
+    private void RaiseUpdated()
+    {
+        if (!_updated)
+        {
+            return;
+        }
+
+        _updated = false;
+        try
+        {
+            Updated?.Invoke();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // A subscriber's failure must not end the worker.
+            _report("history-search.updated-failed", ex);
+        }
     }
 
     // One step towards History as it is. Returns true when more work is due at once.
@@ -559,6 +590,7 @@ public sealed class HistorySearchIndexer
             {
                 _index.Upsert(batch);
                 _failures = 0;
+                _updated = true;
                 foreach (var record in batch)
                 {
                     _known[record.Id] = record.ContentHash;

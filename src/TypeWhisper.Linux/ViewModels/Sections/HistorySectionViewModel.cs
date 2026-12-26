@@ -42,6 +42,9 @@ public partial class HistorySectionViewModel : ObservableObject
     private readonly Func<string, CancellationToken, Task<TranscriptionRecord>>? _retry;
     private readonly HistorySearchService? _search;
     private readonly Dictionary<string, HistoryRecordRow> _rows = [];
+
+    // Edited while a search showed them: the index can't match their new text yet, so they keep their place until it can.
+    private readonly HashSet<string> _editedInSearch = new(StringComparer.Ordinal);
     private readonly HashSet<string> _selectedIds = new(StringComparer.Ordinal);
     private readonly SessionAudioFileService _sessionAudioFiles;
     private readonly Action<Action> _postToUi;
@@ -76,6 +79,9 @@ public partial class HistorySectionViewModel : ObservableObject
     // Suppresses RecordsChanged-triggered refresh while SaveEdit is mid-flight:
     // correction suggestions must be updated before rows are rebuilt.
     private bool _suppressRefresh;
+
+    // The index caught up while an entry was being edited.
+    private bool _refreshAfterEdit;
 
     public HistorySectionViewModel(
         IHistoryService history,
@@ -133,6 +139,11 @@ public partial class HistorySectionViewModel : ObservableObject
                 Dispatcher.UIThread.Post(Refresh);
             }
         };
+        if (_search is not null)
+        {
+            _search.IndexUpdated += () => _postToUi(OnSearchIndexUpdated);
+        }
+
         _audioPlayback.PlaybackStateChanged += () => Dispatcher.UIThread.Post(RefreshPlaybackState);
         // "All apps" and the date-group headers are computed text; the app filter also compares
         // against "All apps", so a stale label would stop matching after a language change.
@@ -393,6 +404,11 @@ public partial class HistorySectionViewModel : ObservableObject
     {
         var originalText = record.Record.FinalText;
 
+        if (_search is not null && IsSearching)
+        {
+            _editedInSearch.Add(record.Record.Id);
+        }
+
         _suppressRefresh = true;
         try
         {
@@ -559,6 +575,7 @@ public partial class HistorySectionViewModel : ObservableObject
 
     partial void OnSearchQueryChanged(string value)
     {
+        _editedInSearch.Clear();
         Refresh();
     }
 
@@ -680,7 +697,86 @@ public partial class HistorySectionViewModel : ObservableObject
             .Where(MatchesAppFilter)
             .OrderByDescending(record => record.Timestamp)
             .ToList();
-        return IsSearching ? Search(records) : records;
+        return IsSearching ? KeepEdited(Search(records), records) : records;
+    }
+
+    private IEnumerable<TranscriptionRecord> KeepEdited(
+        IReadOnlyList<TranscriptionRecord> found, List<TranscriptionRecord> records)
+    {
+        if (_editedInSearch.Count == 0)
+        {
+            return found;
+        }
+
+        var kept = found.ToList();
+        for (var i = 0; i < _filtered.Count; i++)
+        {
+            var id = _filtered[i].Id;
+            if (_editedInSearch.Contains(id)
+                && kept.All(record => record.Id != id)
+                && records.Find(record => record.Id == id) is { } edited)
+            {
+                kept.Insert(Math.Min(i, kept.Count), edited);
+            }
+        }
+
+        return kept;
+    }
+
+    private void OnSearchIndexUpdated()
+    {
+        // An update from before an edit was saved doesn't cover it, so that entry keeps its place.
+        if (_search is not null && _editedInSearch.Count > 0)
+        {
+            _editedInSearch.IntersectWith(
+                _search.AwaitingIndex(_history.Records.Where(record => _editedInSearch.Contains(record.Id))));
+        }
+
+        RefreshSearchResults();
+    }
+
+    // Rebuilding the list takes the focus from an entry, so it only happens when entries came or went, and not during
+    // an edit, whose end runs this again.
+    private void RefreshSearchResults()
+    {
+        _refreshAfterEdit = false;
+        if (!IsSearching)
+        {
+            return;
+        }
+
+        if (Groups.Any(group => group.Entries.Any(row => row.IsEditing)))
+        {
+            _refreshAfterEdit = true;
+            return;
+        }
+
+        if (GetVisibleRecords().Select(record => record.Id).ToHashSet(StringComparer.Ordinal)
+            .SetEquals(_filtered.Select(record => record.Id)))
+        {
+            return;
+        }
+
+        var shown = _shownCount;
+        Refresh();
+        while (_shownCount < shown && HasMore)
+        {
+            AppendNextPage();
+        }
+
+        OnPropertyChanged(nameof(HasMore));
+    }
+
+    // Posted, because an edit also ends while the entries are walked to collapse them.
+    internal void OnEditEnded()
+    {
+        if (!_refreshAfterEdit)
+        {
+            return;
+        }
+
+        _refreshAfterEdit = false;
+        _postToUi(RefreshSearchResults);
     }
 
     private IReadOnlyList<TranscriptionRecord> Search(IReadOnlyList<TranscriptionRecord> records) =>
@@ -696,8 +792,9 @@ public partial class HistorySectionViewModel : ObservableObject
     {
         RebuildAppFilter();
 
+        var visible = GetVisibleRecords().ToList();
         _filtered.Clear();
-        _filtered.AddRange(GetVisibleRecords());
+        _filtered.AddRange(visible);
         var ids = _history.Records.Select(record => record.Id).ToHashSet(StringComparer.Ordinal);
         _selectedIds.IntersectWith(ids);
         foreach (var id in _rows.Keys.Where(id => !ids.Contains(id)).ToList())
@@ -1112,6 +1209,10 @@ public partial class HistoryRecordRow : ObservableObject
     partial void OnIsEditingChanged(bool value)
     {
         NotifyExpansionStateChanged();
+        if (!value)
+        {
+            _owner.OnEditEnded();
+        }
     }
 
     partial void OnIsInspectorVisibleChanged(bool value)

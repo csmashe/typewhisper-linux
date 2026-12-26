@@ -794,6 +794,194 @@ public sealed class HistorySectionViewModelTests : IDisposable
         Assert.True(Assert.Single(rows, row => row.Record.Id == target.Id).IsExpanded);
     }
 
+    // The index writes a change only when the test asks for it, which then runs what the page queued meanwhile.
+    private Task WithIndexedSearch(HistoryService history, Func<HistorySectionViewModel, Func<Task>, Task> test) =>
+        WithIndexedSearch(history, (sut, indexWrites, runPosted) => test(sut, async () =>
+        {
+            await indexWrites();
+            runPosted();
+        }));
+
+    private async Task WithIndexedSearch(
+        HistoryService history, Func<HistorySectionViewModel, Func<Task>, Action, Task> test)
+    {
+        using var index = new HistorySearchIndex(Path.Join(_tempDir, HistorySearchIndex.DirectoryName));
+        var indexer = new HistorySearchIndexer(history, index, (_, _) => { }, null, TimeSpan.FromMinutes(5),
+            TimeSpan.FromMilliseconds(20), TimeSpan.Zero);
+        var posted = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        try
+        {
+            indexer.Start();
+            await indexer.WaitForQueuedWorkAsync();
+            var sut = CreateViewModel(history, CreateDictionaryService(), postToUi: posted.Enqueue,
+                search: new HistorySearchService(index, indexer, (_, _) => { }));
+            await test(sut, () => indexer.WaitForQueuedWorkAsync(), () =>
+            {
+                while (posted.TryDequeue(out var action))
+                {
+                    action();
+                }
+            });
+        }
+        finally
+        {
+            await indexer.StopAsync();
+        }
+    }
+
+    private static string[] ShownIds(HistorySectionViewModel sut) =>
+        sut.Groups.SelectMany(group => group.Entries).Select(row => row.Record.Id).ToArray();
+
+    [Fact]
+    public async Task SaveEdit_KeepsTheEntryInPlaceInASearchUntilTheIndexHasIt()
+    {
+        var history = CreateHistoryService();
+        var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var older = CreateRecord("The walrus sang near the harbour", timestamp: start);
+        // Its raw text never matches, so only the edited text decides.
+        var edited = CreateRecord("The walrus sang near the harbour", raw: "Inaudible", timestamp: start.AddMinutes(1));
+        var newer = CreateRecord("The walrus sang near the harbour", timestamp: start.AddMinutes(2));
+        foreach (var record in new[] { older, edited, newer })
+        {
+            history.AddRecord(record);
+        }
+
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            string[] order = [newer.Id, edited.Id, older.Id];
+            Assert.Equal(order, ShownIds(sut));
+            var row = sut.Groups[0].Entries[1];
+
+            row.StartEditCommand.Execute(null);
+            row.EditText += " today";
+            row.SaveEditCommand.Execute(null);
+
+            Assert.Equal(order, ShownIds(sut));
+            await indexCatchesUp();
+            Assert.Equal(order, ShownIds(sut));
+
+            // Text that no longer matches leaves once the index has it.
+            row.StartEditCommand.Execute(null);
+            row.EditText = "Something else";
+            row.SaveEditCommand.Execute(null);
+            Assert.Equal(order, ShownIds(sut));
+            await indexCatchesUp();
+            Assert.Equal([newer.Id, older.Id], ShownIds(sut));
+        });
+    }
+
+    [Fact]
+    public async Task OpenSearch_ShowsANewEntryOnceTheIndexHasIt()
+    {
+        var history = CreateHistoryService();
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var added = CreateRecord("The walrus sang near the harbour");
+            history.AddRecord(added);
+            Assert.Empty(ShownIds(sut));
+
+            await indexCatchesUp();
+
+            Assert.Equal([added.Id], ShownIds(sut));
+        });
+    }
+
+    [Fact]
+    public async Task OpenSearch_WaitsForAnEditToEndBeforeItShowsNewEntries()
+    {
+        var history = CreateHistoryService();
+        var first = CreateRecord("The walrus sang near the harbour");
+        history.AddRecord(first);
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var group = Assert.Single(sut.Groups);
+            var row = Assert.Single(group.Entries);
+            row.StartEditCommand.Execute(null);
+            row.EditText = "Unsaved harbour";
+            var added = CreateRecord("The walrus sang near the harbour again");
+            history.AddRecord(added);
+
+            await indexCatchesUp();
+
+            Assert.Same(group, Assert.Single(sut.Groups));
+            Assert.Equal("Unsaved harbour", row.EditText);
+            row.CancelEditCommand.Execute(null);
+            await indexCatchesUp();
+            Assert.Equal(2, ShownIds(sut).Length);
+            Assert.Contains(added.Id, ShownIds(sut));
+        });
+    }
+
+    [Fact]
+    public async Task OpenSearch_LeavesTheListAloneWhenTheIndexChangesNothingInIt()
+    {
+        var history = CreateHistoryService();
+        history.AddRecord(CreateRecord("The walrus sang near the harbour"));
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var group = Assert.Single(sut.Groups);
+
+            history.AddRecord(CreateRecord("Weather report"));
+            await indexCatchesUp();
+
+            Assert.Same(group, Assert.Single(sut.Groups));
+        });
+    }
+
+    [Fact]
+    public async Task SaveEdit_KeepsTheEntryWhenAnIndexUpdateFromBeforeTheEditArrivesAfterIt()
+    {
+        var history = CreateHistoryService();
+        var edited = CreateRecord("The walrus sang near the harbour", raw: "Inaudible");
+        history.AddRecord(edited);
+        await WithIndexedSearch(history, async (sut, indexWrites, runPosted) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var row = Assert.Single(Assert.Single(sut.Groups).Entries);
+            history.AddRecord(CreateRecord("Weather report"));
+            await indexWrites();
+
+            row.StartEditCommand.Execute(null);
+            row.EditText += " today";
+            row.SaveEditCommand.Execute(null);
+            runPosted();
+
+            Assert.Equal([edited.Id], ShownIds(sut));
+            await indexWrites();
+            runPosted();
+            Assert.Equal([edited.Id], ShownIds(sut));
+        });
+    }
+
+    [Fact]
+    public async Task OpenSearch_ShowsNewEntriesAfterAnotherEntryEndsTheEditByExpanding()
+    {
+        var history = CreateHistoryService();
+        var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        history.AddRecord(CreateRecord("The walrus sang near the harbour", timestamp: start));
+        history.AddRecord(CreateRecord("The walrus sang near the harbour", timestamp: start.AddMinutes(1)));
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var rows = sut.Groups[0].Entries.ToArray();
+            rows[0].IsExpanded = true;
+            rows[0].StartEditCommand.Execute(null);
+            history.AddRecord(CreateRecord("The walrus sang near the harbour again", timestamp: start.AddMinutes(2)));
+            await indexCatchesUp();
+
+            rows[1].IsExpanded = true;
+            await indexCatchesUp();
+
+            Assert.Equal(3, ShownIds(sut).Length);
+            Assert.True(rows[1].IsExpanded);
+            Assert.False(rows[0].IsEditing);
+        });
+    }
+
     [Fact]
     public async Task RevealRecord_ClearsASearchThatRanksTheEntryPastWhatTheTimelineShows()
     {

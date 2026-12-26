@@ -909,6 +909,27 @@ public sealed class HistorySearchServiceTests : IDisposable
         Assert.Empty(Found("meeting"));
         Assert.Equal(["a"], Found("weather"));
     }
+
+    [Fact]
+    public async Task OnlyRecordsWhoseTextTheIndexIsStillToTakeUpAwaitIt()
+    {
+        _history.Replace(
+            HistorySearchTestData.Record("a", "budget meeting"),
+            HistorySearchTestData.Record("failed", "budget") with { Status = TranscriptionRecordStatus.TranscriptionFailed });
+        // Not started, the index takes nothing up.
+        Assert.Empty(_search.AwaitingIndex(_history.Records));
+        _indexer.Start();
+        await _indexer.WaitForQueuedWorkAsync();
+        Assert.Empty(_search.AwaitingIndex(_history.Records));
+
+        _busy = true;
+        _history.Replace(
+            HistorySearchTestData.Record("a", "weather report"),
+            HistorySearchTestData.Record("b", "new"),
+            HistorySearchTestData.Record("failed", "budget") with { Status = TranscriptionRecordStatus.TranscriptionFailed });
+
+        Assert.Equal(["a", "b"], _search.AwaitingIndex(_history.Records));
+    }
 }
 
 internal static class HistorySearchTestData
