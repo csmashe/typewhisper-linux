@@ -917,10 +917,10 @@ public sealed class HistorySearchServiceTests : IDisposable
             HistorySearchTestData.Record("a", "budget meeting"),
             HistorySearchTestData.Record("failed", "budget") with { Status = TranscriptionRecordStatus.TranscriptionFailed });
         // Not started, the index takes nothing up.
-        Assert.Empty(_search.AwaitingIndex(_history.Records));
+        Assert.Empty(_search.AwaitingIndex(_history.Records)!);
         _indexer.Start();
         await _indexer.WaitForQueuedWorkAsync();
-        Assert.Empty(_search.AwaitingIndex(_history.Records));
+        Assert.Empty(_search.AwaitingIndex(_history.Records)!);
 
         _busy = true;
         _history.Replace(
@@ -929,6 +929,56 @@ public sealed class HistorySearchServiceTests : IDisposable
             HistorySearchTestData.Record("failed", "budget") with { Status = TranscriptionRecordStatus.TranscriptionFailed });
 
         Assert.Equal(["a", "b"], _search.AwaitingIndex(_history.Records));
+    }
+
+    [Fact]
+    public async Task AnUnreadableIndexCannotTellWhatAwaitsIt()
+    {
+        if (Environment.UserName == "root")
+        {
+            return;
+        }
+
+        _history.Replace(HistorySearchTestData.Record("a", "budget"));
+        _indexer.Start();
+        await _indexer.WaitForQueuedWorkAsync();
+        _index.Close();
+        var file = Path.Join(_root, HistorySearchIndex.DirectoryName, HistorySearchIndex.FileName);
+        File.SetUnixFileMode(file, UnixFileMode.None);
+        try
+        {
+            Assert.Null(_search.AwaitingIndex(_history.Records));
+        }
+        finally
+        {
+            File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
+    [Fact]
+    public async Task AnIndexTurnedOffForRepeatedDamageAnnouncesThatNothingAwaitsIt()
+    {
+        _history.Replace(HistorySearchTestData.Record("a", "budget"));
+        _indexer.Start();
+        await _indexer.WaitForQueuedWorkAsync();
+        var updates = 0;
+        // ReSharper disable once AccessToModifiedClosure -- the handler counts updates while the test runs.
+        _indexer.Updated += () => Interlocked.Increment(ref updates);
+        var file = Path.Join(_root, HistorySearchIndex.DirectoryName, HistorySearchIndex.FileName);
+
+        // Three damaged files are built again, the fourth turns the index off.
+        for (var damaged = 1; damaged <= 4; damaged++)
+        {
+            Assert.True(_indexer.IsEnabled);
+            _index.Close();
+            await File.WriteAllBytesAsync(file, Encoding.ASCII.GetBytes(new string('x', 8192)));
+            Assert.Empty(_index.ContentHashes());
+            await _indexer.WaitForQueuedWorkAsync();
+            Assert.Equal(damaged, Volatile.Read(ref updates));
+        }
+
+        Assert.False(_indexer.IsEnabled);
+        Assert.Empty(_search.AwaitingIndex(_history.Records)!);
     }
 }
 

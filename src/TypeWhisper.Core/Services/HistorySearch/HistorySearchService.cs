@@ -51,13 +51,21 @@ public sealed class HistorySearchService
         return found;
     }
 
-    /// <summary>The IDs of those of <paramref name="records" /> whose current text the index is still to take up.</summary>
-    public IReadOnlyCollection<string> AwaitingIndex(IEnumerable<TranscriptionRecord> records)
+    /// <summary>
+    ///     The IDs of those of <paramref name="records" /> whose current text the index is still to take up: none when
+    ///     the index is off, null when the index cannot tell right now.
+    /// </summary>
+    public IReadOnlyCollection<string>? AwaitingIndex(IEnumerable<TranscriptionRecord> records)
     {
         ArgumentNullException.ThrowIfNull(records);
-        if (!_indexer.IsEnabled)
+        if (_indexer.IsOff)
         {
             return [];
+        }
+
+        if (!_indexer.IsEnabled)
+        {
+            return null;
         }
 
         try
@@ -73,7 +81,7 @@ public sealed class HistorySearchService
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             _report("history-search.search-failed", ex);
-            return [];
+            return null;
         }
     }
 

@@ -404,7 +404,7 @@ public partial class HistorySectionViewModel : ObservableObject
     {
         var originalText = record.Record.FinalText;
 
-        if (_search is not null && IsSearching)
+        if (_search is not null && IsSearching && HistorySearchRecord.Indexes(record.Record))
         {
             _editedInSearch.Add(record.Record.Id);
         }
@@ -413,6 +413,7 @@ public partial class HistorySectionViewModel : ObservableObject
         try
         {
             _history.UpdateRecord(record.Record.Id, newText);
+            ReleaseIndexedEdits();
 
             var suggestions = CorrectionSuggestionService.GenerateSuggestions(originalText, newText);
             if (_settings.Current.AutoAddDictionaryCorrections)
@@ -708,12 +709,13 @@ public partial class HistorySectionViewModel : ObservableObject
             return found;
         }
 
-        var kept = found.ToList();
+        // An edited entry the plain search still finds comes after the ranked ones, so it moves back too.
+        var moved = _filtered.Select(record => record.Id).Where(_editedInSearch.Contains).ToHashSet(StringComparer.Ordinal);
+        var kept = found.Where(record => !moved.Contains(record.Id)).ToList();
         for (var i = 0; i < _filtered.Count; i++)
         {
             var id = _filtered[i].Id;
-            if (_editedInSearch.Contains(id)
-                && kept.All(record => record.Id != id)
+            if (moved.Remove(id)
                 && records.Find(record => record.Id == id) is { } edited)
             {
                 kept.Insert(Math.Min(i, kept.Count), edited);
@@ -725,14 +727,19 @@ public partial class HistorySectionViewModel : ObservableObject
 
     private void OnSearchIndexUpdated()
     {
-        // An update from before an edit was saved doesn't cover it, so that entry keeps its place.
-        if (_search is not null && _editedInSearch.Count > 0)
-        {
-            _editedInSearch.IntersectWith(
-                _search.AwaitingIndex(_history.Records.Where(record => _editedInSearch.Contains(record.Id))));
-        }
-
+        ReleaseIndexedEdits();
         RefreshSearchResults();
+    }
+
+    // An index update from before an edit was saved doesn't cover it, so that entry keeps its place, as do all while
+    // the index can't tell.
+    private void ReleaseIndexedEdits()
+    {
+        if (_editedInSearch.Count > 0
+            && _search?.AwaitingIndex(_history.Records.Where(record => _editedInSearch.Contains(record.Id))) is { } waiting)
+        {
+            _editedInSearch.IntersectWith(waiting);
+        }
     }
 
     // Rebuilding the list takes the focus from an entry, so it only happens when entries came or went, and not during

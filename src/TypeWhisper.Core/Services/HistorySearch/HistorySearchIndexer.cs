@@ -65,7 +65,7 @@ public sealed class HistorySearchIndexer
     // Worker only: whether the running pass gave up, which its waiters learn. Unlike _stalled, no change clears it.
     private bool _passFailed;
 
-    // Worker only: whether records were written since Updated was last raised.
+    // Worker only: whether records were written or the index was turned off since Updated was last raised.
     private bool _updated;
 
     // Worker only: the History clear the index last followed. Starts at none, so a clear before the first pass counts.
@@ -106,13 +106,16 @@ public sealed class HistorySearchIndexer
     }
 
     /// <summary>
-    ///     Raised on the worker once it rests after writing added or changed records, so an open search can run again.
-    ///     Removals are not announced: a search leaves removed records out by itself.
+    ///     Raised on the worker once it rests after writing added or changed records or turning the index off, so an
+    ///     open search can run again. Removals are not announced: a search leaves removed records out by itself.
     /// </summary>
     public event Action? Updated;
 
     /// <summary>Whether searches may use the index: it is on and holds no text History has dropped.</summary>
     public bool IsEnabled => _enabled && !_stopped && !_deletionPending;
+
+    /// <summary>Whether the index takes nothing up: it was not started, was turned off for this run or has stopped.</summary>
+    public bool IsOff => !_enabled || _stopped;
 
     /// <summary>
     ///     Starts building the index, or keeping an existing one in step, after the startup delay or with the first
@@ -433,6 +436,7 @@ public sealed class HistorySearchIndexer
             {
                 // The index stays off for this run, and no file is left that it would no longer keep in step.
                 _enabled = false;
+                _updated = true;
                 RequestDeletion();
                 return true;
             }

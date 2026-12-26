@@ -1,4 +1,5 @@
 using System.Runtime.Serialization;
+using System.Runtime.Versioning;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Core.Services.HistorySearch;
@@ -955,6 +956,121 @@ public sealed class HistorySectionViewModelTests : IDisposable
             runPosted();
             Assert.Equal([edited.Id], ShownIds(sut));
         });
+    }
+
+    private static void EditFirst(HistorySectionViewModel sut, string text)
+    {
+        var row = sut.Groups[0].Entries[0];
+        row.StartEditCommand.Execute(null);
+        row.EditText = text;
+        row.SaveEditCommand.Execute(null);
+    }
+
+    [Fact]
+    public async Task SaveEdit_DropsAFailedEntryThatNoLongerMatchesAtOnce()
+    {
+        var history = CreateHistoryService();
+        history.AddRecord(CreateRecord("The walrus sang", raw: "Inaudible") with
+        {
+            Status = TranscriptionRecordStatus.ProcessingFailed,
+        });
+        await WithIndexedSearch(history, (sut, _) =>
+        {
+            sut.SearchQuery = "walrus";
+            Assert.Single(ShownIds(sut));
+
+            EditFirst(sut, "Something else");
+
+            Assert.Empty(ShownIds(sut));
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public async Task SaveEdit_KeepsTheEntryInPlaceWhenItsNewTextStillHoldsTheQuery()
+    {
+        var history = CreateHistoryService();
+        var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var older = CreateRecord("The walrus sang", timestamp: start);
+        var edited = CreateRecord("The walrus sang", raw: "Inaudible", timestamp: start.AddMinutes(1));
+        history.AddRecord(older);
+        history.AddRecord(edited);
+        await WithIndexedSearch(history, (sut, _) =>
+        {
+            sut.SearchQuery = "walrus";
+            string[] order = [edited.Id, older.Id];
+            Assert.Equal(order, ShownIds(sut));
+
+            EditFirst(sut, "The walrus sang today");
+
+            Assert.Equal(order, ShownIds(sut));
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    [SupportedOSPlatform("linux")]
+    public async Task SaveEdit_KeepsTheEntryWhileTheIndexWaitsToBeDeleted()
+    {
+        // File modes do not stop root.
+        if (Environment.UserName == "root")
+        {
+            return;
+        }
+
+        var history = CreateHistoryService();
+        var edited = CreateRecord("The walrus sang near the harbour", raw: "Inaudible");
+        history.AddRecord(edited);
+        var directory = Path.Join(_tempDir, HistorySearchIndex.DirectoryName);
+        var file = Path.Join(directory, HistorySearchIndex.FileName);
+        await WithIndexedSearch(history, async (sut, indexWrites, runPosted) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var removed = CreateRecord("Weather report");
+            history.AddRecord(removed);
+            await indexWrites();
+            File.SetUnixFileMode(file, UnixFileMode.UserRead);
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            try
+            {
+                history.DeleteRecord(removed.Id);
+                await Assert.ThrowsAsync<InvalidOperationException>(indexWrites);
+
+                EditFirst(sut, "Something else");
+                runPosted();
+
+                Assert.Equal([edited.Id], ShownIds(sut));
+            }
+            finally
+            {
+                // The file first: once the folder is writable, the indexer may delete it.
+                File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+
+            await indexWrites();
+            runPosted();
+            Assert.Empty(ShownIds(sut));
+        });
+    }
+
+    [Fact]
+    public async Task SaveEdit_DropsAnEntryThatNoLongerMatchesAtOnceWhenTheIndexIsOff()
+    {
+        var history = CreateHistoryService();
+        history.AddRecord(CreateRecord("The walrus sang", raw: "Inaudible"));
+        using var index = new HistorySearchIndex(Path.Join(_tempDir, HistorySearchIndex.DirectoryName));
+        // Never started, as when the index could not be opened.
+        var indexer = new HistorySearchIndexer(history, index, (_, _) => { });
+        await history.EnsureLoadedAsync();
+        var sut = CreateViewModel(history, CreateDictionaryService(),
+            search: new HistorySearchService(index, indexer, (_, _) => { }));
+        sut.SearchQuery = "walrus";
+        Assert.Single(ShownIds(sut));
+
+        EditFirst(sut, "Something else");
+
+        Assert.Empty(ShownIds(sut));
     }
 
     [Fact]
