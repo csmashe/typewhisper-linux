@@ -2,7 +2,7 @@
   "id": "com.typewhisper.claude",
   "name": "Claude",
   "version": "1.1.0",
-  "minHostVersion": "0.19.0",
+  "minHostVersion": "0.21.0",
   "author": "TypeWhisper",
   "description": "Anthropic Claude LLM for prompt processing",
   "networkAccess": "network",
