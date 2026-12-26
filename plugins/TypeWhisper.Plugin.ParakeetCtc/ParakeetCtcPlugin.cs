@@ -8,6 +8,8 @@ namespace TypeWhisper.Plugin.ParakeetCtc;
 public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
 {
     private static readonly TimeSpan s_idleUnload = TimeSpan.FromMinutes(10);
+    // Audio evaluated on each side of the candidates, so there are other words to judge the speech by.
+    private const int ContextSamples = 2 * 16000;
     private readonly TimeSpan _idleUnload;
     private readonly Func<string, NemoCtcModel> _modelFactory;
     private readonly Func<HttpClient, CtcModelAssets> _assetsFactory;
@@ -278,12 +280,15 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         Trace(
             $"candidates count={candidates.Count} similarityRejected={similarityRejected} timingRejected={timingRejected} bestSimilarity={bestSimilarity:R} termLimit=256 candidateLimit=64"
         );
+        var words = TimedWords(request.Text, aligned);
+        var ordered = candidates.OrderBy(c => c.From).Take(64).ToArray();
         // Cache one bounded emission window at a time; long recordings do not
         // allocate an unbounded [time, vocabulary] matrix.
         int cachedStart = -1,
             cachedEnd = -1;
         CtcEmission? emission = null;
-        foreach (var candidate in candidates.OrderBy(c => c.From).Take(64))
+        var followsSpeech = false;
+        foreach (var candidate in ordered)
         {
             cancellation.ThrowIfCancellationRequested();
             var start = Math.Max(0, (int)((candidate.From - .5) * 16000));
@@ -298,21 +303,45 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
             }
             if (start < cachedStart || end > cachedEnd || emission is null)
             {
-                cachedStart = start;
-                cachedEnd = Math.Min(request.Audio.Length, start + 16000 * 30);
+                cachedStart = Math.Max(
+                    0,
+                    Math.Max((int)(candidate.From * 16000) - ContextSamples, end - 16000 * 30)
+                );
+                // Stop after the last candidate that fits, so a later one doesn't change this one's context.
+                var limit = cachedStart + 16000 * 30;
+                var lastTo = ordered
+                    .Where(c =>
+                        c.From >= candidate.From
+                        && Math.Min(request.Audio.Length, (c.To + .5) * 16000) <= limit
+                    )
+                    .Max(c => c.To);
+                cachedEnd = (int)Math.Min(
+                    Math.Min(request.Audio.Length, limit),
+                    lastTo * 16000 + ContextSamples
+                );
                 emission = _model!.Evaluate(
                     request.Audio.Slice(cachedStart, cachedEnd - cachedStart),
                     cancellation
                 );
+                var wordScores = words
+                    .Where(w => w.From * 16000 >= cachedStart && w.To * 16000 <= cachedEnd)
+                    .Select(w => ScoreIn(emission, w.From, w.To, w.Text, false))
+                    .Where(double.IsFinite)
+                    .ToArray();
+                followsSpeech = CtcBiasPolicy.FollowsSpeech(wordScores);
+                Trace($"window start={cachedStart} end={cachedEnd} words={wordScores.Length} followsSpeech={followsSpeech}");
             }
-            var from = (int)((start - cachedStart) / 16000d / emission.FrameSeconds);
-            var to = (int)Math.Ceiling((end - cachedStart) / 16000d / emission.FrameSeconds);
-            var preferred = Score(emission, from, to, candidate.Term, true, cancellation);
-            var original = Score(emission, from, to, candidate.Original, false, cancellation);
-            var bonus = CtcBiasPolicy.Bonus(preferred.Tokens);
-            var accepted = CtcBiasPolicy.Accept(original.Score, preferred.Score, preferred.Tokens);
+            var preferred = ScoreIn(emission, candidate.From, candidate.To, candidate.Term, true);
+            var original = ScoreIn(emission, candidate.From, candidate.To, candidate.Original, false);
+            var accepted = CtcBiasPolicy.Accept(
+                original,
+                preferred,
+                candidate.Similarity,
+                candidate.MatchingLetters,
+                followsSpeech
+            );
             Trace(
-                $"candidate start={candidate.Start} length={candidate.Length} originalScore={original.Score:R} preferredScore={preferred.Score:R} tokens={preferred.Tokens} bonus={bonus:R} accepted={accepted}"
+                $"candidate start={candidate.Start} length={candidate.Length} originalScore={original:R} preferredScore={preferred:R} similarity={candidate.Similarity:R} matchingLetters={candidate.MatchingLetters} accepted={accepted}"
             );
             if (accepted)
                 proposals.Add(
@@ -321,13 +350,23 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
                         candidate.Length,
                         candidate.Term,
                         candidate.Similarity,
-                        preferred.Score + bonus - original.Score
+                        preferred - original
                     )
                 );
         }
         var selected = SelectReplacements(proposals);
         Trace($"plugin-finish replacements={selected.Count}");
         return new VocabularyRescoreResult(request.RecordingId, selected);
+        // The words' own times plus half a second on each side, in frames of the cached window.
+        double ScoreIn(CtcEmission window, double from, double to, string value, bool variants) =>
+            Score(
+                window,
+                (int)((Math.Max(0, from - .5) - cachedStart / 16000d) / window.FrameSeconds),
+                (int)Math.Ceiling((to + .5 - cachedStart / 16000d) / window.FrameSeconds),
+                value,
+                variants,
+                cancellation
+            );
         void Trace(string message) =>
             _host?.Log(PluginLogLevel.Info, $"{request.RecordingId} {message}");
         VocabularyRescoreResult Skip(string reason)
@@ -337,7 +376,7 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         }
     }
 
-    private (double Score, int Tokens) Score(
+    private double Score(
         CtcEmission emission,
         int from,
         int to,
@@ -352,26 +391,35 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         var encodings = variants
             ? new[] { _tokenizer!.Encode(value), _tokenizer!.Encode(value, false) }
             : new[] { _tokenizer!.Encode(value) };
-        return encodings
-            .Select(tokens =>
-                (
-                    Score: CtcVocabularyScorer.Score(
-                        emission,
-                        tokens,
-                        _tokenizer!.BlankId,
-                        from,
-                        to,
-                        cancellation
-                    ),
-                    Tokens: tokens.Length
-                )
-            )
-            .OrderByDescending(result => result.Score)
-            .First();
+        return encodings.Max(tokens =>
+            CtcVocabularyScorer.Score(emission, tokens, _tokenizer!.BlankId, from, to, cancellation)
+        );
     }
 
     [GeneratedRegex(@"[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*")]
     private static partial Regex WordRegex();
+
+    // Both lists are in text order, so one pass finds each word's tokens.
+    private static List<(string Text, double From, double To)> TimedWords(
+        string text,
+        List<(int Start, int End, double From, double To)> aligned
+    )
+    {
+        var words = new List<(string, double, double)>();
+        var first = 0;
+        foreach (Match word in WordRegex().Matches(text))
+        {
+            var end = word.Index + word.Length;
+            while (first < aligned.Count && aligned[first].End <= word.Index)
+                first++;
+            var last = first;
+            while (last < aligned.Count && aligned[last].Start < end)
+                last++;
+            if (last > first)
+                words.Add((word.Value, aligned[first].From, aligned[last - 1].To));
+        }
+        return words;
+    }
 
     internal static string SpokenForm(string value) =>
         value.Replace('-', ' ').Replace('–', ' ').Replace('—', ' ');
@@ -421,7 +469,8 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         string Original,
         double From,
         double To,
-        double Similarity
+        double Similarity,
+        int MatchingLetters
     );
 
     private readonly record struct Window(int Start, int End, string Original, string Letters);
@@ -510,7 +559,8 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
                         original,
                         times[0].From,
                         times[^1].To,
-                        similarity
+                        similarity,
+                        (int)Math.Round(similarity * Math.Max(letters.Length, termLetters.Length))
                     )
                 );
             }

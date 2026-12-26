@@ -569,7 +569,7 @@
   "Dictation.TargetLanguage": "Target language",
   "Dictation.TranscribeShortQuietClips": "Transcribe short or quiet clips",
   "Dictation.UpdatedStrategy": "Updated insertion strategy for {0}.",
-  "Dictionary.AcousticBoostingHint": "Checks dictionary terms against the audio with the Parakeet CTC model after local Parakeet transcriptions. Requires the Parakeet CTC Vocabulary plugin (Plugins section); replaces text-only boosting while active.",
+  "Dictionary.AcousticBoostingHint": "Checks dictionary terms against the audio with the Parakeet CTC model after local Parakeet transcriptions. In languages other than English, only longer terms spelled almost like the recognized word are corrected. Requires the Parakeet CTC Vocabulary plugin (Plugins section); replaces text-only boosting while active.",
   "Dictionary.AcousticBoostingStatusActive": "Active with the local Parakeet model.",
   "Dictionary.AcousticBoostingStatusEngine": "Inactive: requires a local Parakeet model, Ultra or TDT (current: {0}).",
   "Dictionary.AcousticBoostingStatusNoPlugin": "Parakeet CTC Vocabulary plugin is not enabled.",
