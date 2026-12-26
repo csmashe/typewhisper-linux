@@ -200,6 +200,15 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
 
     internal WatchFolderRun? CurrentRun => _currentRun;
 
+    /// <summary>How long a file must go unwritten before it counts as complete.</summary>
+    internal TimeSpan QuietTime { get; init; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>The same when writers can't be seen, such as on a network drive.</summary>
+    internal TimeSpan UnknownWriterQuietTime { get; init; } = TimeSpan.FromSeconds(30);
+
+    internal Func<string, WatchFolderWriterCheck> CheckWriters { get; init; } =
+        WatchFolderSourceFile.CheckWriters;
+
     public IReadOnlyList<WatchFolderHistoryItem> History => ReadHistory().ToArray();
 
     public void Dispose()
@@ -489,6 +498,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
 
         try
         {
+            // ReSharper disable once DefaultStringComparerUsage -- the order users see in their file manager.
             foreach (
                 var filePath in Directory
                     .EnumerateFiles(folderPath)
@@ -523,13 +533,16 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             return;
         }
 
-        var fingerprint = CreateFingerprint(fullPath);
-        if (fingerprint is null || IsKnownFingerprint(run, fingerprint))
+        if (
+            WatchFolderFileVersion.TryRead(fullPath) is not { } version
+            || IsKnownFingerprint(run, CreateFingerprint(fullPath, version))
+        )
         {
             return;
         }
 
-        if (!run.QueuedFiles.TryAdd(fullPath, 0))
+        // The quiet time starts here, so it also runs while another file is being transcribed.
+        if (!run.QueuedFiles.TryAdd(fullPath, new PendingFile(version, Stopwatch.GetTimestamp())))
         {
             return;
         }
@@ -546,32 +559,92 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
     private async Task ProcessQueueAsync(WatchFolderRun run)
     {
         var ct = run.CancellationSource.Token;
-        while (!ct.IsCancellationRequested)
+        try
         {
-            if (!run.PendingFiles.TryDequeue(out var filePath))
+            while (!ct.IsCancellationRequested)
             {
-                try
+                // A file that isn't complete goes to the back, so it doesn't hold up the others.
+                // One timestamp per pass keeps files that arrived together in order.
+                var now = Stopwatch.GetTimestamp();
+                for (
+                    var remaining = run.PendingFiles.Count;
+                    remaining > 0 && run.PendingFiles.TryDequeue(out var filePath);
+                    remaining--
+                )
                 {
-                    await Task.Delay(500, ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
+                    ct.ThrowIfCancellationRequested();
+                    if (!IsCompleteOrGone(run, filePath, now, out var completeFile))
+                    {
+                        run.PendingFiles.Enqueue(filePath);
+                        continue;
+                    }
+
+                    run.QueuedFiles.TryRemove(filePath, out _);
+                    if (completeFile is null)
+                    {
+                        continue;
+                    }
+
+                    await ProcessFileAsync(run, filePath, completeFile.Value, ct);
+                    now = Stopwatch.GetTimestamp();
                 }
 
-                continue;
-            }
-
-            run.QueuedFiles.TryRemove(filePath, out _);
-            try
-            {
-                await ProcessFileAsync(run, filePath, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
+                await Task.Delay(500, ct);
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Stopped.
+        }
+    }
+
+    /// <summary>
+    ///     Returns <see langword="false" /> while the file may still be being written.
+    ///     <paramref name="completeFile" /> is set only when the file is complete.
+    /// </summary>
+    private bool IsCompleteOrGone(
+        WatchFolderRun run,
+        string filePath,
+        long now,
+        out CompleteFile? completeFile
+    )
+    {
+        completeFile = null;
+        if (WatchFolderFileVersion.TryRead(filePath) is not { } current)
+        {
+            return true;
+        }
+
+        if (!run.QueuedFiles.TryGetValue(filePath, out var pending) || pending.Version != current)
+        {
+            run.QueuedFiles[filePath] = new PendingFile(current, now);
+            return false;
+        }
+
+        var quietTime = Stopwatch.GetElapsedTime(pending.QuietSince, now);
+        if (quietTime < QuietTime)
+        {
+            return false;
+        }
+
+        var writers = CheckWriters(filePath);
+        if (writers.State is WatchFolderWriterState.Writing)
+        {
+            run.QueuedFiles[filePath] = pending with { QuietSince = now };
+            return false;
+        }
+
+        if (
+            (writers.State is WatchFolderWriterState.Unknown && quietTime < UnknownWriterQuietTime)
+            // Read again: a writer may have finished between the first reading and the check.
+            || WatchFolderFileVersion.TryRead(filePath) != current
+        )
+        {
+            return false;
+        }
+
+        completeFile = new CompleteFile(current, writers.Status);
+        return true;
     }
 
     private async Task ObserveWorkerAsync(WatchFolderRun run, Task worker, string workerName)
@@ -678,12 +751,13 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
     private async Task ProcessFileAsync(
         WatchFolderRun run,
         string filePath,
+        CompleteFile completeFile,
         CancellationToken ct
     )
     {
         filePath = Path.GetFullPath(filePath);
         var fileName = Path.GetFileName(filePath);
-        string? fingerprint = null;
+        var fingerprint = CreateFingerprint(filePath, completeFile.Version);
         string? committedOutputPath = null;
         if (!_activeFiles.TryAdd(filePath, run))
         {
@@ -695,22 +769,20 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             // Inside the try so a throwing state notification still runs the finally that
             // releases this run's reservation; _activeFiles is never cleared on stop.
             SetCurrentlyProcessing(run, fileName);
-            await WaitForFileReadyAsync(filePath, ct);
             ct.ThrowIfCancellationRequested();
-            if (!IsRunCurrentAndLive(run))
+            if (!IsRunCurrentAndLive(run) || IsKnownFingerprint(run, fingerprint))
             {
                 return;
             }
 
-            fingerprint = CreateFingerprint(filePath);
-            if (fingerprint is null || IsKnownFingerprint(run, fingerprint))
-            {
-                return;
-            }
-
-            var result = await TranscribeWithReadinessRetryAsync(run, filePath, ct);
+            var result = await TranscribeWithReadinessRetryAsync(
+                run,
+                filePath,
+                completeFile,
+                ct
+            );
             ct.ThrowIfCancellationRequested();
-            if (!IsRunCurrentAndLive(run))
+            if (result is null || !IsRunCurrentAndLive(run))
             {
                 return;
             }
@@ -771,7 +843,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
 
             committedOutputPath = outputPath;
 
-            string? sourceDeletionError = null;
+            string? sourceKeptReason = null;
             if (run.Options.DeleteSource)
             {
                 // The export write ignores the token; re-check so a Stop that lands mid-commit
@@ -784,11 +856,11 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
 
                 try
                 {
-                    File.Delete(filePath);
+                    sourceKeptReason = DeleteSource(filePath, completeFile.Status);
                 }
                 catch (Exception ex)
                 {
-                    sourceDeletionError =
+                    sourceKeptReason =
                         $"Transcribed, but the source file could not be deleted: {ex.Message}";
                     Debug.WriteLine($"WatchFolder source deletion failed: {ex}");
                 }
@@ -810,7 +882,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
                     ProcessedAtUtc = DateTime.UtcNow,
                     OutputPath = outputPath,
                     Success = true,
-                    ErrorMessage = sourceDeletionError,
+                    ErrorMessage = sourceKeptReason,
                 }
             );
         }
@@ -830,11 +902,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
                 return;
             }
 
-            if (fingerprint is not null)
-            {
-                AddFailedFingerprint(run, fingerprint);
-            }
-
+            AddFailedFingerprint(run, fingerprint);
             AddHistory(
                 run,
                 new WatchFolderHistoryItem
@@ -857,14 +925,30 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         }
     }
 
-    private async Task<WatchFolderTranscriptionResult> TranscribeWithReadinessRetryAsync(
+    /// <returns>
+    ///     <see langword="null" /> when the file changed or is being written to. The next scan
+    ///     queues it again.
+    /// </returns>
+    private async Task<WatchFolderTranscriptionResult?> TranscribeWithReadinessRetryAsync(
         WatchFolderRun run,
         string filePath,
+        CompleteFile completeFile,
         CancellationToken ct
     )
     {
         for (var attempt = 1; ; attempt++)
         {
+            ct.ThrowIfCancellationRequested();
+            var writers = CheckWriters(filePath);
+            if (
+                writers.State is WatchFolderWriterState.Writing
+                || writers.Status != completeFile.Status
+                || WatchFolderFileVersion.TryRead(filePath) != completeFile.Version
+            )
+            {
+                return null;
+            }
+
             try
             {
                 return await run.TranscribeHandler(
@@ -880,7 +964,6 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
                     s_readinessRetryBaseDelay.Ticks * multiplier
                 );
                 await _readinessRetryDelay(delay, ct);
-                ct.ThrowIfCancellationRequested();
             }
         }
     }
@@ -1149,82 +1232,29 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         }
     }
 
-    private static async Task WaitForFileReadyAsync(string path, CancellationToken ct)
+    /// <returns>Why the file was kept, or <see langword="null" />.</returns>
+    private static string? DeleteSource(string filePath, WatchFolderFileStatus? status)
     {
-        // Poll until size+mtime are stable across two 250 ms reads and exclusive
-        // open succeeds — guards against files still being written by a recorder
-        // or copy. Up to 40 × 250 ms = 10 s before giving up.
-        long? previousLength = null;
-        DateTime? previousWrite = null;
-        var stableReads = 0;
-
-        for (var i = 0; i < 40; i++)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            if (!File.Exists(path))
-            {
-                throw new FileNotFoundException("Watch folder file no longer exists.", path);
-            }
-
-            try
-            {
-                var info = new FileInfo(path);
-                await using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
-                var currentLength = info.Length;
-                var currentWrite = info.LastWriteTimeUtc;
-
-                if (previousLength == currentLength && previousWrite == currentWrite)
-                {
-                    stableReads++;
-                }
-                else
-                {
-                    stableReads = 0;
-                }
-
-                if (stableReads >= 1)
-                {
-                    return;
-                }
-
-                previousLength = currentLength;
-                previousWrite = currentWrite;
-            }
-            catch (IOException)
-            {
-                stableReads = 0;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                stableReads = 0;
-            }
-
-            await Task.Delay(250, ct);
-        }
-
-        throw new IOException("Watch folder file is still being written.");
-    }
-
-    private static string? CreateFingerprint(string path)
-    {
-        // path+size+mtime is cheaper than a content hash for large audio files
-        // and is stable once the file stops changing.
-        try
-        {
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-
-            var info = new FileInfo(path);
-            return $"{Path.GetFullPath(path)}|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
-        }
-        catch (Exception ex)
-            when (ex is IOException or UnauthorizedAccessException or FileNotFoundException)
+        if (!File.Exists(filePath))
         {
             return null;
         }
+
+        if (status is null)
+        {
+            return Loc.Instance["FileTranscription.SourceKeptUnknownWriter"];
+        }
+
+        return WatchFolderSourceFile.TryDelete(filePath, status.Value)
+            ? null
+            : Loc.Instance["FileTranscription.SourceKeptChanged"];
+    }
+
+    private static string CreateFingerprint(string path, WatchFolderFileVersion version)
+    {
+        // path+size+mtime is cheaper than a content hash for large audio files
+        // and is stable once the file stops changing.
+        return $"{Path.GetFullPath(path)}|{version.Length}|{version.LastWriteTicks}";
     }
 
     private void OnStateChanged()
@@ -1260,6 +1290,13 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
     }
 
+    internal readonly record struct PendingFile(WatchFolderFileVersion Version, long QuietSince);
+
+    private readonly record struct CompleteFile(
+        WatchFolderFileVersion Version,
+        WatchFolderFileStatus? Status
+    );
+
     internal sealed class WatchFolderRun
     {
         private int _cancellationSourceDisposed;
@@ -1294,7 +1331,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         internal FileSystemWatcher Watcher { get; }
         internal ConcurrentQueue<string> PendingFiles { get; } = [];
 
-        internal ConcurrentDictionary<string, byte> QueuedFiles { get; } = new(
+        internal ConcurrentDictionary<string, PendingFile> QueuedFiles { get; } = new(
             StringComparer.Ordinal
         );
 

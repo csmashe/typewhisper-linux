@@ -701,6 +701,8 @@
   "FileTranscription.Result": "Resultado",
   "FileTranscription.SameAsWatchFolder": "Igual que la carpeta vigilada",
   "FileTranscription.SelectFiles": "Seleccionar archivos...",
+  "FileTranscription.SourceKeptChanged": "Transcrito. El archivo de origen se conservó porque otro programa lo modificó o aún lo tenía abierto para escritura.",
+  "FileTranscription.SourceKeptUnknownWriter": "Transcrito. El archivo de origen se conservó porque TypeWhisper no puede saber si otro programa sigue escribiendo en él. Esto ocurre en unidades de red y con archivos de otro usuario.",
   "FileTranscription.Start": "Iniciar",
   "FileTranscription.Stop": "Detener",
   "FileTranscription.Stopped": "Detenido",

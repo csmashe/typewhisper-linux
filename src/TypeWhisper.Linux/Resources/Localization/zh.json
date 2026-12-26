@@ -701,6 +701,8 @@
   "FileTranscription.Result": "结果",
   "FileTranscription.SameAsWatchFolder": "与监视文件夹相同",
   "FileTranscription.SelectFiles": "选择文件...",
+  "FileTranscription.SourceKeptChanged": "转录完成。已保留源文件，因为其他程序更改了该文件，或仍以写入方式打开它。",
+  "FileTranscription.SourceKeptUnknownWriter": "转录完成。已保留源文件，因为 TypeWhisper 无法判断其他程序是否仍在写入该文件。网络驱动器上的文件和属于其他用户的文件会出现这种情况。",
   "FileTranscription.Start": "开始",
   "FileTranscription.Stop": "停止",
   "FileTranscription.Stopped": "已停止",

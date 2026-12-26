@@ -1,6 +1,7 @@
 // ReSharper disable MethodSupportsCancellation -- every WaitAsync here uses only a test-guard timeout; there is no ambient cancellation token to pass.
 // ReSharper disable MethodHasAsyncOverload -- synchronous File.Read/WriteAllText is deliberate in these test assertions; the async overload would only add await noise with no benefit off the hot path.
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
@@ -13,9 +14,7 @@ namespace TypeWhisper.Linux.Tests;
 
 public sealed class WatchFolderServiceTests : IDisposable
 {
-    private readonly string _tempDir = TestPaths.CreateTempDirectory(
-        "TypeWhisper.WatchFolderServiceTests"
-    );
+    private readonly string _tempDir = CreateLocalTempDirectory();
 
     public void Dispose()
     {
@@ -27,6 +26,26 @@ public sealed class WatchFolderServiceTests : IDisposable
         {
             // Best-effort temp cleanup.
         }
+    }
+
+    // In a container the temp folder can be on a file system where writers can't be seen, and
+    // files then wait 30 seconds. /dev/shm is a tmpfs, where they can.
+    private static string CreateLocalTempDirectory()
+    {
+        var directory = TestPaths.CreateTempDirectory("TypeWhisper.WatchFolderServiceTests");
+        var probe = Path.Join(directory, "probe");
+        File.WriteAllBytes(probe, []);
+        var state = WatchFolderSourceFile.CheckWriters(probe).State;
+        File.Delete(probe);
+        if (state is WatchFolderWriterState.None)
+        {
+            return directory;
+        }
+
+        TestPaths.DeleteDirectory(directory);
+        return Directory
+            .CreateDirectory(Path.Join("/dev/shm", $"TypeWhisper.Tests-{Guid.NewGuid():N}"))
+            .FullName;
     }
 
     [Fact]
@@ -1779,6 +1798,401 @@ public sealed class WatchFolderServiceTests : IDisposable
             }
 
             await service.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Start_WhileRecordingIsStillOpen_TranscribesItOnceWhenClosedWithoutHoldingUpOthers()
+    {
+        var (watchPath, options) = CreateDeletingFolder("open-recording");
+        var recordingPath = Path.Join(watchPath, "a-recording.wav");
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "open-recording-data"));
+        var heard = new HeardFiles(service);
+
+        // A separate program, because .NET locks the files it writes and most recorders don't.
+        var startInfo = new ProcessStartInfo("sh") { RedirectStandardInput = true };
+        startInfo.ArgumentList.Add("-c");
+        startInfo.ArgumentList.Add("exec cat > \"$1\"");
+        startInfo.ArgumentList.Add("sh");
+        startInfo.ArgumentList.Add(recordingPath);
+        using var recorder = Process.Start(startInfo)!;
+        await using (var recording = recorder.StandardInput.BaseStream)
+        {
+            await recording.WriteAsync(new byte[] { 1, 2, 3 });
+            await recording.FlushAsync();
+            File.WriteAllBytes(Path.Join(watchPath, "b-finished.wav"), [1]);
+            service.Start(options, heard.HearAsync);
+
+            await heard.WaitForProcessedAsync(1);
+            await Task.Delay(1000);
+            Assert.Equal([("b-finished.wav", 1L)], heard.Files);
+
+            await recording.WriteAsync(new byte[] { 4, 5, 6 });
+        }
+
+        await recorder.WaitForExitAsync();
+        await heard.WaitForProcessedAsync(2);
+
+        Assert.Equal([("b-finished.wav", 1L), ("a-recording.wav", 6L)], heard.Files);
+        Assert.All(service.History, item => Assert.True(item.Success, item.ErrorMessage));
+        Assert.Empty(Directory.EnumerateFiles(watchPath));
+    }
+
+    [Fact]
+    public async Task Start_WhenWriterKeepsReopeningTheFile_TranscribesItOnce()
+    {
+        var (watchPath, options) = CreateDeletingFolder("reopened");
+        var path = Path.Join(watchPath, "copy.wav");
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "reopened-data"));
+        var heard = new HeardFiles(service);
+        File.WriteAllBytes(path, [1]);
+        service.Start(options, heard.HearAsync);
+
+        for (var i = 0; i < 4; i++)
+        {
+            await Task.Delay(1000);
+            await using var stream = new FileStream(path, FileMode.Append);
+            stream.WriteByte(1);
+        }
+
+        await heard.WaitForProcessedAsync(1);
+
+        Assert.Equal([("copy.wav", 5L)], heard.Files);
+        Assert.Empty(Directory.EnumerateFiles(watchPath));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessFile_WhenSourceIsReplacedDuringTranscription_KeepsAndTranscribesTheNewOne(
+        bool byRename
+    )
+    {
+        var (watchPath, options) = CreateDeletingFolder("replaced");
+        var path = Path.Join(watchPath, "voice.wav");
+        File.WriteAllBytes(path, [1]);
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "replaced-data"));
+        var heard = new HeardFiles(service);
+        service.Start(
+            options,
+            (request, ct) =>
+            {
+                var result = heard.HearAsync(request, ct);
+                if (heard.Files.Count > 1)
+                {
+                    return result;
+                }
+
+                if (byRename)
+                {
+                    var stagedPath = Path.Join(_tempDir, "staged.wav");
+                    File.WriteAllBytes(stagedPath, [1, 2]);
+                    File.Move(stagedPath, path, overwrite: true);
+                }
+                else
+                {
+                    File.WriteAllBytes(path, [1, 2]);
+                }
+
+                return result;
+            }
+        );
+
+        await heard.WaitForProcessedAsync(2);
+
+        Assert.Equal([("voice.wav", 1L), ("voice.wav", 2L)], heard.Files);
+        Assert.True(service.History[1].ShowsWarning);
+        Assert.Null(service.History[0].ErrorMessage);
+        Assert.Empty(Directory.EnumerateFiles(watchPath));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessFile_WhenReplacementHasSameSizeAndTime_KeepsIt(bool byRename)
+    {
+        var (watchPath, options) = CreateDeletingFolder("lookalike");
+        var path = Path.Join(watchPath, "voice.wav");
+        File.WriteAllBytes(path, [1]);
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "lookalike-data"));
+        var heard = new HeardFiles(service);
+        service.Start(
+            options,
+            (request, ct) =>
+            {
+                var time = File.GetLastWriteTimeUtc(path);
+                var newPath = byRename ? Path.Join(_tempDir, "lookalike.wav") : path;
+                File.WriteAllBytes(newPath, [2]);
+                File.SetLastWriteTimeUtc(newPath, time);
+                File.Move(newPath, path, overwrite: true);
+                return heard.HearAsync(request, ct);
+            }
+        );
+
+        await heard.WaitForProcessedAsync(1);
+
+        Assert.True(Assert.Single(service.History).ShowsWarning);
+        Assert.Equal([2], File.ReadAllBytes(path));
+        Assert.Single(Directory.EnumerateFiles(watchPath));
+    }
+
+    [Fact]
+    public void TryDelete_WhenNameIsTakenOverTwice_KeepsBothFiles()
+    {
+        var path = Path.Join(_tempDir, "voice.wav");
+        var secondPath = Path.Join(_tempDir, "second.tmp");
+        File.WriteAllBytes(path, [1]);
+        File.WriteAllBytes(secondPath, [2]);
+        var status = WatchFolderSourceFile.CheckWriters(path).Status!.Value;
+
+        var deleted = WatchFolderSourceFile.TryDelete(
+            path,
+            status,
+            currentPath =>
+            {
+                if (currentPath == path)
+                {
+                    File.Move(secondPath, path, overwrite: true);
+                }
+                else
+                {
+                    File.WriteAllBytes(path, [3]);
+                }
+            }
+        );
+
+        Assert.False(deleted);
+        Assert.Equal([3], File.ReadAllBytes(path));
+        Assert.Equal([2], File.ReadAllBytes(Path.Join(_tempDir, "voice (1).wav")));
+        Assert.Equal(2, Directory.EnumerateFiles(_tempDir).Count());
+    }
+
+    [Fact]
+    public async Task TryDelete_WhenAProgramOpensTheFileMeanwhile_RestoresItForThatProgram()
+    {
+        var path = Path.Join(_tempDir, "voice.wav");
+        File.WriteAllBytes(path, [1]);
+        var status = WatchFolderSourceFile.CheckWriters(path).Status!.Value;
+        Task? writer = null;
+
+        var deleted = WatchFolderSourceFile.TryDelete(
+            path,
+            status,
+            currentPath =>
+            {
+                if (currentPath != path)
+                {
+                    return;
+                }
+
+                // Opening waits for the lease to be released.
+                writer = Task.Run(() =>
+                {
+                    using var stream = new FileStream(path, FileMode.Append);
+                    stream.WriteByte(2);
+                });
+                Assert.True(
+                    SpinWait.SpinUntil(
+                        () => IsLeaseBreaking(status.Inode),
+                        TimeSpan.FromSeconds(15)
+                    )
+                );
+            }
+        );
+        await writer!.WaitAsync(TimeSpan.FromSeconds(15));
+
+        Assert.False(deleted);
+        Assert.Equal([1, 2], File.ReadAllBytes(path));
+        Assert.Single(Directory.EnumerateFiles(_tempDir));
+        return;
+
+        // The kernel lists the lease this way once a program is waiting to open the file.
+        static bool IsLeaseBreaking(ulong inode)
+        {
+            return File.ReadLines("/proc/locks")
+                .Any(line => line.Contains("BREAKING") && line.Contains($":{inode} "));
+        }
+    }
+
+    [Fact]
+    public async Task ProcessFile_WhenWritersCannotBeSeen_WaitsLongerAndKeepsTheSource()
+    {
+        var (watchPath, options) = CreateDeletingFolder("unknown-writer");
+        var path = Path.Join(watchPath, "voice.wav");
+        File.WriteAllBytes(path, [1]);
+        var unknownWriterQuietTime = TimeSpan.FromSeconds(3);
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "unknown-writer-data"))
+        {
+            QuietTime = TimeSpan.Zero,
+            UnknownWriterQuietTime = unknownWriterQuietTime,
+            CheckWriters = CannotTell,
+        };
+        var heard = new HeardFiles(service);
+        service.Start(options, heard.HearAsync);
+
+        await Task.Delay(1500);
+        Assert.Empty(heard.Files);
+        await heard.WaitForProcessedAsync(1);
+
+        Assert.True(Assert.Single(service.History).ShowsWarning);
+        Assert.True(File.Exists(path));
+        return;
+
+        static WatchFolderWriterCheck CannotTell(string _)
+        {
+            return new WatchFolderWriterCheck(WatchFolderWriterState.Unknown, null);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessFile_WhenFileChangesWhileWaitingForTheEngine_TranscribesOnlyTheFinalOne(
+        bool sameSizeAndTime
+    )
+    {
+        var (watchPath, options) = CreateDeletingFolder("changed-in-backoff");
+        var path = Path.Join(watchPath, "voice.wav");
+        File.WriteAllBytes(path, [1]);
+        var time = File.GetLastWriteTimeUtc(path);
+        var changedAt = 0L;
+        var quietTime = TimeSpan.Zero;
+        await using var service = new WatchFolderService(
+            Path.Join(_tempDir, "changed-in-backoff-data"),
+            readinessRetryDelay: async (_, ct) =>
+            {
+                await File.WriteAllBytesAsync(path, sameSizeAndTime ? [2] : [1, 2], ct);
+                if (sameSizeAndTime)
+                {
+                    File.SetLastWriteTimeUtc(path, time);
+                }
+
+                changedAt = Stopwatch.GetTimestamp();
+            }
+        );
+        var heard = new HeardFiles(service);
+        var attempts = 0;
+        service.Start(
+            options,
+            (request, ct) =>
+            {
+                if (Interlocked.Increment(ref attempts) == 1)
+                {
+                    throw new WatchFolderNotReadyException("The engine is loading.");
+                }
+
+                quietTime = Stopwatch.GetElapsedTime(changedAt);
+                return heard.HearAsync(request, ct);
+            }
+        );
+
+        await heard.WaitForProcessedAsync(1);
+
+        Assert.Equal([("voice.wav", sameSizeAndTime ? 1L : 2L)], heard.Files);
+        Assert.Null(Assert.Single(service.History).ErrorMessage);
+        Assert.True(quietTime >= service.QuietTime, $"Transcribed {quietTime} after the change.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessFile_WhenFileChangesDuringTheStateNotification_TranscribesOnlyTheFinalOne(
+        bool staysOpen
+    )
+    {
+        var watchPath = Path.Join(_tempDir, "changed-in-notification-watch");
+        var dataPath = Path.Join(_tempDir, "changed-in-notification-data");
+        Directory.CreateDirectory(watchPath);
+        var path = Path.Join(watchPath, "voice.wav");
+        File.WriteAllBytes(path, [1]);
+        await using var service = new WatchFolderService(dataPath);
+        var heard = new HeardFiles(service);
+        var writer = new TaskCompletionSource<FileStream>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        service.StateChanged += (_, _) =>
+        {
+            // ReSharper disable once AccessToDisposedClosure -- DisposeAsync drains the worker that raises this.
+            if (service.CurrentlyProcessing is null || writer.Task.IsCompleted)
+            {
+                return;
+            }
+
+            var stream = new FileStream(path, FileMode.Append);
+            if (!staysOpen)
+            {
+                stream.WriteByte(2);
+                stream.Dispose();
+            }
+
+            writer.SetResult(stream);
+        };
+        service.Start(
+            CreateOptions(watchPath, Path.Join(_tempDir, "changed-in-notification-output")),
+            heard.HearAsync
+        );
+
+        await using (var stream = await writer.Task.WaitAsync(TimeSpan.FromSeconds(15)))
+        {
+            if (staysOpen)
+            {
+                await Task.Delay(1000);
+                Assert.Empty(heard.Files);
+                stream.WriteByte(2);
+            }
+        }
+
+        await heard.WaitForProcessedAsync(1);
+
+        Assert.Equal([("voice.wav", 2L)], heard.Files);
+        Assert.Null(Assert.Single(service.History).ErrorMessage);
+        Assert.Equal(
+            [CreateTestFingerprint(path)],
+            ReadFingerprints(Path.Join(dataPath, "watch-folder-processed.json"))
+        );
+    }
+
+    private (string WatchPath, WatchFolderOptions Options) CreateDeletingFolder(string name)
+    {
+        var watchPath = Path.Join(_tempDir, $"{name}-watch");
+        Directory.CreateDirectory(watchPath);
+        return (
+            watchPath,
+            CreateOptions(watchPath, Path.Join(_tempDir, $"{name}-output"), deleteSource: true)
+        );
+    }
+
+    /// <summary>Records the size of every file the engine was given.</summary>
+    private sealed class HeardFiles
+    {
+        private readonly SemaphoreSlim _processed = new(0);
+        private int _awaited;
+
+        public HeardFiles(WatchFolderService service)
+        {
+            service.FileProcessed += (_, _) => _processed.Release();
+        }
+
+        public ConcurrentQueue<(string Name, long Length)> Files { get; } = new();
+
+        public Task<WatchFolderTranscriptionResult> HearAsync(
+            WatchFolderTranscriptionRequest request,
+            CancellationToken ct
+        )
+        {
+            ct.ThrowIfCancellationRequested();
+            Files.Enqueue(
+                (Path.GetFileName(request.FilePath), new FileInfo(request.FilePath).Length)
+            );
+            return Task.FromResult(CreateResult(request));
+        }
+
+        public async Task WaitForProcessedAsync(int total)
+        {
+            for (; _awaited < total; _awaited++)
+            {
+                Assert.True(await _processed.WaitAsync(TimeSpan.FromSeconds(15)));
+            }
         }
     }
 

@@ -701,6 +701,8 @@
   "FileTranscription.Result": "Ergebnis",
   "FileTranscription.SameAsWatchFolder": "Wie Watch-Ordner",
   "FileTranscription.SelectFiles": "Dateien auswählen...",
+  "FileTranscription.SourceKeptChanged": "Transkribiert. Die Quelldatei wurde behalten, weil ein anderes Programm sie geändert oder noch zum Schreiben geöffnet hatte.",
+  "FileTranscription.SourceKeptUnknownWriter": "Transkribiert. Die Quelldatei wurde behalten, weil TypeWhisper nicht erkennen kann, ob ein anderes Programm noch in sie schreibt. Das ist bei Netzlaufwerken und bei Dateien anderer Benutzer der Fall.",
   "FileTranscription.Start": "Start",
   "FileTranscription.Stop": "Stoppen",
   "FileTranscription.Stopped": "Gestoppt",
