@@ -52,6 +52,13 @@ internal static class JsonControlProtocol
 
     public const string StateInjecting = "injecting";
 
+    /// <summary>The <c>canceled</c> values: what a <c>record.cancel</c> stopped.</summary>
+    public const string CanceledNone = "none";
+
+    public const string CanceledRecording = "recording";
+    public const string CanceledProcessing = "processing";
+    public const string CanceledRetry = "retry";
+
     public const string ErrUnknownCommand = "unknown-command";
     public const string ErrUnsupportedVersion = "unsupported-version";
     public const string ErrMalformed = "malformed-request";
@@ -80,6 +87,17 @@ internal static class JsonControlProtocol
     {
         return JsonSerializer.Serialize(
             new ActionResponse { Version = CurrentVersion, Ok = true, Prev = prev, State = state },
+            JsonOptions
+        );
+    }
+
+    public static string SerializeCancel(string prev, string state, string canceled)
+    {
+        return JsonSerializer.Serialize(
+            new ActionResponse
+            {
+                Version = CurrentVersion, Ok = true, Prev = prev, State = state, Canceled = canceled,
+            },
             JsonOptions
         );
     }
@@ -134,6 +152,9 @@ internal static class JsonControlProtocol
 
         [JsonPropertyName("prev")]
         public string? Prev { get; set; }
+
+        [JsonPropertyName("canceled")]
+        public string? Canceled { get; set; }
 
         [JsonPropertyName("error")]
         public string? Error { get; set; }

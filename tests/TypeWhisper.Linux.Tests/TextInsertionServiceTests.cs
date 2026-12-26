@@ -5023,6 +5023,27 @@ public sealed class TextInsertionServiceTests
         );
     }
 
+    [Theory]
+    [InlineData("line one\nline two", 1)]
+    [InlineData("line one\nline two", 2)]
+    [InlineData("abcdefghijklmnop", 1)]
+    public async Task LinuxTextInsertionPlatform_Typing_StopsBetweenOperationsWhenCanceled(string text, int typedBefore)
+    {
+        var runner = new RecordingProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "hyprland", false, false),
+            runner.Run
+        );
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => platform.TypeTextAsync(text, false, () =>
+        {
+            if (runner.Calls.Count == typedBefore)
+                throw new OperationCanceledException();
+        }));
+
+        Assert.Equal(typedBefore, runner.Calls.Count);
+    }
+
     [Fact]
     public async Task LinuxTextInsertionPlatform_UnicodeOnlyTyping_SkipsYdotoolWhenWtypeFails()
     {
