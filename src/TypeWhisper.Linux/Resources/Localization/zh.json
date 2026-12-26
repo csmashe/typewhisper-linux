@@ -247,6 +247,8 @@
   "Common.Refresh": "刷新",
   "Common.Remove": "移除",
   "Common.RemoveIntegration": "移除集成",
+  "Common.Replace": "替换",
+  "Common.ReplaceFileConfirm": "要替换“{0}”吗？该文件已存在，其当前内容将会丢失。",
   "Common.Revert": "还原",
   "Common.Save": "保存",
   "Common.SearchPlaceholder": "搜索...",

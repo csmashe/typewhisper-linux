@@ -247,6 +247,8 @@
   "Common.Refresh": "Aktualisieren",
   "Common.Remove": "Entfernen",
   "Common.RemoveIntegration": "Integration entfernen",
+  "Common.Replace": "Ersetzen",
+  "Common.ReplaceFileConfirm": "„{0}“ ersetzen? Die Datei ist bereits vorhanden, und ihr aktueller Inhalt geht verloren.",
   "Common.Revert": "Zurücksetzen",
   "Common.Save": "Speichern",
   "Common.SearchPlaceholder": "Suchen...",

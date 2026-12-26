@@ -247,6 +247,8 @@
   "Common.Refresh": "Refresh",
   "Common.Remove": "Remove",
   "Common.RemoveIntegration": "Remove integration",
+  "Common.Replace": "Replace",
+  "Common.ReplaceFileConfirm": "Replace “{0}”? The file already exists, and its current contents will be lost.",
   "Common.Revert": "Revert",
   "Common.Save": "Save",
   "Common.SearchPlaceholder": "Search...",

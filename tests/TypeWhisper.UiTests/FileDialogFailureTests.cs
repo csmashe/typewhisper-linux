@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.Versioning;
+using System.Text;
 using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
@@ -11,6 +12,7 @@ using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.Linux.Views;
 using TypeWhisper.Linux.Views.Sections;
@@ -116,10 +118,22 @@ public sealed class FileDialogFailureTests(UiSession ui)
         var handler = operation.EndsWith("import", StringComparison.Ordinal) ? "OnImport" : "OnExport";
 
         var opened = new List<Window>();
-        using var subscription = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) => opened.Add(window));
+        using var subscription = Window.WindowOpenedEvent.AddClassHandler<Window>((shown, _) =>
+        {
+            // The app asks before replacing a file; agree as the user would.
+            if (shown is MessageDialogWindow && shown.FindControl<Button>("OkButton") is { } button
+                && Equals(button.Content, Loc.Instance["Common.Replace"]))
+            {
+                Dispatcher.UIThread.Post(() => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)));
+                return;
+            }
+
+            opened.Add(shown);
+        });
         var window = new Window { Content = section };
         try
         {
+            UiTestApp.SetMainWindow(window);
             window.Show();
             section.GetType()
                 .GetMethod(handler, BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -144,6 +158,7 @@ public sealed class FileDialogFailureTests(UiSession ui)
         finally
         {
             window.Close();
+            UiTestApp.SetMainWindow(null);
         }
     }
 
@@ -151,7 +166,8 @@ public sealed class FileDialogFailureTests(UiSession ui)
     {
         try
         {
-            return File.ReadAllText(path) == expected;
+            // Reading locks the file and could make the app's write fail, so wait for the length first.
+            return new FileInfo(path).Length == Encoding.UTF8.GetByteCount(expected) && File.ReadAllText(path) == expected;
         }
         catch (UnauthorizedAccessException)
         {
