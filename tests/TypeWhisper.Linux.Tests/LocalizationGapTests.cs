@@ -50,6 +50,11 @@ public sealed class LocalizationGapTests : IDisposable
         var profile = TranslationTargetLabels.ProfileOptions().ToList();
         Assert.Equal("Globale Einstellung verwenden", profile.Single(o => o.Code is null).DisplayName);
         Assert.Equal("Keine Übersetzung", profile.Single(o => o.Code == "").DisplayName);
+        Assert.All([profile, TranslationTargetLabels.GlobalOptions().ToList()], options =>
+        {
+            Assert.Equal("日本語 (nur mit LLM)", options.Single(o => o.Code == "ja").DisplayName);
+            Assert.Equal("Français", options.Single(o => o.Code == "fr").DisplayName);
+        });
     }
 
     [Fact]

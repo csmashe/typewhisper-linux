@@ -7,6 +7,7 @@ using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Core.Translation;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.PluginSDK;
 
@@ -26,6 +27,8 @@ public sealed class TranslationService : ITranslationService, IDisposable
         + "with unchanged integer id values and translated nonempty text values. "
         + "Each object must have only id and text. Do not merge, split, omit or add entries. "
         + "Do not include Markdown fences or commentary.";
+
+    private const int MaxOutputTokens = 200;
 
     private static int s_onnxResolverRegistered;
     private readonly SemaphoreSlim _downloadSemaphore = new(1, 1);
@@ -77,9 +80,11 @@ public sealed class TranslationService : ITranslationService, IDisposable
         var llmProvider = GetConfiguredTranslationProvider();
         if (llmProvider is null)
         {
+            ThrowIfLlmRequired(targetLang);
             // Local Marian ONNX inference never leaves the machine, so there is no
             // provider call to record — the raw≠final diff already shows the change.
-            return await TranslateLocalAsync(text, sourceLang, targetLang, ct);
+            return await TranslateLocalAsync(text, sourceLang, targetLang, ct)
+                ?? throw new UnusableTranslationException(sourceLang, targetLang);
         }
 
         var model = llmProvider.SupportedModels[0].Id;
@@ -92,7 +97,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         return translated;
     }
 
-    public async Task<IReadOnlyList<string>> TranslateSegmentsAsync(
+    public async Task<IReadOnlyList<string?>> TranslateSegmentsAsync(
         IReadOnlyList<string> texts,
         string sourceLang,
         string targetLang,
@@ -123,7 +128,8 @@ public sealed class TranslationService : ITranslationService, IDisposable
             );
         }
 
-        var translated = new List<string>(texts.Count);
+        ThrowIfLlmRequired(targetLang);
+        var translated = new List<string?>(texts.Count);
         foreach (var text in texts)
         {
             ct.ThrowIfCancellationRequested();
@@ -134,6 +140,14 @@ public sealed class TranslationService : ITranslationService, IDisposable
         }
 
         return translated;
+    }
+
+    private static void ThrowIfLlmRequired(string targetLang)
+    {
+        if (TranslationModelInfo.NeedsLlmProvider(targetLang))
+        {
+            throw new InvalidOperationException(Loc.Instance["Translation.JapaneseNeedsLlm"]);
+        }
     }
 
     private ILlmProviderRole? GetConfiguredTranslationProvider()
@@ -178,7 +192,8 @@ public sealed class TranslationService : ITranslationService, IDisposable
         return provenance;
     }
 
-    private async Task<string> TranslateLocalAsync(
+    // Null when the model produced no usable translation.
+    private async Task<string?> TranslateLocalAsync(
         string text,
         string sourceLang,
         string targetLang,
@@ -203,6 +218,10 @@ public sealed class TranslationService : ITranslationService, IDisposable
             {
                 var first = await GetOrLoadModelAsync(sourceLang, "en", ct);
                 var english = await Task.Run(() => RunInference(first, text), ct);
+                if (english is null)
+                {
+                    return null;
+                }
 
                 var second = await GetOrLoadModelAsync("en", targetLang, ct);
                 return await Task.Run(() => RunInference(second, english), ct);
@@ -342,7 +361,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
     ///     have no KV cache, so each step re-attends the full history (O(n²)),
     ///     which is acceptable for short speech sentences.
     /// </summary>
-    private static string RunInference(LoadedTranslationModel model, string text)
+    private static string? RunInference(LoadedTranslationModel model, string text)
     {
         var inputIds = model.Tokenizer.Encode(text);
         var seqLen = inputIds.Length;
@@ -365,7 +384,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
             encoderResults[0].Value as DenseTensor<float>
             ?? throw new InvalidOperationException("Encoder output is not a float tensor.");
 
-        var maxTokens = Math.Min(model.Config.MaxLength, 200);
+        var maxTokens = Math.Min(model.Config.MaxLength, MaxOutputTokens);
         var decodedIds = new List<int> { model.Config.DecoderStartTokenId };
 
         for (var step = 0; step < maxTokens; step++)
@@ -390,20 +409,10 @@ public sealed class TranslationService : ITranslationService, IDisposable
 
             var vocabSize = logits.Dimensions[2];
             var lastTokenOffset = (decoderLength - 1) * vocabSize;
-            var bestId = 0;
-            var bestValue = float.NegativeInfinity;
-
-            for (var i = 0; i < vocabSize; i++)
-            {
-                var candidate = logits.Buffer.Span[lastTokenOffset + i];
-                if (candidate <= bestValue)
-                {
-                    continue;
-                }
-
-                bestValue = candidate;
-                bestId = i;
-            }
+            var bestId = SelectNextToken(
+                logits.Buffer.Span.Slice(lastTokenOffset, vocabSize),
+                model.Config
+            );
 
             if (bestId == model.Config.EosTokenId)
             {
@@ -413,7 +422,38 @@ public sealed class TranslationService : ITranslationService, IDisposable
             decodedIds.Add(bestId);
         }
 
-        return model.Tokenizer.Decode(decodedIds.ToArray().AsSpan(1));
+        var outputIds = decodedIds.ToArray().AsSpan(1);
+        var translated = model.Tokenizer.Decode(outputIds);
+        return IsUsableTranslation(translated, outputIds) ? translated : null;
+    }
+
+    // Some models return nothing ("OK" to Vietnamese) or repeat one token up to the limit
+    // ("Hi" to Chinese). Reaching the limit with varied text is a long translation, not a loop.
+    internal static bool IsUsableTranslation(string translated, ReadOnlySpan<int> outputIds)
+    {
+        const int loopLength = 20;
+        return !string.IsNullOrWhiteSpace(translated)
+            && (outputIds.Length < MaxOutputTokens
+                || outputIds[^loopLength..].ContainsAnyExcept(outputIds[^1]));
+    }
+
+    internal static int SelectNextToken(ReadOnlySpan<float> logits, MarianConfig config)
+    {
+        var bestId = 0;
+        var bestValue = float.NegativeInfinity;
+
+        for (var i = 0; i < logits.Length; i++)
+        {
+            if (logits[i] <= bestValue || config.BannedTokenIds.Contains(i))
+            {
+                continue;
+            }
+
+            bestValue = logits[i];
+            bestId = i;
+        }
+
+        return bestId;
     }
 
     private static string ModelKey(string sourceLang, string targetLang)
