@@ -20,6 +20,34 @@ public sealed partial class ParakeetCtcCandidateSearchTests
         "Configuration Manager", "  ", "",
     ];
 
+    [Theory]
+    [InlineData("Node.js", "Node.js")]
+    [InlineData("Next.js", "Nuxt.js")]
+    [InlineData("TypeScript", "JavaScript")]
+    [InlineData("C++", "C++")]
+    public void CandidatesNeverOverwriteAnAlreadyCorrectTerm(string correct, string competing)
+    {
+        var text = $"Use {correct} today.";
+        var start = text.IndexOf(correct, StringComparison.Ordinal);
+        var aligned = Align(text, new Random(1), dropRate: 0);
+
+        var result = ParakeetCtcPlugin.FindCandidates(
+            text, aligned, [new VocabularyTermHint(correct, .5f), new VocabularyTermHint(competing, .5f)], CancellationToken.None);
+
+        Assert.DoesNotContain(result.Candidates, candidate =>
+            candidate.Start < start + correct.Length && candidate.Start + candidate.Length > start);
+    }
+
+    [Fact]
+    public void ACorrectTermDoesNotBlockAnotherOccurrenceThatNeedsCorrection()
+    {
+        const string text = "Node.js and Node";
+        var result = ParakeetCtcPlugin.FindCandidates(
+            text, Align(text, new Random(1), dropRate: 0), [new VocabularyTermHint("Node.js", .6f)], CancellationToken.None);
+
+        Assert.Contains(result.Candidates, candidate => candidate is { Start: 12, Original: "Node" });
+    }
+
     [Fact]
     public void PreparedWindowsMatchThePerTermSearch()
     {
@@ -123,6 +151,11 @@ public sealed partial class ParakeetCtcCandidateSearchTests
         List<VocabularyTermHint> terms
     )
     {
+        var exact = terms.Take(256).DistinctBy(term => term.Text, StringComparer.Ordinal)
+            .Where(term => !string.IsNullOrWhiteSpace(term.Text) && term.Text.Length <= 160
+                && term.MinimumSimilarity is null or >= 0 and <= 1)
+            .SelectMany(term => Regex.Matches(text, $@"(?<![\p{{L}}\p{{N}}]){Regex.Escape(term.Text)}(?![\p{{L}}\p{{N}}])"))
+            .ToList();
         var words = WordRegex().Matches(text).ToArray();
         var candidates = new List<ParakeetCtcPlugin.Candidate>();
         var similarityRejected = 0;
@@ -144,13 +177,7 @@ public sealed partial class ParakeetCtcCandidateSearchTests
                 var original = text[start..end];
                 var similarity = ReferenceSimilarity(original, term.Text);
                 bestSimilarity = Math.Max(bestSimilarity, similarity);
-                // ReSharper disable once DuplicatedSequentialIfBodies -- kept as written in the plugin before the change, so it stays a faithful reference.
-                if (original == term.Text || (float)similarity < threshold)
-                {
-                    similarityRejected++;
-                    continue;
-                }
-                if (ParakeetCtcPlugin.WindowAlreadyContainsTerm(original, term.Text))
+                if ((float)similarity < threshold || exact.Any(match => match.Index < end && match.Index + match.Length > start))
                 {
                     similarityRejected++;
                     continue;

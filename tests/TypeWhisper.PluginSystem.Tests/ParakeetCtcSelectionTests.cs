@@ -64,7 +64,7 @@ public sealed class ParakeetCtcSelectionTests
     [InlineData("(C++) hosts", "C++", true)]
     public void ContainsTermRequiresWholeWord(string original, string term, bool expected)
     {
-        Assert.Equal(expected, ParakeetCtcPlugin.WindowAlreadyContainsTerm(original, term));
+        Assert.Equal(expected, ParakeetCtcPlugin.ExactTermStarts(original, term).Any());
     }
 
     [Fact]
