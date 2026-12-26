@@ -21,6 +21,7 @@ namespace TypeWhisper.PluginSystem.Tests;
 public sealed class CohereTranscribePluginTests : IDisposable
 {
     private static readonly JsonSerializerOptions s_jsonOptions = new() { PropertyNameCaseInsensitive = true };
+    private static readonly TimeSpan s_patience = TimeSpan.FromSeconds(10);
 
     private readonly string _root = Path.Join(Path.GetTempPath(), "cohere-transcribe-tests-" + Guid.NewGuid().ToString("N"));
 
@@ -448,6 +449,92 @@ public sealed class CohereTranscribePluginTests : IDisposable
             () => plugin.LoadModelAsync(CohereModelCatalog.Transcribe2Q5KModelId, CancellationToken.None));
     }
 
+    // ReSharper disable MethodSupportsCancellation -- the token cancels only the download.
+    [Fact]
+    public async Task ALoadedModelKeepsWorkingWhileAnotherDownloads()
+    {
+        var server = new FakeServer();
+        var download = new StalledHandler();
+        using var plugin = await ActivatedPluginAsync(_ => server, Host(Path.Join(_root, "data")).Object, download);
+        await InstallRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu));
+        InstallModel(CohereModelCatalog.Transcribe2Q5KModelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Cpu);
+        plugin.SelectModel(CohereModelCatalog.Transcribe2Q5KModelId);
+        using var cancel = new CancellationTokenSource();
+        var downloading = plugin.DownloadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, null, cancel.Token);
+        await download.Started.WaitAsync(s_patience);
+
+        var result = await plugin.TranscribeAsync([1, 2], "en", false, null, CancellationToken.None).WaitAsync(s_patience);
+        await plugin.UnloadModelAsync().WaitAsync(s_patience);
+        await plugin.LoadModelAsync(CohereModelCatalog.Transcribe2Q5KModelId, CancellationToken.None).WaitAsync(s_patience);
+
+        Assert.Equal("hello", result.Text);
+        Assert.True(server.IsRunning);
+        Assert.False(downloading.IsCompleted);
+        // The model being downloaded can't be loaded early.
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => plugin.LoadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None));
+
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => downloading.WaitAsync(s_patience));
+    }
+
+    [Fact]
+    public async Task DeletingAModelDoesNotWaitForTheDownloadOfAnother()
+    {
+        var download = new StalledHandler();
+        using var plugin = await ActivatedPluginAsync(_ => new FakeServer(), Host(Path.Join(_root, "data")).Object, download);
+        InstallModel(CohereModelCatalog.Q4KModelId);
+        using var cancel = new CancellationTokenSource();
+        var downloading = plugin.DownloadModelAsync(CohereModelCatalog.Q5ModelId, null, cancel.Token);
+        await download.Started.WaitAsync(s_patience);
+
+        await plugin.DeleteModelAsync(CohereModelCatalog.Q4KModelId, CancellationToken.None).WaitAsync(s_patience);
+
+        var paths = Assets().GetModelPaths(CohereModelCatalog.Q4KModelId);
+        Assert.False(File.Exists(paths.Weights));
+        // The model being downloaded needs the shared files too.
+        Assert.True(File.Exists(paths.VadModel));
+        Assert.False(downloading.IsCompleted);
+
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => downloading.WaitAsync(s_patience));
+    }
+    // ReSharper restore MethodSupportsCancellation
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeactivatingAndDisposingStopADownloadAndWaitForIt(bool dispose)
+    {
+        var server = new FakeServer();
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var download = new StalledHandler(stopped.Task);
+        using var plugin = await ActivatedPluginAsync(_ => server, Host(Path.Join(_root, "data")).Object, download);
+        var downloading = plugin.DownloadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, null, CancellationToken.None);
+        await download.Started.WaitAsync(s_patience);
+
+        Task ending;
+        try
+        {
+            // ReSharper disable once DisposeOnUsingVariable -- this Dispose is the one under test; the later one does nothing.
+            ending = dispose ? Task.Run(plugin.Dispose) : plugin.DeactivateAsync();
+            await download.Cancelled.WaitAsync(s_patience);
+            await Task.Delay(200);
+            Assert.False(ending.IsCompleted);
+            Assert.False(server.Disposed);
+        }
+        finally
+        {
+            // A failed assertion would otherwise leave the plugin's own Dispose waiting for the download.
+            stopped.SetResult();
+        }
+
+        await ending.WaitAsync(s_patience);
+        Assert.True(server.Disposed);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => downloading.WaitAsync(s_patience));
+    }
+
     [Fact]
     public async Task AVulkanRuntimeThatCannotBeDownloadedFallsBackToTheCpu()
     {
@@ -597,7 +684,7 @@ public sealed class CohereTranscribePluginTests : IDisposable
         InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
         var assets = Assets();
         var weights = assets.GetModelPaths(CohereModelCatalog.Transcribe2NanoQ8ModelId).Weights;
-        var held = new FileStream(Path.Join(_root, "data", "Models", ".download.lock"), FileMode.OpenOrCreate,
+        var held = new FileStream(Path.Join(_root, "data", "Models", $".{CohereModelCatalog.Transcribe2NanoQ8ModelId}.download.lock"), FileMode.OpenOrCreate,
             FileAccess.ReadWrite, FileShare.None);
 
         var delete = assets.DeleteModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
@@ -769,11 +856,12 @@ public sealed class CohereTranscribePluginTests : IDisposable
 
     private async Task<CohereTranscribePlugin> ActivatedPluginAsync(
         Func<IPluginHostServices, ICrispAsrServer> createServer,
-        IPluginHostServices host
+        IPluginHostServices host,
+        HttpMessageHandler? downloads = null
     )
     {
-        // Every download fails, so a test never reaches the network.
-        var http = new HttpClient(new FailingHandler());
+        // Every download fails unless the test brings its own handler, so a test never reaches the network.
+        var http = new HttpClient(downloads ?? new FailingHandler());
         var plugin = new CohereTranscribePlugin(http, createServer, _ => new CudaRuntimeProvisioner(
             Path.Join(_root, "cuda"), http, null, Path.Join(_root, "legacy-cuda"), Directory.Move));
         await plugin.ActivateAsync(host);
@@ -898,6 +986,25 @@ public sealed class CohereTranscribePluginTests : IDisposable
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
             throw new HttpRequestException("No network in tests.");
+    }
+
+    /// <summary>A server that never answers. A cancelled request ends once <paramref name="stopped" /> completes.</summary>
+    private sealed class StalledHandler(Task? stopped = null) : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Started => _started.Task;
+        public Task Cancelled => _cancelled.Task;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            await using var registration = ct.Register(() => _cancelled.TrySetResult());
+            _started.TrySetResult();
+            await _cancelled.Task;
+            await (stopped ?? Task.CompletedTask);
+            throw new OperationCanceledException(ct);
+        }
     }
 
     /// <summary>A CrispASR session run by this test process, which answers the health check on its port.</summary>
