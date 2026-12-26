@@ -691,6 +691,7 @@
   "FileTranscription.ImporterStatus": "Importer-Status",
   "FileTranscription.ImporterUnavailableReason": "Nicht verfügbar: ffmpeg ist auf diesem System nicht installiert.",
   "FileTranscription.LanguagePlaceholder": "Sprache",
+  "FileTranscription.NoTextRecognized": "Es wurde kein Text erkannt, daher wurde kein Transkript geschrieben. Die Aufnahme wurde behalten.",
   "FileTranscription.OutputFolderOptional": "Ausgabeordner (optional)",
   "FileTranscription.OutputFormatHint": "Ausgabeformat: md, txt, srt, vtt",
   "FileTranscription.ProcessingFile": "Verarbeite {0}",

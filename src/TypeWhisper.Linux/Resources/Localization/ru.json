@@ -691,6 +691,7 @@
   "FileTranscription.ImporterStatus": "Статус импортёра",
   "FileTranscription.ImporterUnavailableReason": "Недоступно: ffmpeg не установлен в этой системе.",
   "FileTranscription.LanguagePlaceholder": "Язык",
+  "FileTranscription.NoTextRecognized": "Текст не распознан, поэтому файл транскрипции не создан. Запись сохранена.",
   "FileTranscription.OutputFolderOptional": "Папка вывода (необязательно)",
   "FileTranscription.OutputFormatHint": "Формат вывода: md, txt, srt, vtt",
   "FileTranscription.ProcessingFile": "Обработка {0}",

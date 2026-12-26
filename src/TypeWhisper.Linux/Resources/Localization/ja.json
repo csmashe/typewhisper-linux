@@ -691,6 +691,7 @@
   "FileTranscription.ImporterStatus": "インポーターの状態",
   "FileTranscription.ImporterUnavailableReason": "利用できません: このシステムにはffmpegがインストールされていません。",
   "FileTranscription.LanguagePlaceholder": "言語",
+  "FileTranscription.NoTextRecognized": "テキストが認識されなかったため、文字起こしファイルは作成されませんでした。録音は残してあります。",
   "FileTranscription.OutputFolderOptional": "出力フォルダー（任意）",
   "FileTranscription.OutputFormatHint": "出力形式: md、txt、srt、vtt",
   "FileTranscription.ProcessingFile": "{0}を処理中",
