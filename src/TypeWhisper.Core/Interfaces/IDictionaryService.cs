@@ -14,6 +14,9 @@ public interface IDictionaryService
 {
     IReadOnlyList<DictionaryEntry> Entries { get; }
 
+    /// <summary>Why earlier entries are missing from <see cref="Entries" />, or <c>null</c> when nothing is known to be missing.</summary>
+    DictionaryFileProblem? FileProblem => null;
+
     /// <summary>Reads the entries and reports whether the read succeeded; an unreadable store yields none.</summary>
     /// <returns><c>false</c> when the store was unreadable or reset after corruption, not merely empty.</returns>
     bool TryGetEntries(out IReadOnlyList<DictionaryEntry> entries)
