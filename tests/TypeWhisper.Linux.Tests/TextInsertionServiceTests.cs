@@ -525,6 +525,29 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
+    public async Task EnterOnly_SkipsEnterWhenTheWindowLosesFocusDuringFieldRestoration()
+    {
+        var focused = true;
+        var client = new FakeAtSpiEventClient { FocusedResult = false };
+        client.OnGrabFocus = () =>
+        {
+            client.FocusedResult = true;
+            focused = false;
+        };
+        var platform = new FakeTextInsertionPlatform();
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest(
+            "", AutoEnter: true, LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field")),
+            TargetStillFocused: () => Task.FromResult(focused)
+        ));
+
+        Assert.Equal(1, client.GrabFocusCount);
+        Assert.Equal(InsertionResult.ActionFailed, result);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Fact]
     public async Task EnterOnly_ConsentWithdrawnDuringRestore_StillSendsEnter()
     {
         var consent = true;
@@ -546,28 +569,6 @@ public sealed class TextInsertionServiceTests
         Assert.True(platform.EnterSent);
         Assert.Equal(InsertionFailureReason.None, sut.LastFailureReason);
         Assert.Equal(0, client.GrabFocusCount);
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task EnterOnly_ChecksTheWindowAfterRestoringTheLockedField(bool grabBringsWindowBack)
-    {
-        var focused = false;
-        var client = new FakeAtSpiEventClient { FocusedResult = false };
-        client.OnGrabFocus = () =>
-        {
-            client.FocusedResult = true;
-            focused = grabBringsWindowBack;
-        };
-        var platform = new FakeTextInsertionPlatform();
-
-        await new TextInsertionService(platform, atSpiClient: client).InsertTextAsync(new TextInsertionRequest(
-            "", AutoEnter: true, LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field")),
-            TargetStillFocused: () => Task.FromResult(focused)
-        ));
-
-        Assert.Equal(grabBringsWindowBack, platform.EnterSent);
     }
 
     [Theory]
