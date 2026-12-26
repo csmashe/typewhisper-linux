@@ -2301,12 +2301,11 @@ public class SonioxPluginTests
         var requests = 0;
         var handler = new AsyncCapturingHandler(async (_, _, ct) =>
         {
-            if (Interlocked.Increment(ref requests) == 1)
-            {
-                started.TrySetResult();
-                await release.Task.WaitAsync(ct);
-            }
+            if (Interlocked.Increment(ref requests) > 1)
+                return JsonResponse(CatalogJson);
 
+            started.TrySetResult();
+            await release.Task.WaitAsync(ct);
             return JsonResponse(CatalogJson);
         });
         using var httpClient = new HttpClient(handler);
