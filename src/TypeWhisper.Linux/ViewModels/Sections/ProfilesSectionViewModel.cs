@@ -416,13 +416,18 @@ public partial class ProfilesSectionViewModel : ObservableObject
             );
         set
         {
-            var selected = value?.Value;
-            if (string.Equals(selected, EditModelId, StringComparison.Ordinal))
+            // A rebuilt list briefly clears the ComboBox; that null is not a user choice.
+            if (value is null)
             {
                 return;
             }
 
-            EditModelId = selected;
+            if (string.Equals(value.Value, EditModelId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            EditModelId = value.Value;
             OnPropertyChanged();
         }
     }
@@ -435,13 +440,18 @@ public partial class ProfilesSectionViewModel : ObservableObject
             );
         set
         {
-            var selected = value?.Value;
-            if (string.Equals(selected, EditPromptActionId, StringComparison.Ordinal))
+            // A rebuilt list briefly clears the ComboBox; that null is not a user choice.
+            if (value is null)
             {
                 return;
             }
 
-            EditPromptActionId = selected;
+            if (string.Equals(value.Value, EditPromptActionId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            EditPromptActionId = value.Value;
             OnPropertyChanged();
         }
     }
@@ -677,6 +687,9 @@ public partial class ProfilesSectionViewModel : ObservableObject
         EditWhisperModeOverride = value.WhisperModeOverride;
         EditModelId = value.TranscriptionModelOverride;
         EditPromptActionId = value.PromptActionId;
+        // Lists this profile's unavailable choices and drops the previous profile's.
+        RefreshModelOptions();
+        RefreshPromptActionOptions();
         EditMemorySourceId = value.MemorySourceId;
         EditHotkeyData = value.HotkeyData;
         EditHotkeyBehavior = value.HotkeyBehavior;
@@ -1467,7 +1480,21 @@ public partial class ProfilesSectionViewModel : ObservableObject
             }
         }
 
-        EditModelId = ModelOptions.Any(option => option.Value == selected) ? selected : null;
+        if (ModelOptions.All(option => option.Value != selected))
+        {
+            ModelOptions.Add(
+                new ProfileModelOption(
+                    selected,
+                    Loc.Instance.GetString(
+                        "Prompts.ProviderUnavailableFormat",
+                        PromptProcessingService.DescribeSelection(selected!)
+                    )
+                )
+            );
+        }
+
+        EditModelId = selected;
+        OnPropertyChanged(nameof(SelectedModelOption));
     }
 
     private void RefreshPromptActionOptions()
@@ -1480,15 +1507,26 @@ public partial class ProfilesSectionViewModel : ObservableObject
             var action in _promptActions
                 .Actions.Where(action => !action.IsManualOnly)
                 .OrderBy(action => action.SortOrder)
-                .ThenBy(action => action.Name)
+                .ThenBy(action => action.Name, StringComparer.CurrentCulture)
         )
         {
             PromptActionOptions.Add(new PromptActionOption(action.Id, action.Name));
         }
 
-        EditPromptActionId = PromptActionOptions.Any(option => option.Value == selected)
-            ? selected
-            : null;
+        if (PromptActionOptions.All(option => option.Value != selected))
+        {
+            // A manual-only action still has a name; a deleted one has only an internal ID.
+            var name = _promptActions.Actions.FirstOrDefault(action => action.Id == selected)?.Name
+                ?? Loc.Instance["Profiles.PromptAction"];
+            PromptActionOptions.Add(
+                new PromptActionOption(
+                    selected,
+                    Loc.Instance.GetString("Profiles.MemorySourceUnavailable", name)
+                )
+            );
+        }
+
+        OnPropertyChanged(nameof(SelectedPromptActionOption));
     }
 
     private void RefreshMemorySourceOptions()
