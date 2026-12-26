@@ -70,10 +70,35 @@ public sealed class Reson8ModelRefreshTests
         // The pane writes back what it shows, which must stay the saved model.
         Assert.Equal("custom-a", await sut.GetSettingValueAsync("selectedModel"));
 
+        // An API call with only "engine" loads the default that stands in, which is not a choice.
+        using (var app = new SavedModelManager(sut, "custom-a"))
+        {
+            Assert.Equal(Reson8Plugin.DefaultModelId, await app.AcquireAsync());
+            Assert.Equal(Reson8Plugin.DefaultModelId, await app.AcquireInUseAsync());
+        }
+
+        Assert.Equal("custom-a", host.GetSetting<string>("selectedModel"));
+
         offered = "custom-a";
         clock.Advance(TimeSpan.FromHours(24));
         await sut.ModelRefreshTask;
         Assert.Equal("custom-a", sut.SelectedModelId);
+    }
+
+    [Fact]
+    public async Task SettingsPane_CanReplaceAnUnavailableModelWithTheDefault()
+    {
+        var host = NewHost();
+        host.SetSetting("selectedModel", "custom-a");
+        using var sut = CreatePlugin(
+            new ListHandler(request => Task.FromResult(IsCustom(request) ? Custom("custom-b") : Listed())),
+            new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        await sut.ModelRefreshTask;
+
+        await sut.SetSettingValueAsync("selectedModel", Reson8Plugin.DefaultModelId);
+
+        Assert.Equal(Reson8Plugin.DefaultModelId, host.GetSetting<string>("selectedModel"));
     }
 
     [Theory]
