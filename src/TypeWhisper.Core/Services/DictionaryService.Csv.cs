@@ -191,10 +191,19 @@ public sealed partial class DictionaryService
             .ToDictionary(group => group.Key, group => group.ToList(), StringComparer.OrdinalIgnoreCase);
         var changed = 0;
 
-        foreach (var entry in incoming.Where(entry => Take(entry, IsUnchanged) is null).ToList())
+        // Reserve exact spellings across the whole export before a case-insensitive row
+        // can claim the only remaining spelling of another row.
+        var pending = incoming.Where(entry => Take(entry, (existing, row) =>
+            existing.Original == row.Original && IsUnchanged(existing, row)) is null).ToList();
+        var reservations = pending.Select(entry => (Entry: entry, Index: Take(entry, SameSpelling))).ToList();
+        foreach (var (entry, exact) in reservations)
         {
-            var match = Take(entry, (existing, row) => IsSameEntry(existing, row) && existing.Original == row.Original)
-                        ?? Take(entry, IsSameEntry);
+            if (exact is null && Take(entry, IsUnchanged) is not null)
+            {
+                continue;
+            }
+
+            var match = exact ?? Take(entry, IsSameEntry);
             if (match is not { } index)
             {
                 entries.Add(entry);
@@ -253,9 +262,11 @@ public sealed partial class DictionaryService
                && a.Original.Equals(b.Original, exact ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool SameSpelling(DictionaryEntry existing, DictionaryEntry incoming) =>
+        existing.Original == incoming.Original && IsSameEntry(existing, incoming);
+
     private static bool IsUnchanged(DictionaryEntry existing, DictionaryEntry incoming)
     {
-        // A correction that ignores case is the same in any spelling; a term is not.
         return IsSameEntry(existing, incoming)
                && (existing.EntryType == DictionaryEntryType.Correction || existing.Original == incoming.Original)
                && existing.Replacement == incoming.Replacement

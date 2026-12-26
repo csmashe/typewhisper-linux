@@ -132,6 +132,43 @@ public sealed class DictionaryServiceCsvRoundTripTests : IDisposable
     }
 
     [Fact]
+    public void Import_RestoresExactSpellingOfCaseInsensitiveCorrections()
+    {
+        AddCorrection("Polish", "replacement");
+        AddCorrection("polish", "replacement");
+        var csv = _sut.ExportToCsv();
+        _sut.DeleteEntry(_sut.Entries[0].Id);
+
+        Assert.Equal(1, _sut.ImportFromCsv(csv));
+        Assert.Equal(["polish", "Polish"], _sut.Entries.Select(entry => entry.Original));
+        Assert.Equal(0, _sut.ImportFromCsv(csv));
+    }
+
+    [Fact]
+    public void Import_ReservesEditedExactMatchBeforeFallingBackToAnotherSpelling()
+    {
+        AddCorrection("Polish", "language");
+        AddCorrection("polish", "shine");
+        var csv = _sut.ExportToCsv().Replace("shine", "buff");
+        _sut.DeleteEntry(_sut.Entries[0].Id);
+
+        Assert.Equal(2, _sut.ImportFromCsv(csv));
+        Assert.Equal(["polish", "Polish"], _sut.Entries.Select(entry => entry.Original));
+        Assert.Equal(["buff", "language"], _sut.Entries.Select(entry => entry.Replacement));
+        Assert.Equal(0, _sut.ImportFromCsv(csv));
+    }
+
+    [Fact]
+    public void Import_CasingOnlyChangeOfAnInsensitiveCorrectionIsANoOp()
+    {
+        AddCorrection("polish", "shine");
+        var csv = _sut.ExportToCsv().Replace("polish", "Polish");
+
+        Assert.Equal(0, _sut.ImportFromCsv(csv));
+        Assert.Equal("polish", Assert.Single(_sut.Entries).Original);
+    }
+
+    [Fact]
     public void Import_RestoresTheMissingSpellingOfATerm()
     {
         AddTerm("Polish");
