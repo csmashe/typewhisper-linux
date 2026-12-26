@@ -1221,7 +1221,7 @@ public sealed partial class HttpApiService : IDisposable
             // ReSharper disable once AccessToDisposedClosure -- the dispatcher runs the handler
             // to completion before this method's finally disposes requestLifetime.
             var dispatch = _requestDispatcher.TryRun(() =>
-                HandleRequestAsync(context, requestLifetime.Token)
+                HandleRequestAsync(context, requestLifetime.Token, connectionAborted)
             );
             // ReSharper disable once ConvertIfStatementToSwitchStatement -- the chain continues with a different kind of check; a partial switch would split it.
             if (dispatch.Status == HttpApiDispatchStatus.CapacityExceeded)
@@ -1314,7 +1314,9 @@ public sealed partial class HttpApiService : IDisposable
         }
     }
 
-    private async Task HandleRequestAsync(HttpContext context, CancellationToken ct)
+    private async Task HandleRequestAsync(
+        HttpContext context, CancellationToken ct, CancellationToken connectionAborted
+    )
     {
         var response = context.Response;
         try
@@ -1427,7 +1429,15 @@ public sealed partial class HttpApiService : IDisposable
                 _ => (404, Serialize(new { error = "Not found" })),
             };
 
+            ct.ThrowIfCancellationRequested();
             await WriteResponseAsync(response, apiResponse, allowedOrigin, ct);
+        }
+        catch (Exception) when (_serviceLifetimeToken.IsCancellationRequested
+            && !connectionAborted.IsCancellationRequested && !response.HasStarted)
+        {
+            // Shutdown cancelled the handler, but the caller is still connected.
+            var closed = CreateClosedResponse();
+            await WriteJsonAsync(response, closed.StatusCode, closed.Body, GetAllowedOrigin(context.Request), connectionAborted);
         }
         catch (HttpApiRequestException ex)
         {
@@ -2312,6 +2322,10 @@ public sealed partial class HttpApiService : IDisposable
                     prompt,
                     ct
                 );
+            }
+            catch (TimeoutException) when (!ct.IsCancellationRequested)
+            {
+                return (503, Serialize(new { error = "Transcription provider timed out", reason = "provider_unavailable" }));
             }
             catch (PluginRequestException ex) when (!ct.IsCancellationRequested)
             {
