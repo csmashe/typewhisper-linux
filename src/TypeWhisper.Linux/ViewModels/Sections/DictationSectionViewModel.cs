@@ -906,7 +906,7 @@ public partial class DictationSectionViewModel : ObservableObject
         try
         {
             await _models.DeleteModelAsync(modelId);
-            if (_settings.Current.SelectedModelId == modelId)
+            if (_models.ResolveCurrentModelId(_settings.Current.SelectedModelId) == modelId)
             {
                 _settings.Update(current => current with { SelectedModelId = null });
             }
@@ -1021,7 +1021,8 @@ public partial class DictationSectionViewModel : ObservableObject
 
     private void RefreshModels()
     {
-        var previousSelectedId = SelectedModel?.ModelId ?? _settings.Current.SelectedModelId;
+        var previousSelectedId = _models.ResolveCurrentModelId(
+            SelectedModel?.ModelId ?? _settings.Current.SelectedModelId);
 
         ModelOptions.Clear();
         foreach (var engine in _pluginManager.TranscriptionEngines)
@@ -1111,9 +1112,8 @@ public partial class DictationSectionViewModel : ObservableObject
             settings.SelectedMicrophoneDevice,
             settings.SelectedMicrophoneDeviceId
         );
-        SelectedModel = ModelOptions.FirstOrDefault(option =>
-            option.ModelId == settings.SelectedModelId
-        );
+        var selectedModelId = _models.ResolveCurrentModelId(settings.SelectedModelId);
+        SelectedModel = ModelOptions.FirstOrDefault(option => option.ModelId == selectedModelId);
 
         OnPropertyChanged(nameof(SelectedLanguageOption));
         OnPropertyChanged(nameof(SelectedTranslationTargetOption));
@@ -1655,7 +1655,8 @@ public partial class DictationSectionViewModel : ObservableObject
 
     partial void OnSelectedModelChanged(DictationModelOption? value)
     {
-        if (value is null || _settings.Current.SelectedModelId == value.ModelId)
+        // Showing a model saved under a former ID is not a new choice, so it must not save or load it.
+        if (value is null || _models.ResolveCurrentModelId(_settings.Current.SelectedModelId) == value.ModelId)
         {
             RefreshModelState();
             return;

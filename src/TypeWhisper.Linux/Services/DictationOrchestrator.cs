@@ -2409,8 +2409,8 @@ public sealed partial class DictationOrchestrator : IDisposable
             };
         }
 
-        var effectiveModelId =
-            context.Profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId;
+        var effectiveModelId = _models.ResolveCurrentModelId(
+            context.Profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId);
 
         // The task and model are only final once the profile has settled, so an ordinary start
         // can only be refused here, before the model loads. The capture stays in history for retry.

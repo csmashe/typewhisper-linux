@@ -57,8 +57,8 @@ internal static class AssemblyAiModels
 {
     internal const string DefaultId = "assemblyai-stt-3-7";
     private const string Universal2Id = "universal-2";
-    // AssemblyAI deprecated both in favour of AssemblyAI-STT-3.7; saved selections move to it.
-    private static readonly IReadOnlyList<string> s_legacyDefaultIds = ["universal-3-5-pro", "universal-3-pro"];
+    // AssemblyAI deprecated both in favour of AssemblyAI-STT-3.7; saved selections and API requests move to it.
+    internal static IReadOnlyList<string> LegacyDefaultIds { get; } = ["universal-3-5-pro", "universal-3-pro"];
 
     // AssemblyAI-STT-3.7, its realtime models and the Sync API's Universal-3.6 Pro all take these.
     private static readonly IReadOnlyList<string> s_stt37Languages =
@@ -103,7 +103,7 @@ internal static class AssemblyAiModels
     ];
 
     internal static AssemblyAiModel? Find(string? id) =>
-        All.FirstOrDefault(model => model.Id == (id is not null && s_legacyDefaultIds.Contains(id) ? DefaultId : id));
+        All.FirstOrDefault(model => model.Id == (id is not null && LegacyDefaultIds.Contains(id) ? DefaultId : id));
 
     internal static AssemblyAiModel Resolve(string? id) => Find(id) ?? All[0];
 
