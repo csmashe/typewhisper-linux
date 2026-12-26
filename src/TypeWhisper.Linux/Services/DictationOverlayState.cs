@@ -22,6 +22,9 @@ public sealed record DictationOverlayState
     /// </summary>
     public DictationOverlayPhase Phase { get; init; }
 
+    /// <summary>Set while a recording's microphone is gone; <see cref="StatusText" /> shows the same text.</summary>
+    public string? MicrophoneWarning { get; init; }
+
     public string? PartialText { get; init; }
 
     /// <summary>

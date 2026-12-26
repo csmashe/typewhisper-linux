@@ -250,6 +250,10 @@ public sealed class AudioRecordingService : IDisposable
         );
     }
 
+    internal ICaptureSourceProbe? SourceProbe { get; init; }
+    internal TimeSpan MicrophoneCheckInterval { get; init; } = TimeSpan.FromSeconds(1);
+    private MicrophoneWatch? _microphoneWatch;
+
     public bool IsRecording => Volatile.Read(ref _isRecording) == 1;
     private bool IsPreviewing => Volatile.Read(ref _isPreviewing) == 1;
     public float CurrentRmsLevel
@@ -327,6 +331,8 @@ public sealed class AudioRecordingService : IDisposable
                 $"[AudioRecordingService] Default-device watcher stop failed on dispose: {ex.Message}"
             );
         }
+
+        Interlocked.Exchange(ref _microphoneWatch, null)?.Dispose();
 
         lock (_captureLock)
         {
@@ -544,6 +550,32 @@ public sealed class AudioRecordingService : IDisposable
             return session is not null && ReferenceEquals(_activeCaptureSession, session);
         }
     }
+
+    /// <summary>
+    ///     Reports on a background thread when the capture's microphone is lost, and null once it is
+    ///     back, until the capture ends. <paramref name="resumedFrom" /> is the loss that paused the
+    ///     recording this capture continues.
+    /// </summary>
+    internal void WatchMicrophone(
+        AudioCaptureSession session,
+        Action<MicrophoneLoss?> onChanged,
+        MicrophoneLoss? resumedFrom = null
+    )
+    {
+        var watch = new MicrophoneWatch(
+            () => CapturedSamples(session),
+            SourceProbe,
+            resumedFrom,
+            onChanged,
+            MicrophoneCheckInterval
+        );
+        Interlocked.Exchange(ref _microphoneWatch, watch)?.Dispose();
+    }
+
+    private long? CapturedSamples(AudioCaptureSession session) =>
+        ReferenceEquals(Volatile.Read(ref _activeCaptureSession), session)
+            ? Volatile.Read(ref _sampleCount)
+            : null;
 
     internal bool TrySetWhisperMode(AudioCaptureSession session, bool enabled)
     {

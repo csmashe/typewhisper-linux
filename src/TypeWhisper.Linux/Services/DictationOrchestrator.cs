@@ -213,6 +213,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     private DateTime _recordingStart;
     private string? _recordingWindowId;
     private bool _silenceStopRequested;
+    private volatile AudioRecordingService.AudioCaptureSession? _captureWithoutMicrophone;
     private EventHandler? _startHandler;
     private EventHandler? _stopHandler;
     private EventHandler? _discardHandler;
@@ -983,7 +984,12 @@ public sealed partial class DictationOrchestrator : IDisposable
                     ActiveProfileName = null,
                     ActiveAppName = null,
                     SessionStartedAtUtc = DateTime.UtcNow,
+                    MicrophoneWarning = null,
                 }
+            );
+            _audio.WatchMicrophone(
+                captureSession,
+                loss => OnMicrophoneLossChanged(captureSession, overlayToken, loss)
             );
 
             try
@@ -5991,7 +5997,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 && _audio.IsRecordingOwnedBy(captureSession)
             )
             {
-                if (_audio.HasSpeechEnergy)
+                // With the microphone gone the user decides when to stop; silence must not.
+                if (_audio.HasSpeechEnergy || ReferenceEquals(_captureWithoutMicrophone, captureSession))
                 {
                     _lastSpeechDetectedAtUtc = DateTime.UtcNow;
                 }
@@ -6060,6 +6067,36 @@ public sealed partial class DictationOrchestrator : IDisposable
         {
             Trace.WriteLine($"[Dictation] Partial transcription loop failed: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}");
         }
+    }
+
+    private void OnMicrophoneLossChanged(
+        AudioRecordingService.AudioCaptureSession captureSession,
+        OverlayPresentationToken overlayToken,
+        MicrophoneLoss? loss
+    )
+    {
+        if (!_audio.IsRecordingOwnedBy(captureSession))
+        {
+            return;
+        }
+
+        _captureWithoutMicrophone = loss is null ? null : captureSession;
+        var warning = loss switch
+        {
+            null => null,
+            { Replacement: { } replacement } =>
+                Localization.Loc.Instance.GetString("Dictation.StatusMicrophoneSwitched", replacement),
+            _ => Localization.Loc.Instance["Dictation.StatusMicrophoneLost"],
+        };
+        SetOverlayState(overlayToken, state =>
+            state.IsRecording
+                ? state with
+                {
+                    StatusText = warning ?? Localization.Loc.Instance["Dictation.StatusRecording"],
+                    MicrophoneWarning = warning,
+                }
+                : state
+        );
     }
 
     private bool ShouldAutoStopForSilence()

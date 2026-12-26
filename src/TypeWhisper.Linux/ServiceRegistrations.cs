@@ -170,6 +170,12 @@ internal static class ServiceRegistrations
                 sp.GetRequiredService<IErrorLogService>(),
                 deviceWatcher: sp.GetRequiredService<IDefaultDeviceChangeWatcher>()
             )
+            {
+                SourceProbe = new PactlCaptureSourceProbe(
+                    sp.GetRequiredService<SystemCommandAvailabilityService>(),
+                    sp.GetRequiredService<IProcessRunner>()
+                ),
+            }
         );
         services.AddSingleton<AudioFileService>();
         services.AddSingleton<IFileTranscriptionProcessor, FileTranscriptionProcessor>();
