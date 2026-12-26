@@ -800,6 +800,7 @@
   "History.ExportSelectionMissing": "Einige ausgewählte Einträge sind nicht mehr verfügbar. Aktualisiere die Auswahl und versuche es erneut.",
   "History.ExportedSelected": "{0} Einträge exportiert.",
   "History.GroupLastWeek": "Letzte Woche",
+  "History.GroupSearchResults": "Suchergebnisse",
   "History.GroupThisWeek": "Diese Woche",
   "History.GroupToday": "Heute",
   "History.GroupYesterday": "Gestern",

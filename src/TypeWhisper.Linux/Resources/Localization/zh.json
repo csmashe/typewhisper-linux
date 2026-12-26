@@ -800,6 +800,7 @@
   "History.ExportSelectionMissing": "部分所选条目已不可用。请刷新所选内容后重试。",
   "History.ExportedSelected": "已导出{0}个条目。",
   "History.GroupLastWeek": "上周",
+  "History.GroupSearchResults": "搜索结果",
   "History.GroupThisWeek": "本周",
   "History.GroupToday": "今天",
   "History.GroupYesterday": "昨天",

@@ -800,6 +800,7 @@
   "History.ExportSelectionMissing": "Некоторые выбранные записи больше недоступны. Обновите выбор и попробуйте снова.",
   "History.ExportedSelected": "Экспортировано записей: {0}.",
   "History.GroupLastWeek": "На прошлой неделе",
+  "History.GroupSearchResults": "Результаты поиска",
   "History.GroupThisWeek": "На этой неделе",
   "History.GroupToday": "Сегодня",
   "History.GroupYesterday": "Вчера",

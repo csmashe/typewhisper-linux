@@ -58,6 +58,12 @@ public interface IHistoryService
 
     void ClearAll();
 
+    /// <summary>
+    ///     How often a removal has emptied History since the app started. It rises before that removal's
+    ///     <see cref="RecordsChanged" />, so a clear stays visible after records are added right behind it.
+    /// </summary>
+    long ClearCount => 0;
+
     /// <summary>Case-insensitive search over record text.</summary>
     IReadOnlyList<TranscriptionRecord> Search(string query);
 

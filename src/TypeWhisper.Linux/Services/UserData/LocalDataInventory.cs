@@ -36,6 +36,9 @@ public enum LocalDataCategory
     /// <summary>The per-user copy of the command line tool.</summary>
     CommandLineTool,
 
+    /// <summary>The History search index, which TypeWhisper builds again from History.</summary>
+    SearchIndex,
+
     /// <summary>Sockets, locks, restore staging and other files TypeWhisper only uses while running.</summary>
     Internal,
 
@@ -73,6 +76,7 @@ public static class LocalDataInventory
         ["Runtimes"] = LocalDataCategory.Runtimes,
         ["Plugins"] = LocalDataCategory.InstalledPlugins,
         ["Cli"] = LocalDataCategory.CommandLineTool,
+        ["HistorySearch"] = LocalDataCategory.SearchIndex,
         ["Runtime"] = LocalDataCategory.Internal,
         ["ManagedArtifacts"] = LocalDataCategory.Internal,
     };

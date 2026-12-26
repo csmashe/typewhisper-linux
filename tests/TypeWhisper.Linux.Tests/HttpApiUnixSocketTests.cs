@@ -11,6 +11,7 @@ using Moq;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Localization;
@@ -3034,6 +3035,56 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal("ok", record.GetProperty("id").GetString());
     }
 
+    [Fact]
+    public async Task HistorySearch_ListsRankedMatchesFirstThenPlainMatches()
+    {
+        TranscriptionRecord[] records =
+        [
+            Record("mention", "The report mentions the budget once among many other words about rain and wind."),
+            Record("app", "nothing here", "Budget Planner"),
+            Record("focus", "Budget, budget, budget."),
+        ];
+        var history = new Mock<IHistoryService>();
+        history.SetupGet(service => service.Records).Returns(records);
+        var directory = TestPaths.CreateTempDirectory("TypeWhisper.HistorySearchApi");
+        using var index = new HistorySearchIndex(Path.Join(directory, HistorySearchIndex.DirectoryName));
+        index.Upsert([.. records.Select(HistorySearchRecord.From).OfType<HistorySearchRecord>()]);
+        // On, without a pass during the test: the index above is what it searches.
+        var indexer = new HistorySearchIndexer(history.Object, index, (_, _) => { }, startupDelay: TimeSpan.FromHours(1));
+        indexer.Start();
+        try
+        {
+            using var fixture = new ApiFixture(
+                history: history,
+                historySearch: new HistorySearchService(index, indexer, (_, _) => { })
+            );
+            fixture.Start();
+            using var client = fixture.CreateTcpClient(withBearer: true);
+
+            using var response = await client.GetAsync("/v1/history?q=budget");
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(3, json.RootElement.GetProperty("total").GetInt32());
+            Assert.Equal(
+                ["focus", "mention", "app"],
+                json.RootElement.GetProperty("records").EnumerateArray().Select(record => record.GetProperty("id").GetString())
+            );
+        }
+        finally
+        {
+            await indexer.StopAsync();
+            TestPaths.DeleteDirectory(directory);
+        }
+
+        return;
+
+        static TranscriptionRecord Record(string id, string text, string? app = null) => new()
+        {
+            Id = id, Timestamp = DateTime.UtcNow, RawText = text, FinalText = text, AppName = app,
+        };
+    }
+
     private sealed class ApiFixture : IDisposable
     {
         private readonly string? _originalConfigHome =
@@ -3057,7 +3108,8 @@ public sealed class HttpApiUnixSocketTests
             IReadOnlyList<ITranscriptionEngineRole>? transcriptionEngines = null,
             bool vocabularyBoostingEnabled = false,
             IActiveWindowService? activeWindow = null,
-            BrowserExtensionContextStore? browserContext = null
+            BrowserExtensionContextStore? browserContext = null,
+            HistorySearchService? historySearch = null
         )
         {
             Port = GetFreeTcpPort();
@@ -3147,7 +3199,8 @@ public sealed class HttpApiUnixSocketTests
                 SocketPath,
                 validateUnixPeer,
                 activeWindow,
-                browserContext
+                browserContext,
+                historySearch
             );
         }
 
