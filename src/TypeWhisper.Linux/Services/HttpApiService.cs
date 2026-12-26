@@ -2283,7 +2283,8 @@ public sealed partial class HttpApiService : IDisposable
             // selected, because other engines run an unlisted model as named.
             if (!string.IsNullOrWhiteSpace(opts.Model)
                 && ModelManagerService.IsPluginModel(opts.Model)
-                && ModelManagerService.ParsePluginModelId(opts.Model).ModelId is var namedModel
+                && resolvedModelId is not null
+                && ModelManagerService.ParsePluginModelId(resolvedModelId).ModelId is var namedModel
                 && plugin.SelectedModelId != namedModel
                 && plugin.TranscriptionModels.All(candidate => candidate.Id != namedModel))
             {
