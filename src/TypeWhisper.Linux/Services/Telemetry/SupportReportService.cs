@@ -49,7 +49,7 @@ public sealed class SupportReportService
                 !string.IsNullOrWhiteSpace(settings.Current.ApiServerBearerToken)
             ),
             () => SummarizeAudio(
-                AudioRecordingService.GetInputDevices(),
+                audio.ListInputDevices(),
                 AudioRecordingService.NativeAudioUnavailableReason is null,
                 audio.IsRecording,
                 settings.Current

@@ -1134,6 +1134,115 @@ public sealed class DictationSectionViewModelTests
         );
     }
 
+    // Without PipeWire, its client library sometimes never returns from Pa_Initialize. The whole app
+    // used to wait for it, because this view model lists the microphones during startup.
+    [Fact]
+    public async Task StuckAudioStartup_DoesNotBlockConstructionOrUse_AndRecovers()
+    {
+        using var stuck = new ManualResetEventSlim();
+        var portAudio = new PortAudioLifetime(stuck.Wait, static () => { }, TimeSpan.FromMilliseconds(200));
+        var recovered = new TaskCompletionSource();
+        var unavailable = Loc.Instance[SoundServiceNotRespondingException.MessageKey];
+        ViewModelTestContext? context = null;
+        try
+        {
+            context = await WithDeadline(() => new ViewModelTestContext(
+                AppSettings.Default,
+                new FakeAudioDeviceEnumerator(new FakeDevice(0, "Default Mic", 1, isDefault: true)),
+                dispatchNotification: static action => action(),
+                portAudio: portAudio
+            ));
+            Assert.Equal(unavailable, context.Sut.MicrophoneStatus);
+            Assert.True(context.Sut.IsMicrophoneUnavailable);
+            Assert.DoesNotContain(context.Sut.Devices, device => device.Index >= 0);
+
+            await WithDeadline(() =>
+            {
+                context.Sut.ActivatePreview();
+                context.Sut.ToggleMicrophoneTestCommand.Execute(null);
+                context.Sut.RefreshDevicesCommand.Execute(null);
+                Assert.Throws<SoundServiceNotRespondingException>(() => context.Audio.TryStartRecording(false));
+                return true;
+            });
+            Assert.Equal(unavailable, context.Sut.MicrophoneStatus);
+
+            context.Audio.InputDevicesRecovered += recovered.SetResult;
+            stuck.Set();
+            await recovered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(Loc.Instance.GetString("Dictation.InputDevicesAvailable", 1), context.Sut.MicrophoneStatus);
+            Assert.Equal("Default Mic", context.Sut.SelectedDevice?.Name);
+            Assert.True(context.Audio.IsPreviewing);
+            Assert.False(context.Sut.IsMicrophoneUnavailable);
+        }
+        finally
+        {
+            stuck.Set();
+            context?.Dispose();
+        }
+    }
+
+    // Following the default refreshes the device table before opening a stream. Doing that on recovery
+    // would freeze the window again for every refresh that is slow as well.
+    [Fact]
+    public async Task SlowAudioStartup_ReopensPreviewWithoutAnotherSlowCall()
+    {
+        using var stuck = new ManualResetEventSlim();
+        var initialized = 0;
+        var portAudio = new PortAudioLifetime(
+            () =>
+            {
+                Interlocked.Increment(ref initialized);
+                // ReSharper disable once AccessToDisposedClosure -- the test waits for the call to finish.
+                stuck.Wait();
+            },
+            static () => { },
+            TimeSpan.FromMilliseconds(200)
+        );
+        var recovered = new TaskCompletionSource();
+        using var context = new ViewModelTestContext(
+            AppSettings.Default with { SelectedMicrophoneDeviceId = AppSettings.FollowSystemDefaultMicrophoneId },
+            new FakeAudioDeviceEnumerator(new FakeDevice(0, "Default Mic", 1, isDefault: true)),
+            dispatchNotification: static action => action(),
+            portAudio: portAudio
+        );
+        context.Sut.ActivatePreview();
+        Assert.False(context.Audio.IsPreviewing);
+
+        context.Audio.InputDevicesRecovered += recovered.SetResult;
+        stuck.Set();
+        await recovered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(context.Audio.IsPreviewing);
+        Assert.Equal(1, initialized);
+    }
+
+    [Fact]
+    public async Task StuckAudioStartup_DoesNotBlockDisposal()
+    {
+        using var stuck = new ManualResetEventSlim();
+        var portAudio = new PortAudioLifetime(stuck.Wait, static () => { }, TimeSpan.FromMilliseconds(200));
+        try
+        {
+            await WithDeadline(() =>
+            {
+                new ViewModelTestContext(
+                    AppSettings.Default,
+                    new FakeAudioDeviceEnumerator(),
+                    portAudio: portAudio
+                ).Dispose();
+                return true;
+            });
+        }
+        finally
+        {
+            stuck.Set();
+        }
+    }
+
+    private static Task<T> WithDeadline<T>(Func<T> action) =>
+        Task.Run(action).WaitAsync(TimeSpan.FromSeconds(10));
+
     private static ViewModelTestContext CreateMicrophoneTestContext(ManualClock clock)
     {
         var devices = new FakeAudioDeviceEnumerator(
@@ -1157,9 +1266,13 @@ public sealed class DictationSectionViewModelTests
             IAtSpiEventClient? atSpiClient = null,
             Action<Action>? dispatchNotification = null,
             TimeProvider? timeProvider = null,
-            IReadOnlyList<IPostProcessorPlugin>? processors = null
+            IReadOnlyList<IPostProcessorPlugin>? processors = null,
+            PortAudioLifetime? portAudio = null
         )
         {
+            Func<IReadOnlyList<AudioInputDevice>> listDevices = portAudio is null
+                ? devices.GetDevices
+                : () => AudioRecordingService.GetInputDevices(portAudio, devices.GetDevices);
             Settings = TestPluginManagerFactory.CreateSettings(initialSettings);
             PluginManager = TestPluginManagerFactory.Create();
             if (processors is not null)
@@ -1175,12 +1288,13 @@ public sealed class DictationSectionViewModelTests
             var commands = new SystemCommandAvailabilityService(new FakeProcessRunner());
             Models = new ModelManagerService(PluginManager, Settings.Object, commands);
             Audio = new AudioRecordingService(
-                devices.GetDevices,
+                listDevices,
                 OpenedDeviceIndices.Add,
                 () => devices.GetDevices().Single(device => device.IsDefault).Index,
                 static () => { },
                 timeProvider: timeProvider,
-                postToUiThread: static _ => { }
+                postToUiThread: static _ => { },
+                portAudio: portAudio
             );
             // ReSharper disable once InconsistentNaming -- "a11y" is the standard numeronym for accessibility.
             var a11yBus = new Mock<IAccessibilityBusActivation>();
@@ -1199,7 +1313,7 @@ public sealed class DictationSectionViewModelTests
                 commands,
                 new CudaLibraryPathSetupService(),
                 a11yBus.Object,
-                devices.GetDevices,
+                listDevices,
                 atSpiClient: atSpiClient,
                 dispatchNotification: dispatchNotification,
                 timeProvider: timeProvider

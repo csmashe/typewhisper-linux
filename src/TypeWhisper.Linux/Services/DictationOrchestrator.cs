@@ -4725,6 +4725,11 @@ public sealed partial class DictationOrchestrator : IDisposable
 
     private string BuildRecordingStartFailureMessage(Exception? ex)
     {
+        if (ex is SoundServiceNotRespondingException)
+        {
+            return ex.Message;
+        }
+
         var selectedDevice = ResolveSelectedInputDeviceForMessage();
         if (selectedDevice is null)
         {

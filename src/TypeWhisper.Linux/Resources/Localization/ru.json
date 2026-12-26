@@ -533,6 +533,7 @@
   "Dictation.ShortUtterancePunctuationHint": "Если параметр отключен, TypeWhisper удаляет добавленные моделью запятые в приветствиях и знаки в конце фраз из одного или двух слов, например в \"Привет Марко\".",
   "Dictation.SilenceTimeoutSeconds": "Таймаут тишины (секунды)",
   "Dictation.SoundFeedback": "Звуковое подтверждение",
+  "Dictation.SoundServiceNotResponding": "Микрофон недоступен, потому что звуковая служба не отвечает. TypeWhisper начнёт использовать микрофон, как только служба ответит. Если это сообщение не исчезает, проверьте, запущен ли PipeWire, и перезапустите TypeWhisper.",
   "Dictation.SpokenFormatting": "Голосовое форматирование",
   "Dictation.SpokenFormattingAutomatic": "Автоматически",
   "Dictation.SpokenFormattingExpected": "Ожидается",

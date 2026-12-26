@@ -533,6 +533,7 @@
   "Dictation.ShortUtterancePunctuationHint": "Si está desactivado, TypeWhisper elimina las comas de saludo y los signos finales añadidos por el modelo en frases de una o dos palabras, como \"Hola Marco\".",
   "Dictation.SilenceTimeoutSeconds": "Tiempo de espera de silencio (segundos)",
   "Dictation.SoundFeedback": "Respuesta sonora",
+  "Dictation.SoundServiceNotResponding": "No hay ningún micrófono disponible porque el servicio de sonido no responde. TypeWhisper usará el micrófono en cuanto el servicio responda. Si este mensaje no desaparece, comprueba que PipeWire esté en ejecución y reinicia TypeWhisper.",
   "Dictation.SpokenFormatting": "Formato hablado",
   "Dictation.SpokenFormattingAutomatic": "Automático",
   "Dictation.SpokenFormattingExpected": "Esperado",

@@ -224,6 +224,9 @@ public partial class DictationSectionViewModel : ObservableObject
     private string _microphoneStatus = "";
 
     [ObservableProperty]
+    private bool _isMicrophoneUnavailable;
+
+    [ObservableProperty]
     private double _modelDownloadProgress;
 
     [ObservableProperty]
@@ -317,7 +320,7 @@ public partial class DictationSectionViewModel : ObservableObject
             commands,
             cudaLibraryPathSetup,
             a11yBus,
-            AudioRecordingService.GetInputDevices,
+            audio.ListInputDevices,
             errorLog,
             atSpiClient
         )
@@ -397,6 +400,7 @@ public partial class DictationSectionViewModel : ObservableObject
         _dictation.StatusMessage += (_, msg) => Dispatcher.UIThread.Post(() => StatusText = msg);
 
         _audio.LevelChanged += OnLevelChanged;
+        _audio.InputDevicesRecovered += () => dispatchNotification(OnInputDevicesRecovered);
         _models.PropertyChanged += (_, _) => dispatchNotification(OnModelStatusChanged);
         _pluginManager.PluginStateChanged += (_, _) => Dispatcher.UIThread.Post(RefreshModels);
         _pluginManager.PluginStateChanged += (_, _) => dispatchNotification(RefreshLiveCleanupAvailability);
@@ -871,10 +875,13 @@ public partial class DictationSectionViewModel : ObservableObject
 
     public string ModelDownloadPercentText => $"{ModelDownloadProgress * 100:0}%";
 
-    public void ActivatePreview()
+    public void ActivatePreview() => ActivatePreview(deviceTableIsFresh: false);
+
+    private void ActivatePreview(bool deviceTableIsFresh)
     {
         _previewAttached = true;
-        if (!_audio.StartPreview() && Devices.Count > 0)
+        // With no microphone at all, the status already says so.
+        if (!_audio.StartPreview(deviceTableIsFresh) && !IsMicrophoneUnavailable)
         {
             MicrophoneStatus = Loc.Instance["Dictation.PreviewStartFailed"];
         }
@@ -989,13 +996,33 @@ public partial class DictationSectionViewModel : ObservableObject
             _audio.SelectedDeviceIndex = null;
         }
 
+        RefreshMicrophoneStatus();
+    }
+
+    private void RefreshMicrophoneStatus()
+    {
         // Devices always contains at least the synthetic follow-default entry, so
         // count the real input devices when reporting availability.
         var realDeviceCount = Devices.Count(d => d.Index >= 0);
+        IsMicrophoneUnavailable = realDeviceCount == 0;
         MicrophoneStatus =
-            realDeviceCount == 0
-                ? Loc.Instance["Dictation.NoInputDevices"]
+            IsMicrophoneUnavailable
+                ? Loc.Instance[
+                    _audio.IsSoundServiceNotResponding
+                        ? SoundServiceNotRespondingException.MessageKey
+                        : "Dictation.NoInputDevices"
+                ]
                 : Loc.Instance.GetString("Dictation.InputDevicesAvailable", realDeviceCount);
+    }
+
+    private void OnInputDevicesRecovered()
+    {
+        RefreshDevices();
+        if (_previewAttached && !IsRecording && !_audio.IsPreviewing)
+        {
+            // Another refresh could be just as slow, and would freeze the window and end up here again.
+            ActivatePreview(deviceTableIsFresh: true);
+        }
     }
 
     // Map the persisted selection to an item in the Devices collection so the
@@ -1160,6 +1187,7 @@ public partial class DictationSectionViewModel : ObservableObject
             ReplaceCollection(SpokenFormattingStrategyOptions, CreateSpokenFormattingStrategyOptions());
             ReplaceCollection(InsertionStrategyOptions, CreateInsertionStrategyOptions());
             RelabelFollowSystemDefaultDevice();
+            RefreshMicrophoneStatus();
             ReplaceCollection(TranslationTargetOptions, TranslationTargetLabels.GlobalOptions());
 
             LocalModelAcceleration = acceleration;
