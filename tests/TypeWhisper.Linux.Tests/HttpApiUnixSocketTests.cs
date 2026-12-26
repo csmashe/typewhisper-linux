@@ -622,6 +622,78 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(0, engine.UnloadCount);
     }
 
+    [Fact]
+    public async Task ModelLoadWithAFormerModelIdLoadsTheCurrentModel()
+    {
+        var engine = new DownloadableTranscriptionEngine();
+        using var fixture = new ApiFixture(transcriptionEngine: engine);
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var content = new StringContent("""{"engine":"downloadable","model":"other-retired"}""", Encoding.UTF8, "application/json");
+
+        using var response = await client.PostAsync("/v1/models/load", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("other", json.RootElement.GetProperty("model").GetString());
+        Assert.Equal(ModelManagerService.GetPluginModelId(engine.PluginId, "other"), fixture.Models.ActiveModelId);
+    }
+
+    [Theory]
+    [InlineData(null, "other-retired", "plugin:test.downloadable:other")]
+    [InlineData(null, "plugin:test.downloadable:other-retired", "plugin:test.downloadable:other")]
+    [InlineData("downloadable", "other-retired", "plugin:test.downloadable:other")]
+    // A provider that offers the ID now wins over one that lists it as former.
+    [InlineData(null, "shared-id", "plugin:test-shared:shared-id")]
+    public void RequestedFormerModelIdsResolveToTheCurrentModel(string? engine, string model, string expected)
+    {
+        using var fixture = new ApiFixture(
+            transcriptionEngines: [new DownloadableTranscriptionEngine(), new SharedIdTranscriptionEngine()]);
+
+        Assert.Equal(expected, fixture.Service.ResolveRequestedModelId(engine, model));
+    }
+
+    [Fact]
+    public async Task ARetiredGlobalSelectionCountsAsItsCurrentModel()
+    {
+        var engine = new DownloadableTranscriptionEngine();
+        using var fixture = new ApiFixture(transcriptionEngine: engine);
+        fixture.Settings.Object.Update(settings => settings with
+        {
+            SelectedModelId = ModelManagerService.GetPluginModelId(engine.PluginId, "other-retired"),
+        });
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+
+        Assert.Equal(
+            ModelManagerService.GetPluginModelId(engine.PluginId, "other"),
+            fixture.Service.ResolveRequestedModelId(null, null)
+        );
+        using var list = JsonDocument.Parse(await client.GetStringAsync("/v1/models"));
+        Assert.True(list.RootElement.GetProperty("models").EnumerateArray()
+            .Single(model => model.GetProperty("id").GetString() == "other").GetProperty("selected").GetBoolean());
+        using var response = await client.DeleteAsync("/v1/models?engine=downloadable&model=other");
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Equal(0, engine.DeleteCount);
+    }
+
+    private sealed class SharedIdTranscriptionEngine : ITranscriptionEngineRole
+    {
+        public string PluginId => "test-shared";
+        public string ProviderId => "test-shared";
+        public string ProviderDisplayName => "Test shared";
+        public bool IsConfigured => true;
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("shared-id", "Shared")];
+        public string SelectedModelId => "shared-id";
+        public bool SupportsTranslation => false;
+
+        public void SelectModel(string modelId) { }
+
+        public Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct) =>
+            Task.FromResult(new PluginTranscriptionResult("shared", "en", 1));
+    }
+
     [Theory]
     [InlineData("?engine=downloadable&model=test", true, HttpStatusCode.Conflict, "The selected model cannot be deleted")]
     [InlineData("?engine=downloadable&model=other", false, HttpStatusCode.NotFound, "Downloaded model not found")]
@@ -730,7 +802,8 @@ public sealed class HttpApiUnixSocketTests
         public string ProviderId => "downloadable";
         public string ProviderDisplayName => "Downloadable";
         public bool IsConfigured => true;
-        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("test", "Test"), new("other", "Other")];
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels =>
+            [new("test", "Test"), new("other", "Other") { FormerIds = ["other-retired", "shared-id"] }];
         public string SelectedModelId => "test";
         public bool SupportsTranslation => false;
         public bool SupportsModelDownload => true;
@@ -3168,7 +3241,7 @@ public sealed class HttpApiUnixSocketTests
 
         internal FakeProcessRunner ProcessRunner { get; }
 
-        private Mock<ISettingsService> Settings { get; }
+        internal Mock<ISettingsService> Settings { get; }
 
         internal HttpApiService Service { get; }
 

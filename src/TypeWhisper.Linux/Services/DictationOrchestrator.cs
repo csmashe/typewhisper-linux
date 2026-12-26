@@ -2409,8 +2409,8 @@ public sealed partial class DictationOrchestrator : IDisposable
             };
         }
 
-        var effectiveModelId =
-            context.Profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId;
+        var effectiveModelId = _models.ResolveCurrentModelId(
+            context.Profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId);
 
         // The task and model are only final once the profile has settled, so an ordinary start
         // can only be refused here, before the model loads. The capture stays in history for retry.
@@ -2569,14 +2569,17 @@ public sealed partial class DictationOrchestrator : IDisposable
                     // back to batch on the captured WAV. The audio tap is
                     // non-destructive so the WAV is complete regardless of
                     // streaming state.
-                    result = await plugin.TranscribeAsync(
-                        wav,
-                        languageSelection,
-                        languageHints,
-                        translate,
-                        TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
-                        cancelToken
-                    );
+                    using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
+                    {
+                        result = await plugin.TranscribeAsync(
+                            wav,
+                            languageSelection,
+                            languageHints,
+                            translate,
+                            TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
+                            cancelToken
+                        );
+                    }
                     // Trim before the preview fallback and gates so they see the remaining text.
                     // Honor the aggressive short-clip setting like the two gates below.
                     if (!_settings.Current.TranscribeShortQuietClipsAggressively)
@@ -6106,6 +6109,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 LanguageSelectionResolver.ResolvePrimary(resolvedHints),
                 resolvedHints
             );
+            using var dictation = TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation);
             var result = await plugin.TranscribeStreamingAsync(
                 wav,
                 languageSelection,

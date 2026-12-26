@@ -407,6 +407,30 @@ public sealed class WelcomeWizardViewModelTests
     }
 
     [Fact]
+    public async Task ModelSavedUnderAFormerId_IsPreselectedAndKeptByNext()
+    {
+        var plugin = new FakeTranscriptionPlugin();
+        using var harness = CreateHarness(
+            engines:
+            [
+                new FakeCatalogEngine("com.typewhisper.sherpa-onnx", local: true, ("parakeet-ultra-0.6b", true)),
+                plugin,
+            ],
+            initialSettings: AppSettings.Default with
+            {
+                SelectedModelId = ModelManagerService.GetPluginModelId(
+                    plugin.PluginId, FakeTranscriptionPlugin.FormerModelId),
+            });
+
+        Assert.Equal(plugin.FullModelId, harness.ViewModel.SelectedModel?.ModelId);
+
+        await harness.ViewModel.NextCommand.ExecuteAsync(null).WaitAsync(s_testTimeout);
+
+        Assert.Equal(1, harness.ViewModel.StepIndex);
+        Assert.Equal(plugin.FullModelId, harness.Settings.Object.Current.SelectedModelId);
+    }
+
+    [Fact]
     public void AutomaticPick_SwitchesToParakeetUltraWhenItsPluginLoadsLater()
     {
         var whisper = new FakeCatalogEngine("com.typewhisper.whisper-cpp", local: true, ("base", true));
@@ -784,6 +808,7 @@ public sealed class WelcomeWizardViewModelTests
 
     private sealed class FakeTranscriptionPlugin : ITranscriptionEnginePlugin
     {
+        internal const string FormerModelId = "test-model-v1";
         private const string ModelId = "test-model";
         private const string ModelDisplayName = "Test model";
 
@@ -814,6 +839,7 @@ public sealed class WelcomeWizardViewModelTests
                 new(ModelId, ModelDisplayName)
                 {
                     IsRecommended = true,
+                    FormerIds = [FormerModelId],
                 },
             ];
         public string? SelectedModelId { get; private set; }

@@ -143,7 +143,7 @@ public partial class DictionarySectionViewModel : ObservableObject
             ? Loc.Instance.GetString(
                 "Dictionary.AcousticBoostingStatusEngine",
                 _models.ActiveTranscriptionPlugin?.SelectedModelId
-                    ?? _settings.Current.SelectedModelId
+                    ?? _models.ResolveCurrentModelId(_settings.Current.SelectedModelId)
                     ?? Loc.Instance["Dictation.NoModelLoaded"]
             )
         : ActiveBoostingTermCount == 0 ? Loc.Instance["Dictionary.AcousticBoostingStatusNoTerms"]

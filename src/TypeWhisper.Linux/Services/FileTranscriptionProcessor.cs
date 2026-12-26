@@ -242,7 +242,7 @@ public sealed class FileTranscriptionProcessor(
             && ModelManagerService.IsPluginModel(options.ModelId)
         )
         {
-            return options.ModelId;
+            return modelManager.ResolveCurrentModelId(options.ModelId);
         }
 
         if (!string.IsNullOrWhiteSpace(options?.EngineId))
@@ -269,17 +269,18 @@ public sealed class FileTranscriptionProcessor(
             var model = string.IsNullOrWhiteSpace(options.ModelId)
                 ? engine.SelectedModelId ?? (engine.TranscriptionModels.Count > 0 ? engine.TranscriptionModels[0] : null)?.Id
                 : options.ModelId;
-            if (
-                string.IsNullOrWhiteSpace(model)
-                || engine.TranscriptionModels.All(candidate => candidate.Id != model)
-            )
+            // A retired ID resolves to its current model.
+            var current = string.IsNullOrWhiteSpace(model)
+                ? null
+                : ModelManagerService.FindTranscriptionModel(engine.TranscriptionModels, model);
+            if (current is null)
             {
                 throw new InvalidOperationException(
                     $"Unknown model for engine {options.EngineId}: {options.ModelId}"
                 );
             }
 
-            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), model);
+            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), current.Id);
         }
 
         if (string.IsNullOrWhiteSpace(options?.ModelId))
@@ -290,11 +291,8 @@ public sealed class FileTranscriptionProcessor(
         // A bare model id is no longer globally unique: multiple engines/profiles
         // can advertise the same id. Don't silently route to the first match —
         // require the caller to disambiguate with an explicit engine.
-        var matches = modelManager
-            .PluginManager.TranscriptionEngines.Where(candidate =>
-                candidate.TranscriptionModels.Any(model => model.Id == options.ModelId)
-            )
-            .ToList();
+        var matches = ModelManagerService.FindTranscriptionModels(modelManager.PluginManager.TranscriptionEngines, options.ModelId);
+
         return matches.Count switch
         {
             0 => throw new InvalidOperationException(
@@ -304,7 +302,7 @@ public sealed class FileTranscriptionProcessor(
                 $"Ambiguous transcription model '{options.ModelId}': provided by multiple engines. "
                     + "Specify the engine explicitly or use the full plugin-qualified model id."
             ),
-            _ => ModelManagerService.GetPluginModelId(matches[0].GetTranscriptionSelectionId(), options.ModelId),
+            _ => ModelManagerService.GetPluginModelId(matches[0].Engine.GetTranscriptionSelectionId(), matches[0].Model.Id),
         };
     }
 }
