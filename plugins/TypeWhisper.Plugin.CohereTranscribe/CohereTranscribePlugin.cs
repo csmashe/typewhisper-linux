@@ -27,6 +27,7 @@ public sealed class CohereTranscribePlugin
     private CancellationTokenSource? _activation;
     private CrispAsrBackend _loadedRequest;
     private string? _fallbackDetail;
+    private bool _gpuLostTranscription;
     private bool _disposed;
 
     public CohereTranscribePlugin()
@@ -242,6 +243,9 @@ public sealed class CohereTranscribePlugin
         try
         {
             using var load = CancellationTokenSource.CreateLinkedTokenSource(ct, EnsureActive());
+            // Loading a model again after the GPU lost a transcription tries the GPU again.
+            if (_gpuLostTranscription)
+                await _server!.StopAsync().ConfigureAwait(false);
             await EnsureLoadedAsync(modelId, progress, load.Token).ConfigureAwait(false);
         }
         finally
@@ -318,24 +322,63 @@ public sealed class CohereTranscribePlugin
         {
             using var request = CancellationTokenSource.CreateLinkedTokenSource(ct, EnsureActive());
             var modelId = SelectedModelId ?? throw new InvalidOperationException("Select a Cohere Transcribe model first.");
-            await EnsureLoadedAsync(modelId, null, request.Token).ConfigureAwait(false);
-            try
+            for (var restarted = false;; restarted = true)
             {
-                return await _server!.TranscribeAsync(wavAudio, normalizedLanguage, request.Token).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not (OperationCanceledException or TimeoutException)
-                                       && _server is { IsRunning: false })
-            {
-                // CrispASR stopped (a crash, or its port changed hands); start it again and retry once.
-                // A hung server is not retried: the same audio could hang it again. The next request starts it.
-                _host?.Log(PluginLogLevel.Warning, $"CrispASR stopped unexpectedly ({ex.Message}); restarting {modelId}.");
                 await EnsureLoadedAsync(modelId, null, request.Token).ConfigureAwait(false);
-                return await _server.TranscribeAsync(wavAudio, normalizedLanguage, request.Token).ConfigureAwait(false);
+                try
+                {
+                    return await _server!.TranscribeAsync(wavAudio, normalizedLanguage, request.Token).ConfigureAwait(false);
+                }
+                catch (CrispAsrLostTranscriptionException ex) when (ex.Backend != CrispAsrBackend.Cpu)
+                {
+                    return await TranscribeOnCpuAsync(modelId, wavAudio, normalizedLanguage, ex, request.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!restarted
+                                           && ex is not (OperationCanceledException or TimeoutException
+                                               or CrispAsrLostTranscriptionException)
+                                           && _server is { IsRunning: false })
+                {
+                    // CrispASR stopped (a crash, or its port changed hands); start it again and retry once.
+                    // A hung server is not retried: the same audio could hang it again. The next request starts it.
+                    _host?.Log(PluginLogLevel.Warning, $"CrispASR stopped unexpectedly ({ex.Message}); restarting {modelId}.");
+                }
             }
         }
         finally
         {
             _gate.Release();
+        }
+    }
+
+    /// <summary>
+    ///     Transcribes audio the GPU lost. The model then stays on the CPU, so the next dictations don't fail first;
+    ///     loading it again tries the GPU. A cancelled retry stops CrispASR, and the next request also tries the GPU.
+    /// </summary>
+    private async Task<PluginTranscriptionResult> TranscribeOnCpuAsync(
+        string modelId,
+        byte[] wavAudio,
+        string? language,
+        CrispAsrLostTranscriptionException lost,
+        CancellationToken ct
+    )
+    {
+        var gpu = DisplayName(lost.Backend);
+        try
+        {
+            await StartOnCpuAsync(modelId, _loadedRequest,
+                $"{gpu} failed during a transcription, so the CPU is used until the model loads again: {lost.Message}",
+                ct).ConfigureAwait(false);
+            _gpuLostTranscription = true;
+            return await _server!.TranscribeAsync(wavAudio, language, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _host?.Log(PluginLogLevel.Error, $"The CPU could not take over {modelId}: {ex.Message}");
+            // The first line only: a failed start adds CrispASR's last output. This type reaches API callers.
+            throw new PluginRequestException(
+                $"{gpu} failed during the transcription: {lost.Message} The CPU could not take over: {ex.Message.Split('\n')[0].Trim()}",
+                PluginRequestFailureKind.Unknown, innerException: ex);
         }
     }
 
@@ -400,9 +443,14 @@ public sealed class CohereTranscribePlugin
             fallbackDetail = $"{DisplayName(requested)} is unavailable, so the CPU is used: {ex.Message}";
         }
 
-        var cpu = CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu);
-        await assets.EnsureRuntimeAsync(cpu, null, ct).ConfigureAwait(false);
-        await server.StartAsync(CreateLaunch(assets, modelId, CrispAsrBackend.Cpu, null), ct).ConfigureAwait(false);
+        await StartOnCpuAsync(modelId, requested, fallbackDetail, ct).ConfigureAwait(false);
+    }
+
+    private async Task StartOnCpuAsync(string modelId, CrispAsrBackend requested, string? fallbackDetail, CancellationToken ct)
+    {
+        var assets = Assets!;
+        await assets.EnsureRuntimeAsync(CrispAsrRuntimeCatalog.For(CrispAsrBackend.Cpu), null, ct).ConfigureAwait(false);
+        await _server!.StartAsync(CreateLaunch(assets, modelId, CrispAsrBackend.Cpu, null), ct).ConfigureAwait(false);
         Loaded(requested, fallbackDetail);
     }
 
@@ -410,6 +458,7 @@ public sealed class CohereTranscribePlugin
     {
         _loadedRequest = requested;
         _fallbackDetail = fallbackDetail;
+        _gpuLostTranscription = false;
         _host?.NotifyCapabilitiesChanged();
     }
 
