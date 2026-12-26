@@ -14,6 +14,7 @@ public sealed class AppBootstrapTests
             { App.BootstrapStageNames.HistoryLoad, [] },
             { App.BootstrapStageNames.SessionCleanup, [] },
             { App.BootstrapStageNames.AudioConfiguration, [] },
+            { App.BootstrapStageNames.RecorderRecovery, [] },
             {
                 App.BootstrapStageNames.BundledPluginDeployment,
                 [

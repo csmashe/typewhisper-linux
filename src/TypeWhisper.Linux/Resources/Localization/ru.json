@@ -1210,6 +1210,7 @@
   "Recorder.StatusPaused": "Пауза.",
   "Recorder.StatusReady": "Готово.",
   "Recorder.StatusRecording": "Запись...",
+  "Recorder.StatusRecovered": "Восстановлена запись, которая была прервана или не была сохранена.",
   "Recorder.StatusSaveFailed": "Не удалось сохранить запись.",
   "Recorder.StatusSavedNoTranscript": "Сохранено, но транскрипт не был создан.",
   "Recorder.StatusSavedTranscriptionFailed": "Сохранено, но не удалось выполнить транскрипцию: {0}",

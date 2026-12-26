@@ -1210,6 +1210,7 @@
   "Recorder.StatusPaused": "一時停止中です。",
   "Recorder.StatusReady": "準備完了です。",
   "Recorder.StatusRecording": "録音中...",
+  "Recorder.StatusRecovered": "中断された、または保存できなかった録音を復元しました。",
   "Recorder.StatusSaveFailed": "録音を保存できませんでした。",
   "Recorder.StatusSavedNoTranscript": "保存しましたが、文字起こし結果は生成されませんでした。",
   "Recorder.StatusSavedTranscriptionFailed": "保存しましたが、文字起こしに失敗しました：{0}",

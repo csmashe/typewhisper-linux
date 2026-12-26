@@ -164,6 +164,7 @@ public sealed class RecorderServiceTests : IDisposable
         Assert.True(recorder.TryGetSession(recorder.ActiveSessionId!, out var snapshot));
         Assert.Equal("failed", snapshot.Status);
         Assert.Equal("No audio captured", snapshot.Error);
+        Assert.Empty(Directory.GetFiles(_directory));
     }
 
     [Fact]
@@ -269,7 +270,7 @@ public sealed class RecorderServiceTests : IDisposable
 
         await Assert.ThrowsAsync<IOException>(recorder.PauseAsync);
 
-        // The second segment is lost; the first must not later be saved alone as complete.
+        // The second segment is missing in memory; the first must not later be saved alone as complete.
         Assert.Equal(RecorderState.Ready, recorder.State);
         Assert.False(audio.IsCaptureReserved);
         Assert.True(recorder.TryGetSession(id, out var snapshot));
@@ -277,7 +278,9 @@ public sealed class RecorderServiceTests : IDisposable
         Assert.Equal("Could not save recording", snapshot.Error);
         await Assert.ThrowsAsync<RecorderBusyException>(recorder.ResumeAsync);
         await Assert.ThrowsAsync<RecorderBusyException>(() => recorder.StopAsync());
-        Assert.Empty(Directory.GetFiles(_directory));
+        Assert.Empty(Directory.GetFiles(_directory, "recording-*.wav"));
+        var recovered = Assert.Single(recorder.RecoverInterrupted());
+        Assert.Equal(2, RecorderWavSegments.SampleCount(await File.ReadAllBytesAsync(recovered.FilePath)));
 
         Assert.True(await recorder.StartAsync());
         audio.ProcessAudioBufferForTest([0.3f]);

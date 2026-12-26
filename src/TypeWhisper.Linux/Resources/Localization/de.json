@@ -1210,6 +1210,7 @@
   "Recorder.StatusPaused": "Pausiert.",
   "Recorder.StatusReady": "Bereit.",
   "Recorder.StatusRecording": "Aufnahme...",
+  "Recorder.StatusRecovered": "Eine Aufnahme, die unterbrochen wurde oder nicht gespeichert werden konnte, wurde wiederhergestellt.",
   "Recorder.StatusSaveFailed": "Aufnahme konnte nicht gespeichert werden.",
   "Recorder.StatusSavedNoTranscript": "Gespeichert, aber es wurde kein Transkript erzeugt.",
   "Recorder.StatusSavedTranscriptionFailed": "Gespeichert, aber die Transkription ist fehlgeschlagen: {0}",

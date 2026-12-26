@@ -368,7 +368,8 @@ public sealed class RecorderSectionViewModelTests : IDisposable
         var pause = sut.PauseResumeCommand.ExecuteAsync(null);
         Assert.True(await sut.QuiesceAsync(s_testGuard));
         Assert.True(pause.IsCompleted);
-        Assert.True(sut.IsPaused);
+        Assert.False(sut.IsSessionActive);
+        Assert.Single(sut.Recordings);
     }
 
     private RecorderSectionViewModel CreatePlaybackViewModel(RecorderService recorder, AudioPlaybackService playback)
@@ -674,33 +675,23 @@ public sealed class RecorderSectionViewModelTests : IDisposable
     }
 
     [Fact]
-    public async Task ToggleRecordingCommand_WhenCaptureSessionBecomesStale_ShowsNoAudioAndResetsState()
+    public async Task ToggleRecordingCommand_WhenCaptureSessionBecomesStale_SavesWhatWasCapturedAndResetsState()
     {
-        var transcriptionInvocations = 0;
         using var audio = CreateAudioService();
-        var sut = CreateViewModel(
-            audio,
-            _tempDir,
-            (_, _) =>
-            {
-                transcriptionInvocations++;
-                return Task.FromResult<string?>("must not be returned");
-            }
-        );
+        var sut = CreateViewModel(audio, _tempDir, (_, _) => Task.FromResult<string?>(null));
         await StartRecordingWithFramesAsync(sut, audio);
         // ReSharper disable once DisposeOnUsingVariable -- disposing mid-recording is what makes the capture session stale, the behavior under test; the using re-dispose at scope end is idempotent.
         audio.Dispose();
 
         await sut.ToggleRecordingCommand.ExecuteAsync(null);
 
-        Assert.Equal(Loc.Instance["Recorder.StatusNoAudio"], sut.StatusText);
         Assert.False(sut.IsRecording);
         Assert.False(sut.IsTranscribing);
         Assert.Equal(0, sut.AudioLevel);
         Assert.Equal("0:00", sut.DurationText);
         Assert.Equal(Loc.Instance["Recorder.Record"], sut.RecordButtonText);
-        Assert.Empty(Directory.GetFiles(_tempDir, "recording-*.wav"));
-        Assert.Equal(0, transcriptionInvocations);
+        var saved = Assert.Single(Directory.GetFiles(_tempDir));
+        Assert.Equal(4, RecorderWavSegments.SampleCount(await File.ReadAllBytesAsync(saved)));
     }
 
     [Fact]
