@@ -24,11 +24,15 @@ internal readonly record struct SherpaDecodeResult(
 // [OwnedStart, OwnedEnd). Owned ranges tile the recording without gaps.
 internal readonly record struct SherpaChunkWindow(int Start, int End, int OwnedStart, int OwnedEnd);
 
-internal sealed class SherpaDecodeCoordinator
+internal sealed partial class SherpaDecodeCoordinator
 {
     internal const int SampleRate = 16000;
     internal const int MaximumChunkDurationSeconds = 15;
     internal const int MaximumChunkSampleCount = SampleRate * MaximumChunkDurationSeconds;
+
+    // Parakeet leaves out less with more context, but the longer the chunk, the more Parakeet TDT drifts from
+    // German or French into English. sherpa-onnx can't be interrupted, so Cancel also waits for one chunk.
+    internal const int ParakeetMaximumChunkSampleCount = SampleRate * 20;
 
     // Decoded on each side of a transducer cut so the boundary word has acoustic
     // context in both chunks. Canary chunks do not overlap.
@@ -81,12 +85,20 @@ internal sealed class SherpaDecodeCoordinator
 
     private readonly SherpaDecodeDelegate _decode;
     private readonly Action<string>? _warn;
+    private readonly int _maximumChunkSampleCount;
+    private readonly bool _recoverMissingSpeech;
 
-    internal SherpaDecodeCoordinator(SherpaDecodeDelegate decode, Action<string>? warn = null)
+    internal SherpaDecodeCoordinator(
+        SherpaDecodeDelegate decode,
+        Action<string>? warn = null,
+        bool recoverMissingSpeech = false
+    )
     {
         ArgumentNullException.ThrowIfNull(decode);
         _decode = decode;
         _warn = warn;
+        _recoverMissingSpeech = recoverMissingSpeech;
+        _maximumChunkSampleCount = recoverMissingSpeech ? ParakeetMaximumChunkSampleCount : MaximumChunkSampleCount;
     }
 
     internal SherpaDecodeResult Decode(
@@ -110,15 +122,16 @@ internal sealed class SherpaDecodeCoordinator
 
     internal static IReadOnlyList<SherpaChunkWindow> PlanChunks(
         float[] audioSamples,
-        bool parseCanaryPayload
-    ) => CreateChunks(audioSamples, parseCanaryPayload, CancellationToken.None).ToArray();
+        bool parseCanaryPayload,
+        int maximumChunkSampleCount = MaximumChunkSampleCount
+    ) => CreateChunks(audioSamples, parseCanaryPayload, maximumChunkSampleCount, CancellationToken.None).ToArray();
 
     private SherpaDecodeResult DecodeCanary(float[] audioSamples, CancellationToken ct)
     {
         // Chunks do not overlap, so a word repeated across a cut is never matched away.
         var parts = new List<string>();
         string? detectedLanguage = null;
-        foreach (var chunk in CreateChunks(audioSamples, parseCanaryPayload: true, ct))
+        foreach (var chunk in CreateChunks(audioSamples, parseCanaryPayload: true, _maximumChunkSampleCount, ct))
         {
             var decoded = DecodeChunk(audioSamples, chunk, parseCanaryPayload: true, ct);
             var result = ParseCanaryResult(decoded.Text);
@@ -173,16 +186,20 @@ internal sealed class SherpaDecodeCoordinator
 
     private SherpaDecodeResult DecodeTransducer(float[] audioSamples, CancellationToken ct)
     {
-        if (audioSamples.Length <= MaximumChunkSampleCount)
+        if (audioSamples.Length <= _maximumChunkSampleCount)
         {
-            // A single chunk is the whole recording: keep sherpa's text verbatim, and
-            // its times need no offset.
-            var whole = DecodeChunk(
-                audioSamples,
-                new SherpaChunkWindow(0, audioSamples.Length, 0, audioSamples.Length),
-                parseCanaryPayload: false,
-                ct
-            );
+            // A single chunk is the whole recording: keep sherpa's text verbatim unless
+            // recovery adds words, and its times need no offset.
+            var recording = new SherpaChunkWindow(0, audioSamples.Length, 0, audioSamples.Length);
+            var whole = DecodeChunk(audioSamples, recording, parseCanaryPayload: false, ct);
+            if (_recoverMissingSpeech && TryCreateTimedWords(whole, whole.Text.Trim(), recording) is { } wholeWords)
+            {
+                var count = wholeWords.Count;
+                RecoverMissingSpeech(audioSamples, recording, wholeWords, ct);
+                if (wholeWords.Count > count)
+                    return CreateResult(wholeWords, audioSamples);
+            }
+
             IReadOnlyList<VocabularyTokenTiming> timings =
                 whole.Tokens is not null && whole.Timestamps is not null
                     ? TranscriptionTokenTimings.Create(
@@ -200,7 +217,7 @@ internal sealed class SherpaDecodeCoordinator
         var words = new List<TimedWord>();
         SherpaChunkWindow? previous = null;
         string? untimedText = null;
-        foreach (var chunk in CreateChunks(audioSamples, parseCanaryPayload: false, ct))
+        foreach (var chunk in CreateChunks(audioSamples, parseCanaryPayload: false, _maximumChunkSampleCount, ct))
         {
             var decoded = DecodeChunk(audioSamples, chunk, parseCanaryPayload: false, ct);
             var text = decoded.Text.Trim();
@@ -209,6 +226,8 @@ internal sealed class SherpaDecodeCoordinator
                 var chunkWords = TryCreateTimedWords(decoded, text, chunk);
                 if (chunkWords is not null)
                 {
+                    if (_recoverMissingSpeech)
+                        RecoverMissingSpeech(audioSamples, chunk, chunkWords, ct);
                     if (previous is { } earlier)
                         MergeSeam(words, chunkWords, earlier, chunk);
                     else
@@ -223,9 +242,13 @@ internal sealed class SherpaDecodeCoordinator
             untimedText = StitchTokenOverlap(untimedText, text);
         }
 
-        if (untimedText is not null)
-            return new SherpaDecodeResult(untimedText, null, []);
+        return untimedText is not null
+            ? new SherpaDecodeResult(untimedText, null, [])
+            : CreateResult(words, audioSamples);
+    }
 
+    private static SherpaDecodeResult CreateResult(List<TimedWord> words, float[] audioSamples)
+    {
         var tokenTimings = KeepStartsInOrder(words.SelectMany(word => word.Tokens));
         return new SherpaDecodeResult(
             JoinWords(words),
@@ -298,7 +321,7 @@ internal sealed class SherpaDecodeCoordinator
         return scaled;
     }
 
-    private static float Rms(float[] samples)
+    private static float Rms(ReadOnlySpan<float> samples)
     {
         if (samples.Length == 0)
             return 0f;
@@ -312,12 +335,13 @@ internal sealed class SherpaDecodeCoordinator
     private static IEnumerable<SherpaChunkWindow> CreateChunks(
         float[] audioSamples,
         bool parseCanaryPayload,
+        int maximumChunkSampleCount,
         CancellationToken ct
     ) =>
         CreateChunks(
             audioSamples,
             parseCanaryPayload ? 0 : BoundaryContextSampleCount,
-            MaximumChunkSampleCount,
+            maximumChunkSampleCount,
             ct
         );
 
@@ -428,7 +452,7 @@ internal sealed class SherpaDecodeCoordinator
             return null;
 
         var offset = chunk.Start / (double)SampleRate;
-        var groups = new List<List<(VocabularyTokenTiming Timing, double AcousticEnd)>>();
+        var groups = new List<List<TimedToken>>();
         for (var i = 0; i < timings.Length; i++)
         {
             var timing = timings[i];
@@ -451,7 +475,12 @@ internal sealed class SherpaDecodeCoordinator
                 !(float.IsFinite(decoded.Durations[i]) && decoded.Durations[i] > 0)
                 && timing.EndSeconds >= chunkSeconds;
             groups[^1].Add(
-                (absolute, inferredToChunkEnd ? absolute.StartSeconds : absolute.EndSeconds)
+                new TimedToken(
+                    absolute,
+                    inferredToChunkEnd ? absolute.StartSeconds : absolute.EndSeconds,
+                    absolute.StartSeconds
+                        + Math.Max(EdgeFrameSeconds, float.IsFinite(decoded.Durations[i]) ? decoded.Durations[i] : 0)
+                )
             );
         }
 
@@ -762,7 +791,15 @@ internal sealed class SherpaDecodeCoordinator
     private static readonly char[] s_punctuationToTrim =
         ['.', ',', '!', '?', ';', ':', '"', '\'', '“', '”', '‘', '’', '¿', '¡', '…', '(', ')'];
 
-    private sealed class TimedWord(List<(VocabularyTokenTiming Timing, double AcousticEnd)> tokens)
+    // EmittedEnd uses only the decoder's own duration: the timing of a token without one runs on to the
+    // next token, across any speech missing between them.
+    private readonly record struct TimedToken(
+        VocabularyTokenTiming Timing,
+        double AcousticEnd,
+        double EmittedEnd
+    );
+
+    private sealed class TimedWord(List<TimedToken> tokens)
     {
         internal VocabularyTokenTiming[] Tokens { get; } =
             tokens.Select(token => token.Timing).ToArray();
@@ -771,10 +808,29 @@ internal sealed class SherpaDecodeCoordinator
         // False when the last token's end was only inferred to the chunk's end.
         internal bool EndKnown { get; } = tokens[^1].AcousticEnd > tokens[^1].Timing.StartSeconds;
         internal double KnownEnd => EndKnown ? AcousticEnd : tokens[^1].Timing.StartSeconds + EdgeFrameSeconds;
+        internal double EmittedEnd { get; } = tokens.Max(token => token.EmittedEnd);
         internal double Midpoint => (Start + KnownEnd) / 2;
         internal string Text { get; } =
             string.Concat(tokens.Select(token => token.Timing.Text)).Replace('▁', ' ').Trim();
         internal string Key => WordKey(Text);
+
+        internal TimedWord EndingBy(double seconds) =>
+            new(
+                tokens
+                    .Select(token =>
+                        token.Timing.EndSeconds > seconds && token.Timing.StartSeconds < seconds
+                            ? new TimedToken(
+                                token.Timing with { EndSeconds = seconds },
+                                Math.Min(token.AcousticEnd, seconds),
+                                Math.Min(token.EmittedEnd, seconds)
+                            )
+                            : token
+                    )
+                    .ToList()
+            )
+            {
+                AttachedInText = AttachedInText,
+            };
         // An unknown-token marker the chunk's text wrote without a space before it.
         internal bool AttachedInText { get; set; }
     }
