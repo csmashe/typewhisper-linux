@@ -23,11 +23,12 @@ public sealed class AssemblyAiPlugin
 {
     private const string BaseUrl = "https://api.assemblyai.com";
     private const string SyncUrl = "https://sync.assemblyai.com/v1/transcribe";
-    // Off by default: keyterms cost extra on recorded audio and Universal-Streaming English.
+    // Off by default: keyterms cost extra on recorded audio.
     internal const string UseDictionaryTermsSettingName = "useDictionaryTerms";
     // Off by default: labels cost extra, and live text cannot carry them.
     internal const string SpeakerLabelsSettingName = "speakerLabels";
     internal const string TranscriptionModeSettingName = "transcriptionMode";
+    internal const string LiveModelSettingName = "liveModel";
 
     // Streaming counts terms, not words; it ignores longer keyterms and rejects more than 100.
     private static readonly DictionaryTermsBudget s_streamingBudget =
@@ -43,7 +44,7 @@ public sealed class AssemblyAiPlugin
         .. AssemblyAiModels.All.Select(model => new PluginModelInfo(model.Id, model.DisplayName)
         {
             LanguageCount = model.Languages.Count,
-            IsRecommended = model.IsPro,
+            IsRecommended = model.Id == AssemblyAiModels.DefaultId,
         }),
     ];
 
@@ -70,6 +71,7 @@ public sealed class AssemblyAiPlugin
         UseDictionaryTerms = host.GetSetting<bool?>(UseDictionaryTermsSettingName) ?? false;
         SpeakerLabels = host.GetSetting<bool?>(SpeakerLabelsSettingName) ?? false;
         Mode = AssemblyAiModes.Normalize(host.GetSetting<string>(TranscriptionModeSettingName));
+        LiveModel = AssemblyAiLiveModels.Normalize(host.GetSetting<string>(LiveModelSettingName));
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured})");
     }
 
@@ -94,7 +96,8 @@ public sealed class AssemblyAiPlugin
     public bool SupportsHostSplitting => !SpeakerLabels;
 
     // Only Live streams, so Sync and Async never bill a live connection on top of the recording.
-    public bool SupportsStreaming => Mode == AssemblyAiModes.Live && !SpeakerLabels;
+    public bool SupportsStreaming =>
+        Mode == AssemblyAiModes.Live && !SpeakerLabels && AssemblyAiModels.Resolve(SelectedModelId).LiveLanguages is not null;
 
     // Streaming keyterms have a tighter budget than recorded audio; a stream that would drop some only previews.
     public bool SupportsStreamingForPrompt(string? prompt)
@@ -135,11 +138,13 @@ public sealed class AssemblyAiPlugin
         var language = AssemblyAiModels.NormalizeLanguage(
             languageHints.FirstOrDefault(static hint => !string.IsNullOrWhiteSpace(hint)));
         // The host transcribes the recording instead when a session cannot start.
-        if (!AssemblyAiModels.SupportsStreamingLanguage(model, language))
-            throw new NotSupportedException("Universal-2 real-time dictation needs one of its six streaming languages selected.");
+        if (model.LiveLanguages is not { } liveLanguages)
+            throw new NotSupportedException($"{model.DisplayName} has no real-time dictation.");
+        if (language is not null && !liveLanguages.Contains(AssemblyAiModels.BaseLanguage(language)))
+            throw new NotSupportedException("Real-time dictation does not support this language.");
         return await AssemblyAiStreamingSession.ConnectAsync(
             ApiKey!,
-            model.Id,
+            LiveModel,
             language,
             StreamingKeytermsFor(prompt, UseDictionaryTerms),
             ct
@@ -149,8 +154,11 @@ public sealed class AssemblyAiPlugin
     public void SelectModel(string modelId)
     {
         var model = AssemblyAiModels.Find(modelId) ?? throw new ArgumentException($"Unknown model: {modelId}");
+        var streamedBefore = SupportsStreaming;
         SelectedModelId = model.Id;
         _host?.SetSetting("selectedModel", model.Id);
+        if (SupportsStreaming != streamedBefore)
+            _host?.NotifyCapabilitiesChanged();
     }
 
     public async Task<PluginTranscriptionResult> TranscribeAsync(
@@ -191,7 +199,7 @@ public sealed class AssemblyAiPlugin
         var started = Stopwatch.StartNew();
         var uploadUrl = await UploadAudioAsync(wavAudio, ct);
         var transcriptId = await SubmitTranscriptionAsync(
-            new SubmitOptions(uploadUrl, modelId, normalizedLanguage, keyterms, speakerLabels),
+            new SubmitOptions(uploadUrl, AssemblyAiModels.Resolve(modelId).AsyncModels, normalizedLanguage, keyterms, speakerLabels),
             ct);
         var result = await PollForResultAsync(transcriptId, speakerLabels, ct);
         _host?.Log(PluginLogLevel.Info, $"AssemblyAI async API returned the transcript after {started.ElapsedMilliseconds} ms.");
@@ -382,7 +390,7 @@ public sealed class AssemblyAiPlugin
 
     internal sealed record SubmitOptions(
         string AudioUrl,
-        string ModelId,
+        IReadOnlyList<string> SpeechModels,
         string? Language,
         IReadOnlyList<string> Keyterms,
         bool SpeakerLabels = false
@@ -393,7 +401,9 @@ public sealed class AssemblyAiPlugin
         var body = new Dictionary<string, object>
         {
             ["audio_url"] = options.AudioUrl,
-            ["speech_models"] = new[] { options.ModelId },
+            ["speech_models"] = options.SpeechModels,
+            // AssemblyAI-STT-3.7 keeps filler words and false starts unless told otherwise.
+            ["disfluencies"] = false,
         };
 
         if (options.Language is null)
@@ -599,6 +609,7 @@ public sealed class AssemblyAiPlugin
     internal bool UseDictionaryTerms { get; private set; }
     internal bool SpeakerLabels { get; private set; }
     internal string Mode { get; private set; } = AssemblyAiModes.Live;
+    internal string LiveModel { get; private set; } = AssemblyAiLiveModels.RealtimeAgent;
 
     private IPluginLocalization? _injectedLocalization;
 
@@ -680,6 +691,16 @@ public sealed class AssemblyAiPlugin
                 ]
             ),
             new(
+                LiveModelSettingName,
+                Loc.L("Settings.LiveModel"),
+                Description: Loc.L("Settings.LiveModelDescription"),
+                Options:
+                [
+                    new PluginSettingOption(AssemblyAiLiveModels.RealtimeAgent, Loc.L("Settings.LiveModel.RealtimeAgent")),
+                    new PluginSettingOption(AssemblyAiLiveModels.Realtime, Loc.L("Settings.LiveModel.Realtime")),
+                ]
+            ),
+            new(
                 SpeakerLabelsSettingName,
                 Loc.L("Settings.SpeakerLabels"),
                 Description: Loc.L("Settings.SpeakerLabelsDescription"),
@@ -696,6 +717,7 @@ public sealed class AssemblyAiPlugin
                 UseDictionaryTermsSettingName => UseDictionaryTerms ? "true" : "false",
                 SpeakerLabelsSettingName => SpeakerLabels ? "true" : "false",
                 TranscriptionModeSettingName => Mode,
+                LiveModelSettingName => LiveModel,
                 _ => null,
             }
         );
@@ -735,6 +757,10 @@ public sealed class AssemblyAiPlugin
                 Mode = mode;
                 _host?.SetSetting(TranscriptionModeSettingName, Mode);
                 _host?.NotifyCapabilitiesChanged();
+                break;
+            case LiveModelSettingName:
+                LiveModel = AssemblyAiLiveModels.Normalize(value);
+                _host?.SetSetting(LiveModelSettingName, LiveModel);
                 break;
         }
     }
