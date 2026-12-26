@@ -970,6 +970,8 @@
   "Plugins.PageNotFoundTitle": "Плагин не найден",
   "Plugins.SettingsSaved": "Настройки сохранены.",
   "Plugins.SettingsSaveFailed": "Не удалось сохранить настройки. Подробности см. в журнале ошибок.",
+  "Plugins.SwitchOnToChangeSettings": "Включите плагин, чтобы изменить его настройки.",
+  "Plugins.SwitchOnToSaveChanges": "Эти изменения не сохранены. Включите плагин, чтобы сохранить их.",
   "Plugins.SummaryFailed": " · не удалось загрузить: {0}",
   "Plugins.SummaryLoaded": "Загружено плагинов: {0}",
   "Plugins.TabDisabled": "Отключённые ({0})",

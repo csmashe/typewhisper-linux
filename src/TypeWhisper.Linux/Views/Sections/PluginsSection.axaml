@@ -181,14 +181,25 @@
                                             Padding="14,14,14,0">
                                         <StackPanel Spacing="14">
                                             <TextBlock Text="{Binding Status}"
+                                                       IsVisible="{Binding ShowsStatus}"
                                                        TextWrapping="Wrap"
                                                        FontSize="11.5"
                                                        Foreground="{DynamicResource TwTextSecondaryBrush}" />
+                                            <TextBlock Text="{loc:Str Plugins.SwitchOnToChangeSettings}"
+                                                       IsVisible="{Binding ShowsSwitchOnHint}"
+                                                       TextWrapping="Wrap"
+                                                       Foreground="{DynamicResource TwWarningTextBrush}" />
+                                            <TextBlock Text="{loc:Str Plugins.SwitchOnToSaveChanges}"
+                                                       IsVisible="{Binding ShowsUnsavedWhileOffHint}"
+                                                       TextWrapping="Wrap"
+                                                       Foreground="{DynamicResource TwWarningTextBrush}" />
 
                                             <ItemsControl ItemsSource="{Binding SettingFields}"
+                                                          IsEnabled="{Binding CanStoreSettings}"
                                                           ItemTemplate="{StaticResource PluginSettingFieldTemplate}" />
 
-                                            <ItemsControl ItemsSource="{Binding Collections}">
+                                            <ItemsControl ItemsSource="{Binding Collections}"
+                                                          IsEnabled="{Binding CanStoreSettings}">
                                                 <ItemsControl.ItemTemplate>
                                                     <DataTemplate
                                                         x:DataType="vm:PluginCollectionRow">
@@ -446,12 +457,12 @@
                                                 <Button Content="{loc:Str Common.Save}"
                                                         Command="{Binding Owner.SaveSettingsCommand}"
                                                         CommandParameter="{Binding}"
-                                                        IsEnabled="{Binding CanEditSettings}" />
+                                                        IsEnabled="{Binding CanSave}" />
                                                 <!-- ReSharper disable once Xaml.PossibleNullReferenceException (compiled-binding path is null-safe at runtime; analyzer cannot prove non-null) -->
                                                 <Button Content="{loc:Str Plugins.Validate}"
                                                         Command="{Binding Owner.ValidateSettingsCommand}"
                                                         CommandParameter="{Binding}"
-                                                        IsEnabled="{Binding CanValidateSettings}" />
+                                                        IsEnabled="{Binding CanValidate}" />
                                             </StackPanel>
                                         </StackPanel>
                                     </Border>
