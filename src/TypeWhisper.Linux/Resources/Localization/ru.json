@@ -506,6 +506,7 @@
   "Dictation.ModelStorageReset": "Сбросить",
   "Dictation.ModelStorageResetStatus": "Будущие загрузки будут использовать расположение по умолчанию. Существующие файлы оставлены на месте.",
   "Dictation.ModelStorageUpdated": "Расположение хранилища моделей обновлено.",
+  "Dictation.ModelStorageUpdatedFilesStayed": "Расположение хранилища моделей обновлено. Эти файлы уже были в новом расположении или их не удалось переместить, поэтому старые копии остались здесь:\n{0}",
   "Dictation.MoveLanguageEarlier": "Переместить язык выше",
   "Dictation.MoveLanguageLater": "Переместить язык ниже",
   "Dictation.NoEngineSelected": "Движок не выбран",

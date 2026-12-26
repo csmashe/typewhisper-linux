@@ -314,9 +314,15 @@ public sealed partial class SherpaOnnxPlugin
     private Func<string, string, OfflineRecognizer> _qwenRecognizerFactory = CreateQwenRecognizer;
     private Func<string, string, string, string, OfflineRecognizer> _canaryRecognizerFactory =
         CreateCanaryRecognizer;
-    private SherpaCudaRuntimeInstaller? _cudaRuntimeInstaller;
-    private CudaRuntimeProvisioner? _cudaProvisioner;
-    private TranscribeCppRuntimeInstaller? _vulkanRuntimeInstaller;
+    private GpuRuntimes _gpuRuntimes = new(null, null, null, null);
+
+    /// <summary>The installers for one asset directory; an operation uses the same ones throughout.</summary>
+    private sealed record GpuRuntimes(
+        string? AssetDirectory,
+        CudaRuntimeProvisioner? Provisioner,
+        SherpaCudaRuntimeInstaller? Installer,
+        TranscribeCppRuntimeInstaller? VulkanInstaller
+    );
 
     // Parakeet on the graphics card: transcribe.cpp runs the model's GGUF in place of the sherpa
     // recognizer. Exactly one of _recognizer and _gpuSession is set while a model is loaded.
@@ -390,9 +396,23 @@ public sealed partial class SherpaOnnxPlugin
     // sherpa-onnx GPU native build are present. A partial state (e.g. math libs cached
     // but the GPU tarball not yet extracted) reports false so the host keeps offering
     // the download action. Pure file/cache inspection — no driver probe, no download.
-    public bool IsCudaRuntimeProvisioned =>
-        _cudaProvisioner?.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda) == true
-        && _cudaRuntimeInstaller?.IsInstalled == true;
+    public bool IsCudaRuntimeProvisioned
+    {
+        get
+        {
+            try
+            {
+                var runtimes = CurrentGpuRuntimes();
+                return runtimes.Provisioner?.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda) == true
+                    && runtimes.Installer?.IsInstalled == true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The model storage is not available.
+                return false;
+            }
+        }
+    }
 
     public TranscriptionAccelerationPreference AccelerationPreference { get; private set; } = TranscriptionAccelerationPreference.Auto;
 
@@ -420,8 +440,8 @@ public sealed partial class SherpaOnnxPlugin
     {
         _host = host;
 
-        // Lazily provisioned on demand; the ?? lets tests inject fakes before activate.
-        InitializeCudaDependencies(host);
+        // Lazily provisioned on demand; fakes that tests injected before are kept.
+        ResolveGpuRuntimes(host);
 
         // Register the import resolver now; until CUDA is configured it defers to
         // the default loader, which picks up the CPU runtime from the managed nuget.
@@ -431,30 +451,43 @@ public sealed partial class SherpaOnnxPlugin
         return Task.CompletedTask;
     }
 
-    private void InitializeCudaDependencies(IPluginHostServices host)
+    private GpuRuntimes CurrentGpuRuntimes() => _host is null ? _gpuRuntimes : ResolveGpuRuntimes(_host);
+
+    // The model storage can move while the plugin is active.
+    private GpuRuntimes ResolveGpuRuntimes(IPluginHostServices host)
     {
-        _cudaRuntimeInstaller ??= new SherpaCudaRuntimeInstaller(
-            host.PluginAssetDirectory,
-            _httpClient,
-            msg => host.Log(PluginLogLevel.Info, msg)
-        );
-        _vulkanRuntimeInstaller ??= new TranscribeCppRuntimeInstaller(
-            host.PluginAssetDirectory,
-            _httpClient,
-            msg => host.Log(PluginLogLevel.Info, msg)
-        );
-        _cudaProvisioner ??= new CudaRuntimeProvisioner(
-            CudaRuntimeProvisioner.CacheRootForPluginAssetDirectory(
-                host.PluginAssetDirectory
-            ),
-            _httpClient,
-            msg => host.Log(PluginLogLevel.Info, msg),
-            // Resolved per call, not captured: the provisioner outlives a disable/re-enable
-            // cycle, and the first activation's process scope is retired by then.
-            () => _host?.Processes
-                  ?? throw new NotSupportedException(
-                      "The plugin host does not provide process supervision."
-                  )
+        var assetDirectory = host.PluginAssetDirectory;
+        var current = _gpuRuntimes;
+        if (current.AssetDirectory == assetDirectory)
+            return current;
+
+        var injected = current.AssetDirectory is null ? current : null;
+        return _gpuRuntimes = new GpuRuntimes(
+            assetDirectory,
+            injected?.Provisioner
+                ?? new CudaRuntimeProvisioner(
+                    CudaRuntimeProvisioner.CacheRootForPluginAssetDirectory(assetDirectory),
+                    _httpClient,
+                    msg => host.Log(PluginLogLevel.Info, msg),
+                    // Resolved per call, not captured: the provisioner outlives a disable/re-enable
+                    // cycle, and the first activation's process scope is retired by then.
+                    () => _host?.Processes
+                          ?? throw new NotSupportedException(
+                              "The plugin host does not provide process supervision."
+                          )
+                ),
+            injected?.Installer
+                ?? new SherpaCudaRuntimeInstaller(
+                    assetDirectory,
+                    _httpClient,
+                    msg => host.Log(PluginLogLevel.Info, msg)
+                ),
+            injected?.VulkanInstaller
+                ?? new TranscribeCppRuntimeInstaller(
+                    assetDirectory,
+                    _httpClient,
+                    msg => host.Log(PluginLogLevel.Info, msg)
+                )
         );
     }
 
@@ -737,7 +770,7 @@ public sealed partial class SherpaOnnxPlugin
                 _host?.Log(
                     PluginLogLevel.Warning,
                     $"sherpa-onnx CUDA runtime unavailable ({ex.Message}); falling back to CPU."
-                        + (_cudaProvisioner is { } provisioner
+                        + (_gpuRuntimes.Provisioner is { } provisioner
                             ? $" Shared CUDA runtime cache: {provisioner.CacheDirectory}."
                             : "")
                 );
@@ -902,12 +935,13 @@ public sealed partial class SherpaOnnxPlugin
     public async Task EnsureCudaRuntimeReadyAsync(IProgress<double>? progress, CancellationToken ct)
     {
         EnsureCudaPlatformSupported();
+        var runtimes = CurrentGpuRuntimes();
 
         var provisioner =
-            _cudaProvisioner
+            runtimes.Provisioner
             ?? throw new InvalidOperationException("CUDA provisioner is not initialized.");
         var installer =
-            _cudaRuntimeInstaller
+            runtimes.Installer
             ?? throw new InvalidOperationException("CUDA runtime installer is not initialized.");
 
         // The two download stages map to a single monotonic 0→1 bar for the host: the
@@ -973,6 +1007,7 @@ public sealed partial class SherpaOnnxPlugin
         // UnloadRecognizer does NOT touch _selectedModelId, so cache repair leaves the
         // user's model selection intact.
         UnloadRecognizer();
+        var runtimes = CurrentGpuRuntimes();
 
         // Clear BOTH the sherpa-onnx GPU build and the shared CUDA math-library cache,
         // even if the first delete fails — the actually-corrupt one might be the shared
@@ -983,8 +1018,8 @@ public sealed partial class SherpaOnnxPlugin
 
         try
         {
-            if (_cudaRuntimeInstaller is not null)
-                await _cudaRuntimeInstaller.ClearCacheAsync(ct).ConfigureAwait(false);
+            if (runtimes.Installer is not null)
+                await runtimes.Installer.ClearCacheAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -997,8 +1032,8 @@ public sealed partial class SherpaOnnxPlugin
 
         try
         {
-            if (_cudaProvisioner is not null)
-                await _cudaProvisioner.ClearCacheAsync(ct).ConfigureAwait(false);
+            if (runtimes.Provisioner is not null)
+                await runtimes.Provisioner.ClearCacheAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1060,7 +1095,7 @@ public sealed partial class SherpaOnnxPlugin
         if (unavailable is not null)
             throw new InvalidOperationException(unavailable);
         var installer =
-            _vulkanRuntimeInstaller
+            CurrentGpuRuntimes().VulkanInstaller
             ?? throw new InvalidOperationException("The transcribe.cpp runtime installer is not initialized.");
         var runtimeShare =
             (double)TranscribeCppRuntimeInstaller.AssetSize
@@ -1146,7 +1181,7 @@ public sealed partial class SherpaOnnxPlugin
         }
 
         var runtime =
-            _vulkanRuntimeInstaller?.RuntimeDirectory
+            _gpuRuntimes.VulkanInstaller?.RuntimeDirectory
             ?? throw new InvalidOperationException("The transcribe.cpp runtime installer is not initialized.");
         try
         {
@@ -1438,8 +1473,7 @@ public sealed partial class SherpaOnnxPlugin
         SherpaCudaRuntimeInstaller installer
     )
     {
-        _cudaProvisioner = provisioner;
-        _cudaRuntimeInstaller = installer;
+        _gpuRuntimes = _gpuRuntimes with { Provisioner = provisioner, Installer = installer };
     }
 
     // Test seam: drive the Vulkan load path without a GPU, a runtime download or native code.
@@ -1449,7 +1483,7 @@ public sealed partial class SherpaOnnxPlugin
         Func<string?>? probe = null
     )
     {
-        _vulkanRuntimeInstaller = installer;
+        _gpuRuntimes = _gpuRuntimes with { VulkanInstaller = installer };
         _vulkanSessionFactory = sessionFactory;
         _vulkanProbe = probe ?? (() => null);
     }
@@ -1459,7 +1493,7 @@ public sealed partial class SherpaOnnxPlugin
     internal void InitializeCudaDependenciesForTests(IPluginHostServices host)
     {
         _host = host;
-        InitializeCudaDependencies(host);
+        ResolveGpuRuntimes(host);
     }
 
     // Test seam: free-space probe for model downloads (null = the real filesystem).
@@ -1469,9 +1503,9 @@ public sealed partial class SherpaOnnxPlugin
     internal string? LoadedModelIdForTests => _loadedModelId;
 
     internal string? CudaRuntimeCacheRootForTests =>
-        _cudaProvisioner is null
+        _gpuRuntimes.Provisioner is null
             ? null
-            : Directory.GetParent(_cudaProvisioner.CacheDirectory)?.FullName;
+            : Directory.GetParent(_gpuRuntimes.Provisioner.CacheDirectory)?.FullName;
 
     // Test seam: inject a throwing recognizer factory so native-load-failure
     // classification can be exercised without a real model, native runtime, or GPU.

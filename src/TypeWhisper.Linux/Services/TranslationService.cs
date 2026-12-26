@@ -33,12 +33,14 @@ public sealed class TranslationService : ITranslationService, IDisposable
     private readonly Dictionary<string, LoadedTranslationModel> _loadedModels = new();
 
     private readonly PluginManager _pluginManager;
+    private readonly ISettingsService? _settings;
     private bool _disposed;
 
-    public TranslationService(PluginManager pluginManager)
+    public TranslationService(PluginManager pluginManager, ISettingsService? settings = null)
     {
         RegisterOnnxRuntimeResolver();
         _pluginManager = pluginManager;
+        _settings = settings;
     }
 
     public void Dispose()
@@ -251,7 +253,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
                     $"No translation model for {sourceLang} -> {targetLang}."
                 );
 
-            var modelDir = Path.Join(TypeWhisperEnvironment.ModelsPath, modelInfo.SubDirectory);
+            var modelDir = ResolveModelDirectory(modelInfo, TypeWhisperEnvironment.ModelsPath);
             Directory.CreateDirectory(modelDir);
 
             await DownloadMissingFilesAsync(modelInfo, modelDir, ct);
@@ -267,6 +269,32 @@ public sealed class TranslationService : ITranslationService, IDisposable
         }
     }
 
+    // A partial move must not hide a complete download in the original folder.
+    internal string ResolveModelDirectory(TranslationModelInfo model, string defaultRoot)
+    {
+        var original = Path.Join(defaultRoot, model.SubDirectory);
+        if (_settings is null)
+        {
+            return original;
+        }
+
+        var settings = _settings.Current;
+        var configured = Path.Join(LocalModelStoragePaths.ResolveModelStoragePath(settings), model.SubDirectory);
+        if (Complete(configured))
+        {
+            return configured;
+        }
+
+        return Complete(original)
+            ? original
+            : Path.Join(LocalModelStorageService.ResolveAvailableModelStoragePath(settings), model.SubDirectory);
+
+        bool Complete(string directory) =>
+            model.Files.All(file => HasModelFile(Path.Join(directory, file.FileName)));
+    }
+
+    private static bool HasModelFile(string path) => new FileInfo(path) is { Exists: true, Length: > 0 };
+
     private async Task DownloadMissingFilesAsync(
         TranslationModelInfo modelInfo,
         string modelDir,
@@ -276,7 +304,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         foreach (var file in modelInfo.Files)
         {
             var filePath = Path.Join(modelDir, file.FileName);
-            if (File.Exists(filePath))
+            if (HasModelFile(filePath))
             {
                 continue;
             }

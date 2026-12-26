@@ -5,6 +5,7 @@ using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Tests;
 using Xunit;
 
 namespace TypeWhisper.Linux.Tests;
@@ -74,6 +75,52 @@ public sealed class TranslationServiceTests
 
         await Assert.ThrowsAsync<SegmentTranslationMismatchException>(() =>
             service.TranslateSegmentsAsync(["Hello", "World"], "en", "de"));
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true, true)]
+    public void ModelStoragePrefersCompleteCopiesThenDownloadsToTheConfiguredFolder(
+        bool completeDefault, bool completeCustom, bool useDefault, bool emptyFile = false)
+    {
+        var root = TestPaths.CreateTempDirectory("TypeWhisper.TranslationServiceTests");
+        try
+        {
+            var model = TranslationModelInfo.FindModel("en", "de")!;
+            var custom = Directory.CreateDirectory(Path.Join(root, "custom")).FullName;
+            var original = Path.Join(root, "original");
+            var originalModel = Prepare(original, completeDefault);
+            var customModel = Prepare(custom, completeCustom);
+            if (emptyFile)
+            {
+                File.WriteAllText(Path.Join(customModel, model.Files[0].FileName), "");
+            }
+
+            using var manager = TestPluginManagerFactory.Create();
+            var settings = TestPluginManagerFactory.CreateSettings(
+                AppSettings.Default with { LocalModelStoragePath = custom });
+            using var service = new TranslationService(manager, settings.Object);
+
+            Assert.Equal(useDefault ? originalModel : customModel, service.ResolveModelDirectory(model, original));
+
+            string Prepare(string folder, bool complete)
+            {
+                var path = Directory.CreateDirectory(Path.Join(folder, model.SubDirectory)).FullName;
+                foreach (var file in model.Files.Skip(complete ? 0 : 1))
+                {
+                    File.WriteAllText(Path.Join(path, file.FileName), "model data");
+                }
+
+                return path;
+            }
+        }
+        finally
+        {
+            TestPaths.DeleteDirectory(root);
+        }
     }
 
     private static Mock<ILlmProviderRole> CreateProvider()

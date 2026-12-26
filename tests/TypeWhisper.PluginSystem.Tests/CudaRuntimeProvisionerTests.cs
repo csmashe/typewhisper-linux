@@ -3,6 +3,10 @@ using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using Moq;
+using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Plugins.Shared.Cuda;
 using TypeWhisper.Plugins.Shared.Io;
 
@@ -628,6 +632,56 @@ public class CudaRuntimeProvisionerTests
                     StringComparison.Ordinal
                 )
         );
+    }
+
+    // The migration in the provisioner is a rename, which cannot cross drives; the move has to copy.
+    [Fact]
+    public async Task ModelStorageMove_ToAnotherDrive_KeepsTheLibrariesWithoutADownload()
+    {
+        using var temp = new TempDir();
+        var pluginData = Path.Join(temp.Path, "default", "PluginData");
+        var legacyRoot = Path.Join(temp.Path, "default", "Runtimes", "cuda");
+        var (handler, http) = WhisperCublasFixture();
+        using var _ = http;
+        await CreateProvisioner(legacyRoot, http, systemLibraryProbe: _ => false)
+            .DownloadAndExtractAsync(CudaRuntimeProfile.WhisperCublas, null, CancellationToken.None);
+        var wheelsBeforeMove = handler.WheelRequests;
+        var current = new AppSettings();
+        var settings = new Mock<ISettingsService>();
+        settings.SetupGet(service => service.Current).Returns(() => current);
+        settings
+            .Setup(service => service.Update(It.IsAny<Func<AppSettings, AppSettings>>()))
+            .Returns<Func<AppSettings, AppSettings>>(mutate => current = mutate(current));
+
+        await new LocalModelStorageService(
+            settings.Object,
+            defaultModelStoragePath: Path.Join(temp.Path, "default", "Models"),
+            defaultPluginDataPath: pluginData
+        )
+        {
+            TryHardLink = (_, _) => false,
+        }.MoveDownloadsAndUsePathAsync(Path.Join(temp.Path, "other-drive"));
+        var restarted = CreateProvisioner(
+            CudaRuntimeProvisioner.CacheRootForPluginAssetDirectory(
+                LocalModelStoragePaths.ResolvePluginAssetDirectory(
+                    current,
+                    "com.typewhisper.whisper-cpp",
+                    pluginData
+                )
+            ),
+            http,
+            systemLibraryProbe: _ => false,
+            legacyCacheRoot: legacyRoot,
+            moveDirectory: (_, _) => throw new IOException("Invalid cross-device link")
+        );
+        await restarted.DownloadAndExtractAsync(
+            CudaRuntimeProfile.WhisperCublas,
+            null,
+            CancellationToken.None
+        );
+
+        Assert.Equal(wheelsBeforeMove, handler.WheelRequests);
+        Assert.False(Directory.Exists(legacyRoot));
     }
 
     [Fact]

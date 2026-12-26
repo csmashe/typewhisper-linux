@@ -506,6 +506,7 @@
   "Dictation.ModelStorageReset": "重置",
   "Dictation.ModelStorageResetStatus": "今后的下载将使用默认位置。现有文件保留在原处。",
   "Dictation.ModelStorageUpdated": "模型存储位置已更新。",
+  "Dictation.ModelStorageUpdatedFilesStayed": "模型存储位置已更新。以下文件在新位置已存在或无法移动，因此旧副本仍保留在此处：\n{0}",
   "Dictation.MoveLanguageEarlier": "将语言上移",
   "Dictation.MoveLanguageLater": "将语言下移",
   "Dictation.NoEngineSelected": "未选择引擎",

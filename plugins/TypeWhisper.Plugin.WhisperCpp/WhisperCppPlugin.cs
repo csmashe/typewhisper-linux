@@ -268,8 +268,14 @@ public sealed partial class WhisperCppPlugin
         };
     private IPluginHostServices? _host;
     private WhisperFactory? _factory;
-    private CudaRuntimeProvisioner? _cudaProvisioner;
-    private WhisperCudaRuntimeInstaller? _whisperCudaInstaller;
+    private GpuRuntimes? _gpuRuntimes;
+
+    /// <summary>The installers for one asset directory; an operation uses the same ones throughout.</summary>
+    private sealed record GpuRuntimes(
+        string? AssetDirectory,
+        CudaRuntimeProvisioner Provisioner,
+        WhisperCudaRuntimeInstaller Installer
+    );
     private string? _loadedModelId;
     private string _computeBackend = "cpu";
     private bool _runtimeLibraryOrderInitialized;
@@ -333,9 +339,23 @@ public sealed partial class WhisperCppPlugin
     // CUDA is ready only when BOTH cudart+cuBLAS (system-or-cached) AND whisper.cpp's
     // GPU native build are present; a partial state reports false so the host keeps
     // offering the download action. Pure file/cache inspection — no driver probe.
-    public bool IsCudaRuntimeProvisioned =>
-        _cudaProvisioner?.IsProfileSatisfied(CudaRuntimeProfile.WhisperCublas) == true
-        && _whisperCudaInstaller?.IsInstalled == true;
+    public bool IsCudaRuntimeProvisioned
+    {
+        get
+        {
+            try
+            {
+                return CurrentGpuRuntimes() is { } runtimes
+                    && runtimes.Provisioner.IsProfileSatisfied(CudaRuntimeProfile.WhisperCublas)
+                    && runtimes.Installer.IsInstalled;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The model storage is not available.
+                return false;
+            }
+        }
+    }
 
     public TranscriptionAccelerationPreference AccelerationPreference { get; private set; } = TranscriptionAccelerationPreference.Auto;
 
@@ -396,37 +416,44 @@ public sealed partial class WhisperCppPlugin
         // Create the CUDA provisioner/installer eagerly so IsCudaRuntimeProvisioned can
         // report a warm cache immediately after a restart (the host gates CUDA selection
         // on it), not only after a download has been attempted. Both are cheap to build;
-        // the ?? lets tests inject fakes before activate.
-        InitializeCudaDependencies(host);
+        // fakes that tests injected before are kept.
+        ResolveGpuRuntimes(host);
         DeleteAbandonedPartialFiles(Path.Join(host.PluginAssetDirectory, "Models"));
 
         host.Log(PluginLogLevel.Info, "Activated");
         return Task.CompletedTask;
     }
 
-    // Also serves the not-yet-activated path, where host is null.
-    private (CudaRuntimeProvisioner Provisioner, WhisperCudaRuntimeInstaller Installer)
-        InitializeCudaDependencies(IPluginHostServices? host)
+    private GpuRuntimes? CurrentGpuRuntimes() => _host is null ? _gpuRuntimes : ResolveGpuRuntimes(_host);
+
+    // Also serves the not-yet-activated path, where host is null. The model storage can move while
+    // the plugin is active; runtimes without a directory predate activation and are kept.
+    private GpuRuntimes ResolveGpuRuntimes(IPluginHostServices? host)
     {
-        _cudaProvisioner ??= new CudaRuntimeProvisioner(
-            CudaRuntimeProvisioner.CacheRootForPluginAssetDirectory(
-                host?.PluginAssetDirectory
+        var assetDirectory = host?.PluginAssetDirectory;
+        if (_gpuRuntimes is { } current
+            && (current.AssetDirectory is null || current.AssetDirectory == assetDirectory))
+            return current;
+
+        return _gpuRuntimes = new GpuRuntimes(
+            assetDirectory,
+            new CudaRuntimeProvisioner(
+                CudaRuntimeProvisioner.CacheRootForPluginAssetDirectory(assetDirectory),
+                _httpClient,
+                msg => _host?.Log(PluginLogLevel.Info, msg),
+                // Resolved per call, not captured: the provisioner outlives a disable/re-enable
+                // cycle, and the first activation's process scope is retired by then.
+                () => _host?.Processes
+                      ?? throw new NotSupportedException(
+                          "The plugin host does not provide process supervision."
+                      )
             ),
-            _httpClient,
-            msg => _host?.Log(PluginLogLevel.Info, msg),
-            // Resolved per call, not captured: the provisioner outlives a disable/re-enable
-            // cycle, and the first activation's process scope is retired by then.
-            () => _host?.Processes
-                  ?? throw new NotSupportedException(
-                      "The plugin host does not provide process supervision."
-                  )
+            new WhisperCudaRuntimeInstaller(
+                assetDirectory ?? ".",
+                _httpClient,
+                msg => _host?.Log(PluginLogLevel.Info, msg)
+            )
         );
-        _whisperCudaInstaller ??= new WhisperCudaRuntimeInstaller(
-            host?.PluginAssetDirectory ?? ".",
-            _httpClient,
-            msg => _host?.Log(PluginLogLevel.Info, msg)
-        );
-        return (_cudaProvisioner, _whisperCudaInstaller);
     }
 
     private static float ReadNoSpeechThreshold(IPluginHostServices host)
@@ -788,7 +815,7 @@ public sealed partial class WhisperCppPlugin
                 _host?.Log(
                     PluginLogLevel.Warning,
                     $"whisper.cpp CUDA runtime unavailable ({ex.Message}); falling back to CPU."
-                        + (_cudaProvisioner is { } provisioner
+                        + (_gpuRuntimes?.Provisioner is { } provisioner
                             ? $" Shared CUDA runtime cache: {provisioner.CacheDirectory}."
                             : "")
                 );
@@ -843,8 +870,8 @@ public sealed partial class WhisperCppPlugin
             // Harmless to (re)set when already pinned: LibraryPath is consulted only at
             // the one-time native load.
             if (string.Equals(_computeBackend, "cuda", StringComparison.OrdinalIgnoreCase)
-                && _whisperCudaInstaller is not null)
-                RuntimeOptions.LibraryPath = _whisperCudaInstaller.LibraryPath;
+                && _gpuRuntimes is not null)
+                RuntimeOptions.LibraryPath = _gpuRuntimes.Installer.LibraryPath;
             else if (_computeBackend == "vulkan")
                 RuntimeOptions.LibraryPath = Path.Join(
                     Path.GetDirectoryName(typeof(WhisperCppPlugin).Assembly.Location) ?? AppContext.BaseDirectory,
@@ -1266,7 +1293,7 @@ public sealed partial class WhisperCppPlugin
                 "NVIDIA CUDA acceleration for whisper.cpp is only available on Linux x64."
             );
 
-        var (provisioner, installer) = InitializeCudaDependencies(_host);
+        var (_, provisioner, installer) = ResolveGpuRuntimes(_host);
 
         // The two stages map to a single monotonic 0→1 bar for the host: cudart + cuBLAS
         // are the bulk on a cold host, so weight them 70% and the native build 30%.
@@ -1308,6 +1335,8 @@ public sealed partial class WhisperCppPlugin
             _gate.Release();
         }
 
+        var runtimes = CurrentGpuRuntimes();
+
         // Clear BOTH whisper.cpp's CUDA build and the shared CUDA math-library cache, even
         // if the first delete fails — the actually-corrupt one might be the shared set
         // (the latter is shared with sherpa-onnx; deleting it again from that plugin is an
@@ -1317,8 +1346,8 @@ public sealed partial class WhisperCppPlugin
 
         try
         {
-            if (_whisperCudaInstaller is not null)
-                await _whisperCudaInstaller.ClearCacheAsync(ct).ConfigureAwait(false);
+            if (runtimes is not null)
+                await runtimes.Installer.ClearCacheAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1331,8 +1360,8 @@ public sealed partial class WhisperCppPlugin
 
         try
         {
-            if (_cudaProvisioner is not null)
-                await _cudaProvisioner.ClearCacheAsync(ct).ConfigureAwait(false);
+            if (runtimes is not null)
+                await runtimes.Provisioner.ClearCacheAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1627,8 +1656,7 @@ public sealed partial class WhisperCppPlugin
         WhisperCudaRuntimeInstaller installer
     )
     {
-        _cudaProvisioner = provisioner;
-        _whisperCudaInstaller = installer;
+        _gpuRuntimes = new GpuRuntimes(null, provisioner, installer);
     }
 
     // Test seam: exercise the same eager construction path as ActivateAsync without
@@ -1636,13 +1664,13 @@ public sealed partial class WhisperCppPlugin
     internal void InitializeCudaDependenciesForTests(IPluginHostServices host)
     {
         _host = host;
-        InitializeCudaDependencies(host);
+        ResolveGpuRuntimes(host);
     }
 
     internal string? CudaRuntimeCacheRootForTests =>
-        _cudaProvisioner is null
+        _gpuRuntimes is null
             ? null
-            : Directory.GetParent(_cudaProvisioner.CacheDirectory)?.FullName;
+            : Directory.GetParent(_gpuRuntimes.Provisioner.CacheDirectory)?.FullName;
 
     private static TranscriptionAccelerationStatus CreatePendingAccelerationStatus(
         TranscriptionAccelerationPreference preference

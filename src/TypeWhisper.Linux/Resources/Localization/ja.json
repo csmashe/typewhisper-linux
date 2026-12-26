@@ -506,6 +506,7 @@
   "Dictation.ModelStorageReset": "リセット",
   "Dictation.ModelStorageResetStatus": "今後のダウンロードには既定の場所が使用されます。既存のファイルはそのまま残されています。",
   "Dictation.ModelStorageUpdated": "モデルの保存場所を更新しました。",
+  "Dictation.ModelStorageUpdatedFilesStayed": "モデルの保存場所を更新しました。次のファイルは新しい場所にすでにあるか、移動できなかったため、古いコピーがここに残っています:\n{0}",
   "Dictation.MoveLanguageEarlier": "言語を前に移動",
   "Dictation.MoveLanguageLater": "言語を後ろに移動",
   "Dictation.NoEngineSelected": "エンジンが選択されていません",
