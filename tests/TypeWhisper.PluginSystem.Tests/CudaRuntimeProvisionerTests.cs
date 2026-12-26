@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
@@ -30,6 +31,9 @@ public class CudaRuntimeProvisionerTests
     private const string CudartVersion = "12.9.79";
     private const string CublasPackage = "nvidia-cublas-cu12";
     private const string CublasVersion = "12.9.2.10";
+    private const string CudnnPackage = "nvidia-cudnn-cu12";
+    private const string Cudnn = "9.22.0.52";
+    private const string CudnnPreTuring = "9.10.2.21";
 
     [Fact]
     public async Task DownloadAndExtract_ColdCache_DownloadsExtractsAndWritesMarkers()
@@ -169,35 +173,74 @@ public class CudaRuntimeProvisionerTests
         Assert.Equal(3, handler.WheelRequests);
     }
 
-    // 9.22.0.52, the previous pin, has no kernels for the GTX 10 series and older.
+    // cuDNN 9.22 has no kernels for cards before Turing (compute capability 7.5), and 9.10 can hang on Blackwell.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DownloadAndExtract_CacheHoldsCudnnWithoutOlderCardSupport_ReplacesOnlyCudnn(
+    [InlineData("5.0", CudnnPreTuring)]
+    [InlineData("6.1", CudnnPreTuring)]
+    [InlineData("7.0", CudnnPreTuring)]
+    [InlineData("7.5", Cudnn)]
+    [InlineData("8.9", Cudnn)]
+    [InlineData("10.0", Cudnn)]
+    [InlineData("12.0", Cudnn)]
+    public async Task DownloadAndExtract_NoCudnn_FetchesTheVersionForTheCard(string card, string expected)
+    {
+        using var temp = new TempDir();
+        var handler = CudnnHandler(expected);
+        using var http = new HttpClient(handler);
+        var provisioner = CreateProvisionerFor(card, temp.Path, http);
+        SeedOnnxRuntimeWheelsExceptCudnn(provisioner);
+
+        await provisioner.DownloadAndExtractAsync(
+            CudaRuntimeProfile.OnnxRuntimeCuda, null, CancellationToken.None);
+
+        Assert.Equal([$"/pypi/{CudnnPackage}/{expected}/json"], handler.JsonPaths);
+        Assert.Equal(1, handler.WheelRequests);
+        Assert.Equal([$".{CudnnPackage}-{expected}.complete"], CudnnMarkers(provisioner));
+    }
+
+    [Theory]
+    [InlineData("6.1", CudnnPreTuring)]
+    [InlineData("7.5", Cudnn)]
+    [InlineData("12.0", Cudnn)]
+    public async Task DownloadAndExtract_CacheHoldsTheVersionForTheCard_DownloadsNothing(string card, string cached)
+    {
+        using var temp = new TempDir();
+        var handler = CudnnHandler(cached);
+        using var http = new HttpClient(handler);
+        var provisioner = CreateProvisionerFor(card, temp.Path, http);
+        SeedOnnxRuntimeWheelsExceptCudnn(provisioner);
+        SeedCachedWheel(provisioner, CudnnPackage, cached, "libcudnn.so.9");
+
+        await provisioner.DownloadAndExtractAsync(
+            CudaRuntimeProfile.OnnxRuntimeCuda, null, CancellationToken.None);
+
+        Assert.Equal(0, handler.JsonRequests);
+        Assert.Equal(0, handler.WheelRequests);
+    }
+
+    // An update on an older card, or a swapped card.
+    [Theory]
+    [InlineData("6.1", Cudnn, CudnnPreTuring, false)]
+    [InlineData("6.1", Cudnn, CudnnPreTuring, true)]
+    [InlineData("12.0", CudnnPreTuring, Cudnn, false)]
+    [InlineData("12.0", CudnnPreTuring, Cudnn, true)]
+    public async Task DownloadAndExtract_CacheHoldsCudnnForAnotherCard_ReplacesOnlyCudnn(
+        string card,
+        string cached,
+        string expected,
         bool replacementWasInterrupted
     )
     {
         using var temp = new TempDir();
-        var handler = new FakePyPiHandler([
-            Wheel("nvidia-cudnn-cu12", "9.10.2.21", ("nvidia/cudnn/lib/libcudnn.so.9", 16)),
-        ]);
+        var handler = CudnnHandler(expected);
         using var http = new HttpClient(handler);
-        var provisioner = CreateProvisioner(
-            temp.Path,
-            http,
-            systemLibraryProbe: _ => false
-        );
-        SeedCachedWheel(provisioner, CudartPackage, CudartVersion, "libcudart.so.12");
-        SeedCachedWheel(provisioner, CublasPackage, CublasVersion, "libcublas.so.12", "libcublasLt.so.12");
-        SeedCachedWheel(provisioner, "nvidia-cufft-cu12", "11.4.1.4", "libcufft.so.11");
-        SeedCachedWheel(provisioner, "nvidia-curand-cu12", "10.3.10.19", "libcurand.so.10");
-        SeedCachedWheel(provisioner, "nvidia-cuda-nvrtc-cu12", "12.9.86", "libnvrtc.so.12");
-        SeedCachedWheel(provisioner, "nvidia-cudnn-cu12", "9.22.0.52", "libcudnn.so.9", "libcudnn_ext.so.9");
-        Assert.False(provisioner.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda));
+        var provisioner = CreateProvisionerFor(card, temp.Path, http);
+        SeedOnnxRuntimeWheelsExceptCudnn(provisioner);
+        SeedCachedWheel(provisioner, CudnnPackage, cached, "libcudnn.so.9", "libcudnn_ext.so.9");
         if (replacementWasInterrupted)
         {
             File.Move(
-                Path.Join(provisioner.CacheDirectory, ".nvidia-cudnn-cu12-9.22.0.52.complete"),
+                Path.Join(provisioner.CacheDirectory, $".{CudnnPackage}-{cached}.complete"),
                 Path.Join(provisioner.CacheDirectory, "libcudnn_ops.so.9.0123.tmp")
             );
         }
@@ -211,7 +254,7 @@ public class CudaRuntimeProvisionerTests
                 ".nvidia-cublas-cu12-12.9.2.10.complete",
                 ".nvidia-cuda-nvrtc-cu12-12.9.86.complete",
                 ".nvidia-cuda-runtime-cu12-12.9.79.complete",
-                ".nvidia-cudnn-cu12-9.10.2.21.complete",
+                $".nvidia-cudnn-cu12-{expected}.complete",
                 ".nvidia-cufft-cu12-11.4.1.4.complete",
                 ".nvidia-curand-cu12-10.3.10.19.complete",
                 "libcublas.so.12",
@@ -229,10 +272,95 @@ public class CudaRuntimeProvisionerTests
         Assert.NotEqual("cached", await File.ReadAllTextAsync(Path.Join(provisioner.CacheDirectory, "libcudnn.so.9")));
         Assert.Equal("cached", await File.ReadAllTextAsync(Path.Join(provisioner.CacheDirectory, "libcublas.so.12")));
         Assert.True(provisioner.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda));
+    }
 
-        // An older app version, run in between, puts its own pin back.
-        SeedCachedWheel(provisioner, "nvidia-cudnn-cu12", "9.22.0.52", "libcudnn.so.9");
+    [Fact]
+    public async Task DownloadAndExtract_OlderAppPutItsCudnnBack_FetchesTheVersionForTheCardAgain()
+    {
+        using var temp = new TempDir();
+        var handler = CudnnHandler(CudnnPreTuring);
+        using var http = new HttpClient(handler);
+        var provisioner = CreateProvisionerFor("6.1", temp.Path, http);
+        SeedOnnxRuntimeWheelsExceptCudnn(provisioner);
+        SeedCachedWheel(provisioner, CudnnPackage, CudnnPreTuring, "libcudnn.so.9");
+        SeedCachedWheel(provisioner, CudnnPackage, Cudnn, "libcudnn.so.9");
         Assert.False(provisioner.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda));
+
+        await provisioner.DownloadAndExtractAsync(
+            CudaRuntimeProfile.OnnxRuntimeCuda, null, CancellationToken.None);
+
+        Assert.Equal(1, handler.WheelRequests);
+        Assert.Equal([$".{CudnnPackage}-{CudnnPreTuring}.complete"], CudnnMarkers(provisioner));
+    }
+
+    [Theory]
+    [InlineData("6.1", CudnnPreTuring, "nvidia-cudnn-cu12.whl.partial")]
+    [InlineData("12.0", Cudnn, "nvidia-cudnn-cu12-9.10.2.21.whl.partial")]
+    public async Task DownloadAndExtract_OtherCudnnDownloadWasInterrupted_StartsOverAndRemovesIt(
+        string card,
+        string expected,
+        string interrupted
+    )
+    {
+        using var temp = new TempDir();
+        var handler = CudnnHandler(expected);
+        using var http = new HttpClient(handler);
+        var provisioner = CreateProvisionerFor(card, temp.Path, http);
+        SeedOnnxRuntimeWheelsExceptCudnn(provisioner);
+        await File.WriteAllTextAsync(Path.Join(provisioner.CacheDirectory, interrupted), "other");
+
+        await provisioner.DownloadAndExtractAsync(
+            CudaRuntimeProfile.OnnxRuntimeCuda, null, CancellationToken.None);
+
+        Assert.Equal(0, handler.ResumeRequests);
+        Assert.Empty(Directory.GetFiles(provisioner.CacheDirectory, "*.partial"));
+        Assert.Equal([$".{CudnnPackage}-{expected}.complete"], CudnnMarkers(provisioner));
+    }
+
+    [Fact]
+    public async Task DownloadAndExtract_CardUnreadable_FailsWithoutTouchingTheCache()
+    {
+        using var temp = new TempDir();
+        var handler = CudnnHandler(Cudnn);
+        using var http = new HttpClient(handler);
+        var provisioner = CreateProvisioner(
+            temp.Path,
+            http,
+            systemLibraryProbe: _ => false,
+            computeCapabilityProbe: () => throw new InvalidOperationException("no card")
+        );
+        SeedOnnxRuntimeWheelsExceptCudnn(provisioner);
+        SeedCachedWheel(provisioner, CudnnPackage, CudnnPreTuring, "libcudnn.so.9");
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provisioner.DownloadAndExtractAsync(
+                CudaRuntimeProfile.OnnxRuntimeCuda, null, CancellationToken.None));
+
+        Assert.Equal("no card", ex.Message);
+        Assert.Equal(0, handler.JsonRequests);
+        Assert.Equal([$".{CudnnPackage}-{CudnnPreTuring}.complete"], CudnnMarkers(provisioner));
+    }
+
+    // The UI polls this, so it must not wake the GPU.
+    [Theory]
+    [InlineData(CudnnPreTuring)]
+    [InlineData(Cudnn)]
+    public void IsProfileSatisfied_EitherCudnn_IsTrueWithoutAskingTheDriver(string cached)
+    {
+        using var temp = new TempDir();
+        using var http = new HttpClient(CudnnHandler(cached));
+        var provisioner = CreateProvisioner(
+            temp.Path,
+            http,
+            systemLibraryProbe: _ => false,
+            computeCapabilityProbe: () => throw new InvalidOperationException("driver was asked")
+        );
+        SeedOnnxRuntimeWheelsExceptCudnn(provisioner);
+        Assert.False(provisioner.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda));
+
+        SeedCachedWheel(provisioner, CudnnPackage, cached, "libcudnn.so.9");
+
+        Assert.True(provisioner.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda));
     }
 
     [Fact]
@@ -1314,6 +1442,29 @@ public class CudaRuntimeProvisionerTests
 
     // ---- fixtures / helpers ------------------------------------------------------------
 
+    private static void SeedOnnxRuntimeWheelsExceptCudnn(CudaRuntimeProvisioner provisioner)
+    {
+        SeedCachedWheel(provisioner, CudartPackage, CudartVersion, "libcudart.so.12");
+        SeedCachedWheel(provisioner, CublasPackage, CublasVersion, "libcublas.so.12", "libcublasLt.so.12");
+        SeedCachedWheel(provisioner, "nvidia-cufft-cu12", "11.4.1.4", "libcufft.so.11");
+        SeedCachedWheel(provisioner, "nvidia-curand-cu12", "10.3.10.19", "libcurand.so.10");
+        SeedCachedWheel(provisioner, "nvidia-cuda-nvrtc-cu12", "12.9.86", "libnvrtc.so.12");
+    }
+
+    private static FakePyPiHandler CudnnHandler(string version) =>
+        new([Wheel(CudnnPackage, version, ("nvidia/cudnn/lib/libcudnn.so.9", 16))]);
+
+    private static IEnumerable<string?> CudnnMarkers(CudaRuntimeProvisioner provisioner) =>
+        Directory.GetFiles(provisioner.CacheDirectory, $".{CudnnPackage}-*").Select(Path.GetFileName);
+
+    private static CudaRuntimeProvisioner CreateProvisionerFor(string card, string cacheRoot, HttpClient http) =>
+        CreateProvisioner(
+            cacheRoot,
+            http,
+            systemLibraryProbe: _ => false,
+            computeCapabilityProbe: () => Version.Parse(card)
+        );
+
     private static void SeedCachedWheel(
         CudaRuntimeProvisioner provisioner,
         string package,
@@ -1339,7 +1490,8 @@ public class CudaRuntimeProvisionerTests
         Action<string, string>? moveDirectory = null,
         TimeSpan? maintenanceLockTimeout = null,
         DurableFileWrite.SyncHooks? tombstoneSyncHooks = null,
-        Func<string, long?>? spaceProbe = null
+        Func<string, long?>? spaceProbe = null,
+        Func<Version>? computeCapabilityProbe = null
     ) =>
         new(
             cacheRoot,
@@ -1355,6 +1507,9 @@ public class CudaRuntimeProvisionerTests
                 maintenanceLockTimeout ?? TimeSpan.FromSeconds(30),
             TombstoneSyncHooksForTests = tombstoneSyncHooks,
             SpaceProbe = spaceProbe,
+            // Only sherpa-onnx's profile may ask for the card.
+            ComputeCapabilityProbe = computeCapabilityProbe
+                ?? (() => throw new InvalidOperationException("The test names no card.")),
         };
 
     private static (FakePyPiHandler Handler, HttpClient Http) WhisperCublasFixture(
@@ -1477,7 +1632,9 @@ public class CudaRuntimeProvisionerTests
             _pauseFirstMetadataResponse = pauseFirstMetadataResponse;
         }
 
+        public ConcurrentQueue<string> JsonPaths { get; } = new();
         public int JsonRequests => Volatile.Read(ref _json);
+        public int ResumeRequests { get; private set; }
         public int WheelRequests => Volatile.Read(ref _wheel);
         public Task FirstWheelRequestStarted => _firstWheelRequestStarted.Task;
         public Task FirstMetadataResponseStarted => _firstMetadataResponseStarted.Task;
@@ -1496,6 +1653,7 @@ public class CudaRuntimeProvisionerTests
             var uri = request.RequestUri!;
             if (uri.Host == "pypi.org")
             {
+                JsonPaths.Enqueue(uri.AbsolutePath);
                 var metadataRequest = Interlocked.Increment(ref _json);
                 if (_pauseFirstMetadataResponse && metadataRequest == 1)
                 {
@@ -1515,6 +1673,8 @@ public class CudaRuntimeProvisionerTests
             if (!_byUrl.TryGetValue(uri.ToString(), out var fixture))
                 return new HttpResponseMessage(HttpStatusCode.NotFound);
 
+            if (request.Headers.Range is not null)
+                ResumeRequests++;
             var wheelRequest = Interlocked.Increment(ref _wheel);
             // ReSharper disable once InvertIf -- the positive form states the pause case this stub injects.
             if (_pauseFirstWheelResponse && wheelRequest == 1)
