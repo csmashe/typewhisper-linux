@@ -268,6 +268,21 @@ public sealed class SecretProtectionMigrationServiceTests : IDisposable
     }
 
     [Fact]
+    public void MigrateAll_RepeatedKeyInOneFileDoesNotStopTheOthers()
+    {
+        File.WriteAllText(Path.Join(_basePath, "settings.json.bak"), """{"autoPaste":true,"autoPaste":true}""");
+        WriteJson(
+            Path.Join(_basePath, "PluginData", "com.test.plugin", "settings.json"),
+            new Dictionary<string, object?> { ["secret:api-key"] = ApiKeyProtectionTests.EncryptLegacyGcm("plugin-secret") }
+        );
+
+        var result = CreateService().MigrateAll();
+
+        Assert.Equal(1, result.MigratedFileCount);
+        Assert.Equal(1, result.UnresolvedSecretCount);
+    }
+
+    [Fact]
     public void PreservesRetiredCiphertextUntilThirdDistinctRun()
     {
         var settingsPath = Path.Join(_basePath, "settings.json");

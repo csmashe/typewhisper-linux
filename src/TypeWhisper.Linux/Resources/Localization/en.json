@@ -1433,6 +1433,8 @@
   "Speech.Recording": "Recording",
   "Speech.SystemDefaultVoice": "System default voice",
   "Speech.LinuxSystemVoice": "Linux system voice",
+  "Startup.FileUnreadable": "TypeWhisper could not read this file:\n{0}\n\nThe file was not changed. TypeWhisper closes instead of running without it, because it could then handle your dictations differently.\n\nCheck the permissions of the file and its folder, then start TypeWhisper again. If you restored or copied your data, check the other files too. To start without this file, move it to another folder.",
+  "Startup.FileUnreadableTitle": "TypeWhisper can't start",
   "TextInsertion.Backends": "Backends",
   "TextInsertion.ClipboardAvailable": "{0} available",
   "TextInsertion.ClipboardFallback": "Copied to clipboard (paste with Ctrl+V).",

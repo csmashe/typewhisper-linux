@@ -79,6 +79,40 @@ public sealed class SettingsServiceTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("{\"autoPaste\":true,\"autoPaste\":true}")]
+    [InlineData("{\"unknownKey\":1,\"unknownKey\":1}")]
+    [InlineData("{\"autoPaste\":")]
+    public void DamagedFile_KeepsACopyAndUsesTheBackup(string damaged)
+    {
+        File.WriteAllText(_filePath, damaged);
+        File.WriteAllText(_filePath + ".bak", "{\"uiLanguage\":\"de\"}");
+
+        Assert.Equal("de", new SettingsService(_filePath).Current.UiLanguage);
+        Assert.Equal("{\"uiLanguage\":\"de\"}", File.ReadAllText(_filePath));
+        var copy = Assert.Single(Directory.GetFiles(_tempDir, "settings.json.broken-*"));
+        Assert.Equal(damaged, File.ReadAllText(copy));
+    }
+
+    [Theory]
+    [InlineData("settings.json", null)]
+    [InlineData("settings.json.bak", null)]
+    [InlineData("settings.json.bak", "{\"uiLanguage\":")]
+    public void RepeatedKey_WithoutAUsableOtherFile_KeepsACopyAndUsesDefaults(string damagedFile, string? otherSettings)
+    {
+        const string damaged = "{\"uiLanguage\":\"de\",\"uiLanguage\":\"de\"}";
+        if (otherSettings is not null)
+        {
+            File.WriteAllText(_filePath, otherSettings);
+        }
+
+        File.WriteAllText(Path.Join(_tempDir, damagedFile), damaged);
+
+        Assert.Null(new SettingsService(_filePath).Current.UiLanguage);
+        var copy = Assert.Single(Directory.GetFiles(_tempDir, damagedFile + ".broken-*"));
+        Assert.Equal(damaged, File.ReadAllText(copy));
+    }
+
     [Fact]
     public void CrashReporting_DefaultsOff_AndRoundTripsOptIn()
     {

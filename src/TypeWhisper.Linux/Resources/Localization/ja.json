@@ -1433,6 +1433,8 @@
   "Speech.Recording": "録音中",
   "Speech.SystemDefaultVoice": "システムの既定の音声",
   "Speech.LinuxSystemVoice": "Linuxのシステム音声",
+  "Startup.FileUnreadable": "TypeWhisper は次のファイルを読み取れませんでした:\n{0}\n\nファイルは変更されていません。このファイルなしで動作すると音声入力の処理が変わる可能性があるため、TypeWhisper を終了します。\n\nファイルとそのフォルダーのアクセス権を確認してから、TypeWhisper をもう一度起動してください。データを復元またはコピーした場合は、ほかのファイルも確認してください。このファイルなしで起動するには、別のフォルダーに移動してください。",
+  "Startup.FileUnreadableTitle": "TypeWhisper を起動できません",
   "TextInsertion.Backends": "バックエンド",
   "TextInsertion.ClipboardAvailable": "{0}を利用できます",
   "TextInsertion.ClipboardFallback": "クリップボードにコピーしました（Ctrl+Vで貼り付けてください）。",
