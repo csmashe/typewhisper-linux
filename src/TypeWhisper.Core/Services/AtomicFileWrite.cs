@@ -248,7 +248,8 @@ public static partial class AtomicFileWrite
         string path,
         string contents,
         Action<string>? stagedWriteObserver,
-        SyncHooks? syncHooks = null
+        SyncHooks? syncHooks = null,
+        bool shortTempName = false
     )
     {
         WriteCore(
@@ -256,7 +257,8 @@ public static partial class AtomicFileWrite
             replaceExisting: true,
             tempPath => File.WriteAllText(tempPath, contents),
             stagedWriteObserver,
-            syncHooks: syncHooks
+            syncHooks: syncHooks,
+            shortTempName: shortTempName
         );
     }
 
@@ -367,7 +369,8 @@ public static partial class AtomicFileWrite
         Action<string> writeTemporaryFile,
         Action<string>? stagedWriteObserver = null,
         bool attemptHardLink = true,
-        SyncHooks? syncHooks = null
+        SyncHooks? syncHooks = null,
+        bool shortTempName = false
     )
     {
         // Preserve the raw parent prefix used by the temp-file and publication syscalls. Lexical
@@ -379,7 +382,9 @@ public static partial class AtomicFileWrite
             directoryPath = ".";
         }
 
-        var tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        // An export can already use the entire filename allowance of its filesystem.
+        var suffix = "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var tempPath = shortTempName ? Path.Join(directoryPath, suffix) : path + suffix;
         syncHooks ??= s_productionSyncHooks;
         try
         {

@@ -273,7 +273,9 @@ public partial class DictionarySectionViewModel : ObservableObject
             // Replacing a symbolic link would leave the file it points to unchanged.
             var target = File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path;
             // With another group, the kept mode could let other users read the export.
-            AtomicFileWrite.WriteAllText(target, csv, staged => AtomicFileWriter.CopyGroup(target, staged));
+            AtomicFileWrite.WriteAllText(
+                target, csv, staged => AtomicFileWriter.CopyGroup(target, staged), shortTempName: true
+            );
         }
         catch (AtomicFileWriteIndeterminateCommitException)
         {

@@ -205,6 +205,21 @@ public sealed class FileDialogFailureTests(UiSession ui)
         Assert.Equal(throughLink ? file : null, new FileInfo(picked).LinkTarget);
     }
 
+    [Theory]
+    [InlineData('a', 226)]
+    [InlineData('é', 120)]
+    public void DictionaryExportCanReplaceALongBackupName(char letter, int length)
+    {
+        var directory = CreateDirectory();
+        var file = Path.Join(directory, new string(letter, length) + ".csv");
+        File.WriteAllText(file, "old");
+
+        DictionarySectionViewModel.WriteExport(file, "new");
+
+        Assert.Equal("new", File.ReadAllText(file));
+        Assert.Empty(Directory.GetFiles(directory, "*.tmp"));
+    }
+
     [Fact]
     public async Task DataFolderThatCannotBeListedDoesNotBlockAnExport()
     {
