@@ -146,10 +146,13 @@ public partial class WhisperCppPluginTests
         Assert.Equal(2, prompts.Count);
     }
 
-    [Fact]
-    public async Task SpeechRecoveredFromAMarkerOnlyResultIsKept()
+    [Theory]
+    [InlineData("[BLANK_AUDIO]")]
+    [InlineData("*Rain*")]
+    [InlineData(".")]
+    public async Task SpeechRecoveredFromAResultWithoutWordsIsKept(string prompted)
     {
-        var (decode, _) = FakeDecoder(withPrompt: "[BLANK_AUDIO]", withoutPrompt: "Send it now.");
+        var (decode, _) = FakeDecoder(prompted, withoutPrompt: "Send it now.", withPromptTokens: 2);
         var logs = new List<string>();
 
         var result = await WhisperCppPlugin.TranscribeWithPromptAsync(
@@ -221,6 +224,84 @@ public partial class WhisperCppPluginTests
         Assert.Equal([EchoPrompt], prompts);
     }
 
+    // Base returned these for household noise with five dictionary terms, and only markers without them.
+    [Theory]
+    [InlineData("The End", 2, 0.92, "[BLANK_AUDIO]")]
+    [InlineData("Now, let's get started.", 7, 0.37, "(keyboard clicking)")]
+    [InlineData("We'll see you in the next video. Bye.", 11, 0.66, "")]
+    [InlineData("And the best way to get out of here is to get out of here.", 16, 0.44, "(water splashing)")]
+    public async Task ASentenceTheTermsInventedFromNoiseIsDiscarded(
+        string invented, int tokens, double probability, string plain)
+    {
+        var (decode, prompts) = FakeDecoder(
+            invented, plain, withPromptTokens: tokens, withPromptTokenProbability: probability);
+        var logs = new List<string>();
+
+        var result = await WhisperCppPlugin.TranscribeWithPromptAsync(
+            decode, PluginTranscriptionPrompt.Encode(null, EchoPrompt.Split(", ")), logs.Add);
+
+        Assert.Equal("", result.Text);
+        Assert.Equal(1f, result.NoSpeechProbability);
+        Assert.Equal("de", result.DetectedLanguage);
+        Assert.Equal([EchoPrompt, null], prompts);
+        Assert.Single(logs);
+    }
+
+    // Quiet, slow or very short speech looks doubtful too.
+    [Theory]
+    [InlineData("Yes, please.", 4, 0.9)]
+    [InlineData("Ask Hillger about it.", 12, 0.5)]
+    public async Task DoubtfulSpeechKeepsThePromptedText(string spoken, int tokens, double probability)
+    {
+        var (decode, prompts) = FakeDecoder(
+            spoken, "Ask Hilger.", withoutPromptNoSpeechProbability: 0.5f,
+            withPromptTokens: tokens, withPromptTokenProbability: probability);
+        var logs = new List<string>();
+
+        var result = await WhisperCppPlugin.TranscribeWithPromptAsync(
+            decode, PluginTranscriptionPrompt.Encode(null, EchoPrompt.Split(", ")), logs.Add);
+
+        Assert.Equal(spoken, result.Text);
+        Assert.Equal("en", result.DetectedLanguage);
+        Assert.Equal(0f, result.NoSpeechProbability);
+        Assert.Equal(2, prompts.Count);
+        Assert.Empty(logs);
+    }
+
+    // Small Q5 heard such spoken words, but wrote "[BLANK_AUDIO]" or "[Music]" without the terms.
+    [Theory]
+    [InlineData("Left.", "[Music]")]
+    [InlineData("No.", "[BLANK_AUDIO]")]
+    [InlineData("Don't.", "[BLANK_AUDIO]")]
+    [InlineData("[MUSIC] No.", "[BLANK_AUDIO]")]
+    [InlineData("*Click* No.", "[BLANK_AUDIO]")]
+    [InlineData("No !", "[BLANK_AUDIO]")]
+    [InlineData("(sighs) Don't. [MUSIC]", "[BLANK_AUDIO]")]
+    public async Task ASingleWordIsKeptWithoutASecondDecode(string spoken, string plain)
+    {
+        var (decode, prompts) = FakeDecoder(spoken, plain, withPromptTokens: 2, withPromptTokenProbability: 0.5);
+
+        var result = await WhisperCppPlugin.TranscribeWithPromptAsync(
+            decode, PluginTranscriptionPrompt.Encode(null, EchoPrompt.Split(", ")), _ => { });
+
+        Assert.Equal(spoken, result.Text);
+        Assert.Single(prompts);
+    }
+
+    // Large v3 Turbo returned these for household noise.
+    [Theory]
+    [InlineData("Grafana, Ansible, Nextcloud", "*Rain*")]
+    [InlineData("Terraform", "*Click* *Click* *Click*")]
+    public async Task ASoundBetweenAsterisksDoesNotConfirmAnEcho(string echo, string sound)
+    {
+        var (decode, _) = FakeDecoder(withPrompt: echo, withoutPrompt: sound);
+
+        var result = await WhisperCppPlugin.TranscribeWithPromptAsync(
+            decode, PluginTranscriptionPrompt.Encode(null, ["Grafana", "Ansible", "Nextcloud", "Terraform"]), _ => { });
+
+        Assert.Equal(sound, result.Text);
+    }
+
     [Fact]
     public async Task TheSecondDecodeKeepsTheCallersPromptText()
     {
@@ -260,6 +341,8 @@ public partial class WhisperCppPluginTests
     [InlineData("(wind blowing)", "")]
     [InlineData("[MUSIC] Please send the build.", "[MUSIC] Please send the build.")]
     [InlineData(".", ".")]
+    [InlineData("*Rain*", "*Rain*")]
+    [InlineData("*Rain* [BLANK_AUDIO]", "*Rain* [BLANK_AUDIO]")]
     public async Task AMarkerOnlyTranscriptWithoutAPromptIsEmpty(string decoded, string expected)
     {
         var (decode, _) = FakeDecoder(withPrompt: "unused", withoutPrompt: decoded);
@@ -320,11 +403,13 @@ public partial class WhisperCppPluginTests
         }
     }
 
-    private static (Func<string?, Task<PluginTranscriptionResult>> Decode, List<string?> Prompts) FakeDecoder(
+    private static (Func<string?, Task<WhisperDecode>> Decode, List<string?> Prompts) FakeDecoder(
         string withPrompt,
         string withoutPrompt,
         float? withoutPromptNoSpeechProbability = 0.1f,
-        float? withPromptNoSpeechProbability = 0f)
+        float? withPromptNoSpeechProbability = 0f,
+        int withPromptTokens = 20,
+        double withPromptTokenProbability = 0.9)
     {
         var prompts = new List<string?>();
         return (prompt =>
@@ -332,8 +417,12 @@ public partial class WhisperCppPluginTests
             prompts.Add(prompt);
             var hasTerms = prompt is not null && prompt != "Notes.";
             return Task.FromResult(hasTerms
-                ? new PluginTranscriptionResult(withPrompt, "en", 1, withPromptNoSpeechProbability)
-                : new PluginTranscriptionResult(withoutPrompt, "en", 1, withoutPromptNoSpeechProbability));
+                ? new WhisperDecode(
+                    new PluginTranscriptionResult(withPrompt, "en", 5, withPromptNoSpeechProbability),
+                    withPromptTokens,
+                    withPromptTokenProbability)
+                : new WhisperDecode(
+                    new PluginTranscriptionResult(withoutPrompt, "de", 5, withoutPromptNoSpeechProbability)));
         }, prompts);
     }
 }

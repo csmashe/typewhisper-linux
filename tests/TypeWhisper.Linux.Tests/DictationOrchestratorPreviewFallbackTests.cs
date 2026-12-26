@@ -39,6 +39,22 @@ public sealed class DictationOrchestratorPreviewFallbackTests
         Assert.True(usedFallback);
     }
 
+    [Theory]
+    [InlineData(null, "The End")]
+    [InlineData(0.99f, "The End")]
+    [InlineData(1f, "")]
+    public void PreviewIsNotRecovered_OnlyWhenTheEngineDiscardedItsText(float? noSpeechProbability, string expected)
+    {
+        var result = DictationOrchestrator.SelectRawTextWithPreviewFallback(
+            batchText: "",
+            recoveredPreview: "The End",
+            out var usedPreviewFallback,
+            noSpeechProbability);
+
+        Assert.Equal(expected, result);
+        Assert.Equal(expected.Length > 0, usedPreviewFallback);
+    }
+
     [Fact]
     public void Returns_RecoveredPreview_WhenBatchIsNull()
     {
