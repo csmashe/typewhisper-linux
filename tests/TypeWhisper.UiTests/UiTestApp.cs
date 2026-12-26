@@ -1,4 +1,3 @@
-using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
@@ -24,15 +23,19 @@ public sealed class UiTestApp : App
             .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false });
 #pragma warning restore CA1416
 
+    public override void RegisterServices()
+    {
+        // Lets a test name its window as the main window that owns confirmation dialogs.
+        ApplicationLifetime = new ClassicDesktopStyleApplicationLifetime();
+        base.RegisterServices();
+    }
+
     public override void OnFrameworkInitializationCompleted()
     {
     }
 
-    /// <summary>
-    ///     Makes <paramref name="window" /> the main window; message dialogs need one to be modal. The
-    ///     headless session starts without a lifetime and Avalonia refuses a later one, hence the field.
-    /// </summary>
+    // Message dialogs need a modal owner. Reuse the headless session's lifetime
+    // so clearing the main window does not discard the lifetime itself.
     internal static void SetMainWindow(Window? window) =>
-        typeof(Application).GetField("_applicationLifetime", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(Current, window is null ? null : new ClassicDesktopStyleApplicationLifetime { MainWindow = window });
+        ((IClassicDesktopStyleApplicationLifetime)Current!.ApplicationLifetime!).MainWindow = window;
 }
