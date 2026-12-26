@@ -1323,13 +1323,12 @@ public sealed class TextInsertionService
                 }
 
                 LogInsertionFallback("Direct typing failed.");
-                if (typed > 0 || focusLeft)
-                {
-                    return await CopyUntypedTextAsync(text, typed);
-                }
-
+                // A failed piece may already have delivered a prefix of unknown length.
+                // Only copy the suffix when we know exactly where typing stopped.
                 LastTypingDeliveredPartialText = delivered;
-                return InsertionResult.Failed;
+                return !delivered && (typed > 0 || focusLeft)
+                    ? await CopyUntypedTextAsync(text, typed)
+                    : InsertionResult.Failed;
             }
 
             typed = end;

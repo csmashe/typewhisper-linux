@@ -5633,6 +5633,34 @@ public sealed class TextInsertionServiceTests
         Assert.False(platform.PasteSent);
     }
 
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task InsertTextAsync_PartlyTypedPieceNeverCopiesAnUncertainSuffix(int failingPiece, bool focused)
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            FailingTypingPiece = failingPiece,
+            LastTypingDeliveredPartialText = true,
+            TypeFailureReason = InsertionFailureReason.PartialTypingFailure,
+        };
+        var sut = new TextInsertionService(platform);
+        var text = new string('a', 20) + "b\nmore";
+
+        var result = await sut.InsertTextAsync(
+            TypingRequest(text, () => Task.FromResult(focused || platform.TypedPieces.Count < failingPiece))
+        );
+
+        Assert.Equal(InsertionResult.Failed, result);
+        Assert.True(sut.LastTypingDeliveredPartialText);
+        Assert.Equal(focused ? InsertionFailureReason.PartialTypingFailure : InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        Assert.Equal("previous", platform.Clipboard);
+        Assert.Equal(0, platform.SetClipboardCount);
+        Assert.False(platform.PasteSent);
+    }
+
     [Fact]
     public async Task InsertTextAsync_FocusLeavesAfterTheText_SkipsEnter()
     {
