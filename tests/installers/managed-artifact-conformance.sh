@@ -392,6 +392,75 @@ env HOME="$profile_home" XDG_DATA_HOME="$data_home" XDG_STATE_HOME="$state_home"
   || fail "tarball installer left its recorded launcher"
 assert_file_text "$data_home/TypeWhisper/sentinel" "preserve user data"
 
+printf '==> remove only the unmodified autostart file for this installation\n'
+check_autostart() {
+  local method="$1" scenario="$2" purge="$3"
+  local config="$case_root/config $method $scenario $purge"
+  local entry="$config/autostart/typewhisper.desktop"
+  local target="$data_home/typewhisper-app/typewhisper"
+  local install_home="$data_home"
+  if [ "$scenario" = trailing ]; then
+    install_home="$data_home/"
+  elif [ "$scenario" = linked ]; then
+    install_home="$case_root/data-link-$method"
+    ln -s "$data_home" "$install_home"
+  fi
+  local -a env_args=(env HOME="$profile_home" XDG_DATA_HOME="$install_home" XDG_STATE_HOME="$state_home" XDG_CONFIG_HOME="$config")
+  local -a remove=(bash "$payload/install.sh" --uninstall)
+  if [ "$method" = source ]; then
+    remove=(bash "$REPO_ROOT/scripts/uninstall-linux-app.sh")
+  fi
+  if [ "$purge" = purge ]; then
+    remove+=(--purge)
+  fi
+
+  "${env_args[@]}" bash "$payload/install.sh" >/dev/null
+  mkdir -p "$(dirname "$entry")"
+  if [ "$scenario" = other ]; then
+    target=/opt/typewhisper/typewhisper
+  fi
+  cat >"$entry" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=TypeWhisper
+GenericName=Voice-to-text dictation
+Exec="$target" --minimized
+Icon=$data_home/typewhisper-app/Resources/typewhisper-128.png
+Terminal=false
+Categories=Utility;Accessibility;
+X-GNOME-Autostart-enabled=true
+DESKTOP
+  if [ "$scenario" != unmarked ]; then
+    printf 'X-TypeWhisper-Managed=true' >> "$entry"
+  fi
+  if [ "$scenario" = edited ]; then
+    printf '\nHidden=true\n' >> "$entry"
+  fi
+  if [ "$scenario" = symlink ]; then
+    mv "$entry" "$entry.target"
+    ln -s "$entry.target" "$entry"
+  fi
+  cp "$entry" "$config/original"
+  "${env_args[@]}" "${remove[@]}" >/dev/null
+  if [[ "$scenario" = managed || "$scenario" = trailing || "$scenario" = linked ]]; then
+    [ ! -e "$entry" ] || fail "$method $purge left the managed autostart file"
+  else
+    cmp -s "$entry" "$config/original" || fail "$method $purge changed the $scenario autostart file"
+    if [ "$scenario" = symlink ]; then
+      [ -L "$entry" ] || fail "$method replaced an autostart symlink"
+    fi
+  fi
+}
+
+for method in tarball source; do
+  check_autostart "$method" managed keep
+  check_autostart "$method" trailing keep
+  check_autostart "$method" linked keep
+  for scenario in managed edited other unmarked symlink; do
+    check_autostart "$method" "$scenario" purge
+  done
+done
+
 printf '==> shell lock serialization\n'
 case_root="$TEST_ROOT/lock"
 prepare_source "$case_root" v1
