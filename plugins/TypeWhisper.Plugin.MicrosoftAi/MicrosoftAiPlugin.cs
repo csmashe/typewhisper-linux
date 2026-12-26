@@ -3,7 +3,6 @@
 // and JSON settings binding; the analyzer cannot see those consumers, so these .Global inspections misfire.
 
 using System.Buffers.Binary;
-using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -19,23 +18,21 @@ internal enum MicrosoftAiTranscriptStyle
 }
 
 public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
-    IPluginSettingsProvider, IPluginLocalizationAware, IModelCatalogProvider,
+    IPluginSettingsProvider, IPluginLocalizationAware,
     ITranscriptionLanguageSelectionCapabilities
 {
-    internal const string DefaultModelId = "MAI-Transcribe-2";
-    internal const string LegacyModelId = "MAI-Transcribe-1.5";
     internal const string ApiVersion = "2025-10-15";
     internal const int MaximumAudioBytes = 250_000_000;
     internal const double MaximumAudioDurationSeconds = 2 * 60 * 60;
 
     private const string ApiKeySecretName = "api-key";
     private const string EndpointSettingName = "endpoint";
+    private const string BackupApiKeySecretName = "backup-api-key";
+    private const string BackupEndpointSettingName = "backupEndpoint";
     private const string SelectedModelSettingName = "selectedModel";
-    private const string CachedModelsSettingName = "cachedModels";
     private const string TranscriptStyleSettingName = "transcriptStyle";
     private const string SpeakerDiarizationSettingName = "speakerDiarizationEnabled";
 
-    private static readonly IReadOnlyList<string> s_fallbackModelIds = [DefaultModelId, LegacyModelId];
     private static readonly IReadOnlyList<string> s_allowedHostSuffixes =
     [
         ".cognitiveservices.azure.com",
@@ -57,29 +54,20 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
         ".api.cognitive.microsoft.us",
         ".api.cognitive.azure.cn",
     ];
+    // Azure's LLM speech region table for MAI Transcribe 2.5 and 2 (3 December 2026).
     private static readonly IReadOnlyList<string> s_supportedMaiRegions =
-        ["centralindia", "eastus", "northeurope", "southeastasia", "westus", "westus2"];
-    private static readonly IReadOnlyList<string> s_legacyLanguages =
     [
-        "ar", "as", "bg", "bn", "ca", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "gu",
-        "hi", "hu", "id", "it", "ja", "kn", "ko", "lt", "ml", "mr", "nb", "nl", "or", "pa", "pl",
-        "pt", "ro", "ru", "sk", "sl", "sv", "ta", "te", "th", "tr", "uk", "vi", "zh",
-    ];
-    private static readonly IReadOnlyList<string> s_languages =
-    [
-        "af", "ar", "as", "az", "bg", "bn", "bs", "ca", "cs", "da", "de", "el", "en", "es", "et",
-        "fa", "fi", "fil", "fr", "gl", "gu", "he", "hi", "hu", "hy", "id", "is", "it", "ja", "kk",
-        "kn", "ko", "lt", "lv", "mk", "ml", "mr", "ms", "nb", "ne", "nl", "or", "pa", "pl", "pt",
-        "ro", "ru", "sk", "sl", "sv", "sw", "ta", "te", "th", "tr", "uk", "ur", "vi", "yue", "zh",
+        "centralindia", "centralus", "eastus", "northeurope", "southeastasia", "swedencentral",
+        "westeurope", "westus", "westus2",
     ];
     private readonly HttpClient _httpClient;
     private readonly Lock _connectionLock = new();
-    private long _connectionRevision;
     private IPluginHostServices? _host;
     private string? _apiKey;
     private string _endpointValue = "";
-    private string _selectedModelId = DefaultModelId;
-    private IReadOnlyList<string> _fetchedModelIds = [];
+    private string? _backupApiKey;
+    private string _backupEndpointValue = "";
+    private string _selectedModelId = MicrosoftAiModels.Default.Id;
     private bool _speakerDiarizationEnabled;
 
     public MicrosoftAiPlugin()
@@ -103,12 +91,12 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
         _host = host;
         _apiKey = NormalizeSecret(await host.LoadSecretAsync(ApiKeySecretName));
         _endpointValue = NormalizePersistedEndpoint(host.GetSetting<string>(EndpointSettingName));
-        _fetchedModelIds = NormalizeModelIds(host.GetSetting<IReadOnlyList<string>>(CachedModelsSettingName) ?? []);
+        _backupApiKey = NormalizeSecret(await host.LoadSecretAsync(BackupApiKeySecretName));
+        _backupEndpointValue = NormalizePersistedEndpoint(host.GetSetting<string>(BackupEndpointSettingName));
 
+        // A retired model such as MAI-Transcribe-1.5 moves to the default.
         var storedModel = host.GetSetting<string>(SelectedModelSettingName)?.Trim();
-        _selectedModelId = AllModelIds.Contains(storedModel ?? "", StringComparer.OrdinalIgnoreCase)
-            ? AllModelIds.First(model => string.Equals(model, storedModel, StringComparison.OrdinalIgnoreCase))
-            : DefaultModelId;
+        _selectedModelId = (MicrosoftAiModels.Find(storedModel) ?? MicrosoftAiModels.Default).Id;
         if (!string.Equals(storedModel, _selectedModelId, StringComparison.Ordinal))
             host.SetSetting(SelectedModelSettingName, _selectedModelId);
 
@@ -120,8 +108,6 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
             : MicrosoftAiTranscriptStyle.Clean;
         _speakerDiarizationEnabled =
             host.GetSetting<bool?>(SpeakerDiarizationSettingName) ?? false;
-        if (!SelectedModelSupportsDiarization)
-            SetSpeakerDiarizationEnabled(false);
 
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured})");
     }
@@ -138,8 +124,14 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
 
     public bool IsConfigured => _apiKey is not null && Endpoint is not null;
 
-    public IReadOnlyList<PluginModelInfo> TranscriptionModels =>
-        AllModelIds.Select(CreateModelInfo).ToList();
+    public IReadOnlyList<PluginModelInfo> TranscriptionModels { get; } =
+    [
+        .. MicrosoftAiModels.All.Select(model => new PluginModelInfo(model.Id, model.DisplayName)
+        {
+            IsRecommended = model == MicrosoftAiModels.Default,
+            LanguageCount = model.Languages.Count,
+        }),
+    ];
 
     // ReSharper disable once ReturnTypeCanBeNotNullable -- matches the interface contract
     public string? SelectedModelId => _selectedModelId;
@@ -150,27 +142,27 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
 
     public bool SupportsStreaming => false;
 
-    public bool SupportsLanguageHints => false;
+    // Of several hints, one the model transcribes is sent as the language; otherwise MAI detects it.
+    public bool SupportsLanguageHints => true;
+
+    public bool SupportsStructuredDictionaryTerms => true;
+
+    public DictionaryTermsBudget DictionaryTermsBudget => Model.Budget;
 
     public LanguageSelectionSupport AutomaticDetectionSupport => LanguageSelectionSupport.Supported;
     public LanguageSelectionSupport ExplicitSelectionSupport => LanguageSelectionSupport.Supported;
 
-    public IReadOnlyList<string> SupportedLanguages => GetSupportedLanguages(_selectedModelId);
+    public IReadOnlyList<string> SupportedLanguages => Model.Languages;
 
     public void SelectModel(string modelId)
     {
-        var normalized = modelId.Trim();
-        var selected = AllModelIds.FirstOrDefault(candidate =>
-            string.Equals(candidate, normalized, StringComparison.OrdinalIgnoreCase));
-        if (selected is null)
-            throw new ArgumentException($"Unknown Microsoft AI transcription model: {modelId}", nameof(modelId));
+        var selected = MicrosoftAiModels.Find(modelId)?.Id
+            ?? throw new ArgumentException($"Unknown Microsoft AI transcription model: {modelId}", nameof(modelId));
 
         if (string.Equals(_selectedModelId, selected, StringComparison.Ordinal))
             return;
 
         _selectedModelId = selected;
-        if (!SelectedModelSupportsDiarization)
-            SetSpeakerDiarizationEnabled(false);
         _host?.SetSetting(SelectedModelSettingName, selected);
         _host?.NotifyCapabilitiesChanged();
     }
@@ -180,8 +172,30 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
         string? language,
         bool translate,
         string? prompt,
-        CancellationToken ct) =>
-        TranscribeCoreAsync(wavAudio, NormalizeLanguage(language), translate, prompt, ct);
+        CancellationToken ct)
+    {
+        var model = Model;
+        var code = MicrosoftAiModels.LanguageCode(language, model);
+        if (code is null && NormalizeLanguage(language) is { } requested)
+        {
+            _host?.Log(PluginLogLevel.Trace,
+                $"Language '{requested}' is not supported by {model.Id}; using automatic detection.");
+        }
+        return TranscribeCoreAsync(wavAudio, model, code, translate, prompt, ct);
+    }
+
+    public Task<PluginTranscriptionResult> TranscribeWithLanguageHintsAsync(
+        byte[] wavAudio,
+        IReadOnlyList<string> languageHints,
+        bool translate,
+        string? prompt,
+        CancellationToken ct)
+    {
+        // The host sends a lone hint here only under automatic detection, where locales would force it.
+        var model = Model;
+        var code = languageHints.Count > 1 ? MicrosoftAiModels.LanguageCode(languageHints, model) : null;
+        return TranscribeCoreAsync(wavAudio, model, code, translate, prompt, ct);
+    }
 
     internal IPluginLocalization? Loc => _host?.Localization ?? _injectedLocalization;
 
@@ -207,6 +221,12 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
             Kind: PluginSettingKind.Dropdown),
         new(SpeakerDiarizationSettingName, Loc.L("Settings.SpeakerDiarization"),
             Description: Loc.L("Settings.DiarizationHint"), Kind: PluginSettingKind.Boolean),
+        // The host saves fields in this order; the key must precede the endpoint whose emptying deletes it.
+        new(BackupApiKeySecretName, Loc.L("Settings.BackupApiKey"), IsSecret: true,
+            Description: Loc.L("Settings.BackupApiKeyHint"), Kind: PluginSettingKind.Secret),
+        new(BackupEndpointSettingName, Loc.L("Settings.BackupEndpoint"),
+            Placeholder: Loc.L("Settings.BackupEndpointPlaceholder"),
+            Description: Loc.L("Settings.BackupEndpointHint"), Kind: PluginSettingKind.Text),
     ];
 
     public Task<string?> GetSettingValueAsync(string key, CancellationToken ct = default) =>
@@ -214,6 +234,8 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
         {
             ApiKeySecretName => _apiKey,
             EndpointSettingName => _endpointValue,
+            BackupApiKeySecretName => _backupApiKey,
+            BackupEndpointSettingName => _backupEndpointValue,
             SelectedModelSettingName => _selectedModelId,
             TranscriptStyleSettingName => TranscriptStyle == MicrosoftAiTranscriptStyle.Verbatim ? "verbatim" : "clean",
             SpeakerDiarizationSettingName => _speakerDiarizationEnabled ? "true" : "false",
@@ -231,8 +253,14 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
             case EndpointSettingName:
                 SetEndpoint(value ?? "");
                 break;
+            case BackupApiKeySecretName:
+                await SetBackupApiKeyAsync(value ?? "");
+                break;
+            case BackupEndpointSettingName:
+                await SetBackupEndpointAsync(value ?? "");
+                break;
             case SelectedModelSettingName:
-                if (AllModelIds.Contains(value?.Trim() ?? "", StringComparer.OrdinalIgnoreCase))
+                if (MicrosoftAiModels.Find(value) is not null)
                     SelectModel(value!);
                 break;
             case TranscriptStyleSettingName:
@@ -245,23 +273,74 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
         }
     }
 
+    // Sends half a second of silence to each endpoint with the selected model, which checks the
+    // key, the region and the model (and bills that half second).
     public async Task<PluginSettingsValidationResult?> ValidateAsync(CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        if (string.IsNullOrWhiteSpace(_endpointValue) && _apiKey is null)
+        string endpointValue;
+        string? apiKey;
+        string backupEndpointValue;
+        string? backupApiKey;
+        lock (_connectionLock)
+        {
+            endpointValue = _endpointValue;
+            apiKey = _apiKey;
+            backupEndpointValue = _backupEndpointValue;
+            backupApiKey = _backupApiKey;
+        }
+
+        if (string.IsNullOrWhiteSpace(endpointValue) && apiKey is null
+            && string.IsNullOrWhiteSpace(backupEndpointValue))
+        {
             return new PluginSettingsValidationResult(true, Loc.L("Settings.Removed"));
-        var endpoint = Endpoint;
+        }
+        var endpoint = NormalizeEndpoint(endpointValue);
         if (endpoint is null)
             return new PluginSettingsValidationResult(false, Loc.L("Settings.InvalidEndpoint"));
-        if (_apiKey is null)
+        if (apiKey is null)
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyRequired"));
         if (GetUnsupportedMaiRegion(endpoint) is { } region)
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.RegionUnsupported", region, string.Join(", ", s_supportedMaiRegions)));
-        var loaded = await RefreshModelCatalogAsync(ct);
-        return new PluginSettingsValidationResult(true, Loc.L(loaded ? "Settings.ModelsRefreshed" : "Settings.ModelsUnavailable"));
+            return new PluginSettingsValidationResult(false, RegionUnsupportedMessage(region));
+
+        List<Connection> connections = [new(endpoint, apiKey)];
+        if (!string.IsNullOrWhiteSpace(backupEndpointValue))
+        {
+            var backup = NormalizeEndpoint(backupEndpointValue);
+            if (backup is null)
+                return new PluginSettingsValidationResult(false, Loc.L("Settings.InvalidBackupEndpoint"));
+            if (backupApiKey is null)
+                return new PluginSettingsValidationResult(false, Loc.L("Settings.BackupApiKeyRequired"));
+            if (GetUnsupportedMaiRegion(backup) is { } backupRegion)
+            {
+                return new PluginSettingsValidationResult(false,
+                    Loc.L("Settings.BackupCheckFailed", RegionUnsupportedMessage(backupRegion)));
+            }
+            connections.Add(new Connection(backup, backupApiKey));
+        }
+
+        var model = Model;
+        var definitionJson = BuildDefinitionJson(model.Id, null, [], MicrosoftAiTranscriptStyle.Clean, false);
+        for (var index = 0; index < connections.Count; index++)
+        {
+            try
+            {
+                await SendAsync(connections[index], definitionJson, Silence, ct);
+            }
+            catch (PluginRequestException ex) when (!ct.IsCancellationRequested)
+            {
+                return new PluginSettingsValidationResult(false,
+                    index == 0 ? ex.Message : Loc.L("Settings.BackupCheckFailed", ex.Message));
+            }
+        }
+        return new PluginSettingsValidationResult(true, Loc.L(
+            connections.Count > 1 ? "Settings.BothConnectionsVerified" : "Settings.ConnectionVerified",
+            model.DisplayName));
     }
+
     internal MicrosoftAiTranscriptStyle TranscriptStyle { get; private set; } = MicrosoftAiTranscriptStyle.Clean;
-    internal bool SelectedModelSupportsDiarization => !IsLegacyModel(_selectedModelId);
+
+    internal MicrosoftAiModel Model => MicrosoftAiModels.Find(_selectedModelId) ?? MicrosoftAiModels.Default;
 
     internal void SetEndpoint(string value)
     {
@@ -273,38 +352,60 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
 
             var wasConfigured = IsConfigured;
             _endpointValue = normalized;
-            _connectionRevision++;
             _host?.SetSetting(EndpointSettingName, normalized);
             if (_host is not null && wasConfigured != IsConfigured)
                 _host.NotifyCapabilitiesChanged();
         }
     }
 
-    internal async Task SetApiKeyAsync(string value)
+    internal async Task SetBackupEndpointAsync(string value)
     {
-        var normalized = NormalizeSecret(value);
+        var normalized = NormalizeEndpoint(value)?.AbsoluteUri.TrimEnd('/') ?? value.Trim();
         lock (_connectionLock)
         {
-            if (string.Equals(_apiKey, normalized, StringComparison.Ordinal))
+            if (!string.Equals(_backupEndpointValue, normalized, StringComparison.Ordinal))
+            {
+                _backupEndpointValue = normalized;
+                _host?.SetSetting(BackupEndpointSettingName, normalized);
+            }
+        }
+
+        if (normalized.Length == 0)
+            await SetBackupApiKeyAsync("");
+    }
+
+    internal Task SetApiKeyAsync(string value) => SetKeyAsync(value, backup: false);
+
+    internal Task SetBackupApiKeyAsync(string value) => SetKeyAsync(value, backup: true);
+
+    private async Task SetKeyAsync(string value, bool backup)
+    {
+        var normalized = NormalizeSecret(value);
+        var secretName = backup ? BackupApiKeySecretName : ApiKeySecretName;
+        lock (_connectionLock)
+        {
+            if (string.Equals(backup ? _backupApiKey : _apiKey, normalized, StringComparison.Ordinal))
                 return;
         }
 
         if (_host is not null)
         {
             if (normalized is null)
-                await _host.DeleteSecretAsync(ApiKeySecretName);
+                await _host.DeleteSecretAsync(secretName);
             else
-                await _host.StoreSecretAsync(ApiKeySecretName, normalized);
+                await _host.StoreSecretAsync(secretName, normalized);
         }
 
         lock (_connectionLock)
         {
-            if (string.Equals(_apiKey, normalized, StringComparison.Ordinal))
+            if (string.Equals(backup ? _backupApiKey : _apiKey, normalized, StringComparison.Ordinal))
                 return;
 
             var wasConfigured = IsConfigured;
-            _apiKey = normalized;
-            _connectionRevision++;
+            if (backup)
+                _backupApiKey = normalized;
+            else
+                _apiKey = normalized;
             if (_host is not null && wasConfigured != IsConfigured)
                 _host.NotifyCapabilitiesChanged();
         }
@@ -322,90 +423,10 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
 
     internal void SetSpeakerDiarizationEnabled(bool enabled)
     {
-        var normalized = enabled && SelectedModelSupportsDiarization;
-        if (_speakerDiarizationEnabled == normalized)
+        if (_speakerDiarizationEnabled == enabled)
             return;
-        _speakerDiarizationEnabled = normalized;
-        _host?.SetSetting(SpeakerDiarizationSettingName, normalized);
-    }
-
-    async Task IModelCatalogProvider.RefreshModelCatalogAsync(CancellationToken ct) =>
-        await RefreshModelCatalogAsync(ct);
-
-    internal async Task<bool> RefreshModelCatalogAsync(CancellationToken ct = default)
-    {
-        Uri? endpoint;
-        string? apiKey;
-        long connectionRevision;
-        lock (_connectionLock)
-        {
-            endpoint = Endpoint;
-            apiKey = _apiKey;
-            connectionRevision = _connectionRevision;
-        }
-        if (endpoint is null || apiKey is null)
-            return false;
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, BuildModelCatalogUri(endpoint));
-        request.Headers.TryAddWithoutValidation("api-key", apiKey);
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-
-        try
-        {
-            using var response = await _httpClient.SendAsync(request, ct);
-            if (!response.IsSuccessStatusCode)
-            {
-                _host?.Log(
-                    PluginLogLevel.Warning,
-                    $"Microsoft AI model catalog returned HTTP {(int)response.StatusCode}.");
-                return false;
-            }
-
-            var json = await response.Content.ReadAsStringAsync(ct);
-            using var document = JsonDocument.Parse(json);
-            if (!document.RootElement.TryGetProperty("data", out var data)
-                || data.ValueKind != JsonValueKind.Array)
-            {
-                return false;
-            }
-
-            var fetched = data.EnumerateArray()
-                .Select(static item => item.TryGetProperty("id", out var id) ? id.GetString() : null)
-                .OfType<string>();
-            var normalized = NormalizeModelIds(fetched);
-            if (normalized.Count == 0)
-                return false;
-
-            lock (_connectionLock)
-            {
-                if (connectionRevision != _connectionRevision)
-                    return false;
-
-                _fetchedModelIds = normalized;
-                _host?.SetSetting(CachedModelsSettingName, normalized);
-                if (!AllModelIds.Contains(_selectedModelId, StringComparer.OrdinalIgnoreCase))
-                {
-                    _selectedModelId = DefaultModelId;
-                    _host?.SetSetting(SelectedModelSettingName, _selectedModelId);
-                }
-                _host?.NotifyCapabilitiesChanged();
-                return true;
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is HttpRequestException
-            or JsonException
-            or InvalidOperationException
-            or OperationCanceledException)
-        {
-            _host?.Log(
-                PluginLogLevel.Warning,
-                $"Microsoft AI model catalog refresh failed with {ex.GetType().Name}.");
-            return false;
-        }
+        _speakerDiarizationEnabled = enabled;
+        _host?.SetSetting(SpeakerDiarizationSettingName, enabled);
     }
 
     internal static Uri? NormalizeEndpoint(string? rawValue)
@@ -440,8 +461,6 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
     internal static Uri BuildTranscriptionUri(Uri endpoint) =>
         new(endpoint, $"speechtotext/transcriptions:transcribe?api-version={ApiVersion}");
 
-    internal static Uri BuildModelCatalogUri(Uri endpoint) => new(endpoint, "openai/v1/models");
-
     internal static string? GetRegionalEndpointRegion(Uri endpoint)
     {
         var host = endpoint.IdnHost.ToLowerInvariant();
@@ -461,24 +480,14 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
             : null;
     }
 
-    private static List<string> ExtractDictionaryTerms(string? prompt)
+    // Dictionary terms stay whole. An API caller's prompt text has no MAI field of its own, so its
+    // comma-separated items go ahead of the dictionary, as before.
+    internal static IReadOnlyList<string> ExtractDictionaryTerms(string? prompt, DictionaryTermsBudget budget)
     {
-        if (string.IsNullOrWhiteSpace(prompt))
-            return [];
-        var terms = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var totalChars = 0;
-        foreach (var term in prompt.Split([',', '\r', '\n'],
-            StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (!seen.Add(term))
-                continue;
-            if (terms.Count == 500 || totalChars + term.Length > 20_000)
-                break;
-            terms.Add(term);
-            totalChars += term.Length;
-        }
-        return terms;
+        var parsed = PluginTranscriptionPrompt.Parse(prompt);
+        var promptTerms = parsed.Text?.Split([',', '\r', '\n'],
+            StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries) ?? [];
+        return PluginDictionaryTerms.Clip(promptTerms.Concat(parsed.DictionaryTerms), budget);
     }
 
     internal static string BuildDefinitionJson(
@@ -488,36 +497,25 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
         MicrosoftAiTranscriptStyle transcriptStyle,
         bool speakerDiarizationEnabled)
     {
-        var legacy = IsLegacyModel(modelId);
-        var enhancedMode = new Dictionary<string, object?>
-        {
-            ["enabled"] = true,
-            ["model"] = modelId,
-        };
-        if (legacy)
-        {
-            if (transcriptStyle == MicrosoftAiTranscriptStyle.Verbatim)
-                enhancedMode["transcribeStyle"] = "verbatim";
-        }
-        else
-        {
-            enhancedMode["modelOptions"] = new Dictionary<string, object?>
-            {
-                ["timestamps"] = "segment",
-                ["transcribeStyle"] = transcriptStyle == MicrosoftAiTranscriptStyle.Verbatim
-                    ? "verbatim"
-                    : "clean",
-            };
-        }
-
         var definition = new Dictionary<string, object?>
         {
-            ["enhancedMode"] = enhancedMode,
+            ["enhancedMode"] = new Dictionary<string, object?>
+            {
+                ["enabled"] = true,
+                ["model"] = modelId,
+                ["modelOptions"] = new Dictionary<string, object?>
+                {
+                    ["timestamps"] = "segment",
+                    ["transcribeStyle"] = transcriptStyle == MicrosoftAiTranscriptStyle.Verbatim
+                        ? "verbatim"
+                        : "clean",
+                },
+            },
             ["profanityFilterMode"] = "None",
         };
         if (language is not null)
             definition["locales"] = (string[])[language];
-        if (speakerDiarizationEnabled && !legacy)
+        if (speakerDiarizationEnabled)
             definition["diarization"] = new Dictionary<string, object?> { ["enabled"] = true };
         if (phrases.Count > 0)
             definition["phraseList"] = new Dictionary<string, object?> { ["phrases"] = phrases };
@@ -602,18 +600,36 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
 
     private Uri? Endpoint => NormalizeEndpoint(_endpointValue);
 
-    private IReadOnlyList<string> AllModelIds => NormalizeModelIds(s_fallbackModelIds.Concat(_fetchedModelIds));
+    // Half a second of 16 kHz mono PCM16 silence.
+    internal static byte[] Silence { get; } = CreateSilentWav(8_000);
+
+    internal static bool IsCapacityRefusal(PluginRequestException ex) =>
+        ex.FailureKind is PluginRequestFailureKind.RateLimit
+            or PluginRequestFailureKind.ServerError
+            or PluginRequestFailureKind.Timeout
+            or PluginRequestFailureKind.Network;
+
+    private sealed record Connection(Uri Endpoint, string ApiKey);
 
     private async Task<PluginTranscriptionResult> TranscribeCoreAsync(
         byte[] wavAudio,
+        MicrosoftAiModel model,
         string? language,
         bool translate,
         string? prompt,
         CancellationToken ct)
     {
-        var endpoint = Endpoint;
-        var apiKey = _apiKey;
-        if (endpoint is null || apiKey is null)
+        List<Connection> connections = [];
+        lock (_connectionLock)
+        {
+            if (Endpoint is { } endpoint && _apiKey is { } apiKey)
+            {
+                connections.Add(new Connection(endpoint, apiKey));
+                if (NormalizeEndpoint(_backupEndpointValue) is { } backup && _backupApiKey is { } backupApiKey)
+                    connections.Add(new Connection(backup, backupApiKey));
+            }
+        }
+        if (connections.Count == 0)
         {
             throw new PluginRequestException(
                 Loc.L("Error.ConfigurationMissing"),
@@ -633,22 +649,34 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
                 PluginRequestFailureKind.RequestTooLarge);
         }
 
-        if (IsLegacyModel(_selectedModelId) && language is not null
-            && !s_legacyLanguages.Contains(language.Split('-')[0], StringComparer.OrdinalIgnoreCase))
-        {
-            _host?.Log(PluginLogLevel.Trace,
-                $"Language '{language}' is not supported by {_selectedModelId}; using automatic detection.");
-            language = null;
-        }
-
         var definitionJson = BuildDefinitionJson(
-            _selectedModelId,
+            model.Id,
             language,
-            ExtractDictionaryTerms(prompt),
+            ExtractDictionaryTerms(prompt, model.Budget),
             TranscriptStyle,
             _speakerDiarizationEnabled);
-        using var request = new HttpRequestMessage(HttpMethod.Post, BuildTranscriptionUri(endpoint));
-        request.Headers.TryAddWithoutValidation("Ocp-Apim-Subscription-Key", apiKey);
+        for (var index = 0; ; index++)
+        {
+            try
+            {
+                return await SendAsync(connections[index], definitionJson, wavAudio, ct);
+            }
+            catch (PluginRequestException ex) when (index + 1 < connections.Count && IsCapacityRefusal(ex))
+            {
+                _host?.Log(PluginLogLevel.Warning,
+                    $"The Microsoft AI endpoint refused the request ({ex.FailureKind}); sending it to the backup endpoint.");
+            }
+        }
+    }
+
+    private async Task<PluginTranscriptionResult> SendAsync(
+        Connection connection,
+        string definitionJson,
+        byte[] wavAudio,
+        CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, BuildTranscriptionUri(connection.Endpoint));
+        request.Headers.TryAddWithoutValidation("Ocp-Apim-Subscription-Key", connection.ApiKey);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
         using var form = new MultipartFormDataContent();
@@ -684,7 +712,7 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
             var responseJson = await response.Content.ReadAsStringAsync(ct);
             return response.IsSuccessStatusCode
                 ? ParseResponse(responseJson, Loc)
-                : throw CreateHttpFailure(response, responseJson, endpoint, apiKey);
+                : throw CreateHttpFailure(response, responseJson, connection.Endpoint, connection.ApiKey);
         }
     }
 
@@ -704,10 +732,8 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
             && summary.Contains("enhanced mode with model", StringComparison.OrdinalIgnoreCase)
             && GetUnsupportedMaiRegion(endpoint) is { } region)
         {
-            var regionMessage = Loc.L("Settings.RegionUnsupported",
-                region, string.Join(", ", s_supportedMaiRegions));
             return new PluginRequestException(
-                regionMessage,
+                RegionUnsupportedMessage(region),
                 PluginRequestFailureKind.InvalidRequest,
                 statusCode);
         }
@@ -731,6 +757,9 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
         };
         return new PluginRequestException(message, kind, statusCode, retryAfter);
     }
+
+    private string RegionUnsupportedMessage(string region) =>
+        Loc.L("Settings.RegionUnsupported", region, string.Join(", ", s_supportedMaiRegions));
 
     private string ExtractErrorSummary(string body, string apiKey)
     {
@@ -869,38 +898,23 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
         return value.All(static character => char.IsAsciiLetterOrDigit(character) || character == '-');
     }
 
-    private static bool IsLegacyModel(string modelId) =>
-        string.Equals(modelId, LegacyModelId, StringComparison.OrdinalIgnoreCase);
-
-    private static IReadOnlyList<string> GetSupportedLanguages(string modelId) =>
-        IsLegacyModel(modelId) ? s_legacyLanguages : s_languages;
-
-    private static List<string> NormalizeModelIds(IEnumerable<string> values)
+    private static byte[] CreateSilentWav(int samples)
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        return values
-            .Select(static value => value.Trim())
-            .Where(static value => value.Contains("mai-transcribe", StringComparison.OrdinalIgnoreCase))
-            .Where(seen.Add)
-            .OrderByDescending(static value =>
-                string.Equals(value, DefaultModelId, StringComparison.OrdinalIgnoreCase))
-            .ThenBy(static value => IsLegacyModel(value))
-            .ThenByDescending(static value => value, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-    }
-
-    private static PluginModelInfo CreateModelInfo(string modelId)
-    {
-        var displayName = string.Equals(modelId, DefaultModelId, StringComparison.OrdinalIgnoreCase)
-            ? "MAI Transcribe 2"
-            : IsLegacyModel(modelId)
-                ? "MAI Transcribe 1.5"
-                : CultureInfo.InvariantCulture.TextInfo.ToTitleCase(modelId.Replace('-', ' ').ToLowerInvariant());
-        return new PluginModelInfo(modelId, displayName)
-        {
-            IsRecommended = string.Equals(modelId, DefaultModelId, StringComparison.OrdinalIgnoreCase),
-            LanguageCount = GetSupportedLanguages(modelId).Count,
-        };
+        var dataSize = samples * 2;
+        var wav = new byte[44 + dataSize];
+        "RIFF"u8.CopyTo(wav);
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(4), 36 + dataSize);
+        "WAVEfmt "u8.CopyTo(wav.AsSpan(8));
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(16), 16);
+        BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(20), 1);
+        BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(22), 1);
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(24), 16_000);
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(28), 32_000);
+        BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(32), 2);
+        BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(34), 16);
+        "data"u8.CopyTo(wav.AsSpan(36));
+        BinaryPrimitives.WriteInt32LittleEndian(wav.AsSpan(40), dataSize);
+        return wav;
     }
 
     private static double? TryGetWavDurationSeconds(byte[] wavAudio)
