@@ -15,8 +15,14 @@ namespace TypeWhisper.Linux.Tests;
 
 public sealed class AdvancedSectionViewModelTests
 {
-    private static readonly IHistoryService s_emptyHistory =
-        Mock.Of<IHistoryService>(history => history.Records == Array.Empty<TranscriptionRecord>());
+    private static readonly IHistoryService s_emptyHistory = CreateEmptyHistory();
+
+    private static IHistoryService CreateEmptyHistory()
+    {
+        var history = new Mock<IHistoryService>();
+        history.SetupGet(service => service.Records).Returns([]);
+        return history.Object;
+    }
 
     [Fact]
     public async Task CrashReporting_HydratesWithoutSaving()
