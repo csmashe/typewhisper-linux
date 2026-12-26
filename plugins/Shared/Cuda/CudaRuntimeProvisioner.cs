@@ -49,8 +49,9 @@ public enum CudaRuntimeProfile
 // internal DownloadAndExtractAsync / ExtractSharedObjects / PruneStaleBundles members.
 public class CudaRuntimeProvisioner
 {
-    // Bump when the wheel set/versions change; stale sibling dirs are pruned so a
-    // bad or superseded cache can't surface as a confusing native load error.
+    // Bump to throw the whole cache away; stale sibling dirs are pruned so a bad cache can't
+    // surface as a confusing native load error. Changing one wheel's version doesn't need it: only
+    // that wheel is fetched again.
     internal const string BundleVersion = "cuda12-v1";
 
     private const int RtldNow = 0x002;
@@ -93,6 +94,7 @@ public class CudaRuntimeProvisioner
 
     private static readonly CudaWheel s_cudnn = new(
         "nvidia-cudnn-cu12",
+        // Don't go below 9.21: earlier versions can hang in convolutions on the RTX 50 series.
         "9.22.0.52",
         // Only the dispatcher is required. It dlopens its engine sub-libraries
         // (graph/ops/cnn/adv/engines_*/heuristic, whichever this version ships) at
@@ -100,6 +102,12 @@ public class CudaRuntimeProvisioner
         // every wheel .so flat into one cache dir, $ORIGIN is exactly that dir.
         RequiredSonames: ["libcudnn.so.9"]
     );
+
+    // cuDNN 9.11 dropped the cards before Turing (GTX 10 series, Volta and older), so float convolutions
+    // abort the engine there. 9.10.2 is the last version that supports them.
+    private static readonly CudaWheel s_cudnnPreTuring = s_cudnn with { Version = "9.10.2.21" };
+
+    private static readonly Version s_turingComputeCapability = new(7, 5);
 
     // cuDNN 9's graph engine JIT-compiles some kernels and dlopens libnvrtc.so.12
     // LAZILY at that point (it carries an $ORIGIN/../../cuda_nvrtc/lib runpath that
@@ -121,6 +129,9 @@ public class CudaRuntimeProvisioner
 
     private static readonly CudaWheel[] s_onnxRuntimeWheels =
         [s_cudaRuntime, s_cublas, s_cufft, s_curand, s_nvrtc, s_cudnn];
+
+    private static readonly CudaWheel[] s_onnxRuntimePreTuringWheels =
+        [s_cudaRuntime, s_cublas, s_cufft, s_curand, s_nvrtc, s_cudnnPreTuring];
 
     private static readonly string[] s_systemLibraryDirectories = BuildSystemLibraryDirectories();
 
@@ -159,6 +170,10 @@ public class CudaRuntimeProvisioner
     private bool _legacyMigrationAttempted;
 
     private const string SpaceDescription = "the CUDA runtime libraries";
+
+    // Test seam: the card's compute capability (default = CUDA device 0).
+    // ReSharper disable once AutoPropertyCanBeMadeGetOnly.Global -- only the tests set it; the plugins that compile this file don't.
+    internal Func<Version> ComputeCapabilityProbe { get; init; } = ReadComputeCapability;
 
     // Test seam: free-space probe for wheel downloads and extraction (null = the real filesystem).
     internal Func<string, long?>? SpaceProbe { get; init; }
@@ -260,8 +275,16 @@ public class CudaRuntimeProvisioner
             : Path.Join(commonAssetRoot.FullName, "Runtimes", "cuda");
     }
 
-    private static CudaWheel[] WheelsFor(CudaRuntimeProfile profile) =>
-        profile == CudaRuntimeProfile.WhisperCublas ? s_whisperWheels : s_onnxRuntimeWheels;
+    // Asks the driver for the card, except for whisper.cpp, which doesn't use cuDNN.
+    private CudaWheel[] WheelsFor(CudaRuntimeProfile profile)
+    {
+        if (profile == CudaRuntimeProfile.WhisperCublas)
+            return s_whisperWheels;
+
+        return ComputeCapabilityProbe() < s_turingComputeCapability
+            ? s_onnxRuntimePreTuringWheels
+            : s_onnxRuntimeWheels;
+    }
 
     /// <summary>
     ///     True when every CUDA library the <paramref name="profile" /> needs is
@@ -271,9 +294,19 @@ public class CudaRuntimeProvisioner
     ///     decide whether CUDA can be selected (true) or the runtime still needs
     ///     downloading (false). When only some wheels are satisfied it returns
     ///     false — the partial-install case the download button must still offer.
+    ///     Either cuDNN version counts, since only the driver knows which one the card
+    ///     needs; the next <see cref="EnsureReadyAsync" /> replaces a wrong one.
     /// </summary>
     public bool IsProfileSatisfied(CudaRuntimeProfile profile) =>
-        WheelsFor(profile).All(IsWheelSatisfied);
+        profile == CudaRuntimeProfile.WhisperCublas
+            ? s_whisperWheels.All(IsWheelSatisfied)
+            : s_onnxRuntimeWheels.All(wheel =>
+                IsWheelSatisfied(
+                    wheel,
+                    IsWheelExtractionComplete(wheel)
+                        || (wheel == s_cudnn && IsWheelExtractionComplete(s_cudnnPreTuring))
+                )
+            );
 
     /// <summary>
     ///     Ensures every CUDA library the <paramref name="profile" /> needs is on
@@ -829,7 +862,9 @@ public class CudaRuntimeProvisioner
         // Per-package staging name so two wheels never share a .partial and a dropped
         // download resumes via Range. AcquireProvisioningWheelLocksAsync already holds
         // this package's stable EXTERNAL sentinel for the full provisioning batch.
-        var wheelPath = Path.Join(CacheDirectory, $"{wheel.Package}.whl");
+        // The second cuDNN version has its own name: resuming the other's download fails the checksum.
+        var stagingName = wheel == s_cudnnPreTuring ? $"{wheel.Package}-{wheel.Version}" : wheel.Package;
+        var wheelPath = Path.Join(CacheDirectory, $"{stagingName}.whl");
 
         // A sibling that held the lock first may have just completed this wheel — re-check
         // so we don't redundantly re-fetch a hundreds-of-MB wheel.
@@ -864,6 +899,7 @@ public class CudaRuntimeProvisioner
 
             try
             {
+                RemoveSupersededVersion(wheel);
                 ExtractSharedObjects(wheelPath);
 
                 // Stamp completion only after every .so is extracted. A wheel like cuDNN
@@ -894,8 +930,40 @@ public class CudaRuntimeProvisioner
     private string WheelMarkerPath(CudaWheel wheel) =>
         Path.Join(CacheDirectory, $".{wheel.Package}-{wheel.Version}.complete");
 
+    private string[] WheelMarkers(CudaWheel wheel)
+    {
+        try
+        {
+            return Directory.GetFiles(CacheDirectory, $".{wheel.Package}-*.complete");
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Never provisioned, or cleared while the UI polls.
+            return [];
+        }
+    }
+
+    // An older app version extracts its pin over ours and leaves both markers, so ours only counts alone.
     private bool IsWheelExtractionComplete(CudaWheel wheel) =>
-        File.Exists(WheelMarkerPath(wheel));
+        WheelMarkers(wheel) is [var marker] && PathsEqual(marker, WheelMarkerPath(wheel));
+
+    // Extraction alone would leave companions that only the other version shipped, and the .tmp files
+    // of an interrupted one. A process that has the old files mapped keeps them after the unlink.
+    private void RemoveSupersededVersion(CudaWheel wheel)
+    {
+        foreach (var marker in WheelMarkers(wheel))
+            File.Delete(marker);
+
+        foreach (var partial in Directory.GetFiles(CacheDirectory, $"{wheel.Package}*.whl.partial"))
+            File.Delete(partial);
+
+        foreach (var soname in wheel.RequiredSonames)
+        {
+            var libraries = soname.Replace(".so.", "*.so.", StringComparison.Ordinal) + "*";
+            foreach (var file in Directory.GetFiles(CacheDirectory, libraries))
+                File.Delete(file);
+        }
+    }
 
     private void WriteCompletionMarker(CudaWheel wheel)
     {
@@ -1014,14 +1082,14 @@ public class CudaRuntimeProvisioner
     // present — otherwise a download interrupted mid-extract (primary soname written,
     // companions not) could masquerade as complete. Libraries the host already ships
     // on the system count regardless: we never wrote (or need) a marker for those.
-    private bool IsWheelSatisfied(CudaWheel wheel)
-    {
-        // Check the marked-complete cache first so a warm cache short-circuits before
-        // the (potentially ldconfig-spawning) system probe, matching the prior fast path.
-        var extracted = IsWheelExtractionComplete(wheel);
-        return wheel.RequiredSonames.All(soname =>
+    private bool IsWheelSatisfied(CudaWheel wheel) =>
+        IsWheelSatisfied(wheel, IsWheelExtractionComplete(wheel));
+
+    // Checks the marked-complete cache first so a warm cache short-circuits before
+    // the (potentially ldconfig-spawning) system probe, matching the prior fast path.
+    private bool IsWheelSatisfied(CudaWheel wheel, bool extracted) =>
+        wheel.RequiredSonames.All(soname =>
             (extracted && IsInCache(soname)) || IsResolvableOnSystem(soname));
-    }
 
     private bool IsInCache(string soname) => File.Exists(Path.Join(CacheDirectory, soname));
 
@@ -1320,12 +1388,41 @@ public class CudaRuntimeProvisioner
         }
     }
 
+    // The compute capability of CUDA device 0, the one sherpa-onnx runs on. Asking the driver in this
+    // process follows CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER like ONNX Runtime does; nvidia-smi
+    // ignores both. Needs a successful cuInit. A failure throws, so the load falls back to the CPU
+    // rather than download hundreds of MB on a guess; ONNX Runtime couldn't open the device either.
+    internal static Version ReadComputeCapability()
+    {
+        const int majorAttribute = 75;
+        const int minorAttribute = 76;
+
+        var (major, minor) = (0, 0);
+        var result = cuDeviceGet(out var device, 0);
+        if (result == 0)
+            result = cuDeviceGetAttribute(out major, majorAttribute, device);
+        if (result == 0)
+            result = cuDeviceGetAttribute(out minor, minorAttribute, device);
+
+        return result == 0
+            ? new Version(major, minor)
+            : throw new InvalidOperationException(
+                $"The NVIDIA CUDA driver could not describe the GPU: CUDA error {result}."
+            );
+    }
+
     // Kept as DllImport: this file is shared-compiled into several plugin projects, so
     // LibraryImport's generated string marshalling would require AllowUnsafeBlocks in every
     // consumer. CharSet.Ansi marshals as UTF-8 on Linux — correct for these libc/libcuda paths.
 #pragma warning disable SYSLIB1054, CA2101
     [DllImport("libcuda.so.1", EntryPoint = "cuInit")]
     private static extern int cuInit(uint flags);
+
+    [DllImport("libcuda.so.1", EntryPoint = "cuDeviceGet")]
+    private static extern int cuDeviceGet(out int device, int ordinal);
+
+    [DllImport("libcuda.so.1", EntryPoint = "cuDeviceGetAttribute")]
+    private static extern int cuDeviceGetAttribute(out int value, int attribute, int device);
 
     [DllImport("libdl.so.2", CharSet = CharSet.Ansi)]
     private static extern IntPtr dlopen(string fileName, int flags);

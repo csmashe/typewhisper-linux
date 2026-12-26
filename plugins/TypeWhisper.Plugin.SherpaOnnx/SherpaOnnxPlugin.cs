@@ -795,7 +795,7 @@ public sealed partial class SherpaOnnxPlugin
                         VerifyModelArtifacts(model, dir);
 
                         // Qwen stays on the CPU even when CUDA is wired: on an RTX 3090 it ran no
-                        // faster there, and cuDNN has no kernel for its convolution on older cards.
+                        // faster there.
                         var activeProvider = model.Family == SherpaModelFamily.Qwen3Asr ? "cpu" : desiredProvider;
                         if (string.Equals(activeProvider, "vulkan", StringComparison.Ordinal))
                         {
