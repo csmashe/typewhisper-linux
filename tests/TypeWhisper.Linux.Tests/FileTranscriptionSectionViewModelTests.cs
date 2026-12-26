@@ -359,6 +359,33 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void StartWatchFolder_AppliesBothTypedPaths()
+    {
+        var watchPath = Path.Join(_tempDir, "typed-watch-folder");
+        var outputPath = Path.Join(_tempDir, "typed-output-folder");
+        var settings = CreateSettingsWithWatchFolder(_tempDir, autoStart: false);
+        var vm = CreateViewModel(settings);
+        vm.WatchFolderPathInput = watchPath;
+        vm.WatchFolderOutputPathInput = outputPath;
+        Assert.Equal(_tempDir, settings.Current.WatchFolderPath);
+
+        try
+        {
+            vm.StartWatchFolderCommand.Execute(null);
+
+            Assert.True(vm.IsWatchFolderRunning);
+            Assert.Equal(watchPath, settings.Current.WatchFolderPath);
+            Assert.Equal(outputPath, settings.Current.WatchFolderOutputPath);
+            Assert.True(Directory.Exists(watchPath));
+            Assert.True(Directory.Exists(outputPath));
+        }
+        finally
+        {
+            vm.StopWatchFolderCommand.Execute(null);
+        }
+    }
+
+    [Fact]
     public void StopWatchFolder_AfterFailedStart_ClearsError()
     {
         var settings = CreateSettingsWithPoisonedWatchFolder(autoStart: false);

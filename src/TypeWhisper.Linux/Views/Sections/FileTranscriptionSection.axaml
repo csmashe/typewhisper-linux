@@ -318,7 +318,8 @@
                                 <Button Content="{loc:Str FileTranscription.Start}"
                                         Command="{Binding StartWatchFolderCommand}"
                                         IsEnabled="{Binding IsWatchFolderStopped}" />
-                                <Button Content="{loc:Str FileTranscription.Stop}"
+                                <Button x:Name="StopWatchFolderButton"
+                                        Content="{loc:Str FileTranscription.Stop}"
                                         Command="{Binding StopWatchFolderCommand}"
                                         IsEnabled="{Binding IsWatchFolderRunning}" />
                             </StackPanel>
@@ -334,27 +335,44 @@
                               ColumnDefinitions="*,Auto"
                               ColumnSpacing="12"
                               RowSpacing="10">
-                            <TextBox Grid.Column="0"
+                            <TextBox x:Name="WatchFolderPathBox"
+                                     Grid.Column="0"
                                      AutomationProperties.Name="{loc:Str FileTranscription.FolderToWatch}"
-                                     Text="{Binding WatchFolderPath}"
-                                     PlaceholderText="{loc:Str FileTranscription.FolderToWatch}" />
-                            <Button Grid.Row="0"
+                                     Text="{Binding WatchFolderPathInput}"
+                                     LostFocus="OnWatchFolderPathLostFocus"
+                                     PlaceholderText="{loc:Str FileTranscription.FolderToWatch}">
+                                <TextBox.KeyBindings>
+                                    <KeyBinding Gesture="Enter"
+                                                Command="{Binding ApplyWatchFolderPathCommand}" />
+                                </TextBox.KeyBindings>
+                            </TextBox>
+                            <Button x:Name="ChooseWatchFolderButton"
+                                    Grid.Row="0"
                                     Grid.Column="1"
                                     Content="{loc:Str FileTranscription.Choose}"
                                     Click="OnSelectWatchFolder" />
 
-                            <TextBox Grid.Row="1"
+                            <TextBox x:Name="WatchFolderOutputPathBox"
+                                     Grid.Row="1"
                                      Grid.Column="0"
                                      AutomationProperties.Name="{loc:Str FileTranscription.OutputFolderOptional}"
-                                     Text="{Binding WatchFolderOutputPath}"
-                                     PlaceholderText="{loc:Str FileTranscription.OutputFolderOptional}" />
+                                     Text="{Binding WatchFolderOutputPathInput}"
+                                     LostFocus="OnWatchFolderPathLostFocus"
+                                     PlaceholderText="{loc:Str FileTranscription.OutputFolderOptional}">
+                                <TextBox.KeyBindings>
+                                    <KeyBinding Gesture="Enter"
+                                                Command="{Binding ApplyWatchFolderOutputPathCommand}" />
+                                </TextBox.KeyBindings>
+                            </TextBox>
                             <StackPanel Grid.Row="1"
                                         Grid.Column="1"
                                         Orientation="Horizontal"
                                         Spacing="8">
-                                <Button Content="{loc:Str FileTranscription.Choose}"
+                                <Button x:Name="ChooseWatchFolderOutputButton"
+                                        Content="{loc:Str FileTranscription.Choose}"
                                         Click="OnSelectWatchFolderOutput" />
-                                <Button Content="{loc:Str Common.Clear}"
+                                <Button x:Name="ClearWatchFolderOutputButton"
+                                        Content="{loc:Str Common.Clear}"
                                         Command="{Binding ClearWatchFolderOutputPathCommand}" />
                             </StackPanel>
 
