@@ -311,6 +311,11 @@ public partial class RecorderSectionViewModel : ObservableObject
         {
             started = await _recorder.StartAsync();
         }
+        catch (PortAudioSharp.PortAudioException)
+        {
+            // The audio service already logs why the input stream could not be opened.
+            started = false;
+        }
         catch (RecorderBusyException)
         {
             // An API save was finishing while the button was live; faulting the command
