@@ -2293,6 +2293,43 @@ public class SonioxPluginTests
     }
 
     [Fact]
+    public async Task HourlyCheck_DoesNotStartASecondRefreshWhileTheManualRequestIsPending()
+    {
+        var clock = new SteppingClock(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var handler = new AsyncCapturingHandler(async (_, _, ct) =>
+        {
+            if (Interlocked.Increment(ref requests) == 1)
+            {
+                started.TrySetResult();
+                await release.Task.WaitAsync(ct);
+            }
+
+            return JsonResponse(CatalogJson);
+        });
+        using var httpClient = new HttpClient(handler);
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "soniox-key" } };
+        host.SetSetting(SonioxPlugin.CatalogSettingKey, FreshCatalog("us", clock.GetUtcNow() - TimeSpan.FromHours(23.5)));
+        using var sut = new SonioxPlugin(
+            httpClient, pollDelay: TimeSpan.Zero, maxPollAttempts: 2, timeProvider: clock, backgroundCatalogRefresh: true);
+        await sut.ActivateAsync(host);
+
+        var manual = sut.RefreshCatalogAsync(CancellationToken.None);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        clock.Advance(TimeSpan.FromHours(1));
+        await sut.CatalogRefreshTask.WaitAsync(TimeSpan.FromSeconds(10));
+        release.TrySetResult();
+        await manual;
+
+        Assert.Equal(1, requests);
+        clock.Advance(TimeSpan.FromHours(24));
+        await sut.CatalogRefreshTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, requests);
+    }
+
+    [Fact]
     public async Task RefreshModelsAction_KeepsItsListWhenAnOlderBackgroundListArrivesLater()
     {
         var clock = new SteppingClock(new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.Zero));

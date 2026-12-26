@@ -84,6 +84,7 @@ public sealed class SonioxPlugin
     // True while the plugin is active, so a dictation, a settings change or the hourly check may start
     // a background refresh. Guarded by _settingsLock; deactivation clears it before it cancels the refresh.
     private bool _catalogRefreshActive;
+    private int _manualRefreshes;
     // The retry deadline and the settings version it belongs to; both guarded by _settingsLock.
     private long _catalogRetryAfterTicks;
     private long _catalogRetryVersion;
@@ -775,11 +776,23 @@ public sealed class SonioxPlugin
     // Model catalog
 
     /// <summary>Loads the selected region's model list and caches it for that region.</summary>
-    internal Task<SonioxCatalog> RefreshCatalogAsync(CancellationToken ct)
+    internal async Task<SonioxCatalog> RefreshCatalogAsync(CancellationToken ct)
     {
-        // A background refresh still running would otherwise save its older list over this one.
-        _catalogRefresh.Cancel();
-        return RefreshCatalogAsync(automatic: false, ct);
+        // Keep hourly checks and dictations from starting another refresh after cancellation
+        // but before the manual request has saved its list.
+        lock (_settingsLock)
+            _manualRefreshes++;
+
+        try
+        {
+            _catalogRefresh.Cancel();
+            return await RefreshCatalogAsync(automatic: false, ct);
+        }
+        finally
+        {
+            lock (_settingsLock)
+                _manualRefreshes--;
+        }
     }
 
     private async Task<SonioxCatalog> RefreshCatalogAsync(bool automatic, CancellationToken ct)
@@ -873,7 +886,7 @@ public sealed class SonioxPlugin
             var version = _settingsVersion;
             if (onlyIfStale)
             {
-                if (!_catalogRefresh.IsStale(CurrentCatalog?.FetchedAt))
+                if (_manualRefreshes > 0 || !_catalogRefresh.IsStale(CurrentCatalog?.FetchedAt))
                     return;
 
                 // One refresh at a time, and after a failure a pause, so a dictation never waits for
