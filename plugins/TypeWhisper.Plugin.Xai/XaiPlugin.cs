@@ -6,10 +6,13 @@
 
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.Xai;
 
@@ -28,8 +31,10 @@ public sealed class XaiPlugin
     private const string SelectedModelSettingName = "selectedModel";
     private const string SelectedLlmModelSettingName = "selectedLlmModel";
     private const string FetchedLlmModelsSettingName = "fetchedLlmModels";
+    private const string LlmModelsFetchSettingName = "fetchedLlmModelsFetch";
     private const string SelectedVoiceSettingName = "selectedVoice";
     private const string FetchedVoicesSettingName = "fetchedVoices";
+    private const string VoicesFetchSettingName = "fetchedVoicesFetch";
     private const string CustomVoiceIdSettingName = "customVoiceId";
     private const string TtsLowLatencySettingName = "ttsLowLatency";
     private const string TtsTextNormalizationSettingName = "ttsTextNormalization";
@@ -60,20 +65,29 @@ public sealed class XaiPlugin
     ];
 
     private readonly HttpClient _httpClient;
+    private readonly ModelCatalogAutoRefresh _catalogRefresh;
+    private readonly Lock _catalogLock = new();
+    // Bumped on key change or deactivation so an in-flight refresh cannot commit.
+    private long _catalogGeneration;
     private IPluginHostServices? _host;
+    // The saved choices. While a list lacks one, its default is used instead, and the saved one applies
+    // again once a list offers it.
+    private string? _savedLlmModelId;
+    private string? _savedVoiceId;
     private List<XaiFetchedModel> _fetchedLlmModels = [];
-    private string? _selectedVoiceId;
     private List<XaiFetchedVoice> _fetchedVoices = [];
     private bool _streamResponses = true;
 
     public XaiPlugin()
-        : this(CreateHttpClient())
+        : this(CreateHttpClient(), refreshCatalogsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
-    internal XaiPlugin(HttpClient httpClient)
+    // Tests keep the background refresh off unless they opt in, so they never reach xAI.
+    internal XaiPlugin(HttpClient httpClient, bool refreshCatalogsAutomatically = false, TimeProvider? clock = null)
     {
         _httpClient = httpClient;
+        _catalogRefresh = new ModelCatalogAutoRefresh(refreshCatalogsAutomatically, clock);
     }
 
     // ITypeWhisperPlugin
@@ -87,25 +101,43 @@ public sealed class XaiPlugin
         _host = host;
         ApiKey = NormalizeApiKey(await host.LoadSecretAsync(ApiKeySecretName));
         SelectedModelId = NormalizeSttModelId(host.GetSetting<string>(SelectedModelSettingName));
-        SelectedLlmModelId = host.GetSetting<string>(SelectedLlmModelSettingName) ?? DefaultLlmModelId;
-        _fetchedLlmModels = NormalizeFetchedLlmModels(
-            host.GetSetting<List<XaiFetchedModel>>(FetchedLlmModelsSettingName) ?? []);
-        _selectedVoiceId = NormalizeVoiceId(host.GetSetting<string>(SelectedVoiceSettingName));
-        _fetchedVoices = NormalizeFetchedVoices(
-            host.GetSetting<List<XaiFetchedVoice>>(FetchedVoicesSettingName) ?? []);
+        _savedLlmModelId = host.GetSetting<string>(SelectedLlmModelSettingName);
+        _savedVoiceId = host.GetSetting<string>(SelectedVoiceSettingName);
+        // A list fetched with another key belongs to another account. One saved before 1.3.0 has no fetch
+        // record and stays until the refresh replaces it.
+        var owner = Fingerprint(ApiKey);
+        var modelsFetch = host.GetSetting<XaiCatalogFetch>(LlmModelsFetchSettingName);
+        _fetchedLlmModels = modelsFetch is null || modelsFetch.Owner == owner
+            ? NormalizeFetchedLlmModels(host.GetSetting<List<XaiFetchedModel>>(FetchedLlmModelsSettingName) ?? [])
+            : [];
+        LlmModelsFetchedAt = modelsFetch?.Owner == owner ? modelsFetch.FetchedAt : null;
+        var voicesFetch = host.GetSetting<XaiCatalogFetch>(VoicesFetchSettingName);
+        _fetchedVoices = voicesFetch is null || voicesFetch.Owner == owner
+            ? NormalizeFetchedVoices(host.GetSetting<List<XaiFetchedVoice>>(FetchedVoicesSettingName) ?? [])
+            : [];
+        VoicesFetchedAt = voicesFetch?.Owner == owner ? voicesFetch.FetchedAt : null;
         CustomVoiceId = host.GetSetting<string>(CustomVoiceIdSettingName)?.Trim() ?? "";
         TtsLowLatency = host.GetSetting<bool?>(TtsLowLatencySettingName) ?? false;
         TtsTextNormalization = host.GetSetting<bool?>(TtsTextNormalizationSettingName) ?? false;
         _streamResponses = host.GetSetting<bool?>(LlmStreamingSettings.StreamResponsesSettingKey) ?? true;
 
-        NormalizeSelectedLlmModel(persist: false);
-        NormalizeSelectedVoice(persist: false);
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured})");
+        lock (_catalogLock)
+            StartCatalogRefreshIfStale();
+        // The app often runs for days without activating plugins again.
+        _catalogRefresh.StartRechecks(RecheckCatalogs);
     }
 
     public Task DeactivateAsync()
     {
-        _host = null;
+        lock (_catalogLock)
+        {
+            _catalogRefresh.StopRechecks();
+            _catalogRefresh.Cancel();
+            _catalogGeneration++;
+            _host = null;
+        }
+
         return Task.CompletedTask;
     }
 
@@ -219,8 +251,9 @@ public sealed class XaiPlugin
     public bool IsAvailable => IsConfigured;
 
     public IReadOnlyList<PluginModelInfo> SupportedModels =>
-        _fetchedLlmModels.Count > 0
-            ? _fetchedLlmModels.Select(m => new PluginModelInfo(m.Id, m.Id)).ToList()
+        // Read once: a refresh can replace the list meanwhile.
+        _fetchedLlmModels is { Count: > 0 } models
+            ? models.Select(m => new PluginModelInfo(m.Id, m.Id)).ToList()
             : s_fallbackLlmModels;
 
     public async Task<string> ProcessAsync(string systemPrompt, string userText, string model, CancellationToken ct)
@@ -229,7 +262,7 @@ public sealed class XaiPlugin
             throw new PluginRequestException(Loc.L("Settings.ApiKeyNotConfigured"), PluginRequestFailureKind.Configuration);
 
         var modelId = string.IsNullOrWhiteSpace(model)
-            ? SelectedLlmModelId ?? SupportedModels[0].Id
+            ? SelectedLlmModelId
             : model;
         var client = new XaiResponsesClient(_httpClient, BaseUrl, ApiKey!);
         return await client.ProcessAsync(systemPrompt, userText, modelId, ct);
@@ -251,7 +284,7 @@ public sealed class XaiPlugin
             throw new PluginRequestException(Loc.L("Settings.ApiKeyNotConfigured"), PluginRequestFailureKind.Configuration);
 
         var modelId = string.IsNullOrWhiteSpace(model)
-            ? SelectedLlmModelId ?? SupportedModels[0].Id
+            ? SelectedLlmModelId
             : model;
         var client = new XaiResponsesClient(_httpClient, BaseUrl, ApiKey!);
         var source = client.ProcessStreamingAsync(systemPrompt, userText, modelId, ct);
@@ -262,14 +295,18 @@ public sealed class XaiPlugin
     // ITtsProviderPlugin
 
     public IReadOnlyList<PluginVoiceInfo> AvailableVoices =>
-        _fetchedVoices.Count > 0
-            ? _fetchedVoices.Select(v => new PluginVoiceInfo(v.VoiceId, v.DisplayName, v.Language)).ToList()
+        _fetchedVoices is { Count: > 0 } voices
+            ? voices.Select(v => new PluginVoiceInfo(v.VoiceId, v.DisplayName, v.Language)).ToList()
             : XaiTtsConfiguration.FallbackVoices;
 
     public string SelectedVoiceId =>
         !string.IsNullOrWhiteSpace(CustomVoiceId)
             ? CustomVoiceId
-            : _selectedVoiceId ?? XaiTtsConfiguration.DefaultVoiceId;
+            : ListedVoiceId;
+
+    // The voice in use when no custom voice overrides it.
+    private string ListedVoiceId => ResolveSelection(
+        _savedVoiceId, AvailableVoices.Select(voice => voice.Id).ToList(), XaiTtsConfiguration.DefaultVoiceId);
 
     public string SettingsSummary
     {
@@ -284,8 +321,8 @@ public sealed class XaiPlugin
 
     public void SelectVoice(string? voiceId)
     {
-        _selectedVoiceId = NormalizeVoiceId(voiceId);
-        _host?.SetSetting(SelectedVoiceSettingName, _selectedVoiceId);
+        _savedVoiceId = NormalizeVoiceId(voiceId);
+        _host?.SetSetting(SelectedVoiceSettingName, _savedVoiceId);
         _host?.NotifyCapabilitiesChanged();
     }
 
@@ -353,10 +390,22 @@ public sealed class XaiPlugin
     // injected at load so settings labels/validation resolve even when this
     // plugin is disabled (never activated, so _host is null).
     internal IPluginLocalization? Loc => _host?.Localization ?? _injectedLocalization;
-    internal string? SelectedLlmModelId { get; private set; }
+    internal string SelectedLlmModelId => ResolveSelection(
+        _savedLlmModelId, SupportedModels.Select(model => model.Id).ToList(), DefaultLlmModelId);
 
     internal IReadOnlyList<XaiFetchedModel> FetchedLlmModels => _fetchedLlmModels;
     internal IReadOnlyList<XaiFetchedVoice> FetchedVoices => _fetchedVoices;
+
+    /// <summary>When the current list was fetched; null without one, or for one saved before 1.3.0.</summary>
+    internal DateTimeOffset? LlmModelsFetchedAt { get; private set; }
+
+    /// <summary>When the current voices were fetched; null without any, or for ones saved before 1.3.0.</summary>
+    internal DateTimeOffset? VoicesFetchedAt { get; private set; }
+
+    /// <summary>The running or last background refresh. Tests await it.</summary>
+    internal Task CatalogRefreshTask => _catalogRefresh.Current;
+
+    internal bool RefreshesCatalogsAutomatically => _catalogRefresh.Enabled;
     internal string CustomVoiceId { get; private set; } = "";
 
     internal bool TtsLowLatency { get; private set; }
@@ -368,8 +417,27 @@ public sealed class XaiPlugin
         var normalized = NormalizeApiKey(apiKey);
         var wasConfigured = IsConfigured;
         var changed = !string.Equals(ApiKey, normalized, StringComparison.Ordinal);
+        var hadCatalog = false;
 
-        ApiKey = normalized;
+        lock (_catalogLock)
+        {
+            ApiKey = normalized;
+            if (changed)
+            {
+                // The lists belong to the previous key's account.
+                _catalogGeneration++;
+                _catalogRefresh.Cancel();
+                hadCatalog = _fetchedLlmModels.Count > 0 || _fetchedVoices.Count > 0;
+                _fetchedLlmModels = [];
+                _fetchedVoices = [];
+                LlmModelsFetchedAt = VoicesFetchedAt = null;
+                _host?.SetSetting<XaiCatalogFetch?>(LlmModelsFetchSettingName, null);
+                _host?.SetSetting<XaiCatalogFetch?>(VoicesFetchSettingName, null);
+                _host?.SetSetting(FetchedLlmModelsSettingName, _fetchedLlmModels);
+                _host?.SetSetting(FetchedVoicesSettingName, _fetchedVoices);
+            }
+        }
+
         if (_host is not null)
         {
             if (normalized is null)
@@ -377,8 +445,14 @@ public sealed class XaiPlugin
             else
                 await _host.StoreSecretAsync(ApiKeySecretName, normalized);
 
-            if (changed && wasConfigured != IsConfigured)
+            if (changed && (wasConfigured != IsConfigured || hadCatalog))
                 _host.NotifyCapabilitiesChanged();
+        }
+
+        if (changed)
+        {
+            lock (_catalogLock)
+                StartCatalogRefreshIfStale();
         }
     }
 
@@ -387,26 +461,100 @@ public sealed class XaiPlugin
         if (SupportedModels.All(model => !string.Equals(model.Id, modelId, StringComparison.Ordinal)))
             modelId = (SupportedModels.Count > 0 ? SupportedModels[0] : null)?.Id ?? modelId;
 
-        SelectedLlmModelId = modelId;
+        _savedLlmModelId = modelId;
         _host?.SetSetting(SelectedLlmModelSettingName, modelId);
         _host?.NotifyCapabilitiesChanged();
     }
 
-    internal void SetFetchedLlmModels(List<XaiFetchedModel> models)
+    // Caller holds _catalogLock, under which deactivation and a key change cancel the refresh.
+    private void StartCatalogRefreshIfStale()
     {
-        _fetchedLlmModels = NormalizeFetchedLlmModels(models);
-        _host?.SetSetting(FetchedLlmModelsSettingName, _fetchedLlmModels);
-        NormalizeSelectedLlmModel(persist: true);
-        _host?.NotifyCapabilitiesChanged();
+        if (_host is not { } host || ApiKey is not { } apiKey)
+            return;
+
+        var models = _catalogRefresh.IsStale(LlmModelsFetchedAt);
+        var voices = _catalogRefresh.IsStale(VoicesFetchedAt);
+        if (!models && !voices)
+            return;
+
+        var generation = _catalogGeneration;
+        _catalogRefresh.Start(
+            async ct =>
+            {
+                var fetchedModels = models ? await FetchLlmModelsAsync(apiKey, ct) : [];
+                var fetchedVoices = voices ? await FetchVoicesAsync(apiKey, ct) : [];
+                TryCommitCatalogs(fetchedModels, fetchedVoices, apiKey, generation, ct);
+                if ((models && fetchedModels.Count == 0) || (voices && fetchedVoices.Count == 0))
+                    throw new InvalidDataException("xAI returned no usable list.");
+            },
+            ex => host.Log(
+                PluginLogLevel.Warning,
+                $"xAI model and voice list refresh failed ({ex.GetType().Name}). Keeping the current list."));
     }
 
-    internal async Task<List<XaiFetchedModel>> FetchLlmModelsAsync(CancellationToken ct = default)
+    // The hourly check, on a timer thread.
+    private void RecheckCatalogs()
     {
-        if (!IsConfigured)
-            return [];
+        lock (_catalogLock)
+        {
+            // A key change can start a refresh after the helper checked for one; that refresh keeps running.
+            if (_catalogRefresh.Current.IsCompleted)
+                StartCatalogRefreshIfStale();
+        }
+    }
 
+    // An empty list is a failed fetch and keeps the current one with its date. False when the key changed or
+    // the plugin was deactivated since the fetch began; throws for a cancelled background refresh.
+    private bool TryCommitCatalogs(
+        List<XaiFetchedModel> fetchedModels,
+        List<XaiFetchedVoice> fetchedVoices,
+        string apiKey,
+        long generation,
+        CancellationToken ct)
+    {
+        var models = NormalizeFetchedLlmModels(fetchedModels);
+        var voices = NormalizeFetchedVoices(fetchedVoices);
+        IPluginHostServices host;
+        var changed = false;
+        lock (_catalogLock)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_host is null || generation != _catalogGeneration)
+                return false;
+
+            host = _host;
+            var fetch = new XaiCatalogFetch(Fingerprint(apiKey), _catalogRefresh.UtcNow);
+            if (models.Count > 0)
+            {
+                host.SetSetting(FetchedLlmModelsSettingName, models);
+                host.SetSetting(LlmModelsFetchSettingName, fetch);
+                changed = !_fetchedLlmModels.SequenceEqual(models);
+                _fetchedLlmModels = models;
+                LlmModelsFetchedAt = fetch.FetchedAt;
+            }
+
+            if (voices.Count > 0)
+            {
+                host.SetSetting(FetchedVoicesSettingName, voices);
+                host.SetSetting(VoicesFetchSettingName, fetch);
+                changed |= !_fetchedVoices.SequenceEqual(voices);
+                _fetchedVoices = voices;
+                VoicesFetchedAt = fetch.FetchedAt;
+            }
+        }
+
+        if (changed)
+            host.NotifyCapabilitiesChanged();
+        return true;
+    }
+
+    internal static string Fingerprint(string? apiKey) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"TypeWhisper.Xai.catalog/1\n{apiKey}")));
+
+    internal async Task<List<XaiFetchedModel>> FetchLlmModelsAsync(string apiKey, CancellationToken ct = default)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/models");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ApiKey);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
         try
         {
@@ -488,21 +636,10 @@ public sealed class XaiPlugin
         }
     }
 
-    internal void SetFetchedVoices(List<XaiFetchedVoice> voices)
+    internal async Task<List<XaiFetchedVoice>> FetchVoicesAsync(string apiKey, CancellationToken ct = default)
     {
-        _fetchedVoices = NormalizeFetchedVoices(voices);
-        _host?.SetSetting(FetchedVoicesSettingName, _fetchedVoices);
-        NormalizeSelectedVoice(persist: true);
-        _host?.NotifyCapabilitiesChanged();
-    }
-
-    internal async Task<List<XaiFetchedVoice>> FetchVoicesAsync(CancellationToken ct = default)
-    {
-        if (!IsConfigured)
-            return [];
-
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/tts/voices");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ApiKey);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
         try
         {
@@ -617,37 +754,16 @@ public sealed class XaiPlugin
         return !excluded.Any(lowered.Contains);
     }
 
-    private void NormalizeSelectedLlmModel(bool persist)
-    {
-        var available = SupportedModels;
-        if (available.Count == 0)
-            return;
+    // The lists are sorted by name, so their first entry is only the last resort.
+    private static string ResolveSelection(string? saved, List<string> available, string preferredDefault) =>
+        saved is not null && available.Contains(saved) ? saved
+        : available.Contains(preferredDefault) ? preferredDefault
+        : available[0];
 
-        // ReSharper disable once InvertIf -- subjective nesting-style suggestion; kept as-is.
-        if (SelectedLlmModelId is null
-            || available.All(model => !string.Equals(model.Id, SelectedLlmModelId, StringComparison.Ordinal)))
-        {
-            SelectedLlmModelId = available[0].Id;
-            if (persist)
-                _host?.SetSetting(SelectedLlmModelSettingName, SelectedLlmModelId);
-        }
-    }
-
-    private void NormalizeSelectedVoice(bool persist)
-    {
-        var available = AvailableVoices;
-        if (available.Count == 0)
-            return;
-
-        // ReSharper disable once InvertIf -- subjective nesting-style suggestion; kept as-is.
-        if (_selectedVoiceId is null
-            || available.All(voice => !string.Equals(voice.Id, _selectedVoiceId, StringComparison.Ordinal)))
-        {
-            _selectedVoiceId = available[0].Id;
-            if (persist)
-                _host?.SetSetting(SelectedVoiceSettingName, _selectedVoiceId);
-        }
-    }
+    // The pane saves every field back. The entry in use may only stand in for the saved one, and a refresh
+    // may have dropped the shown one, so neither may replace a saved choice.
+    private static bool IsNewChoice(string? value, string? saved, string inUse, IEnumerable<string> available) =>
+        value is not null && (saved is null || value != inUse) && available.Contains(value);
 
     private static string? NormalizeApiKey(string? apiKey) =>
         string.IsNullOrWhiteSpace(apiKey) ? null : apiKey.Trim();
@@ -709,6 +825,7 @@ public sealed class XaiPlugin
 
     public void Dispose()
     {
+        _catalogRefresh.Dispose();
         _httpClient.Dispose();
     }
 
@@ -793,7 +910,7 @@ public sealed class XaiPlugin
                 SelectedLlmModelSettingName => SelectedLlmModelId,
                 LlmStreamingSettings.StreamResponsesSettingKey
                     => _streamResponses ? "true" : "false",
-                SelectedVoiceSettingName => _selectedVoiceId,
+                SelectedVoiceSettingName => ListedVoiceId,
                 CustomVoiceIdSettingName => CustomVoiceId,
                 TtsLowLatencySettingName => TtsLowLatency ? "true" : "false",
                 TtsTextNormalizationSettingName => TtsTextNormalization ? "true" : "false",
@@ -813,14 +930,14 @@ public sealed class XaiPlugin
                     SelectModel(value);
                 break;
             case SelectedLlmModelSettingName:
-                if (!string.IsNullOrWhiteSpace(value))
-                    SelectLlmModel(value);
+                if (IsNewChoice(value, _savedLlmModelId, SelectedLlmModelId, SupportedModels.Select(model => model.Id)))
+                    SelectLlmModel(value!);
                 break;
             case LlmStreamingSettings.StreamResponsesSettingKey:
                 SetStreamResponses(ParseBool(value));
                 break;
             case SelectedVoiceSettingName:
-                if (!string.IsNullOrWhiteSpace(value))
+                if (IsNewChoice(value, _savedVoiceId, ListedVoiceId, AvailableVoices.Select(voice => voice.Id)))
                     SelectVoice(value);
                 break;
             case CustomVoiceIdSettingName:
@@ -837,10 +954,18 @@ public sealed class XaiPlugin
 
     public async Task<PluginSettingsValidationResult?> ValidateAsync(CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(ApiKey))
+        string? apiKey;
+        long generation;
+        lock (_catalogLock)
+        {
+            apiKey = ApiKey;
+            generation = _catalogGeneration;
+        }
+
+        if (string.IsNullOrWhiteSpace(apiKey))
             return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterApiKey"));
 
-        var check = await ValidateApiKeyAsync(ApiKey, ct);
+        var check = await ValidateApiKeyAsync(apiKey, ct);
         if (check != ApiKeyCheck.Valid)
             return new PluginSettingsValidationResult(false, Loc.L(check switch
             {
@@ -849,17 +974,21 @@ public sealed class XaiPlugin
                 _ => "Settings.ApiKeyInvalid",
             }));
 
-        var models = await FetchLlmModelsAsync(ct);
-        if (models.Count > 0)
-            SetFetchedLlmModels(models);
+        lock (_catalogLock)
+        {
+            // This loads the same lists, and an older background result must not replace them. A key saved
+            // since the check above keeps the refresh it started.
+            if (generation == _catalogGeneration)
+                _catalogRefresh.Cancel();
+        }
 
-        var voices = await FetchVoicesAsync(ct);
-        if (voices.Count > 0)
-            SetFetchedVoices(voices);
+        var models = await FetchLlmModelsAsync(apiKey, ct);
+        var voices = await FetchVoicesAsync(apiKey, ct);
+        var saved = TryCommitCatalogs(models, voices, apiKey, generation, ct);
 
         return new PluginSettingsValidationResult(
             true,
-            models.Count > 0 || voices.Count > 0
+            saved && (models.Count > 0 || voices.Count > 0)
                 ? Loc.L("Settings.ApiKeyValidFetched", models.Count, voices.Count)
                 : Loc.L("Settings.ApiKeyValidSaved")
         );
@@ -868,6 +997,9 @@ public sealed class XaiPlugin
     private static bool ParseBool(string? value) =>
         string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
 }
+
+/// <summary>When a list was fetched, and a fingerprint of the key it was fetched with.</summary>
+internal sealed record XaiCatalogFetch(string? Owner, DateTimeOffset FetchedAt);
 
 internal sealed record XaiFetchedModel(string Id, string? OwnedBy);
 

@@ -10,6 +10,7 @@ using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.OpenRouter;
 
@@ -24,7 +25,9 @@ public sealed class OpenRouterPlugin
     private const string BaseUrl = "https://openrouter.ai/api";
     private const string ApiKeySecretName = "api-key";
     private const string FetchedModelsSettingName = "fetchedModels";
+    private const string ModelsFetchedAtSettingName = "fetchedModelsAtUtc";
     private const string FetchedTranscriptionModelsSettingName = "fetchedTranscriptionModels";
+    private const string TranscriptionModelsFetchedAtSettingName = "fetchedTranscriptionModelsAtUtc";
     private const string SelectedTranscriptionModelSettingName = "selectedTranscriptionModel";
     private const string SelectedLlmModelSettingName = "selectedLlmModel";
     private const string UserSelectedLlmModelSettingName = "userSelectedLlmModel";
@@ -45,9 +48,13 @@ public sealed class OpenRouterPlugin
     private readonly HttpClient _httpClient;
     private readonly TimeSpan _catalogDeadline;
     private readonly Lock _catalogLock = new();
+    private readonly ModelCatalogAutoRefresh _catalogRefresh;
     private long _catalogGeneration;
     private IPluginHostServices? _host;
-    private bool _hasUserSelectedLlmModel;
+    // The saved choices. While a list lacks one, its default is used instead, and the saved one applies
+    // again once a list offers it.
+    private string? _savedTranscriptionModelId;
+    private string? _savedLlmModelId;
     private List<OpenRouterFetchedModel> _fetchedTranscriptionModels = [];
     private List<OpenRouterFetchedModel> _fetchedModels = [];
     private bool _streamResponses = true;
@@ -98,13 +105,21 @@ public sealed class OpenRouterPlugin
         new(DefaultLlmModelId, DefaultLlmModelName, "0", "0");
 
     public OpenRouterPlugin()
-        : this(new HttpClient { Timeout = TimeSpan.FromSeconds(120) })
+        : this(
+            new HttpClient { Timeout = TimeSpan.FromSeconds(120) },
+            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
-    internal OpenRouterPlugin(HttpClient httpClient, TimeSpan? catalogDeadline = null)
+    // Tests keep the background refresh off unless they opt in, so they never reach OpenRouter.
+    internal OpenRouterPlugin(
+        HttpClient httpClient,
+        TimeSpan? catalogDeadline = null,
+        bool refreshModelsAutomatically = false,
+        TimeProvider? clock = null)
     {
         _httpClient = httpClient;
+        _catalogRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
         _catalogDeadline = catalogDeadline ?? TimeSpan.FromSeconds(20);
     }
 
@@ -120,23 +135,29 @@ public sealed class OpenRouterPlugin
         ApiKey = NormalizeApiKey(await host.LoadSecretAsync(ApiKeySecretName));
         _fetchedTranscriptionModels = NormalizeFetchedTranscriptionModels(
             host.GetSetting<List<OpenRouterFetchedModel>>(FetchedTranscriptionModelsSettingName) ?? []);
-        SelectedModelId = host.GetSetting<string>(SelectedTranscriptionModelSettingName);
+        TranscriptionModelsFetchedAt = host.GetSetting<DateTimeOffset?>(TranscriptionModelsFetchedAtSettingName);
+        _savedTranscriptionModelId = host.GetSetting<string>(SelectedTranscriptionModelSettingName);
         _fetchedModels = NormalizeFetchedModels(
             host.GetSetting<List<OpenRouterFetchedModel>>(FetchedModelsSettingName) ?? []);
-        SelectedLlmModelId = host.GetSetting<string>(SelectedLlmModelSettingName);
-        _hasUserSelectedLlmModel = host.GetSetting<bool?>(UserSelectedLlmModelSettingName) == true;
+        ModelsFetchedAt = host.GetSetting<DateTimeOffset?>(ModelsFetchedAtSettingName);
+        _savedLlmModelId = host.GetSetting<string>(SelectedLlmModelSettingName);
         TemperatureMode = NormalizeTemperatureMode(host.GetSetting<string>(TemperatureModeSettingName));
         TemperatureValue = NormalizeTemperatureValue(host.GetSetting<double?>(TemperatureValueSettingName));
         _streamResponses = host.GetSetting<bool?>(LlmStreamingSettings.StreamResponsesSettingKey) ?? true;
-        NormalizeSelectedTranscriptionModel(persist: true);
-        NormalizeSelectedLlmModel(persist: true);
+        MigrateSavedLlmModel(host);
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsAvailable})");
+        lock (_catalogLock)
+            StartCatalogRefreshIfStale();
+        // The app often runs for days without activating plugins again.
+        _catalogRefresh.StartRechecks(RecheckCatalogs);
     }
 
     public Task DeactivateAsync()
     {
         lock (_catalogLock)
         {
+            _catalogRefresh.StopRechecks();
+            _catalogRefresh.Cancel();
             _catalogGeneration++;
             _host = null;
         }
@@ -150,12 +171,18 @@ public sealed class OpenRouterPlugin
     public bool IsConfigured => IsAvailable;
 
     public IReadOnlyList<PluginModelInfo> TranscriptionModels =>
-        _fetchedTranscriptionModels.Count > 0
-            ? _fetchedTranscriptionModels.Select(model => new PluginModelInfo(model.Id, model.Name)
+        // Read once: a refresh can replace the list meanwhile.
+        _fetchedTranscriptionModels is { Count: > 0 } models
+            ? models.Select(model => new PluginModelInfo(model.Id, model.Name)
                 { LanguageCount = LanguagesFor(model.Id).Count }).ToList()
             : s_fallbackTranscriptionModels;
 
-    public string? SelectedModelId { get; private set; }
+    // ReSharper disable once ReturnTypeCanBeNotNullable -- matches the interface contract, which declares this member nullable.
+    public string? SelectedModelId => TranscriptionModelInUse;
+
+    private string TranscriptionModelInUse =>
+        ResolveSelection(_savedTranscriptionModelId, TranscriptionModels, DefaultTranscriptionModelId);
+
     public IReadOnlyList<string> SupportedLanguages => LanguagesFor(SelectedModelId);
 
     public bool SupportsTranslation => false;
@@ -164,15 +191,20 @@ public sealed class OpenRouterPlugin
 
     public void SelectModel(string modelId)
     {
-        if (TranscriptionModels.All(model => !string.Equals(model.Id, modelId, StringComparison.Ordinal)))
-            throw new ArgumentException($"Unknown model: {modelId}");
-
-        if (string.Equals(SelectedModelId, modelId, StringComparison.Ordinal))
+        ArgumentException.ThrowIfNullOrWhiteSpace(modelId);
+        if (string.Equals(_savedTranscriptionModelId, modelId, StringComparison.Ordinal))
             return;
 
-        SelectedModelId = modelId;
+        // The app selects its own saved model before each dictation, so an unlisted one is kept, not refused.
+        // An API call that names only the engine selects the model in use, which may only stand in for the saved one.
+        var inUse = TranscriptionModelInUse;
+        if (_savedTranscriptionModelId is not null && string.Equals(inUse, modelId, StringComparison.Ordinal))
+            return;
+
+        _savedTranscriptionModelId = modelId;
         _host?.SetSetting(SelectedTranscriptionModelSettingName, modelId);
-        _host?.NotifyCapabilitiesChanged();
+        if (!string.Equals(TranscriptionModelInUse, inUse, StringComparison.Ordinal))
+            _host?.NotifyCapabilitiesChanged();
     }
 
     public async Task<PluginTranscriptionResult> TranscribeAsync(
@@ -188,8 +220,7 @@ public sealed class OpenRouterPlugin
         if (!IsConfigured)
             throw new PluginRequestException(Loc.L("Settings.NotConfiguredApiKeyRequired"), PluginRequestFailureKind.Configuration);
 
-        var modelId = SelectedModelId ?? TranscriptionModels[0].Id;
-        return await SendAudioTranscriptionAsync(modelId, wavAudio, NormalizeLanguage(language), ct);
+        return await SendAudioTranscriptionAsync(TranscriptionModelInUse, wavAudio, NormalizeLanguage(language), ct);
     }
 
     // ILlmProviderPlugin
@@ -198,8 +229,8 @@ public sealed class OpenRouterPlugin
     public bool IsAvailable => !string.IsNullOrEmpty(ApiKey);
 
     public IReadOnlyList<PluginModelInfo> SupportedModels =>
-        _fetchedModels.Count > 0
-            ? _fetchedModels.Select(model => new PluginModelInfo(model.Id, model.Name)).ToList()
+        _fetchedModels is { Count: > 0 } models
+            ? models.Select(model => new PluginModelInfo(model.Id, model.Name)).ToList()
             : s_fallbackModels;
 
     public async Task<string> ProcessAsync(string systemPrompt, string userText, string model, CancellationToken ct)
@@ -208,7 +239,7 @@ public sealed class OpenRouterPlugin
             throw new PluginRequestException(Loc.L("Settings.ApiKeyNotConfigured"), PluginRequestFailureKind.Configuration);
 
         var modelId = string.IsNullOrWhiteSpace(model)
-            ? SelectedLlmModelId ?? SupportedModels[0].Id
+            ? SelectedLlmModelId
             : model;
 
         return await SendChatCompletionAsync(modelId, systemPrompt, userText, ct);
@@ -230,7 +261,7 @@ public sealed class OpenRouterPlugin
             throw new PluginRequestException(Loc.L("Settings.ApiKeyNotConfigured"), PluginRequestFailureKind.Configuration);
 
         var modelId = string.IsNullOrWhiteSpace(model)
-            ? SelectedLlmModelId ?? SupportedModels[0].Id
+            ? SelectedLlmModelId
             : model;
 
         // OpenRouter's batch body emits the same chat.completion shape as the
@@ -261,7 +292,11 @@ public sealed class OpenRouterPlugin
     {
         long generation;
         lock (_catalogLock)
+        {
             generation = ++_catalogGeneration;
+            // This loads the same lists, and an older background result must not replace them.
+            _catalogRefresh.Cancel();
+        }
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(_catalogDeadline);
         try
@@ -270,25 +305,83 @@ public sealed class OpenRouterPlugin
             var catalogs = await Task.WhenAll(
                 FetchModelsAsync(deadline.Token), FetchTranscriptionModelsAsync(deadline.Token))
                 .WaitAsync(deadline.Token);
-            lock (_catalogLock)
+            // A newer refresh, key change or deactivation owns the outcome; the caller's
+            // token is still live, so this is not a fault to report.
+            if (TryCommitCatalogs(catalogs[0], catalogs[1], generation, deadline.Token)
+                && catalogs.All(models => models.Count == 0))
             {
-                deadline.Token.ThrowIfCancellationRequested();
-                // A newer refresh, key change or deactivation owns the outcome; the caller's
-                // token is still live, so this is not a fault to report.
-                if (generation != _catalogGeneration || _host is null)
-                    return;
-                if (catalogs.All(models => models.Count == 0))
-                    throw new InvalidOperationException("Failed to fetch models from OpenRouter.");
-                if (catalogs[0].Count > 0)
-                    SetFetchedModels(catalogs[0]);
-                if (catalogs[1].Count > 0)
-                    SetFetchedTranscriptionModels(catalogs[1]);
+                throw new InvalidOperationException("Failed to fetch models from OpenRouter.");
             }
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
         {
             throw new TimeoutException("OpenRouter model discovery timed out.", ex);
         }
+    }
+
+    // Caller holds _catalogLock, under which deactivation, a key change and a manual refresh cancel it.
+    private void StartCatalogRefreshIfStale()
+    {
+        if (_host is not { } host || !IsAvailable)
+            return;
+
+        var models = _catalogRefresh.IsStale(ModelsFetchedAt);
+        var transcriptionModels = _catalogRefresh.IsStale(TranscriptionModelsFetchedAt);
+        if (!models && !transcriptionModels)
+            return;
+
+        var generation = _catalogGeneration;
+        _catalogRefresh.Start(
+            async ct =>
+            {
+                var fetchedModels = models ? await FetchModelsAsync(ct) : [];
+                var fetchedTranscriptionModels = transcriptionModels ? await FetchTranscriptionModelsAsync(ct) : [];
+                TryCommitCatalogs(fetchedModels, fetchedTranscriptionModels, generation, ct);
+                if ((models && fetchedModels.Count == 0)
+                    || (transcriptionModels && fetchedTranscriptionModels.Count == 0))
+                {
+                    throw new InvalidDataException("OpenRouter returned no usable list.");
+                }
+            },
+            ex => host.Log(
+                PluginLogLevel.Warning,
+                $"OpenRouter model list refresh failed ({ex.GetType().Name}). Keeping the current list."));
+    }
+
+    // The hourly check, on a timer thread.
+    private void RecheckCatalogs()
+    {
+        lock (_catalogLock)
+        {
+            // A key change can start a refresh after the helper checked for one; that refresh keeps running.
+            if (_catalogRefresh.Current.IsCompleted)
+                StartCatalogRefreshIfStale();
+        }
+    }
+
+    // An empty list is a failed fetch and keeps the current one with its date. False when a newer refresh, a
+    // key change or deactivation came first; throws for a cancelled refresh.
+    private bool TryCommitCatalogs(
+        List<OpenRouterFetchedModel> models,
+        List<OpenRouterFetchedModel> transcriptionModels,
+        long generation,
+        CancellationToken ct)
+    {
+        IPluginHostServices host;
+        bool changed;
+        lock (_catalogLock)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_host is null || generation != _catalogGeneration)
+                return false;
+
+            host = _host;
+            changed = StoreModels(models) | StoreTranscriptionModels(transcriptionModels);
+        }
+
+        if (changed)
+            host.NotifyCapabilitiesChanged();
+        return true;
     }
 
     internal string? ApiKey { get; private set; }
@@ -303,7 +396,23 @@ public sealed class OpenRouterPlugin
     // plugin is disabled (never activated, so _host is null).
     internal IPluginLocalization? Loc => _host?.Localization ?? _injectedLocalization;
     internal IReadOnlyList<OpenRouterFetchedModel> FetchedTranscriptionModels => _fetchedTranscriptionModels;
-    internal string? SelectedLlmModelId { get; private set; }
+
+    /// <summary>When the text models were fetched; null without any, or for ones saved before 1.3.0.</summary>
+    internal DateTimeOffset? ModelsFetchedAt { get; private set; }
+
+    /// <summary>When the transcription models were fetched; null without any, or for ones saved before 1.3.0.</summary>
+    internal DateTimeOffset? TranscriptionModelsFetchedAt { get; private set; }
+
+    /// <summary>The running or last background refresh. Tests await it.</summary>
+    internal Task CatalogRefreshTask => _catalogRefresh.Current;
+
+    internal bool RefreshesModelsAutomatically => _catalogRefresh.Enabled;
+
+    // Without a fetched list nothing says the saved model is gone, so it stays in use.
+    internal string SelectedLlmModelId =>
+        _savedLlmModelId is not null && _fetchedModels.Count == 0
+            ? _savedLlmModelId
+            : ResolveSelection(_savedLlmModelId, SupportedModels, DefaultLlmModelId);
 
     internal IReadOnlyList<OpenRouterFetchedModel> FetchedModels => _fetchedModels;
     internal string TemperatureMode { get; private set; } = TemperatureModeProviderDefault;
@@ -319,7 +428,10 @@ public sealed class OpenRouterPlugin
         lock (_catalogLock)
         {
             if (changed)
+            {
                 _catalogGeneration++;
+                _catalogRefresh.Cancel();
+            }
             ApiKey = normalized;
         }
         if (_host is not null)
@@ -331,6 +443,13 @@ public sealed class OpenRouterPlugin
 
             if (changed && wasAvailable != IsAvailable)
                 _host.NotifyCapabilitiesChanged();
+        }
+
+        if (changed)
+        {
+            // The lists are the same for every key, so fresh ones stay.
+            lock (_catalogLock)
+                StartCatalogRefreshIfStale();
         }
     }
 
@@ -359,32 +478,61 @@ public sealed class OpenRouterPlugin
         if (SupportedModels.All(model => !string.Equals(model.Id, modelId, StringComparison.Ordinal)))
             modelId = (SupportedModels.Count > 0 ? SupportedModels[0] : null)?.Id ?? modelId;
 
-        SelectedLlmModelId = modelId;
+        _savedLlmModelId = modelId;
         _host?.SetSetting(SelectedLlmModelSettingName, modelId);
-        _hasUserSelectedLlmModel = true;
         _host?.SetSetting(UserSelectedLlmModelSettingName, true);
     }
 
     internal void SetFetchedModels(List<OpenRouterFetchedModel> models)
     {
+        bool changed;
+        lock (_catalogLock)
+            changed = StoreModels(models);
+        if (changed)
+            _host?.NotifyCapabilitiesChanged();
+    }
+
+    // Caller holds _catalogLock. True when the list changed.
+    private bool StoreModels(List<OpenRouterFetchedModel> models)
+    {
         var normalized = NormalizeFetchedModels(models);
-        if (_fetchedModels.SequenceEqual(normalized))
-            return;
+        if (normalized.Count == 0)
+            return false;
+
+        var changed = !_fetchedModels.SequenceEqual(normalized);
+        if (changed)
+            _host?.SetSetting(FetchedModelsSettingName, normalized);
         _fetchedModels = normalized;
-        _host?.SetSetting(FetchedModelsSettingName, _fetchedModels);
-        NormalizeSelectedLlmModel(persist: true);
-        _host?.NotifyCapabilitiesChanged();
+        var fetchedAt = _catalogRefresh.UtcNow;
+        _host?.SetSetting<DateTimeOffset?>(ModelsFetchedAtSettingName, fetchedAt);
+        ModelsFetchedAt = fetchedAt;
+        return changed;
     }
 
     internal void SetFetchedTranscriptionModels(List<OpenRouterFetchedModel> models)
     {
+        bool changed;
+        lock (_catalogLock)
+            changed = StoreTranscriptionModels(models);
+        if (changed)
+            _host?.NotifyCapabilitiesChanged();
+    }
+
+    // Caller holds _catalogLock. True when the list changed.
+    private bool StoreTranscriptionModels(List<OpenRouterFetchedModel> models)
+    {
         var normalized = NormalizeFetchedTranscriptionModels(models);
-        if (_fetchedTranscriptionModels.SequenceEqual(normalized))
-            return;
+        if (normalized.Count == 0)
+            return false;
+
+        var changed = !_fetchedTranscriptionModels.SequenceEqual(normalized);
+        if (changed)
+            _host?.SetSetting(FetchedTranscriptionModelsSettingName, normalized);
         _fetchedTranscriptionModels = normalized;
-        _host?.SetSetting(FetchedTranscriptionModelsSettingName, _fetchedTranscriptionModels);
-        NormalizeSelectedTranscriptionModel(persist: true);
-        _host?.NotifyCapabilitiesChanged();
+        var fetchedAt = _catalogRefresh.UtcNow;
+        _host?.SetSetting<DateTimeOffset?>(TranscriptionModelsFetchedAtSettingName, fetchedAt);
+        TranscriptionModelsFetchedAt = fetchedAt;
+        return changed;
     }
 
     internal void SetTemperatureMode(string? mode)
@@ -402,8 +550,8 @@ public sealed class OpenRouterPlugin
     internal async Task<List<OpenRouterFetchedModel>> FetchModelsAsync(CancellationToken ct = default)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/models");
-        if (!string.IsNullOrWhiteSpace(ApiKey))
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ApiKey);
+        if (ApiKey is { } apiKey)
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
         try
         {
@@ -458,8 +606,8 @@ public sealed class OpenRouterPlugin
         using var request = new HttpRequestMessage(
             HttpMethod.Get,
             $"{BaseUrl}/v1/models?output_modalities=transcription");
-        if (!string.IsNullOrWhiteSpace(ApiKey))
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ApiKey);
+        if (ApiKey is { } apiKey)
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
         try
         {
@@ -580,6 +728,7 @@ public sealed class OpenRouterPlugin
 
     public void Dispose()
     {
+        _catalogRefresh.Dispose();
         _httpClient.Dispose();
     }
 
@@ -715,80 +864,48 @@ public sealed class OpenRouterPlugin
 
     // Normalization helpers
 
-    private void NormalizeSelectedTranscriptionModel(bool persist)
+    // The saved model while the list offers it. The list is sorted by name, so its first entry is only the
+    // last resort.
+    private static string ResolveSelection(string? saved, IReadOnlyList<PluginModelInfo> available, string preferredDefault)
     {
-        var available = TranscriptionModels;
-        if (available.Count == 0)
-            return;
-
-        if (SelectedModelId is not null
-            && available.Any(model => string.Equals(model.Id, SelectedModelId, StringComparison.Ordinal)))
+        foreach (var candidate in (string?[])[saved, preferredDefault])
         {
-            return;
+            if (candidate is not null && available.Any(model => string.Equals(model.Id, candidate, StringComparison.Ordinal)))
+                return candidate;
         }
 
-        SelectedModelId = available[0].Id;
-        if (persist)
-            _host?.SetSetting(SelectedTranscriptionModelSettingName, SelectedModelId);
+        return available[0].Id;
     }
 
-    private void NormalizeSelectedLlmModel(bool persist)
+    // The pane saves every field back. The model in use may only stand in for the saved one, and a refresh
+    // may have dropped the shown one, so neither may replace a saved choice.
+    private static bool IsNewChoice(
+        string? value,
+        string? saved,
+        string inUse,
+        IReadOnlyList<PluginModelInfo> available) =>
+        value is not null
+        && (saved is null || !string.Equals(value, inUse, StringComparison.Ordinal))
+        && available.Any(model => string.Equals(model.Id, value, StringComparison.Ordinal));
+
+    private void MigrateSavedLlmModel(IPluginHostServices host)
     {
-        var available = SupportedModels;
-        if (available.Count == 0)
-            return;
-
-        // Migrate to openrouter/free *only* when the saved selection is
-        // missing or is the legacy pre-1.1.0 default (openai/gpt-4o). A
-        // saved non-legacy selection from an older build — including the
-        // fork's pre-1.1.0 catalog of anthropic/claude-sonnet-4, google/
-        // gemini-2.5-flash, meta-llama/llama-4-scout — is preserved
-        // verbatim; those IDs are still valid OpenRouter models and
-        // overwriting them would silently downgrade an explicit (often
-        // paid) model choice to the free router. (Codex adversarial
-        // review caught this — upstream's verbatim version triggered the
-        // migration on any saved selection that predated the new
-        // userSelectedLlmModel marker.)
-        if (string.IsNullOrWhiteSpace(SelectedLlmModelId)
-            || string.Equals(SelectedLlmModelId, LegacyFallbackDefaultLlmModelId, StringComparison.OrdinalIgnoreCase))
+        // Only a missing selection, or the pre-1.1.0 default without the user-selected marker, moves to
+        // the free router. Other saved IDs may be an explicit (often paid) choice from before the marker.
+        var userSelected = host.GetSetting<bool?>(UserSelectedLlmModelSettingName) == true;
+        if (string.IsNullOrWhiteSpace(_savedLlmModelId)
+            || (!userSelected
+                && string.Equals(_savedLlmModelId, LegacyFallbackDefaultLlmModelId, StringComparison.OrdinalIgnoreCase)))
         {
-            SelectedLlmModelId = available[0].Id;
-            _hasUserSelectedLlmModel = false;
-            // ReSharper disable once InvertIf -- subjective nesting-style suggestion; kept as-is.
-            if (persist)
-            {
-                _host?.SetSetting(SelectedLlmModelSettingName, SelectedLlmModelId);
-                _host?.SetSetting(UserSelectedLlmModelSettingName, false);
-            }
+            _savedLlmModelId = DefaultLlmModelId;
+            host.SetSetting(SelectedLlmModelSettingName, _savedLlmModelId);
+            host.SetSetting(UserSelectedLlmModelSettingName, false);
             return;
         }
 
-        // Backfill the user-selection flag for saved selections that
-        // predate it. Without this, the next activate would still see
-        // _hasUserSelectedLlmModel == false and (under the old guard)
-        // re-migrate the preserved value away. The flag's whole purpose
-        // is now "the user has expressed a preference at some point".
-        if (!_hasUserSelectedLlmModel)
-        {
-            _hasUserSelectedLlmModel = true;
-            if (persist)
-                _host?.SetSetting(UserSelectedLlmModelSettingName, true);
-        }
-
-        if (_fetchedModels.Count == 0)
-            return;
-
-        // A fetched catalog is loaded and the user's saved selection
-        // isn't in it (model was removed from OpenRouter, etc.). Fall
-        // back to the first available entry but leave the user-selection
-        // flag set — the user is still in "I have a preference" mode,
-        // we just can't honor their specific pick.
-        if (available.Any(model => string.Equals(model.Id, SelectedLlmModelId, StringComparison.Ordinal)))
-            return;
-
-        SelectedLlmModelId = available[0].Id;
-        if (persist)
-            _host?.SetSetting(SelectedLlmModelSettingName, SelectedLlmModelId);
+        // Backfill the user-selection flag for saved selections that predate it.
+        if (!userSelected)
+            host.SetSetting(UserSelectedLlmModelSettingName, true);
     }
 
     private static List<OpenRouterFetchedModel> NormalizeFetchedModels(IEnumerable<OpenRouterFetchedModel> models)
@@ -950,12 +1067,12 @@ public sealed class OpenRouterPlugin
                 await SetApiKeyAsync(value ?? string.Empty);
                 break;
             case SelectedTranscriptionModelSettingName:
-                if (!string.IsNullOrWhiteSpace(value))
-                    SelectModel(value);
+                if (IsNewChoice(value, _savedTranscriptionModelId, TranscriptionModelInUse, TranscriptionModels))
+                    SelectModel(value!);
                 break;
             case SelectedLlmModelSettingName:
-                if (!string.IsNullOrWhiteSpace(value))
-                    SelectLlmModel(value);
+                if (IsNewChoice(value, _savedLlmModelId, SelectedLlmModelId, SupportedModels))
+                    SelectLlmModel(value!);
                 break;
             case TemperatureModeSettingName:
                 SetTemperatureMode(value);
@@ -993,20 +1110,27 @@ public sealed class OpenRouterPlugin
 
     public async Task<PluginSettingsValidationResult?> ValidateAsync(CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(ApiKey))
+        if (ApiKey is not { } apiKey)
             return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterApiKey"));
 
-        var valid = await ValidateApiKeyAsync(ApiKey, ct);
+        var valid = await ValidateApiKeyAsync(apiKey, ct);
         if (!valid)
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
 
-        var llmModels = await FetchModelsAsync(ct);
-        if (llmModels.Count > 0)
-            SetFetchedModels(llmModels);
+        long generation;
+        lock (_catalogLock)
+        {
+            // A key saved meanwhile has started its own refresh, which must keep running.
+            if (ApiKey != apiKey)
+                return new PluginSettingsValidationResult(true, Loc.L("Settings.ApiKeyValid"));
 
+            generation = ++_catalogGeneration;
+            _catalogRefresh.Cancel();
+        }
+
+        var llmModels = await FetchModelsAsync(ct);
         var transcriptionModels = await FetchTranscriptionModelsAsync(ct);
-        if (transcriptionModels.Count > 0)
-            SetFetchedTranscriptionModels(transcriptionModels);
+        TryCommitCatalogs(llmModels, transcriptionModels, generation, ct);
 
         var credits = await FetchCreditsAsync(ct);
 

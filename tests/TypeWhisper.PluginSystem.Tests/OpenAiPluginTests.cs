@@ -207,11 +207,11 @@ public partial class OpenAiPluginTests
     }
 
     [Theory]
-    [InlineData("whisper-1", "fetchedTranscriptionModels", "selectedModel")]
-    [InlineData("gpt-4.1", "fetchedLLMModels", "selectedLLMModel")]
-    [InlineData("unrelated-model", null, null)]
+    [InlineData("whisper-1", "fetchedTranscriptionModels")]
+    [InlineData("gpt-4.1", "fetchedLLMModels")]
+    [InlineData("unrelated-model", null)]
     public async Task RefreshModelCatalogAsync_SparseCategoriesPreserveOtherCacheAndSelection(
-        string fetchedId, string? changedCache, string? changedSelection)
+        string fetchedId, string? changedCache)
     {
         var host = new TestPluginHostServices
         {
@@ -235,14 +235,16 @@ public partial class OpenAiPluginTests
 
         Assert.Equal(changedCache == "fetchedLLMModels" ? fetchedId : "gpt-4.1-mini", Assert.Single(sut.SupportedModels).Id);
         Assert.Equal(changedCache == "fetchedTranscriptionModels" ? fetchedId : "gpt-4o-transcribe", Assert.Single(sut.TranscriptionModels).Id);
-        Assert.Equal(changedSelection == "selectedLLMModel" ? fetchedId : "gpt-4.1-mini", sut.SelectedLlmModelId);
-        Assert.Equal(changedSelection == "selectedModel" ? fetchedId : "gpt-4o-transcribe", sut.SelectedModelId);
-        Assert.Equal(changedCache is null ? Array.Empty<string>() : [changedCache, changedSelection!], host.SettingWrites);
+        Assert.Equal(changedCache == "fetchedLLMModels" ? fetchedId : "gpt-4.1-mini", sut.SelectedLlmModelId);
+        Assert.Equal(changedCache == "fetchedTranscriptionModels" ? fetchedId : "gpt-4o-transcribe", sut.SelectedModelId);
+        Assert.Equal("gpt-4.1-mini", host.GetSetting<string>("selectedLLMModel"));
+        Assert.Equal("gpt-4o-transcribe", host.GetSetting<string>("selectedModel"));
+        Assert.Equal(changedCache is null ? Array.Empty<string>() : [changedCache, "fetchedApiModelsAtUtc"], host.SettingWrites);
         Assert.Equal(notifications + (changedCache is null ? 0 : 1), host.NotifyCapabilitiesChangedCount);
         host.SettingWrites.Clear();
         notifications = host.NotifyCapabilitiesChangedCount;
         await sut.RefreshModelCatalogAsync();
-        Assert.Empty(host.SettingWrites);
+        Assert.Equal(changedCache is null ? Array.Empty<string>() : ["fetchedApiModelsAtUtc"], host.SettingWrites);
         Assert.Equal(notifications, host.NotifyCapabilitiesChangedCount);
     }
 
@@ -720,7 +722,7 @@ public partial class OpenAiPluginTests
         Assert.Equal(["gpt-5.6-sol", "gpt-5.5"], sut.SupportedModels.Select(model => model.Id).ToArray());
         Assert.Equal("GPT-5.6-Sol", sut.SupportedModels[0].DisplayName);
         Assert.Equal("gpt-5.6-sol", sut.SelectedLlmModelId);
-        Assert.Equal("gpt-5.6-sol", host.GetSetting<string>("selectedChatGPTModel"));
+        Assert.Equal("stale-model", host.GetSetting<string>("selectedChatGPTModel"));
         Assert.Equal(1, host.NotifyCapabilitiesChangedCount);
 
         var cachedModels =
@@ -2103,7 +2105,7 @@ public partial class OpenAiPluginTests
         Assert.Equal(2, models.LlmCount);
         Assert.Equal(["gpt-4.1-mini", "o4-mini"], sut.SupportedModels.Select(m => m.Id).ToArray());
         Assert.Equal("gpt-4.1-mini", sut.SelectedLlmModelId);
-        Assert.Equal("gpt-4.1-mini", host.GetSetting<string>("selectedLLMModel"));
+        Assert.Equal("stale-model", host.GetSetting<string>("selectedLLMModel"));
         Assert.Equal("whisper-1", sut.SelectedModelId);
         Assert.Equal(
             [
@@ -2179,13 +2181,9 @@ public partial class OpenAiPluginTests
     }
 
     [Fact]
-    public async Task RefreshAvailableLlmModels_NormalizesSelectedModelWhenItIsNotInFetchedCatalog()
+    public async Task RefreshAvailableLlmModels_UsesTheDefaultWhileTheSavedModelIsMissing()
     {
-        // Upstream's RefreshAvailableLlmModelsAsync did not re-normalize the
-        // selected model after replacing the fallback catalog with fetched
-        // ones, so a previously persisted "gpt-5.5" would dangle when the API
-        // catalog only contained other models — sending the dangling ID would
-        // 404 at runtime.
+        // Sending an id the fetched list lacks would 404, but the saved choice must survive the refresh.
         var handler = new CapturingHandler((_, _) => Task.FromResult(JsonResponse("""
         {
           "data": [
@@ -2204,7 +2202,7 @@ public partial class OpenAiPluginTests
         await sut.RefreshAvailableLlmModelsAsync(CancellationToken.None);
 
         Assert.Equal("gpt-4.1-mini", sut.SelectedLlmModelId);
-        Assert.Equal("gpt-4.1-mini", host.GetSetting<string>("selectedLLMModel"));
+        Assert.Equal("gpt-5.5", host.GetSetting<string>("selectedLLMModel"));
     }
 
     [Fact]
