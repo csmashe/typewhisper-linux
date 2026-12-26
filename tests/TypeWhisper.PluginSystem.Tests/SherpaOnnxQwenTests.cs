@@ -41,14 +41,15 @@ public sealed class SherpaOnnxQwenTests : IDisposable
     }
 
     [Fact]
-    public void Catalog_PinsBothQwenModelsToOneSharedTokenizer()
+    public void Catalog_PinsEveryQwenModelAndTheTwoQwenSizesShareOneTokenizer()
     {
         var catalog = SherpaOnnxPlugin.DefaultModelsForTests;
         var small = catalog.Single(m => m.Id == SherpaOnnxPlugin.Qwen06BModelId);
         var large = catalog.Single(m => m.Id == SherpaOnnxPlugin.Qwen17BModelId);
+        var rumble = catalog.Single(m => m.Id == SherpaOnnxPlugin.RumbleModelId);
 
         // ReSharper disable once ParameterOnlyUsedForPreconditionCheck.Local -- asserting on each model is the test's purpose.
-        Assert.All([small, large], model =>
+        Assert.All([small, large, rumble], model =>
         {
             Assert.Equal(SherpaOnnxPlugin.SherpaModelFamily.Qwen3Asr, model.Family);
             Assert.Equal(s_qwenContent.Keys, model.Files.Select(f => f.FileName));
@@ -64,6 +65,11 @@ public sealed class SherpaOnnxQwenTests : IDisposable
         Assert.Equal(987, small.EstimatedSizeMB);
         Assert.Equal(small.Files.Sum(f => f.SizeBytes) / 1_000_000, small.EstimatedSizeMB);
         Assert.Equal(large.Files.Sum(f => f.SizeBytes) / 1_000_000, large.EstimatedSizeMB);
+        Assert.Equal(rumble.Files.Sum(f => f.SizeBytes) / 1_000_000, rumble.EstimatedSizeMB);
+        Assert.Matches("/resolve/[0-9a-f]{40}/", rumble.Files[0].DownloadUrl);
+        // Unlike the 1.7B model, Rumble detects the language itself.
+        Assert.False(rumble.RequiresExplicitLanguage);
+        Assert.Equal([rumble], catalog.Where(m => m.WritesLanguageTag));
     }
 
     [Fact]
@@ -239,9 +245,142 @@ public sealed class SherpaOnnxQwenTests : IDisposable
     [InlineData("<asr_text>Hello", "Hello")]
     [InlineData("I speak the language English fluently.", "I speak the language English fluently.")]
     [InlineData("  plain text  ", "plain text")]
-    public void StripQwenLanguageMarkers_RemovesOnlyTheExportsMarkers(string raw, string expected)
+    // Rumble-2-Flash ends the marker with a period when no language is set.
+    [InlineData("language German. Raptorium Bergbau scheint profitierter zu sein.", "Raptorium Bergbau scheint profitierter zu sein.")]
+    [InlineData("Someone spilled water on their machine. language English. I, yeah.", "Someone spilled water on their machine. I, yeah.")]
+    [InlineData("Hi. language French. Salut.", "Hi. Salut.")]
+    [InlineData("language Chinese。你好。", "你好。")]
+    [InlineData("你好。language Chinese。多少钱？", "你好。多少钱？")]
+    [InlineData("They teach the language English. Then French.", "They teach the language English. Then French.")]
+    // The tag that opens a window goes whatever it names and however it ends.
+    [InlineData("language Norwegian. En løveflokk.", "En løveflokk.")]
+    [InlineData("language Hindi जब घायलों को", "जब घायलों को")]
+    [InlineData("language Macedonian ја се вратиле", "ја се вратиле")]
+    [InlineData("language Serbian, mnogi se pitaju", "mnogi se pitaju")]
+    [InlineData("language Marathiआहे कुतुहल", "आहे कुतुहल")]
+    [InlineData("language Arabic\u064E، ومع هذا", "ومع هذا")]
+    [InlineData("language Arabic..في بحثة", "في بحثة")]
+    [InlineData("language Hebrew-speaking Hebrew. כעת זמין", "כעת זמין")]
+    [InlineData("language Korean어로 단어 안에는", "단어 안에는")]
+    [InlineData("language Korean어로, 지분과", "지분과")]
+    [InlineData("language Korean어. 스키 여행은", "스키 여행은")]
+    [InlineData("language Korean. 어제 언어를 배웠다.", "어제 언어를 배웠다.")]
+    [InlineData("language Korean 언어 교육은", "언어 교육은")]
+    [InlineData("language Korean어제 배웠다.", "어제 배웠다.")]
+    // Spoken words and opening punctuation behind the tag stay.
+    [InlineData("language English. Language Python.", "Language Python.")]
+    [InlineData("language English. language Python is easy.", "language Python is easy.")]
+    [InlineData("language English. My favorite is the language Python.", "My favorite is the language Python.")]
+    [InlineData("language Spanish. ¿Dónde está?", "¿Dónde está?")]
+    [InlineData("language Spanish ¿Dónde está?", "¿Dónde está?")]
+    [InlineData("language German. „Komm“, sagte er.", "„Komm“, sagte er.")]
+    [InlineData("language Arabic- \"الطريق", "\"الطريق")]
+    public void StripRumbleLanguageTags_RemovesOnlyTheModelsTags(string raw, string expected)
     {
-        Assert.Equal(expected, SherpaOnnxPlugin.StripQwenLanguageMarkers(raw));
+        Assert.Equal(expected, SherpaOnnxPlugin.StripRumbleLanguageTags(raw));
+    }
+
+    [Theory]
+    [InlineData("language German", "German", "Es leben noch viele Menschen.")]
+    [InlineData("language German.", "German", "Es leben noch viele Menschen.")]
+    [InlineData("language Chinese。", "Chinese", "打开灯。")]
+    [InlineData("language German<asr_text>", "German", "Es leben noch viele Menschen.")]
+    [InlineData("language English language English", "English", "Then again, there was no known way.")]
+    [InlineData("language Croatian", "Croatian", "Fotografi su kasnije zauzeli mjesto.")]
+    [InlineData("language Estonian!", "Estonian", "Ta jõudis sellele järeldusele.")]
+    [InlineData("language Hebrew-speaking Hebrew.", "Hebrew", "כעת זמין.")]
+    [InlineData("language Korean 언어.", "Korean", "해당 다리의 통행 금지는.")]
+    [InlineData("language Korean어.", "Korean", "해당 다리의 통행 금지는.")]
+    // The hinted text can start with a spoken "language" of its own.
+    [InlineData("language English.", "English", "language Python is easy to read.")]
+    [InlineData("language English.", "English", "language Python.")]
+    public void DecodeQwenWithLanguageRetry_DecodesAWindowHoldingOnlyTheMarkerAgainInThatLanguage(
+        string tagOnly,
+        string language,
+        string transcript
+    )
+    {
+        var hints = new List<string?>();
+        var retried = new List<string>();
+
+        var text = SherpaOnnxPlugin.DecodeQwenWithLanguageRetry(
+            hint =>
+            {
+                hints.Add(hint);
+                return hint is null ? tagOnly : transcript;
+            },
+            null,
+            writesLanguageTag: true,
+            retried.Add
+        );
+
+        Assert.Equal(transcript, text);
+        Assert.Equal([null, language], hints);
+        Assert.Equal([language], retried);
+    }
+
+    [Fact]
+    public void DecodeQwenWithLanguageRetry_ReturnsNothingWhenTheRetryIsStillOnlyTheMarker()
+    {
+        var calls = 0;
+
+        var text = SherpaOnnxPlugin.DecodeQwenWithLanguageRetry(_ => ++calls == 1 ? "language German." : "language German", null, writesLanguageTag: true);
+
+        Assert.Equal("", text);
+        Assert.Equal(2, calls);
+    }
+
+    [Theory]
+    [InlineData("language Chinese。你好。", null, "你好。")]
+    // A language is set, so a bare marker is not retried; the 1.7B export's <asr_text> form is still removed.
+    [InlineData("language German<asr_text>", "German", "")]
+    // The model's tag for no speech.
+    [InlineData("language None", null, "")]
+    [InlineData("language None.", null, "")]
+    [InlineData("language None language None", null, "")]
+    public void DecodeQwenWithLanguageRetry_DecodesOnceUnlessTheWindowHoldsOnlyAnUnhintedMarker(
+        string raw,
+        string? language,
+        string expected
+    )
+    {
+        var calls = 0;
+
+        var text = SherpaOnnxPlugin.DecodeQwenWithLanguageRetry(_ => { calls++; return raw; }, language, writesLanguageTag: true);
+
+        Assert.Equal(expected, text);
+        Assert.Equal(1, calls);
+    }
+
+    [Theory]
+    [InlineData(null, "Next, choose your keyboard layout.")]
+    [InlineData("English", "language English. Next, choose your keyboard layout.")]
+    public void DecodeQwenWithLanguageRetry_RemovesThePeriodMarkerOnlyWhenDetectingTheLanguage(
+        string? language,
+        string expected
+    )
+    {
+        var text = SherpaOnnxPlugin.DecodeQwenWithLanguageRetry(
+            _ => "language English. Next, choose your keyboard layout.",
+            language,
+            writesLanguageTag: true
+        );
+
+        Assert.Equal(expected, text);
+    }
+
+    [Theory]
+    [InlineData("language Python.", "language Python.")]
+    [InlineData("language English. Next.", "language English. Next.")]
+    [InlineData("language English<asr_text>Next.", "Next.")]
+    public void DecodeQwenWithLanguageRetry_KeepsSpokenWordsOfAModelThatWritesNoTag(string raw, string expected)
+    {
+        var calls = 0;
+
+        var text = SherpaOnnxPlugin.DecodeQwenWithLanguageRetry(_ => { calls++; return raw; }, null, writesLanguageTag: false);
+
+        Assert.Equal(expected, text);
+        Assert.Equal(1, calls);
     }
 
     [Fact]
