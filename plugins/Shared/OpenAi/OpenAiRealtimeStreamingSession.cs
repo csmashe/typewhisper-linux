@@ -375,8 +375,6 @@ internal sealed class OpenAiRealtimeWebSocketAdapter(
 ) : IWebSocketSessionAdapter
 {
     private readonly Lock _audioStateLock = new();
-    private readonly HashSet<string> _completedItemIds = [];
-    private readonly HashSet<string> _committedItemIds = [];
     private long _appendedAudioWatermark;
     private long _committedAudioWatermark;
     private long? _pendingExplicitCommitWatermark;
@@ -527,11 +525,10 @@ internal sealed class OpenAiRealtimeWebSocketAdapter(
             );
         }
 
-        bool applied;
-        StreamingTranscriptEvent? transcript;
+        IReadOnlyList<StreamingTranscriptEvent> transcripts;
         try
         {
-            applied = Collector.ApplyEvent(json, out transcript);
+            transcripts = Collector.ApplyEvent(json);
         }
         catch (Exception ex)
         {
@@ -541,34 +538,20 @@ internal sealed class OpenAiRealtimeWebSocketAdapter(
         bool terminal;
         lock (_audioStateLock)
         {
-            switch (eventType)
+            if (eventType == "input_audio_buffer.committed")
             {
-                case "input_audio_buffer.committed":
-                {
-                    var boundary =
-                        _pendingExplicitCommitWatermark
-                        ?? _appendedAudioWatermark;
-                    _committedAudioWatermark = Math.Max(
-                        _committedAudioWatermark,
-                        boundary
-                    );
-                    var wasExplicit = _pendingExplicitCommitWatermark is not null;
-                    _pendingExplicitCommitWatermark = null;
-                    if (!string.IsNullOrWhiteSpace(itemId))
-                    {
-                        _lastCommittedItemId = itemId;
-                        _committedItemIds.Add(itemId);
-                        if (_finalizationStarted && wasExplicit)
-                            _finalItemId = itemId;
-                    }
-
-                    break;
-                }
-                case "conversation.item.input_audio_transcription.completed":
-                    if (!string.IsNullOrWhiteSpace(itemId))
-                        _completedItemIds.Add(itemId);
-
-                    break;
+                var boundary =
+                    _pendingExplicitCommitWatermark
+                    ?? _appendedAudioWatermark;
+                _committedAudioWatermark = Math.Max(
+                    _committedAudioWatermark,
+                    boundary
+                );
+                var wasExplicit = _pendingExplicitCommitWatermark is not null;
+                _pendingExplicitCommitWatermark = null;
+                _lastCommittedItemId = itemId;
+                if (_finalizationStarted && wasExplicit)
+                    _finalItemId = itemId;
             }
 
             terminal = TranscriptionsSettled();
@@ -582,10 +565,6 @@ internal sealed class OpenAiRealtimeWebSocketAdapter(
             );
         }
 
-        var transcripts =
-            applied && transcript is not null
-                ? (IReadOnlyList<StreamingTranscriptEvent>)[transcript]
-                : [];
         return new WebSocketInboundResult(
             transcripts,
             terminal
@@ -600,8 +579,7 @@ internal sealed class OpenAiRealtimeWebSocketAdapter(
     private bool TranscriptionsSettled() =>
         _finalizationStarted
         && _finalItemId is not null
-        && _completedItemIds.Contains(_finalItemId)
-        && _committedItemIds.IsSubsetOf(_completedItemIds);
+        && !Collector.HasPendingCommittedItem;
 
     private static WebSocketOutboundMessage TextMessage(string json) =>
         new(Encoding.UTF8.GetBytes(json), WebSocketMessageType.Text);
@@ -632,12 +610,22 @@ internal sealed class OpenAiRealtimeTranscriptCollector
     // arrival order. A fresh id per event would scatter one utterance across unordered buckets.
     private const string UnidentifiedItemId = "\0unidentified";
 
-    // ApplyEvent runs on the pump's receive loop while CurrentText/HasCompletedTranscript are
-    // read by the caller thread polling for completion, so the collections need a gate.
+    private sealed class Item(string id)
+    {
+        public string Id { get; } = id;
+        public string Text { get; set; } = "";
+        public bool Committed { get; set; }
+        public bool Completed { get; set; }
+        public bool Released { get; set; }
+    }
+
+    // ApplyEvent runs on the pump's receive loop while the properties are read by the
+    // caller thread, so the items need a gate.
     private readonly Lock _gate = new();
-    private readonly List<string> _completedOrder = [];
-    private readonly Dictionary<string, string> _completedTexts = [];
-    private readonly Dictionary<string, string> _deltaTexts = [];
+
+    // Spoken order. The server commits speech in that order but may finish transcribing it in
+    // another. An item without a committed event stays where it was first seen.
+    private readonly List<Item> _items = [];
 
     public string CurrentText
     {
@@ -645,18 +633,7 @@ internal sealed class OpenAiRealtimeTranscriptCollector
         {
             lock (_gate)
             {
-                var parts = _completedOrder
-                    .Where(_completedTexts.ContainsKey)
-                    .Select(id => _completedTexts[id])
-                    .ToList();
-                parts.AddRange(
-                    _deltaTexts
-                        .Where(pair => !_completedTexts.ContainsKey(pair.Key))
-                        .OrderBy(pair => pair.Key, StringComparer.Ordinal)
-                        .Select(pair => pair.Value)
-                        .Where(text => !string.IsNullOrWhiteSpace(text))
-                );
-                return string.Join(" ", parts).Trim();
+                return string.Join(" ", _items.Where(HasText).Select(item => item.Text)).Trim();
             }
         }
     }
@@ -666,73 +643,129 @@ internal sealed class OpenAiRealtimeTranscriptCollector
         get
         {
             lock (_gate)
-                return _completedOrder.Count > 0;
+                return _items.Exists(item => item.Completed);
         }
     }
+
+    public bool HasPendingCommittedItem
+    {
+        get
+        {
+            lock (_gate)
+                return _items.Exists(IsPendingCommitted);
+        }
+    }
+
     public bool IsSessionReady { get; private set; }
     public string? Error { get; private set; }
 
-    public bool ApplyEvent(
-        string json,
-        out StreamingTranscriptEvent? transcriptEvent
-    )
+    public IReadOnlyList<StreamingTranscriptEvent> ApplyEvent(string json)
     {
-        transcriptEvent = null;
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
 
         if (!root.TryGetProperty("type", out var typeElement))
-            return false;
+            return [];
 
         var type = typeElement.GetString();
         switch (type)
         {
+            case "input_audio_buffer.committed":
+                lock (_gate)
+                    Commit(GetString(root, "item_id") ?? UnidentifiedItemId);
+                return [];
             case "conversation.item.input_audio_transcription.delta":
-            {
-                var itemId = GetString(root, "item_id") ?? UnidentifiedItemId;
-                var delta = GetString(root, "delta") ?? "";
                 lock (_gate)
                 {
-                    var itemText =
-                        _deltaTexts.TryGetValue(itemId, out var current)
-                            ? current + delta
-                            : delta;
-                    _deltaTexts[itemId] = itemText;
-                    transcriptEvent = new StreamingTranscriptEvent(itemText, false);
-                    return !string.IsNullOrWhiteSpace(itemText);
+                    var item = GetOpenItem(GetString(root, "item_id") ?? UnidentifiedItemId);
+                    item.Text += GetString(root, "delta") ?? "";
+                    return Publish(item);
                 }
-            }
             case "conversation.item.input_audio_transcription.completed":
-            {
-                var itemId = GetString(root, "item_id") ?? UnidentifiedItemId;
-                var transcript = (GetString(root, "transcript") ?? "").Trim();
                 lock (_gate)
                 {
-                    if (!_completedTexts.ContainsKey(itemId))
-                        _completedOrder.Add(itemId);
-                    _completedTexts[itemId] = transcript;
-                    _deltaTexts.Remove(itemId);
+                    return Complete(
+                        GetString(root, "item_id") ?? UnidentifiedItemId,
+                        (GetString(root, "transcript") ?? "").Trim()
+                    );
                 }
-
-                if (string.IsNullOrWhiteSpace(transcript))
-                    return false;
-                transcriptEvent = new StreamingTranscriptEvent(transcript, true);
-                return true;
-            }
             case "session.updated":
             case "transcription_session.updated":
                 IsSessionReady = true;
-                return false;
+                return [];
             case "conversation.item.input_audio_transcription.failed":
             case "error":
                 Error =
                     ExtractErrorMessage(root)
                     ?? "OpenAI realtime transcription failed";
-                return false;
+                return [];
             default:
-                return false;
+                return [];
         }
     }
+
+    private void Commit(string id)
+    {
+        var item = _items.FindLast(known => known.Id == id) ?? new Item(id);
+        if (item.Committed || item.Released)
+            return;
+
+        item.Committed = true;
+        _items.Remove(item);
+        _items.Add(item);
+    }
+
+    private List<StreamingTranscriptEvent> Complete(string id, string transcript)
+    {
+        // Only the same text is a repeat. A server that reuses item ids sends new speech.
+        var completed = _items.FindLast(known => known.Id == id && known.Completed);
+        if (completed is not null && (transcript.Length == 0 || transcript == completed.Text))
+            return [];
+
+        var item = GetOpenItem(id);
+        item.Text = transcript;
+        item.Completed = true;
+        return Publish(item);
+    }
+
+    // Finals leave in spoken order: appended text cannot be moved later, so a committed item
+    // still being transcribed holds back the ones after it. Every batch ends with the newest
+    // sentence, held or not, so the preview does not stay on an earlier one.
+    private List<StreamingTranscriptEvent> Publish(Item changed)
+    {
+        var transcripts = new List<StreamingTranscriptEvent>();
+        foreach (var item in _items.TakeWhile(item => !IsPendingCommitted(item)))
+        {
+            if (!item.Completed || item.Released)
+                continue;
+            item.Released = true;
+            if (item.Text.Length > 0)
+                transcripts.Add(new StreamingTranscriptEvent(item.Text, true));
+        }
+
+        var newest = _items.FindLast(item => HasText(item) && !item.Released);
+        if (newest is not null
+            && (newest == changed || (transcripts.Count > 0 && newest == _items.FindLast(HasText))))
+        {
+            transcripts.Add(new StreamingTranscriptEvent(newest.Text, false));
+        }
+
+        return transcripts;
+    }
+
+    private Item GetOpenItem(string id)
+    {
+        if (_items.FindLast(known => known.Id == id && !known.Completed) is { } open)
+            return open;
+
+        var item = new Item(id);
+        _items.Add(item);
+        return item;
+    }
+
+    private static bool HasText(Item item) => !string.IsNullOrWhiteSpace(item.Text);
+
+    private static bool IsPendingCommitted(Item item) => item is { Committed: true, Completed: false };
 
     private static string? GetString(JsonElement root, string propertyName) =>
         root.TryGetProperty(propertyName, out var element)

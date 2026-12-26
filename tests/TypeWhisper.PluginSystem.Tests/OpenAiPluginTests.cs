@@ -3335,16 +3335,12 @@ public partial class OpenAiPluginTests
         var collector = new OpenAiRealtimeTranscriptCollector();
 
         var delta = collector.ApplyEvent(
-            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_1","delta":"Hello"}""",
-            out var deltaEvent);
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_1","delta":"Hello"}""");
         var completed = collector.ApplyEvent(
-            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"Hello world"}""",
-            out var completedEvent);
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"Hello world"}""");
 
-        Assert.True(delta);
-        Assert.Equal(new StreamingTranscriptEvent("Hello", false), deltaEvent);
-        Assert.True(completed);
-        Assert.Equal(new StreamingTranscriptEvent("Hello world", true), completedEvent);
+        Assert.Equal([new StreamingTranscriptEvent("Hello", false)], delta);
+        Assert.Equal([new StreamingTranscriptEvent("Hello world", true)], completed);
         Assert.Equal("Hello world", collector.CurrentText);
     }
 
@@ -3360,15 +3356,13 @@ public partial class OpenAiPluginTests
         // exposes the cumulative "hello world" for TranscribeWavAsync.
         var collector = new OpenAiRealtimeTranscriptCollector();
 
-        collector.ApplyEvent(
-            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"hello"}""",
-            out var firstFinal);
-        collector.ApplyEvent(
-            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_2","transcript":"world"}""",
-            out var secondFinal);
+        var firstFinal = collector.ApplyEvent(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"hello"}""");
+        var secondFinal = collector.ApplyEvent(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_2","transcript":"world"}""");
 
-        Assert.Equal(new StreamingTranscriptEvent("hello", true), firstFinal);
-        Assert.Equal(new StreamingTranscriptEvent("world", true), secondFinal);
+        Assert.Equal([new StreamingTranscriptEvent("hello", true)], firstFinal);
+        Assert.Equal([new StreamingTranscriptEvent("world", true)], secondFinal);
         // CurrentText stays cumulative so batch TranscribeWavAsync returns
         // the joined transcript.
         Assert.Equal("hello world", collector.CurrentText);
@@ -3385,17 +3379,14 @@ public partial class OpenAiPluginTests
         var collector = new OpenAiRealtimeTranscriptCollector();
 
         collector.ApplyEvent(
-            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"hello"}""",
-            out _);
-        collector.ApplyEvent(
-            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"wo"}""",
-            out var partial);
-        collector.ApplyEvent(
-            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"rld"}""",
-            out var partial2);
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":"hello"}""");
+        var partial = collector.ApplyEvent(
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"wo"}""");
+        var partial2 = collector.ApplyEvent(
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item_2","delta":"rld"}""");
 
-        Assert.Equal(new StreamingTranscriptEvent("wo", false), partial);
-        Assert.Equal(new StreamingTranscriptEvent("world", false), partial2);
+        Assert.Equal([new StreamingTranscriptEvent("wo", false)], partial);
+        Assert.Equal([new StreamingTranscriptEvent("world", false)], partial2);
     }
 
     [Fact]
@@ -3503,12 +3494,10 @@ public partial class OpenAiPluginTests
         // 10s timeout and then throws.
         var collector = new OpenAiRealtimeTranscriptCollector();
 
-        var applied = collector.ApplyEvent(
-            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":""}""",
-            out var evt);
+        var transcripts = collector.ApplyEvent(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_1","transcript":""}""");
 
-        Assert.False(applied);
-        Assert.Null(evt);
+        Assert.Empty(transcripts);
         Assert.True(collector.HasCompletedTranscript);
         Assert.Equal("", collector.CurrentText);
     }
@@ -3516,19 +3505,17 @@ public partial class OpenAiPluginTests
     [Fact]
     public void RealtimeTranscriptCollector_ErrorEvent_CapturesErrorMessage()
     {
-        // Provider error events set Error and return false — the receiveing
+        // Provider error events set Error and return nothing — the receiveing
         // loop promotes Error to a captured fault that SendAudioAsync /
         // FinalizeAsync then throw, triggering batch fallback in the
         // orchestrator. Without this contract a server-side error after a
         // good final segment would silently ship a truncated transcript.
         var collector = new OpenAiRealtimeTranscriptCollector();
 
-        var applied = collector.ApplyEvent(
-            """{"type":"error","error":{"message":"invalid_audio_format"}}""",
-            out var evt);
+        var transcripts = collector.ApplyEvent(
+            """{"type":"error","error":{"message":"invalid_audio_format"}}""");
 
-        Assert.False(applied);
-        Assert.Null(evt);
+        Assert.Empty(transcripts);
         Assert.Equal("invalid_audio_format", collector.Error);
     }
 
