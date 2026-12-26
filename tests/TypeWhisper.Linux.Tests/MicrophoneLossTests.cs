@@ -339,8 +339,9 @@ public sealed class MicrophoneLossTests : IDisposable
 
         public Task<CaptureSources?> QueryAsync()
         {
+            var snapshot = Current;
             _queried.TrySetResult();
-            return Task.FromResult(Current);
+            return Task.FromResult(snapshot);
         }
 
         public IDisposable Subscribe(Action onChanged)
