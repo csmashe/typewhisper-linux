@@ -171,6 +171,51 @@ public sealed class ProfilesSmallWindowTests(UiSession ui)
         Assert.True(visible);
     }
 
+    [Fact]
+    public async Task CaptureCurrentAddsTheRuleAndSaveKeepsIt()
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            var viewModel = ui.Services.GetRequiredService<MainWindowViewModel>();
+            var profiles = (ProfilesSectionViewModel)viewModel.NavItems.First(item => item.Content is ProfilesSectionViewModel).Content!;
+            var window = new MainWindow(viewModel) { Width = 800, Height = 600 };
+            window.Show();
+            try
+            {
+                viewModel.SelectedItem = viewModel.NavItems.First(item => ReferenceEquals(item.Content, profiles));
+                profiles.AddProfileCommand.Execute(null);
+                MainWindowRenderTests.Settle();
+                var capture = window.GetVisualDescendants().OfType<Button>()
+                    .Where(button => Label(button) == Loc.Instance["Profiles.CaptureCurrent"]).ToList();
+                Assert.Equal(2, capture.Count);
+
+                // Nothing detected yet: "-" must not become a rule.
+                profiles.CurrentProcessName = "-";
+                profiles.CurrentUrl = "-";
+                capture.ForEach(button => button.Command!.Execute(null));
+                Assert.Empty(profiles.ProcessNameChips);
+                Assert.Empty(profiles.UrlPatternChips);
+
+                profiles.CurrentProcessName = "firefox";
+                profiles.CurrentUrl = "https://github.com/typewhisper";
+                profiles.ProcessNameInput = "kate";
+                profiles.UrlPatternInput = "slack.com";
+                capture.ForEach(button => button.Command!.Execute(null));
+                Assert.Equal(["firefox"], profiles.ProcessNameChips);
+                Assert.Equal(["github.com"], profiles.UrlPatternChips);
+
+                profiles.SaveProfileCommand.Execute(null);
+                Assert.Equal(["firefox", "kate"], profiles.SelectedProfile!.ProcessNames);
+                Assert.Equal(["github.com", "slack.com"], profiles.SelectedProfile.UrlPatterns);
+            }
+            finally
+            {
+                window.Close();
+                profiles.DeleteSelectedProfileCommand.Execute(null);
+            }
+        }, CancellationToken.None);
+    }
+
     private static string? Label(Button button) => button.Content switch
     {
         string text => text,

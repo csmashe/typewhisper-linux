@@ -916,6 +916,70 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void SaveProfile_KeepsAppAndWebsiteLeftInTheFields()
+    {
+        var service = CreateProfileService();
+        using var pluginManager = CreatePluginManager();
+        var sut = CreateViewModel(service, pluginManager);
+        sut.AddProfileCommand.Execute(null);
+        sut.ProcessNameInput = " firefox ";
+        sut.UrlPatternInput = " github.com ";
+
+        sut.SaveProfileCommand.Execute(null);
+
+        var saved = Assert.Single(service.Profiles);
+        Assert.Equal(["firefox"], saved.ProcessNames);
+        Assert.Equal(["github.com"], saved.UrlPatterns);
+        Assert.Equal(["firefox"], sut.ProcessNameChips);
+        Assert.Equal(["github.com"], sut.UrlPatternChips);
+        Assert.Equal("", sut.ProcessNameInput);
+        Assert.Equal("", sut.UrlPatternInput);
+        Assert.Null(service.MatchProfile("konsole", null).Profile);
+    }
+
+    [Theory]
+    [InlineData("   ")]
+    [InlineData("Firefox")]
+    public void SaveProfile_AddsNoRuleForBlankOrRepeatedText(string left)
+    {
+        var service = CreateProfileService();
+        using var pluginManager = CreatePluginManager();
+        var sut = CreateViewModel(service, pluginManager);
+        sut.AddProfileCommand.Execute(null);
+        sut.ProcessNameInput = "firefox";
+        sut.AddProcessNameChipCommand.Execute(null);
+        sut.ProcessNameInput = left;
+
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.Equal(["firefox"], Assert.Single(service.Profiles).ProcessNames);
+    }
+
+    [Theory]
+    [InlineData("", null)]
+    [InlineData("Profile", "Ctrl+NoSuchKey")]
+    public void SaveProfile_RefusedSaveLeavesTypedRulesInTheFields(string name, string? hotkey)
+    {
+        var service = CreateProfileService();
+        using var pluginManager = CreatePluginManager();
+        var sut = CreateViewModel(service, pluginManager);
+        sut.AddProfileCommand.Execute(null);
+        var stored = Assert.Single(service.Profiles);
+        sut.ProcessNameInput = "firefox";
+        sut.UrlPatternInput = "github.com";
+        sut.EditName = name;
+        sut.EditHotkeyData = hotkey;
+
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.Equal("firefox", sut.ProcessNameInput);
+        Assert.Equal("github.com", sut.UrlPatternInput);
+        Assert.Empty(sut.ProcessNameChips);
+        Assert.Empty(sut.UrlPatternChips);
+        Assert.Equal(stored, Assert.Single(service.Profiles));
+    }
+
+    [Fact]
     public void SaveProfile_MalformedBindingDoesNotUpdateAndShowsFeedback()
     {
         var existing = CreateEditableProfile(hotkeyData: "Alt+F8");
@@ -1672,6 +1736,21 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     private ProfileService CreateProfileService()
     {
         return new ProfileService(Path.Join(_tempDir, "profiles.json"));
+    }
+
+    private ProfilesSectionViewModel CreateViewModel(IProfileService profiles, PluginManager pluginManager)
+    {
+        return new ProfilesSectionViewModel(
+            profiles,
+            CreateActiveWindowService().Object,
+            pluginManager,
+            new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")),
+            _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(),
+            new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(),
+            _uiOperations
+        );
     }
 
     private static Profile CreateEditableProfile(string? hotkeyData = null)
