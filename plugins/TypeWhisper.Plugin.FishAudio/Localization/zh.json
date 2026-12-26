@@ -1,0 +1,16 @@
+{
+  "Settings.ApiKey": "API 密钥",
+  "Settings.ApiKeyDescription": "在 fish.audio 的 API Keys 中创建密钥。Fish Audio 从你的 API 余额中扣除转写费用。",
+  "Settings.TranscriptionMode": "转写",
+  "Settings.TranscriptionModeDescription": "实时模式会在你说话时把听写流式发送到 Transcribe Stream 2，并显示实时预览；停止后通常不到一秒即可得到最终文本。录音、文件以及没有预览的听写会在结束时发送到 Transcribe 2 Pro。录音后模式会在你停止时把每段录音发送到 Transcribe 2 Pro，不会流式发送到 Fish Audio。",
+  "Settings.ModeLive": "实时",
+  "Settings.ModeBatch": "录音后",
+  "Settings.EnterApiKey": "请先输入 API 密钥。",
+  "Settings.ApiKeyValid": "API 密钥有效。",
+  "Settings.ApiKeyInvalid": "Fish Audio 拒绝了该 API 密钥。",
+  "Settings.ApiKeyNoSpeechScope": "此 API 密钥无权使用语音转文字。请在 fish.audio 为其授予 stt:write 权限范围。",
+  "Settings.CheckFailed": "无法检查 API 密钥：{0}",
+  "Settings.NotConfigured": "请先配置 Fish Audio API 密钥。",
+  "Manifest.Name": "Fish Audio",
+  "Manifest.Description": "使用 Fish Audio 的云端转写：录音和文件使用 Transcribe 2 Pro，实时听写使用 Transcribe Stream 2，支持 29 种语言和词典术语。需要 Fish Audio 的 API 密钥。"
+}

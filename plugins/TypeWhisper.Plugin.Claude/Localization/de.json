@@ -11,6 +11,7 @@
   "Settings.ModelRefreshFailed": "Claude-Modelle konnten nicht geladen werden: {0} Die gespeicherte Modellliste bleibt unverändert.",
   "Settings.ModelRefreshStale": "Der API-Schlüssel wurde geändert, während die Modelle geladen wurden. Validieren Sie erneut.",
   "Errors.ModelNotFound": "Claude konnte das Modell {0} nicht finden. Validieren Sie den API-Schlüssel unter Erweiterungen, um die Modellliste zu aktualisieren, und wählen Sie dann ein verfügbares Modell.",
+  "Errors.UnscopedApiKey": "Dieser API-Schlüssel gehört zu keinem Arbeitsbereich. Erstellen Sie in der Claude Console einen Schlüssel in einem Arbeitsbereich wie Default.",
   "Manifest.Name": "Claude",
   "Manifest.Description": "Anthropic Claude LLM für die Prompt-Verarbeitung"
 }

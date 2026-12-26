@@ -512,8 +512,13 @@ public sealed partial class PromptProcessingService
         }
 
         // A saved alias or retired model the provider now lists under another ID still resolves.
-        return provider.ResolveSavedModelId(modelId) is { } resolved && IsListed(provider, resolved)
-            ? (provider, resolved)
+        if (provider.ResolveSavedModelId(modelId) is { } resolved && IsListed(provider, resolved))
+        {
+            return (provider, resolved);
+        }
+
+        return provider.ModelForUnlistedSelection(modelId) is { Length: > 0 } substitute
+            ? (provider, substitute)
             : (null, string.Empty);
     }
 

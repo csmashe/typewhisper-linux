@@ -636,6 +636,37 @@ public sealed class PromptsSectionViewModelTests : IDisposable
         Assert.Contains(selected, sut.AvailableProviders);
     }
 
+    [Theory]
+    [InlineData("alias", "Cerebras / alias", true)]
+    [InlineData("retired", "Cerebras / retired (not in the model list, GPT-OSS 120B is used)", true)]
+    [InlineData("retired", "com.typewhisper.cerebras · retired (unavailable)", false)]
+    public void DefaultProvider_MissingFromTheList_NamesTheModelInUse(string saved, string label, bool available)
+    {
+        var provider = new FakeLlmProviderPlugin(
+            "com.typewhisper.cerebras", "Cerebras", "gpt-oss-120b", "GPT-OSS 120B")
+        {
+            IsAvailable = available,
+            Substitute = model => model == "retired" ? "gpt-oss-120b" : model,
+        };
+        using var pluginManager = TestPluginManagerFactory.Create(
+            [provider],
+            loadedPlugins:
+            [
+                TestPluginManagerFactory.CreateLoadedPlugin(_tempDir, provider.PluginId, provider),
+            ]
+        );
+        var selection = $"plugin:com.typewhisper.cerebras:{saved}";
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { DefaultLlmProvider = selection });
+        var prompts = new PromptActionService(Path.Join(_tempDir, "prompt-actions.json"));
+
+        var sut = new PromptsSectionViewModel(prompts, _profiles, _hotkeys, pluginManager, settings.Object);
+
+        var selected = Assert.IsType<ProviderOption>(sut.SelectedDefaultLlmProvider);
+        Assert.Equal(selection, selected.Value);
+        Assert.Equal(label, selected.Label);
+        Assert.Equal(!available, selected.IsUnavailable);
+    }
+
     [Fact]
     public void SelectingAction_WithAnOverrideTheProviderRenamed_ShowsTheListedModelAndKeepsTheSavedValue()
     {
@@ -782,7 +813,7 @@ public sealed class PromptsSectionViewModelTests : IDisposable
     }
 
     [Fact]
-    public void SelectedEditProvider_IgnoresTransientSelectionChangesDuringProviderRefresh()
+    public void SelectedEditProvider_IgnoresAnEmptySelection()
     {
         var prompts = new PromptActionService(Path.Join(_tempDir, "prompt-actions.json"));
         var provider = new FakeLlmProviderPlugin(
@@ -798,14 +829,11 @@ public sealed class PromptsSectionViewModelTests : IDisposable
             ]
         );
         var settings = TestPluginManagerFactory.CreateSettings(new AppSettings());
+        // ReSharper disable once UseObjectOrCollectionInitializer -- the empty selection is the step under test, not setup.
         var sut = new PromptsSectionViewModel(prompts, _profiles, _hotkeys, pluginManager, settings.Object)
         {
             EditProviderOverride = "plugin:com.typewhisper.openai:gpt-4.1-mini",
         };
-        // Simulate the guard flag that the view-model sets while it rebuilds
-        // the provider list — a null selection during that window must not
-        // clear a previously configured override.
-        SetPrivateField(sut, "_isRefreshingProviders", true);
 
         sut.SelectedEditProvider = null;
 
@@ -955,20 +983,6 @@ public sealed class PromptsSectionViewModelTests : IDisposable
         Assert.Equal("com.typewhisper.linear", Assert.Single(prompts.Actions).TargetActionPluginId);
     }
 
-    private static void SetPrivateField(object target, string fieldName, object value)
-    {
-        var field =
-            target
-                .GetType()
-                .GetField(
-                    fieldName,
-                    BindingFlags.Instance
-                    | BindingFlags.NonPublic
-                )
-            ?? throw new MissingFieldException(target.GetType().FullName, fieldName);
-        field.SetValue(target, value);
-    }
-
     [Fact]
     public void SelectedDefaultLlmProvider_UpdatesSettings()
     {
@@ -1047,6 +1061,8 @@ public sealed class PromptsSectionViewModelTests : IDisposable
         public Func<string, string?>? Resolver { get; init; }
 
         public string? ResolveSavedModelId(string modelId) => Resolver?.Invoke(modelId);
+        public Func<string, string?>? Substitute { get; init; }
+        public string? ModelForUnlistedSelection(string modelId) => Substitute?.Invoke(modelId);
 
         public Task ActivateAsync(IPluginHostServices host)
         {
