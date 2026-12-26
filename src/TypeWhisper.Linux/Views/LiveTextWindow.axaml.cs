@@ -180,7 +180,7 @@ public partial class LiveTextWindow : Window
         {
             Opacity = 0.0;
             IsHitTestVisible = false;
-            Show();
+            X11NoInputFocus.Show(this);
             MakeStickyAcrossWorkspaces();
         }
 
