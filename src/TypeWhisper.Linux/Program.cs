@@ -34,30 +34,8 @@ public static class Program
             return TranscriptionWorkerServer.Run(args);
         }
 
-        // Pipe Debug.WriteLine output to stdout so plugin + service logs are
-        // visible when the app runs from a terminal.
-        Trace.Listeners.Add(new ConsoleTraceListener());
-        BootTrace.Stage("Main entered");
         AppRelauncher.WaitForPreviousInstance();
-
         TypeWhisperEnvironment.EnsureDirectories();
-        BootTrace.Initialize();
-        BootTrace.Stage("EnsureDirectories");
-
-        // EnsureDirectories runs before the boot trace exists, so re-report its one privacy-
-        // relevant outcome here.
-        if (!TypeWhisperEnvironment.AudioDirectoryIsOwnerOnly)
-        {
-            BootTrace.Stage(
-                $"WARNING: '{TypeWhisperEnvironment.AudioPath}' is not owner-only; "
-                + "recordings stored there may be readable by other local users"
-            );
-        }
-
-        // GNOME launches menu apps at nice 6 / ionice idle, which throttles cold start ~60×
-        // for a CPU+IO-heavy .NET app. Restore defaults so menu launch matches terminal launch.
-        var priorityResult = ProcessPriority.ResetToDefaults(new ProcessRunner());
-        BootTrace.Stage($"ProcessPriority reset ({priorityResult})");
 
         var action = CommandLineParser.Parse(args);
         StartMinimized = action.StartMinimized;
@@ -85,6 +63,9 @@ public static class Program
             case CliActionKind.LaunchGui:
                 break; // fall through to single-instance handling + GUI startup
         }
+
+        // A launcher that hands off to an existing process must leave its boot log intact.
+        Trace.Listeners.Add(new ConsoleTraceListener(useErrorStream: true));
 
         // Single-instance handling. Bare `typewhisper` sends `toggle` to a running instance
         // and exits. `--page` hands its page to a running instance. Other argument-bearing GUI
@@ -150,6 +131,21 @@ public static class Program
             StartupCancellation.NotifyUnverifiedInstance();
             return 1;
         }
+
+        BootTrace.Initialize();
+        BootTrace.Stage("Starting desktop instance");
+        if (!TypeWhisperEnvironment.AudioDirectoryIsOwnerOnly)
+        {
+            BootTrace.Stage(
+                $"WARNING: '{TypeWhisperEnvironment.AudioPath}' is not owner-only; "
+                + "recordings stored there may be readable by other local users"
+            );
+        }
+
+        // GNOME launches menu apps at nice 6 / ionice idle, which throttles cold start ~60×
+        // for a CPU+IO-heavy .NET app. Restore defaults so menu launch matches terminal launch.
+        var priorityResult = ProcessPriority.ResetToDefaults(new ProcessRunner());
+        BootTrace.Stage($"ProcessPriority reset ({priorityResult})");
 
         if (!ApplyPendingReset())
         {
