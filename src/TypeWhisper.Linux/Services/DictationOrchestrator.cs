@@ -222,6 +222,8 @@ public sealed partial class DictationOrchestrator : IDisposable
     private string? _streamingModelId;
     private string? _streamingProviderId;
     private CancellationTokenSource? _streamingStartupCts;
+    // The current recording's, null once it stopped. Guarded by _recordingSessionLock.
+    private DictationLiveTarget? _liveTarget;
 
     private readonly IAtSpiEventClient? _atSpiClient;
     private LockedFocusTarget? _recordingLockedField;
@@ -424,14 +426,8 @@ public sealed partial class DictationOrchestrator : IDisposable
 
         // Null the audio tap and snapshot the coordinator before awaiting close
         // so no stray frames or shared-field reads can race teardown.
-        var disposingCoordinator = _streamingCoordinator;
-        var disposingStartupCts = _streamingStartupCts;
-        _streamingCoordinator = null;
-        _streamingStartupCts = null;
-        _streamingProviderId = null;
-        _streamingModelId = null;
-        _streamingLanguageSelection = LanguageSelection.Automatic;
-        _streamingLanguageHints = [];
+        RevokeLiveStream();
+        var (disposingCoordinator, disposingStartupCts) = DetachLiveStream();
         var streamingTeardown = TeardownStreamingSessionAsync(
             disposingCoordinator,
             disposingStartupCts,
@@ -856,6 +852,14 @@ public sealed partial class DictationOrchestrator : IDisposable
                 goto StartupComplete;
             }
 
+            var liveTarget = startupForcedMatch is null
+                ? DictationLiveTarget.ForActiveWindow(() => _profiles.Profiles, () => _settings.Current)
+                : DictationLiveTarget.ForProfile(startupForcedMatch.Profile, () => _settings.Current);
+            lock (_recordingSessionLock)
+            {
+                _liveTarget = liveTarget;
+            }
+
             // One immutable view controls cue arbitration and the initial capture
             // mode even if settings change while the bounded cue is playing.
             var startupSettings = _settings.Current;
@@ -1010,71 +1014,24 @@ public sealed partial class DictationOrchestrator : IDisposable
                     _liveCleanupSessionVersion = sessionVersion;
                 }
 
-                var languageHints = LanguageSelectionResolver.ResolveHints(startupProfile, startupSettings);
-                var startupPlugin = _models.ActiveTranscriptionPlugin;
-                var startupLanguageSelection = LanguageSelectionResolver.ResolvePrimary(languageHints);
-                if (startupPlugin is not null)
-                {
-                    (startupLanguageSelection, languageHints) = startupPlugin.ResolveEffectiveLanguage(
-                        startupLanguageSelection,
-                        languageHints
-                    );
-                }
-                _streamingLanguageSelection = startupLanguageSelection;
-                _streamingLanguageHints = languageHints;
-                var startupPrompt = startupPlugin is null
-                    ? null
-                    : TranscriptionPromptComposer.ForDictation(startupPlugin, _dictionary.GetEnabledTerms());
-                var startupMode = LinuxLiveTranscriptionStartupPolicy.Select(
-                    startupSettings, startupPlugin, startupPrompt);
-                // Streaming doesn't support translation; skip the WebSocket when
-                // `translate` is selected to avoid burning provider bandwidth on
-                // a session we'd discard.
-                var startupTaskName =
-                    startupProfile?.SelectedTask ?? startupSettings.TranscriptionTask;
-                var startupIsTranslate = string.Equals(
-                    startupTaskName, "translate", StringComparison.OrdinalIgnoreCase
+                // An unusable language setting stops the dictation here, not after the user has spoken.
+                _ = LanguageSelectionResolver.ResolvePrimary(
+                    LanguageSelectionResolver.ResolveHints(startupProfile, startupSettings)
                 );
-
-                // The stop-time load replaces a changed engine selection, so a stream on it
-                // would be dropped and the audio sent again.
-                if (
-                    startupMode is LiveTranscriptionMode.Streaming or LiveTranscriptionMode.StreamingPreview
-                    && startupPlugin is not null
-                    && !startupIsTranslate
-                    && _models.ActiveEngineSelectionIsCurrent
-                )
-                {
-                    var isPreviewOnly = startupMode == LiveTranscriptionMode.StreamingPreview;
-                    StartStreamingTranscriptionSession(
-                        startupPlugin,
-                        startupLanguageSelection,
-                        languageHints,
-                        sessionVersion,
-                        captureSession,
-                        isPreviewOnly ? null : startupPrompt,
-                        isPreviewOnly
-                    );
-                }
 
                 // Always start the partial loop — it drives silence-auto-stop.
                 // When streaming is active, the in-loop policy short-circuits
                 // PollPartialTranscriptOnceAsync so polling stays a no-op.
-                StartPartialTranscriptionSession(sessionVersion, captureSession);
+                StartPartialTranscriptionSession(sessionVersion, captureSession, liveTarget);
+                StartLiveStream(liveTarget, sessionId, sessionVersion, captureSession, startupSettings);
             }
             catch (Exception ex)
             {
                 Trace.WriteLine($"[Dictation] Post-start setup failed: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}\n{ex.StackTrace}");
                 RollBackStartedRecording(captureSession);
                 _ = await StopPartialTranscriptionSessionAsync();
-                var faultedCoordinator = _streamingCoordinator;
-                var faultedStartupCts = _streamingStartupCts;
-                _streamingCoordinator = null;
-                _streamingStartupCts = null;
-                _streamingProviderId = null;
-                _streamingModelId = null;
-                _streamingLanguageSelection = LanguageSelection.Automatic;
-                _streamingLanguageHints = [];
+                RevokeLiveStream();
+                var (faultedCoordinator, faultedStartupCts) = DetachLiveStream();
                 _ = await TeardownStreamingSessionAsync(
                     faultedCoordinator,
                     faultedStartupCts,
@@ -1235,6 +1192,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                 var extensionReport = _activeWindow.GetBrowserExtensionReport(initialSnap);
                 var isBrowserWindow = ActiveWindowService.IsSupportedBrowserWindow(initialSnap)
                     || extensionReport is not null;
+                // A report decides alone, and only a browser window can show a website.
+                var appKnown = !string.IsNullOrWhiteSpace(appProcess);
+                var websiteKnown = appKnown && (extensionReport is not null || !isBrowserWindow);
+                var finalProfile = matchedProfile;
+                liveTarget.WindowMatched(matchedProfile, appProcess, forcedProfileId is null);
                 Task? contextCaptureTask = null;
                 if (!isBrowserWindow)
                 {
@@ -1299,10 +1261,12 @@ public sealed partial class DictationOrchestrator : IDisposable
                             Trace.WriteLine(
                                 "[Dictation] Deferred URL discarded — focused window or tab changed mid-capture."
                             );
+                            websiteKnown = false;
                             _activeWindow.ForgetBrowserUrl(initialSnap, deferredUrl);
                         }
                         else
                         {
+                            websiteKnown = appKnown;
                             // Commit the URL for history/diagnostics regardless of whether
                             // it changes the profile match. Gate the rematch on a tier upgrade
                             // to avoid churn/downgrade.
@@ -1337,6 +1301,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                                         _recordingProfile = rematch.Profile;
                                     }
 
+                                    finalProfile = rematch.Profile;
+
                                     SetOverlayState(overlayToken, state =>
                                         state with { ActiveProfileName = rematch.Profile.Name }
                                     );
@@ -1355,6 +1321,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                 catch (Exception ex)
                 {
                     Trace.WriteLine($"[Dictation] Deferred URL re-match failed: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}");
+                }
+
+                if (websiteKnown)
+                {
+                    liveTarget.WebsiteMatched(finalProfile);
                 }
 
                 // Browser windows deferred their capture to here so the URL rematch's final
@@ -1393,6 +1364,13 @@ public sealed partial class DictationOrchestrator : IDisposable
                 await AwaitContextCaptureAsync(contextCaptureTask).ConfigureAwait(false);
             });
             _recordingSnapshotTask = recordingSnapshotTask;
+            // However the matching ended, held live audio must not wait for it any longer.
+            _ = recordingSnapshotTask.ContinueWith(
+                _ => liveTarget.MatchingEnded(),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
 
             // Final in-gate re-check: a lock can land during the slow synchronous setup above, and
             // while StartAsync holds the gate a concurrent session-loss discard times out and bails
@@ -1424,6 +1402,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     Trace.WriteLine($"[Dictation] Partial-loop stop on lock failed: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}");
                 }
 
+                RevokeLiveStream();
                 StreamingTranscriptionCoordinator? rolledBackCoordinator;
                 CancellationTokenSource? rolledBackStartupCts;
                 lock (_recordingSessionLock)
@@ -1621,8 +1600,14 @@ public sealed partial class DictationOrchestrator : IDisposable
         // Fold both intent sources into the gate so a stop deferred behind an in-progress startup
         // keeps its discard semantics even if a racing start clears the shared _cancelRequested flag.
         var wasCancel = cancelRequested || _cancelRequested;
-        if (_toggleGate.TryAcquireForStop(wasCancel) != DictationStopGateResult.Acquired)
+        var gate = _toggleGate.TryAcquireForStop(wasCancel);
+        if (gate != DictationStopGateResult.Acquired)
         {
+            if (wasCancel && gate == DictationStopGateResult.PendingStartupCompletion)
+            {
+                RevokeLiveStream();
+            }
+
             return;
         }
 
@@ -1659,6 +1644,10 @@ public sealed partial class DictationOrchestrator : IDisposable
             // Snapshot and clear the cancel flag now that we own the gate.
             var canceledThisStop = _cancelRequested;
             _cancelRequested = false;
+            if (canceledThisStop)
+            {
+                RevokeLiveStream();
+            }
 
             byte[] wav;
             Exception? captureStopFault = null;
@@ -1731,6 +1720,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             {
                 var stoppedSessionId = _recordingSession;
                 _recordingSession++;
+                _liveTarget = null;
                 stoppedStreamingCoordinator = _streamingCoordinator;
                 stoppedStreamingStartupCts = _streamingStartupCts;
                 var stoppedStreamingProviderId = _streamingProviderId;
@@ -2206,7 +2196,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     ) =>
         string.Equals(profile?.SelectedTask ?? settings.TranscriptionTask, "translate",
             StringComparison.OrdinalIgnoreCase)
-            ? models.GetTranslationRejection(profile?.TranscriptionModelOverride ?? settings.SelectedModelId)
+            ? models.GetTranslationRejection(DictationLiveTarget.ResolveModelId(profile, settings))
             : null;
 
     /// <summary>
@@ -2409,8 +2399,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             };
         }
 
-        var effectiveModelId =
-            context.Profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId;
+        var effectiveModelId = DictationLiveTarget.ResolveModelId(context.Profile, _settings.Current);
 
         // The task and model are only final once the profile has settled, so an ordinary start
         // can only be refused here, before the model loads. The capture stays in history for retry.
@@ -5705,7 +5694,8 @@ public sealed partial class DictationOrchestrator : IDisposable
 
     private void StartPartialTranscriptionSession(
         int sessionVersion,
-        AudioRecordingService.AudioCaptureSession captureSession
+        AudioRecordingService.AudioCaptureSession captureSession,
+        DictationLiveTarget liveTarget
     )
     {
         _partialTranscriptionCts?.Cancel();
@@ -5716,18 +5706,22 @@ public sealed partial class DictationOrchestrator : IDisposable
         _partialTranscriptionCts = cts;
         // ReSharper disable once MethodSupportsCancellation -- the loop receives cts.Token directly; a Task.Run token would be redundant.
         _partialTranscriptionTask = Task.Run(() =>
-            RunPartialTranscriptionLoopAsync(sessionVersion, captureSession, cts.Token)
+            RunPartialTranscriptionLoopAsync(sessionVersion, captureSession, liveTarget, cts.Token)
         );
     }
 
-    private void StartStreamingTranscriptionSession(
+    private bool StartStreamingTranscriptionSession(
         ITranscriptionEngineRole plugin,
+        string? engineModelId,
         LanguageSelection languageSelection,
         IReadOnlyList<string> languageHints,
+        int sessionId,
         int sessionVersion,
         AudioRecordingService.AudioCaptureSession captureSession,
         string? prompt,
-        bool isPreviewOnly
+        bool isPreviewOnly,
+        Func<bool> mayStream,
+        LiveStreamAudioHold? hold
     )
     {
         var coordinator = new StreamingTranscriptionCoordinator(
@@ -5747,21 +5741,24 @@ public sealed partial class DictationOrchestrator : IDisposable
                 );
             },
             prompt: prompt,
-            isPreviewOnly: isPreviewOnly
+            isPreviewOnly: isPreviewOnly,
+            mayStream: mayStream
         );
 
         // Wire the audio tap BEFORE StartAsync resolves so frames captured
-        // during the connect handshake queue in the coordinator's pending
-        // buffer (1 MB cap, drop-oldest). The audio service detaches it at the
-        // token-protected stop boundary.
-        if (
-            !_audio.TrySetLiveFrameSink(
+        // during the connect handshake queue in the coordinator. The audio
+        // service detaches it at the token-protected stop boundary. Held audio
+        // moves over before a stop can see the coordinator and finalize it.
+        if (hold is null)
+        {
+            AttachLiveFrameSink(
                 captureSession,
                 samples => coordinator.AcceptAudioFrame(samples, _audio.CaptureSampleRate)
-            )
-        )
+            );
+        }
+        else if (!hold.ForwardTo(coordinator.AcceptAudioFrame))
         {
-            throw new InvalidOperationException("Audio capture ended before streaming setup.");
+            return false;
         }
 
         // Owns cancellation of the queued connect handshake. The coordinator
@@ -5772,15 +5769,26 @@ public sealed partial class DictationOrchestrator : IDisposable
         // had ended. Owning a startup CTS here lets teardown cancel the
         // connect at any point in its lifecycle.
         var startupCts = new CancellationTokenSource();
-        _streamingStartupCts = startupCts;
+        lock (_recordingSessionLock)
+        {
+            // A held stream opens in the background, so its recording may be over.
+            if (_disposed || _recordingSession != sessionId || !_audio.IsRecordingOwnedBy(captureSession))
+            {
+                startupCts.Dispose();
+                return false;
+            }
 
-        _streamingCoordinator = coordinator;
-        // Capture the engine identity bound to this streaming session so the
-        // post-stop path can detect a profile-driven model swap. The same typed
-        // languageSelection instance is retained in the recording context for
-        // either the streaming result or batch fallback.
-        _streamingProviderId = plugin.ProviderId;
-        _streamingModelId = plugin.SelectedModelId;
+            _streamingStartupCts = startupCts;
+            _streamingCoordinator = coordinator;
+            // Capture the engine identity bound to this streaming session so the
+            // post-stop path can detect a profile-driven model swap. The same typed
+            // languageSelection instance is retained in the recording context for
+            // either the streaming result or batch fallback.
+            _streamingProviderId = plugin.ProviderId;
+            _streamingModelId = engineModelId;
+            _streamingLanguageSelection = languageSelection;
+            _streamingLanguageHints = languageHints;
+        }
 
         // Fire-and-forget the connect. The coordinator owns its internal CTS
         // and its own Faulted flag once StartAsync runs; before then, our
@@ -5804,6 +5812,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 );
             }
         });
+        return true;
     }
 
     private static async Task<(string? FinalText, bool Faulted, string? DetectedLanguage)> TeardownStreamingSessionAsync(
@@ -5977,6 +5986,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     private async Task RunPartialTranscriptionLoopAsync(
         int sessionVersion,
         AudioRecordingService.AudioCaptureSession captureSession,
+        DictationLiveTarget liveTarget,
         CancellationToken ct
     )
     {
@@ -6018,9 +6028,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                         && _models.ActiveModelId is not null
                     )
                     {
-                        var partialModelId =
-                            _recordingProfile?.TranscriptionModelOverride
-                            ?? _settings.Current.SelectedModelId;
+                        var partialModelId = DictationLiveTarget.ResolveModelId(_recordingProfile, _settings.Current);
                         await using var lease = await _models.TryAcquireTranscriptionAsync(
                             partialModelId,
                             cancellationToken: ct
@@ -6030,8 +6038,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                         // stay off unless the user opts in. The lease still
                         // disposes either way, and the loop keeps running for
                         // silence auto-stop when live preview is gated off.
+                        // Audio also waits here until the profile match has settled the model,
+                        // unless the engine runs on this machine.
                         if (
                             lease is not null
+                            && (lease.Plugin.SupportsModelDownload || liveTarget.ModelId == partialModelId)
                             && LinuxLiveTranscriptionStartupPolicy.Select(
                                 _settings.Current,
                                 lease.Plugin,
@@ -6263,7 +6274,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 {
                     _liveCleanupDraft?.Dispose();
                     _liveCleanupDraft = null;
-                    var engine = _models.GetTranscriptionPlugin(profile?.TranscriptionModelOverride ?? settings.SelectedModelId);
+                    var engine = _models.GetTranscriptionPlugin(DictationLiveTarget.ResolveModelId(profile, settings));
                     if (engine is null) return;
                     var hints = LanguageSelectionResolver.ResolveHints(profile, settings);
                     var (selection, effectiveHints) = engine.ResolveEffectiveLanguage(

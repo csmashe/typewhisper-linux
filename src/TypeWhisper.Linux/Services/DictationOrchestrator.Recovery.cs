@@ -319,7 +319,7 @@ public sealed partial class DictationOrchestrator
                 var languageHints = LanguageSelectionResolver.ResolveHints(profile, _settings.Current);
                 var selection = LanguageSelectionResolver.ResolvePrimary(languageHints);
                 var translate = ResolveTranscriptionTask(context) == "translate";
-                var modelId = profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId;
+                var modelId = DictationLiveTarget.ResolveModelId(profile, _settings.Current);
                 if (translate && _models.GetTranslationRejection(modelId) is { } translationRejection)
                     throw new InvalidOperationException(translationRejection);
                 PluginTranscriptionResult result;

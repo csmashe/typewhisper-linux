@@ -11,15 +11,16 @@ namespace TypeWhisper.Linux.Services;
 ///     audio frames from the audio tap, drives the session's sender on a single reader
 ///     task, and exposes the joined final-segment text on <see cref="FinalizeAsync" />.
 ///     Mirrors upstream Windows <c>StreamingHandler.cs</c>'s A9/A10 concurrency
-///     contract: bounded channel with <c>DropOldest</c>, <c>TryWrite</c> only from the
-///     audio thread, strictly sequential <c>SendAudioAsync</c> from the reader task.
+///     contract: <c>TryWrite</c> only from the audio thread, strictly sequential
+///     <c>SendAudioAsync</c> from the reader task. Unlike upstream it never drops queued
+///     audio, because the final text would silently miss it: a full queue is a fault.
 ///     On any socket fault the coordinator transitions to <see cref="Faulted" /> and
 ///     fires the <c>onFault</c> callback — it does NOT itself fall back to batch.
 /// </summary>
 internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
 {
-    private const int ChannelCapacity = 128;
-    private const int MaxPendingBytes = 1024 * 1024;
+    // About 32 s of speech, for a slow connect or network.
+    private const int MaxQueuedBytes = 1024 * 1024;
     private const int FinalizeSenderTimeoutMs = 2000;
     private const int FinalizeSessionTimeoutMs = 2000;
 
@@ -44,15 +45,18 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
     private readonly IReadOnlyList<string> _languageHints;
     private readonly string? _prompt;
 
+    // Holds the frames from before the connect too, so they are sent first and in order.
+    private readonly Channel<byte[]> _channel =
+        Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
+
     private readonly Lock _lock = new();
+    private readonly Func<bool>? _mayStream;
     private readonly Action<Exception> _onFault;
     private readonly Action<int, string> _onPartial;
-    private readonly Queue<byte[]> _pending = new();
 
     private readonly ITranscriptionEngineRole _plugin;
     private readonly StreamingSampleRateConverter _sampleRateConverter = new(16000);
     private readonly int _sessionVersion;
-    private Channel<byte[]>? _channel;
     private CancellationTokenSource? _cts;
     private bool _disposed;
 
@@ -68,9 +72,9 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
     // TickCount64 of the last late final received; 0 if none yet. Used by the
     // FinalizeAsync grace-window debounce so multi-final EOF flushes are caught.
     private long _lastFinalTickMs;
-    private bool _open;
-    private int _pendingBytes;
+    private int _queuedBytes;
     private Task? _senderTask;
+    private volatile bool _withdrawn;
 
     private IStreamingSession? _session;
     private Action<StreamingTranscriptEvent>? _transcriptHandler;
@@ -85,9 +89,11 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
         TimeSpan? finalizeSenderTimeout = null,
         TimeSpan? finalizeSessionTimeout = null,
         string? prompt = null,
-        bool isPreviewOnly = false)
+        bool isPreviewOnly = false,
+        Func<bool>? mayStream = null)
     {
         _plugin = plugin;
+        _mayStream = mayStream;
         IsPreviewOnly = isPreviewOnly;
         _languageSelection = languageSelection;
         _languageHints = languageHints;
@@ -156,26 +162,20 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
         }
 
         IStreamingSession? session;
-        Channel<byte[]>? channel;
         Action<StreamingTranscriptEvent>? handler;
         Task? senderTask;
         lock (_lock)
         {
             session = _session;
-            channel = _channel;
             handler = _transcriptHandler;
             senderTask = _senderTask;
             _session = null;
-            _channel = null;
             _transcriptHandler = null;
             _senderTask = null;
-            _open = false;
-            _pending.Clear();
-            _pendingBytes = 0;
             _sampleRateConverter.Reset();
         }
 
-        channel?.Writer.TryComplete();
+        _channel.Writer.TryComplete();
         if (session is not null && handler is not null)
         {
             session.TranscriptReceived -= handler;
@@ -224,6 +224,7 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
+            ThrowIfWithdrawn();
             var session = await _plugin.StartStreamingAsync(
                 _languageSelection,
                 _languageHints,
@@ -231,30 +232,27 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
                 _cts.Token
             );
 
-            var channel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(ChannelCapacity)
-            {
-                FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true, SingleWriter = false,
-            });
-
             var handler = OnTranscriptReceived;
 
-            // Publish everything atomically (sender task, channel, session, pending flush)
-            // so FinalizeAsync never sees _open=true with _senderTask still null or the
-            // pending queue undrained. Re-check _disposed/_finalizing: if those ran during
+            // Publish session and sender task atomically so FinalizeAsync never sees one
+            // without the other. Re-check _disposed/_finalizing/Faulted: if those happened during
             // the connect await, we must not publish — those callers won't come back to
             // clean up the session. Tear it down locally instead.
             var published = false;
             lock (_lock)
             {
-                if (!_disposed && !_finalizing)
+                if (!_disposed && !_finalizing && !Faulted)
                 {
                     session.TranscriptReceived += handler;
                     _session = session;
-                    _channel = channel;
                     _transcriptHandler = handler;
-                    _senderTask = RunSenderAsync(session, channel.Reader, _cts.Token);
-                    FlushPendingIntoChannel(channel.Writer);
-                    _open = true;
+                    // Off this thread: sending the queued audio must not hold _lock, which the
+                    // audio thread needs.
+                    var senderToken = _cts.Token;
+                    _senderTask = Task.Run(
+                        () => RunSenderAsync(session, _channel.Reader, senderToken),
+                        CancellationToken.None
+                    );
                     published = true;
                 }
             }
@@ -274,11 +272,40 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
         }
     }
 
+    private void ThrowIfWithdrawn()
+    {
+        if (IsWithdrawn())
+        {
+            throw Withdrawn();
+        }
+    }
+
+    private static StreamAbandonedException Withdrawn() =>
+        new("The dictation is no longer transcribed by this model.");
+
+    // Final once true: the text heard so far belongs to a model that lost the dictation.
+    private bool IsWithdrawn()
+    {
+        if (_mayStream?.Invoke() == false)
+        {
+            _withdrawn = true;
+        }
+
+        return _withdrawn;
+    }
+
     public void AcceptAudioFrame(float[] samples, int sampleRate)
     {
         // ReSharper disable once ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract -- public entry point fed by external capture callers; keep the defensive null guard despite the non-nullable annotation
         if (_disposed || Faulted || samples is null || samples.Length == 0)
         {
+            return;
+        }
+
+        // Also cancels a connect or send already under way.
+        if (IsWithdrawn())
+        {
+            HandleFault(Withdrawn());
             return;
         }
 
@@ -293,10 +320,16 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
             {
                 EnqueueSamplesUnderLock(_sampleRateConverter.Complete());
                 EnqueueSamplesUnderLock(samples);
-                return;
             }
+            else
+            {
+                EnqueueSamplesUnderLock(_sampleRateConverter.Append(samples, sampleRate));
+            }
+        }
 
-            EnqueueSamplesUnderLock(_sampleRateConverter.Append(samples, sampleRate));
+        if (Volatile.Read(ref _queuedBytes) > MaxQueuedBytes)
+        {
+            HandleFault(new StreamAbandonedException("The live stream fell too far behind the recording."));
         }
     }
 
@@ -307,7 +340,6 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
             return SnapshotFinalSegments();
         }
 
-        Channel<byte[]>? channel;
         IStreamingSession? session;
         Task? senderTask;
         lock (_lock)
@@ -316,7 +348,6 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
             // Any session that connects after this will be torn down by StartAsync, not published.
             _finalizing = true;
             EnqueueSamplesUnderLock(_sampleRateConverter.Complete());
-            channel = _channel;
             session = _session;
             senderTask = _senderTask;
         }
@@ -337,7 +368,7 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
             }
         }
 
-        channel?.Writer.TryComplete();
+        _channel.Writer.TryComplete();
 
         // ct is the soft "give up sooner" signal; timeouts are hard upper bounds for misbehaving plugins.
         var senderDrainTimedOut = false;
@@ -357,6 +388,11 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
                 // contract, but do not finalize while the sender may be in flight.
                 return SnapshotFinalSegments();
             }
+        }
+
+        if (IsWithdrawn())
+        {
+            HandleFault(Withdrawn());
         }
 
         // If the sender faulted, HandleFault already owns session teardown — bail before
@@ -568,7 +604,9 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
         {
             await foreach (var chunk in reader.ReadAllAsync(ct))
             {
+                ThrowIfWithdrawn();
                 await session.SendAudioAsync(chunk, ct);
+                Interlocked.Add(ref _queuedBytes, -chunk.Length);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -640,7 +678,6 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
         // Keep the divergence in the caller so a future upstream StreamingHandler sync
         // doesn't need to re-argue this decision.
         IStreamingSession? session;
-        Channel<byte[]>? channel;
         Action<StreamingTranscriptEvent>? handler;
         lock (_lock)
         {
@@ -651,20 +688,15 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
 
             Faulted = true;
             session = _session;
-            channel = _channel;
             handler = _transcriptHandler;
             _session = null;
-            _channel = null;
             _transcriptHandler = null;
-            _pending.Clear();
-            _pendingBytes = 0;
             _sampleRateConverter.Reset();
-            _open = false;
         }
 
         Trace.WriteLine($"[StreamingCoordinator] Fault: {ex.GetType().Name}: {ex.Message}");
 
-        channel?.Writer.TryComplete();
+        _channel.Writer.TryComplete();
         if (session is not null && handler is not null)
         {
             session.TranscriptReceived -= handler;
@@ -676,14 +708,41 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
             Trace.WriteLine($"[StreamingCoordinator] onFault callback threw: {cbEx.Message}");
         }
 
-        if (session is not null)
+        if (ex is StreamAbandonedException)
+        {
+            _withdrawn = true;
+            _ = Task.Run(() => AbandonAsync(session));
+        }
+        else if (session is not null)
         {
             _ = CloseSessionAsync(session);
         }
     }
 
+    // Stops the connect or the send in flight. No session FinalizeAsync: it could flush more audio,
+    // and must not run beside a send.
+    private async Task AbandonAsync(IStreamingSession? session)
+    {
+        try
+        {
+            if (_cts is not null)
+            {
+                await _cts.CancelAsync();
+            }
+        }
+        catch
+        {
+            /* already disposed */
+        }
+
+        if (session is not null)
+        {
+            await DisposeSessionAsync(session, _finalizeSessionTimeout);
+        }
+    }
+
     private Task CloseSessionAsync(IStreamingSession session) =>
-        IsPreviewOnly
+        IsPreviewOnly || IsWithdrawn()
             ? DisposeSessionAsync(session, _finalizeSessionTimeout)
             : CleanupSessionAsync(session, _finalizeSessionTimeout);
 
@@ -768,29 +827,6 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
         }
     }
 
-    private void FlushPendingIntoChannel(ChannelWriter<byte[]> writer)
-    {
-        while (true)
-        {
-            byte[]? next;
-            lock (_lock)
-            {
-                if (!_pending.TryDequeue(out next))
-                {
-                    _pendingBytes = 0;
-                    return;
-                }
-
-                _pendingBytes -= next.Length;
-            }
-
-            if (!writer.TryWrite(next))
-            {
-                Trace.WriteLine("[StreamingCoordinator] FlushPending TryWrite returned false");
-            }
-        }
-    }
-
     private void EnqueueSamplesUnderLock(float[] samples)
     {
         if (samples.Length == 0)
@@ -806,18 +842,12 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
             pcm16[i * 2 + 1] = (byte)((sample >> 8) & 0xFF);
         }
 
-        var channel = _open ? _channel : null;
-        if (channel is not null)
+        if (_channel.Writer.TryWrite(pcm16))
         {
-            channel.Writer.TryWrite(pcm16);
-            return;
-        }
-
-        _pending.Enqueue(pcm16);
-        _pendingBytes += pcm16.Length;
-        while (_pendingBytes > MaxPendingBytes && _pending.TryDequeue(out var dropped))
-        {
-            _pendingBytes -= dropped.Length;
+            Interlocked.Add(ref _queuedBytes, pcm16.Length);
         }
     }
+
+    /// <summary>The host gives the stream up; the recording is transcribed after the stop instead.</summary>
+    private sealed class StreamAbandonedException(string message) : Exception(message);
 }
