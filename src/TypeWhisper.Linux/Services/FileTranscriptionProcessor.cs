@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.Linux.Services.Vocabulary;
 using TypeWhisper.PluginSDK;
@@ -73,14 +75,14 @@ public sealed class FileTranscriptionProcessor(
         onProgress(
             new FileTranscriptionProcessProgress(
                 FileTranscriptionQueueItemStatus.Loading,
-                "Loading audio..."
+                Loc.Instance["FileTranscription.LoadingAudio"]
             )
         );
 
         var modelId = ResolveModelId(options);
         if (string.IsNullOrWhiteSpace(modelId))
         {
-            throw new InvalidOperationException("No transcription model loaded.");
+            throw new InvalidOperationException(Loc.Instance["Dictation.NoModelLoaded"]);
         }
 
         var task =
@@ -98,12 +100,21 @@ public sealed class FileTranscriptionProcessor(
 
         // Decode audio before acquiring the lease — ffmpeg shells out and must
         // not monopolize the global model lock while no transcription runs.
-        var wav = await audioFile.LoadAudioAsWavAsync(filePath, cancellationToken);
+        byte[] wav;
+        try
+        {
+            wav = await audioFile.LoadAudioAsWavAsync(filePath, cancellationToken);
+        }
+        catch (AudioDecodeException ex)
+        {
+            Trace.WriteLine($"[FileTranscription] Audio decode failed: {ex.Message}");
+            throw new InvalidOperationException(Loc.Instance["FileTranscription.DecodeFailed"], ex);
+        }
 
         onProgress(
             new FileTranscriptionProcessProgress(
                 FileTranscriptionQueueItemStatus.Transcribing,
-                "Transcribing..."
+                Loc.Instance["FileTranscription.Transcribing"]
             )
         );
 
@@ -232,6 +243,16 @@ public sealed class FileTranscriptionProcessor(
             cancellationToken
         );
 
+        if (result.Segments.Count == 0)
+            return new FileTranscriptionProcessResult(result, pipelineResult.Text);
+
+        // The full-text pipeline already counted correction usage. Only preview
+        // corrections on the timed copy used by both file and watch-folder exports.
+        var corrected = dictionary.PreviewSegmentCorrections(result.Segments.Select(segment => segment.Text).ToList());
+        result = result with
+        {
+            Segments = result.Segments.Select((segment, index) => segment with { Text = corrected[index] }).ToArray(),
+        };
         return new FileTranscriptionProcessResult(result, pipelineResult.Text);
     }
 

@@ -60,7 +60,7 @@ internal static class TranscriptionLanguageSelectionInvoker
     // Where the engine allows it, batch uploads are retried after transient failures and split when
     // rejected as too large; every chunk keeps the language arguments and full prompt.
     // ReSharper disable once ConvertToExtensionBlock -- see the note on the first method above.
-    private static Task<PluginTranscriptionResult> SendBatchAsync(
+    private static async Task<PluginTranscriptionResult> SendBatchAsync(
         this ITranscriptionEngineRole role,
         byte[] wavAudio,
         Func<byte[], CancellationToken, Task<PluginTranscriptionResult>> send,
@@ -75,9 +75,14 @@ internal static class TranscriptionLanguageSelectionInvoker
                 token
             )
             : send;
-        return role.SupportsHostSplitting
+        var result = await (role.SupportsHostSplitting
             ? TranscriptionUploadSplitter.TranscribeAsync(wavAudio, upload, ct)
-            : upload(wavAudio, ct);
+            : upload(wavAudio, ct)).ConfigureAwait(false);
+
+        // Some providers return only text. Count PCM frames, excluding any extra WAV chunks.
+        return result.DurationSeconds == 0 && TranscriptionUploadSplitter.Pcm16Wav.TryParse(wavAudio, out var audio)
+            ? result with { DurationSeconds = audio.FrameCount / (double)audio.SampleRate }
+            : result;
     }
 
     public static Task<PluginTranscriptionResult> TranscribeStreamingAsync(
