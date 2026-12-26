@@ -39,6 +39,14 @@ public sealed class LlmProviderStreamingDefaultTests
         });
     }
 
+    [Fact]
+    public void StreamsResponse_Default_KeepsTheBatchFallbackForPluginsThatDoNotDeclareIt()
+    {
+        ILlmProviderPlugin plugin = new BatchOnlyLlmPlugin("unused");
+
+        Assert.True(plugin.StreamsResponse("model"));
+    }
+
     /// <summary>
     ///     Concrete plugin implementing only <see cref="ILlmProviderPlugin.ProcessAsync" />
     ///     so the interface's default <c>ProcessStreamingAsync</c> body is exercised

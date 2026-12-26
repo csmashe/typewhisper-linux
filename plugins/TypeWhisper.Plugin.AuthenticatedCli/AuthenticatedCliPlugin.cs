@@ -1927,6 +1927,8 @@ public sealed partial class AuthenticatedCliPlugin :
                 _ => [new PluginModelInfo("default", owner.GetString("Model.Default"))],
             };
 
+        public bool StreamsResponse(string model) => false;
+
         public Task<string> ProcessAsync(
             string systemPrompt,
             string userText,

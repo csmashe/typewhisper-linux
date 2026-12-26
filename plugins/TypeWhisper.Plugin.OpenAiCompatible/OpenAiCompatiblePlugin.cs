@@ -377,6 +377,8 @@ public sealed class OpenAiCompatiblePlugin
         }
     }
 
+    public bool StreamsResponse(string model) => _streamResponses && _textApi != "responses";
+
     public async IAsyncEnumerable<string> ProcessStreamingAsync(
         string systemPrompt,
         string userText,
@@ -384,7 +386,7 @@ public sealed class OpenAiCompatiblePlugin
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct
     )
     {
-        if (!_streamResponses || _textApi == "responses")
+        if (!StreamsResponse(model))
         {
             yield return await ProcessAsync(systemPrompt, userText, model, ct);
             yield break;
@@ -1760,6 +1762,9 @@ public sealed class OpenAiCompatiblePlugin
         }
     }
 
+    internal bool StreamsResponseForProfile(string id) =>
+        _streamResponses && RequireAdditional(id).TextApi != "responses";
+
     // Mirrors the default endpoint's streaming behavior for an additional profile:
     // honors the shared streamResponses toggle and streams token deltas via the
     // OpenAI chat helper, so prompt actions through a profile don't silently
@@ -2287,6 +2292,8 @@ public sealed class OpenAiCompatiblePlugin
             string model,
             CancellationToken ct
         ) => owner.ProcessForProfileAsync(profileId, systemPrompt, userText, model, ct);
+
+        public bool StreamsResponse(string model) => owner.StreamsResponseForProfile(profileId);
 
         public IAsyncEnumerable<string> ProcessStreamingAsync(
             string systemPrompt,
