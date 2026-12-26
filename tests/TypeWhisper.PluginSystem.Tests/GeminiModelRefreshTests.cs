@@ -235,6 +235,80 @@ public class GeminiModelRefreshTests
     }
 
     [Fact]
+    public async Task Dictation_WithASavedModelTheListLacks_UsesTheDefaultUntilItIsListedAgain()
+    {
+        var host = new RefreshTestHost { Secrets = { ["api-key"] = "key-a" } };
+        host.SetSetting("selectedTranscriptionModel", "gemini-3.1-transcribe");
+        using var sut = CreatePlugin(new CatalogHandler(), new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        await sut.ModelCatalogRefreshTask;
+        using var app = new SavedModelManager(sut, "gemini-3.1-transcribe");
+
+        Assert.Equal("gemini-3.6-transcribe", await app.AcquireAsync());
+        Assert.True(app.Models.ActiveEngineSelectionIsCurrent);
+        Assert.Equal("gemini-3.1-transcribe", host.GetSetting<string>("selectedTranscriptionModel"));
+
+        await sut.SetFetchedTranscriptionModelsAsync(
+        [
+            new GeminiFetchedTranscriptionModel("gemini-3.6-transcribe", null, null),
+            new GeminiFetchedTranscriptionModel("gemini-3.1-transcribe", null, "gemini-3.1-transcribe-live"),
+        ]);
+
+        Assert.False(app.Models.ActiveEngineSelectionIsCurrent);
+        Assert.Equal("gemini-3.1-transcribe", await app.AcquireAsync());
+        Assert.True(sut.SupportsStreaming);
+    }
+
+    [Fact]
+    public async Task Dictation_WithOnlyTheAppsSavedModelMissing_KeepsItAsTheChoice()
+    {
+        var host = new RefreshTestHost { Secrets = { ["api-key"] = "key-a" } };
+        using var sut = CreatePlugin(new CatalogHandler(), new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        await sut.ModelCatalogRefreshTask;
+        using var app = new SavedModelManager(sut, "gemini-3.1-transcribe");
+
+        Assert.Equal("gemini-3.6-transcribe", await app.AcquireAsync());
+        Assert.Equal("gemini-3.1-transcribe", host.GetSetting<string>("selectedTranscriptionModel"));
+    }
+
+    [Fact]
+    public async Task LoadingTheStandIn_DoesNotSaveItOverTheChoice()
+    {
+        var host = new RefreshTestHost { Secrets = { ["api-key"] = "key-a" } };
+        host.SetSetting("selectedTranscriptionModel", "gemini-3.1-transcribe");
+        using var sut = CreatePlugin(new CatalogHandler(), new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        await sut.ModelCatalogRefreshTask;
+        using var app = new SavedModelManager(sut, "gemini-3.1-transcribe");
+
+        Assert.Equal("gemini-3.6-transcribe", await app.AcquireInUseAsync());
+
+        Assert.Equal("gemini-3.1-transcribe", host.GetSetting<string>("selectedTranscriptionModel"));
+    }
+
+    [Fact]
+    public async Task BackgroundRefresh_KeepsTheSavedTextModelTheListLacks()
+    {
+        var host = new RefreshTestHost { Secrets = { ["api-key"] = "key-a" } };
+        host.SetSetting("selectedLLMModel", "gemini-2.5-pro");
+        using var sut = CreatePlugin(new CatalogHandler(), new SteppingClock(s_start));
+
+        await sut.ActivateAsync(host);
+        await sut.ModelCatalogRefreshTask;
+
+        Assert.Equal("gemini-a-flash", sut.SupportedModels[0].Id);
+        Assert.Equal("gemini-a-flash", await sut.GetSettingValueAsync("selectedLLMModel"));
+        // The settings pane saves the shown model back.
+        await sut.SetSettingValueAsync("selectedLLMModel", "gemini-a-flash");
+        Assert.Equal("gemini-2.5-pro", host.GetSetting<string>("selectedLLMModel"));
+
+        await sut.SetFetchedLlmModelsAsync(
+            [new GeminiFetchedModel("gemini-a-flash", null), new GeminiFetchedModel("gemini-2.5-pro", null)]);
+        Assert.Equal("gemini-2.5-pro", sut.SupportedModels[0].Id);
+    }
+
+    [Fact]
     public void PublicConstructor_LeavesTheRefreshOffInTestProcesses()
     {
         // The test project sets the switch, so a plugin built like the app builds it stays offline.
