@@ -284,7 +284,18 @@ public sealed class OpenAiPlugin
 
     public void SelectModel(string modelId)
     {
-        _preferredTranscriptionModelId = ResolveTranscriptionModel(modelId).Id;
+        ArgumentException.ThrowIfNullOrWhiteSpace(modelId);
+        var requested = modelId.Trim();
+        // The app selects its own saved model before each dictation, so an unlisted one is kept, not replaced.
+        // An API call that names only the engine selects the model in use, which may only stand in for the saved one.
+        if (_preferredTranscriptionModelId is not null
+            && !string.Equals(_preferredTranscriptionModelId, requested, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(SelectedModelId, requested, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        _preferredTranscriptionModelId = requested;
         _host?.SetSetting(SelectedModelSettingName, _preferredTranscriptionModelId);
     }
 

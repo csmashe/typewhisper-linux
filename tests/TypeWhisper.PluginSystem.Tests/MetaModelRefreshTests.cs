@@ -117,6 +117,44 @@ public sealed class MetaModelRefreshTests
     }
 
     [Fact]
+    public async Task Dictation_WithASavedModelTheListLacks_UsesTheDefaultUntilItIsListedAgain()
+    {
+        var clock = new SteppingClock(s_start);
+        var host = HostWithLists(null);
+        host.SetSetting("selectedModel", OldVoice);
+        var answer = (HttpRequestMessage _) => Models(NewLlm, NewVoice);
+        // ReSharper disable once AccessToModifiedClosure -- the test swaps the answer between refreshes on purpose.
+        using var sut = CreatePlugin(new ProviderListHandler(request => answer(request)), clock);
+        await sut.ActivateAsync(host);
+        await sut.ModelRefreshTask;
+        using var app = new SavedModelManager(sut, OldVoice);
+
+        Assert.Equal(NewVoice, await app.AcquireAsync());
+        // An API call with only "engine" loads the default that stands in, which is not a choice.
+        Assert.Equal(NewVoice, await app.AcquireInUseAsync());
+        Assert.Equal(OldVoice, host.GetSetting<string>("selectedModel"));
+
+        answer = _ => Models(NewLlm, NewVoice, OldVoice);
+        clock.Advance(TimeSpan.FromHours(24));
+        await sut.ModelRefreshTask;
+
+        Assert.Equal(OldVoice, await app.AcquireAsync());
+    }
+
+    [Fact]
+    public async Task Dictation_WithOnlyTheAppsSavedModelMissing_KeepsItAsTheChoice()
+    {
+        var host = HostWithLists(null);
+        using var sut = CreatePlugin(new ProviderListHandler(_ => Models(NewLlm, NewVoice)), new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        await sut.ModelRefreshTask;
+        using var app = new SavedModelManager(sut, OldVoice);
+
+        Assert.Equal(NewVoice, await app.AcquireAsync());
+        Assert.Equal(OldVoice, host.GetSetting<string>("selectedModel"));
+    }
+
+    [Fact]
     public async Task KeyChange_DropsTheLateResultAndLoadsTheNewKeysLists()
     {
         var entered = NewSignal();

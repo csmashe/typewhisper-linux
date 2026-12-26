@@ -74,6 +74,44 @@ public sealed class OpenAiModelRefreshTests
     }
 
     [Fact]
+    public async Task Dictation_WithASavedModelTheListLacks_UsesTheDefaultUntilItIsListedAgain()
+    {
+        var clock = new SteppingClock(s_start);
+        var host = HostWithList(null);
+        host.SetSetting("selectedModel", "whisper-1");
+        var answer = (HttpRequestMessage _) => Models("gpt-5.5", "gpt-transcribe");
+        // ReSharper disable once AccessToModifiedClosure -- the test swaps the answer between refreshes on purpose.
+        using var sut = CreatePlugin(new ProviderListHandler(request => answer(request)), clock);
+        await sut.ActivateAsync(host);
+        await sut.ModelRefreshTask;
+        using var app = new SavedModelManager(sut, "whisper-1");
+
+        Assert.Equal("gpt-transcribe", await app.AcquireAsync());
+        // An API call with only "engine" loads the default that stands in, which is not a choice.
+        Assert.Equal("gpt-transcribe", await app.AcquireInUseAsync());
+        Assert.Equal("whisper-1", host.GetSetting<string>("selectedModel"));
+
+        answer = _ => Models("gpt-5.5", "gpt-transcribe", "whisper-1");
+        clock.Advance(TimeSpan.FromHours(24));
+        await sut.ModelRefreshTask;
+
+        Assert.Equal("whisper-1", await app.AcquireAsync());
+    }
+
+    [Fact]
+    public async Task Dictation_WithOnlyTheAppsSavedModelMissing_KeepsItAsTheChoice()
+    {
+        var host = HostWithList(null);
+        using var sut = CreatePlugin(new ProviderListHandler(_ => Models("gpt-5.5", "gpt-transcribe")), new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        await sut.ModelRefreshTask;
+        using var app = new SavedModelManager(sut, "whisper-1");
+
+        Assert.Equal("gpt-transcribe", await app.AcquireAsync());
+        Assert.Equal("whisper-1", host.GetSetting<string>("selectedModel"));
+    }
+
+    [Fact]
     public async Task ChatGptMode_RefreshesOnlyTheApiKeyList()
     {
         var host = HostWithList(null);

@@ -55,6 +55,44 @@ public sealed class OpenRouterModelRefreshTests
         Assert.Equal("new/audio", host.GetSetting<string>("selectedTranscriptionModel"));
     }
 
+    [Fact]
+    public async Task Dictation_WithASavedModelTheListLacks_UsesTheDefaultUntilItIsListedAgain()
+    {
+        var clock = new SteppingClock(s_start);
+        var host = HostWithLists(null, null);
+        host.SetSetting("selectedTranscriptionModel", "old/audio");
+        var answer = Answer("new/text", OpenRouterPlugin.DefaultTranscriptionModelId);
+        // ReSharper disable once AccessToModifiedClosure -- the test swaps the answer between refreshes on purpose.
+        using var sut = CreatePlugin(new ProviderListHandler(request => answer(request)), clock);
+        await sut.ActivateAsync(host);
+        await sut.CatalogRefreshTask;
+        using var app = new SavedModelManager(sut, "old/audio");
+
+        Assert.Equal(OpenRouterPlugin.DefaultTranscriptionModelId, await app.AcquireAsync());
+        // An API call with only "engine" loads the default that stands in, which is not a choice.
+        Assert.Equal(OpenRouterPlugin.DefaultTranscriptionModelId, await app.AcquireInUseAsync());
+        Assert.Equal("old/audio", host.GetSetting<string>("selectedTranscriptionModel"));
+
+        answer = Answer("new/text", OpenRouterPlugin.DefaultTranscriptionModelId, "old/audio");
+        clock.Advance(TimeSpan.FromHours(24));
+        await sut.CatalogRefreshTask;
+
+        Assert.Equal("old/audio", await app.AcquireAsync());
+    }
+
+    [Fact]
+    public async Task Dictation_WithOnlyTheAppsSavedModelMissing_KeepsItAsTheChoice()
+    {
+        var host = HostWithLists(null, null);
+        using var sut = CreatePlugin(new ProviderListHandler(Answer("new/text", OpenRouterPlugin.DefaultTranscriptionModelId)), new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        await sut.CatalogRefreshTask;
+        using var app = new SavedModelManager(sut, "old/audio");
+
+        Assert.Equal(OpenRouterPlugin.DefaultTranscriptionModelId, await app.AcquireAsync());
+        Assert.Equal("old/audio", host.GetSetting<string>("selectedTranscriptionModel"));
+    }
+
     [Theory]
     [InlineData(1, 48, AudioRequest)]
     [InlineData(48, 1, TextRequest)]

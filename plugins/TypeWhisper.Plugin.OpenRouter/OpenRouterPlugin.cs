@@ -191,16 +191,19 @@ public sealed class OpenRouterPlugin
 
     public void SelectModel(string modelId)
     {
-        if (TranscriptionModels.All(model => !string.Equals(model.Id, modelId, StringComparison.Ordinal)))
-            throw new ArgumentException($"Unknown model: {modelId}");
-
+        ArgumentException.ThrowIfNullOrWhiteSpace(modelId);
         if (string.Equals(_savedTranscriptionModelId, modelId, StringComparison.Ordinal))
             return;
 
-        var changed = !string.Equals(TranscriptionModelInUse, modelId, StringComparison.Ordinal);
+        // The app selects its own saved model before each dictation, so an unlisted one is kept, not refused.
+        // An API call that names only the engine selects the model in use, which may only stand in for the saved one.
+        var inUse = TranscriptionModelInUse;
+        if (_savedTranscriptionModelId is not null && string.Equals(inUse, modelId, StringComparison.Ordinal))
+            return;
+
         _savedTranscriptionModelId = modelId;
         _host?.SetSetting(SelectedTranscriptionModelSettingName, modelId);
-        if (changed)
+        if (!string.Equals(TranscriptionModelInUse, inUse, StringComparison.Ordinal))
             _host?.NotifyCapabilitiesChanged();
     }
 

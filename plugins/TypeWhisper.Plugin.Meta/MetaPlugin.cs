@@ -194,10 +194,14 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
 
     public void SelectModel(string modelId)
     {
-        if (TranscriptionModels.All(model =>
-                !string.Equals(model.Id, modelId, StringComparison.OrdinalIgnoreCase)))
+        ArgumentException.ThrowIfNullOrWhiteSpace(modelId);
+        // The app selects its own saved model before each dictation, so an unlisted one is kept, not refused.
+        // An API call that names only the engine selects the model in use, which may only stand in for the saved one.
+        if (_savedModelId is not null
+            && !string.Equals(_savedModelId, modelId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(SelectedModelId, modelId, StringComparison.OrdinalIgnoreCase))
         {
-            throw new ArgumentException($"Unknown transcription model: {modelId}", nameof(modelId));
+            return;
         }
 
         _savedModelId = modelId;
