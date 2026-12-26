@@ -100,7 +100,10 @@ public static class Program
                 );
             }
 
-            var token = ResolveToken(options, discovered);
+            if (!TryResolveToken(options, discovered, out var token))
+            {
+                return ConsoleOutput.Error("Invalid API token. Use a nonempty token with printable ASCII characters only.");
+            }
 
             // Install after synchronous, uncancellable discovery so Ctrl+C still
             // terminates normally if discovery blocks.
@@ -128,9 +131,15 @@ public static class Program
         }
     }
 
-    private static string? ResolveToken(CliOptions options, DiscoveryFile discovered)
+    private static bool TryResolveToken(CliOptions options, DiscoveryFile discovered, out string? token)
     {
-        return options.TokenWasExplicit ? options.Token : options.Token ?? discovered.Token;
+        token = options.Token?.Trim(' ', '\t', '\r', '\n');
+        if (!options.TokenWasExplicit && string.IsNullOrEmpty(token))
+        {
+            token = discovered.Token?.Trim(' ', '\t', '\r', '\n');
+        }
+
+        return token is null || (token.Length > 0 && token.All(c => c is >= ' ' and <= '~'));
     }
 
     private static int PrintCompletions(string shell)
@@ -164,7 +173,10 @@ public static class Program
                 return ExitCodes.Success;
             }
 
-            var api = new ApiClient(socketPath, ResolveToken(options, discovered));
+            if (!TryResolveToken(options, discovered, out var token))
+                return ExitCodes.Success;
+
+            var api = new ApiClient(socketPath, token);
             try
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1.5));

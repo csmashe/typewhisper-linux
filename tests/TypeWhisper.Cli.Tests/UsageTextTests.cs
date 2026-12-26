@@ -34,6 +34,8 @@ public sealed partial class UsageTextTests
         Assert.Contains("Treat remaining arguments as file operands", output);
         Assert.Contains("Exit codes:", output);
         Assert.Contains("--no-corrections", output);
+        Assert.Contains("no CLI time limit", output);
+        Assert.Contains("Ctrl+C", output);
         Assert.Contains("history", output);
         Assert.Contains("dictation result", output);
         Assert.Contains(
