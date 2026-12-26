@@ -818,6 +818,7 @@
   "History.Inspect.Title": "Lo que se envió al LLM",
   "History.Inspect.Toggle": "Inspeccionar / ver origen",
   "History.Inspect.UserPrompt": "Prompt del usuario",
+  "History.Interrupted": "TypeWhisper se cerró antes de que terminara este dictado.",
   "History.LearnApproved": "Aprender aprobadas",
   "History.ApproveSuggestionName": "Aprobar la corrección: {0}",
   "History.SelectEntryName": "Seleccionar: {0}",

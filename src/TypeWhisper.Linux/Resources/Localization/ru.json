@@ -818,6 +818,7 @@
   "History.Inspect.Title": "Что было отправлено в LLM",
   "History.Inspect.Toggle": "Просмотреть / показать источник",
   "History.Inspect.UserPrompt": "Пользовательский запрос",
+  "History.Interrupted": "TypeWhisper закрылся до завершения этой диктовки.",
   "History.LearnApproved": "Выучить одобренные",
   "History.ApproveSuggestionName": "Одобрить исправление: {0}",
   "History.SelectEntryName": "Выбрать: {0}",

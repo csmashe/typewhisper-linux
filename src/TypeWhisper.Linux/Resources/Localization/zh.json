@@ -818,6 +818,7 @@
   "History.Inspect.Title": "发送给LLM的内容",
   "History.Inspect.Toggle": "检查/查看源内容",
   "History.Inspect.UserPrompt": "用户提示词",
+  "History.Interrupted": "此次听写完成前 TypeWhisper 已关闭。",
   "History.LearnApproved": "学习已批准项",
   "History.ApproveSuggestionName": "批准纠正：{0}",
   "History.SelectEntryName": "选择：{0}",

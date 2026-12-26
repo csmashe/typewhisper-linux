@@ -115,7 +115,8 @@ public static class LocalDataInventory
     public static bool IsExportedBelow(LocalDataCategory category, IReadOnlyList<string> segments)
     {
         var name = segments[^1];
-        if (segments.Skip(1).Any(segment => segment.StartsWith('.')) || IsTransient(name))
+        if (segments.Skip(1).Any(segment => segment.StartsWith('.')) || IsTransient(name)
+            || (category == LocalDataCategory.Recordings && SessionAudioFileService.IsPendingEntry(name)))
         {
             return false;
         }

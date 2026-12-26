@@ -1,11 +1,20 @@
+using System.Diagnostics;
+using System.IO.Enumeration;
+using System.Text.Json;
 using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Models;
 
 namespace TypeWhisper.Linux.Services;
 
-/// <summary>Stores dictation captures and prunes expired or unreferenced recordings.</summary>
+/// <summary>
+///     Stores dictation captures, recovers those of interrupted dictations, and prunes expired or
+///     unreferenced recordings.
+/// </summary>
 public sealed class SessionAudioFileService
 {
     private const string DictationFilePattern = "dictation-*.wav";
+    internal const string PendingEntrySuffix = ".pending";
+
     private readonly string _audioDirectory;
     private readonly IHistoryService? _history;
 
@@ -16,6 +25,10 @@ public sealed class SessionAudioFileService
         _history = history;
     }
 
+    /// <summary>Whether a file in the recordings folder is the pending entry of a dictation.</summary>
+    internal static bool IsPendingEntry(string fileName) =>
+        FileSystemName.MatchesSimpleExpression(DictationFilePattern + PendingEntrySuffix, fileName, ignoreCase: false);
+
     public string SaveDictationCapture(byte[] wav)
     {
         Directory.CreateDirectory(_audioDirectory);
@@ -25,18 +38,18 @@ public sealed class SessionAudioFileService
     }
 
     /// <summary>
-    ///     Like <see cref="SaveDictationCapture" />, but returns null when the capture cannot be
-    ///     written (full disk, permissions) and removes any partial file.
+    ///     Like <see cref="SaveDictationCapture" /> for a path from <see cref="NewCapturePath" />, but
+    ///     returns false when the capture cannot be written (full disk, permissions) and removes any
+    ///     partial file.
     /// </summary>
-    public string? TrySaveDictationCapture(byte[] wav, out Exception? failure)
+    public bool TrySaveDictationCapture(string path, byte[] wav, out Exception? failure)
     {
-        var path = NewCapturePath();
         try
         {
             Directory.CreateDirectory(_audioDirectory);
             File.WriteAllBytes(path, wav);
             failure = null;
-            return path;
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -50,11 +63,121 @@ public sealed class SessionAudioFileService
                 // Retention removes an unreferenced partial capture later.
             }
 
+            return false;
+        }
+    }
+
+    public string NewCapturePath() => Path.Join(_audioDirectory, $"dictation-{Guid.NewGuid():N}.wav");
+
+    /// <summary>
+    ///     Stores the entry History should get when the app stops before the dictation ends, in a file
+    ///     beside its capture. Call it before writing the capture, or a stop in between loses the
+    ///     recording. Disposing the result removes the file. Null when the settings keep nothing for
+    ///     recovery or the file cannot be written.
+    /// </summary>
+    public static IDisposable? TryKeepPendingEntry(string capturePath, TranscriptionRecord entry, AppSettings settings)
+    {
+        if (!RecoversInterrupted(settings))
+            return null;
+
+        FileStream? file = null;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(capturePath)!);
+            // Held open while the dictation runs: the lock tells another instance that it is not a
+            // leftover, and the system releases it however this process ends.
+            file = new FileStream(capturePath + PendingEntrySuffix, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            file.Write(JsonSerializer.SerializeToUtf8Bytes(entry));
+            file.Flush();
+            return new PendingEntry(file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Trace.WriteLine($"[Dictation] Could not store the pending entry: {ex.GetType().Name}");
+            if (file is not null)
+                new PendingEntry(file).Dispose();
             return null;
         }
     }
 
-    private string NewCapturePath() => Path.Join(_audioDirectory, $"dictation-{Guid.NewGuid():N}.wav");
+    /// <summary>
+    ///     Adds the pending entries an earlier run left behind to History. Entries stay on disk for
+    ///     the next start when History cannot be read or written.
+    /// </summary>
+    public void RecoverInterrupted(AppSettings settings)
+    {
+        try
+        {
+            if (_history is null || !RecoversInterrupted(settings) || !Directory.Exists(_audioDirectory)
+                || !_history.TryGetRecords(out var records))
+                return;
+
+            var saved = records.Select(record => record.AudioFileName).ToHashSet(StringComparer.Ordinal);
+            var cutoff = RetentionCutoff(settings.DictationRecoveryRetentionDays);
+            foreach (var path in Directory.GetFiles(_audioDirectory, DictationFilePattern + PendingEntrySuffix))
+                RecoverLeftover(path, saved, cutoff);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[Dictation] Could not look for interrupted dictations: {ex.GetType().Name}");
+        }
+    }
+
+    private void RecoverLeftover(string path, HashSet<string?> saved, DateTime cutoff)
+    {
+        try
+        {
+            // Throws for a dictation that is still running, in this instance or another.
+            using var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            var capture = Path.GetFileName(path)[..^PendingEntrySuffix.Length];
+            // The app can stop before saving the capture, or between saving the entry and removing this file.
+            if (GetAudioPath(capture) is { } audio && File.GetLastWriteTimeUtc(audio) >= cutoff
+                && !saved.Contains(capture) && ReadEntry(file) is { } entry)
+                _history?.AddRecord(entry with { AudioFileName = capture });
+            File.Delete(path);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[Dictation] Left a pending entry in place: {ex.GetType().Name}");
+        }
+    }
+
+    private static TranscriptionRecord? ReadEntry(FileStream file)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<TranscriptionRecord>(file);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static DateTime RetentionCutoff(int days) => DateTime.UtcNow.AddDays(-Math.Clamp(days, 1, 365));
+
+    // An entry added while one of these applies would not outlive the next start or have audio to retry.
+    private static bool RecoversInterrupted(AppSettings settings) =>
+        settings.SaveToHistoryEnabled
+        && settings.HistoryRetentionMode != HistoryRetentionMode.UntilAppCloses
+        && settings.DictationRecoveryRetentionDays != -1;
+
+    private sealed class PendingEntry(FileStream file) : IDisposable
+    {
+        public void Dispose()
+        {
+            try
+            {
+                File.Delete(file.Name);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Trace.WriteLine($"[Dictation] Could not remove the pending entry: {ex.GetType().Name}");
+            }
+
+            file.Dispose();
+        }
+    }
 
     public string? GetAudioPath(string? audioFileName)
     {
@@ -79,9 +202,34 @@ public sealed class SessionAudioFileService
         return GetAudioPath(audioFileName) is not null;
     }
 
+    /// <summary>Prunes captures, and pending entries when the settings keep nothing for recovery.</summary>
+    public void ApplyRetention(AppSettings settings)
+    {
+        if (!RecoversInterrupted(settings))
+            DeletePendingEntries();
+
+        ApplyRetention(settings.DictationRecoveryRetentionDays);
+    }
+
+    private void DeletePendingEntries()
+    {
+        try
+        {
+            if (!Directory.Exists(_audioDirectory))
+                return;
+
+            foreach (var file in Directory.GetFiles(_audioDirectory, DictationFilePattern + PendingEntrySuffix))
+                File.Delete(file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Trace.WriteLine($"[Dictation] Could not remove pending entries: {ex.GetType().Name}");
+        }
+    }
+
     /// <summary>
     ///     Deletes captures older than <paramref name="days" />, plus any capture no history record
-    ///     still points at. <c>-1</c> is the "keep nothing" sentinel and deletes every capture; any
+    ///     and no pending entry points at. <c>-1</c> is the "keep nothing" sentinel and deletes every capture; any
     ///     other value is clamped to 1..365. Orphans are only pruned when the history could be read,
     ///     so an unreadable history never looks like an empty one.
     /// </summary>
@@ -94,7 +242,12 @@ public sealed class SessionAudioFileService
                 return;
             }
 
-            var cutoff = DateTime.UtcNow.AddDays(-Math.Clamp(days, 1, 365));
+            var cutoff = RetentionCutoff(days);
+            // Read before History: a dictation ending in between saves its entry before removing its
+            // pending entry, so one of the two still protects the capture.
+            var captures = Directory.GetFiles(_audioDirectory, DictationFilePattern)
+                .Select(file => (Path: file, IsPending: File.Exists(file + PendingEntrySuffix)))
+                .ToList();
             var canPruneOrphans = false;
             var referenced = new HashSet<string?>(StringComparer.Ordinal);
             if (_history is not null)
@@ -104,17 +257,13 @@ public sealed class SessionAudioFileService
                     referenced.Add(record.AudioFileName);
             }
 
-            foreach (
-                var file in Directory.GetFiles(
-                    _audioDirectory,
-                    DictationFilePattern
-                )
-            )
+            foreach (var (file, isPending) in captures)
             {
                 try
                 {
                     if (days == -1 || File.GetLastWriteTimeUtc(file) < cutoff
-                        || (canPruneOrphans && !referenced.Contains(Path.GetFileName(file))))
+                        || (canPruneOrphans && !referenced.Contains(Path.GetFileName(file))
+                            && !isPending))
                         File.Delete(file);
                 }
                 catch
