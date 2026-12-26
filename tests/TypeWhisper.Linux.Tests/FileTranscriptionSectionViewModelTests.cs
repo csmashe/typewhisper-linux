@@ -176,7 +176,7 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
     [Theory]
     [InlineData("boom", true)]
     [InlineData(null, false)]
-    public async Task WatchFolder_WithDeleteSource_KeepsTheRecordingWhenSpeakerLabelsAreMissing(string? labelError, bool kept)
+    public async Task WatchFolder_WithDeleteSource_KeepsTheRecordingWhenSpeakerLabelsAreMissing(string? labelWarning, bool kept)
     {
         var watchPath = Path.Join(_tempDir, "speaker-labels-watch");
         Directory.CreateDirectory(watchPath);
@@ -201,7 +201,7 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
         watchFolder.FileProcessed += (_, item) => completion.TrySetResult(item);
         var vm = CreateViewModel(
             settings,
-            new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(labelError))),
+            new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(labelWarning))),
             watchFolder,
             pluginManager: pluginManager
         );
@@ -215,10 +215,7 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
             Assert.True(item.Success);
             Assert.True(File.Exists(item.OutputPath));
             Assert.Equal(kept, item.ShowsWarning);
-            Assert.Equal(
-                labelError is null ? null : Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", labelError),
-                item.ErrorMessage
-            );
+            Assert.Equal(labelWarning, item.ErrorMessage);
             Assert.Equal(kept, File.Exists(sourcePath));
         }
         finally
@@ -234,17 +231,16 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
         var vm = CreateViewModel(processor: new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult("boom"))));
 
         var item = await StartAndWaitForTerminalAsync(vm, "meeting.wav");
-        var reason = Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", "boom");
 
         Assert.Equal(FileTranscriptionQueueItemStatus.Completed, item.Status);
-        Assert.EndsWith(reason, item.StatusText);
+        Assert.EndsWith(" boom", item.StatusText);
         // A UI-language switch rebuilds the text.
         item.RefreshLocalizedText();
-        Assert.EndsWith(reason, item.StatusText);
+        Assert.EndsWith(" boom", item.StatusText);
     }
 
-    private static FileTranscriptionProcessResult UnlabelledResult(string? labelError) =>
-        new(new TranscriptionResult { Text = "transcribed" }, "transcribed", labelError);
+    private static FileTranscriptionProcessResult UnlabelledResult(string? labelWarning) =>
+        new(new TranscriptionResult { Text = "transcribed" }, "transcribed", labelWarning);
 
     [Fact]
     public async Task AutoStart_WhenDefaultSelectedEngineIsUnavailableButAnotherEngineExists_RetriesWithoutCallingProcessor()

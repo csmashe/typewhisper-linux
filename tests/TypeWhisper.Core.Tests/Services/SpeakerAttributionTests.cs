@@ -44,6 +44,18 @@ public sealed class SpeakerAttributionTests
     }
 
     [Fact]
+    public void Label_SkipMixed_LeavesOnlySegmentsOfSeveralVoicesUnlabelled()
+    {
+        TranscriptionSegment[] segments = [new("mixed", 0, 4), new("a", 4, 6), new("b", 6, 8)];
+        SpeakerTurn[] turns = [new("S1", 0, 2), new("S2", 2, 6), new("S1", 6, 8)];
+
+        var labelled = SpeakerAttribution.Label(segments, turns, Label, skipMixed: true);
+
+        // Numbers follow the labelled segments, so the transcript starts with Speaker 1.
+        Assert.Equal([null, "Speaker 1", "Speaker 2"], labelled.Select(segment => segment.Speaker));
+    }
+
+    [Fact]
     public void Label_WithoutTurnsReturnsTheSegmentsUnchanged()
     {
         TranscriptionSegment[] segments = [new("a", 0, 1)];
@@ -111,6 +123,100 @@ public sealed class SpeakerAttributionTests
             words.Select(word => (word.Text, word.Start, word.End))
         );
     }
+
+    [Fact]
+    public void Words_KeepChineseAndJapaneseTokensApart()
+    {
+        TranscriptionSegment[] tokens = [new("\u2581你", 0, 0.5), new("好", 0.5, 1), new("。", 1, 1.2), new("はい", 3, 3.5)];
+
+        var words = SpeakerAttribution.Words(tokens);
+
+        Assert.Equal(["你", "好。", "はい"], words.Select(word => word.Text));
+    }
+
+    [Fact]
+    public void SplitBySpeaker_CutsOnlySegmentsWhereTheSpeakerChanges()
+    {
+        TranscriptionSegment[] segments = [new("Hello there. Hi you.", 0, 10), new("Fine.", 10, 20)];
+        TranscriptionSegment[] words =
+        [
+            new("Hello", 1, 2) { Speaker = "A" },
+            new("there.", 2, 3) { Speaker = "A" },
+            new("Hi", 6, 7) { Speaker = "B" },
+            new("you.", 7, 8) { Speaker = "B" },
+            new("Fine.", 12, 13) { Speaker = "B" },
+        ];
+
+        Assert.Equal(
+            [
+                new TranscriptionSegment("Hello there.", 0, 3) { Speaker = "A" },
+                new TranscriptionSegment("Hi you.", 6, 10) { Speaker = "B" },
+                new TranscriptionSegment("Fine.", 10, 20) { Speaker = "B" },
+            ],
+            SpeakerAttribution.SplitBySpeaker(segments, words)
+        );
+    }
+
+    [Fact]
+    public void SplitBySpeaker_EndsAPieceBeforeTheNextSpeakerStarts()
+    {
+        // "there." and "Hi" come from the same audio frame.
+        TranscriptionSegment[] words =
+        [
+            new("Hello", 1, 1.04) { Speaker = "A" },
+            new("there.", 2, 2.04) { Speaker = "A" },
+            new("Hi", 2, 2.04) { Speaker = "B" },
+        ];
+
+        var pieces = SpeakerAttribution.SplitBySpeaker([new TranscriptionSegment("Hello there. Hi", 0, 3)], words);
+
+        Assert.Equal([(0.0, 2.0), (2.0, 3.0)], pieces!.Select(piece => (piece.Start, piece.End)));
+    }
+
+    [Fact]
+    public void SplitBySpeaker_KeepsTheTimeOfAWordThatStartsWithTheNextSpeaker()
+    {
+        TranscriptionSegment[] words =
+        [
+            new("Hello", 1, 1.04) { Speaker = "A" },
+            new("Hi", 2, 2.04) { Speaker = "B" },
+            new("there.", 2, 2.4) { Speaker = "A" },
+        ];
+
+        var pieces = SpeakerAttribution.SplitBySpeaker([new TranscriptionSegment("Hello Hi there.", 0, 3)], words);
+
+        Assert.Equal([(0.0, 1.04), (2.0, 2.04), (2.0, 3.0)], pieces!.Select(piece => (piece.Start, piece.End)));
+    }
+
+    [Fact]
+    public void SplitBySpeaker_ReturnsNullWhenTheWordsDoNotSpellTheSegments()
+    {
+        TranscriptionSegment[] segments = [new("Hello there.", 0, 2)];
+
+        Assert.Null(SpeakerAttribution.SplitBySpeaker(segments, []));
+        Assert.Null(SpeakerAttribution.SplitBySpeaker(segments, [new TranscriptionSegment("Hello", 0, 1)]));
+        Assert.Null(SpeakerAttribution.SplitBySpeaker(segments, [new TranscriptionSegment("Hello", 0, 1), new TranscriptionSegment("you.", 1, 2)]));
+        Assert.Null(SpeakerAttribution.SplitBySpeaker(segments, [new TranscriptionSegment("Hello", 0, 1), new TranscriptionSegment("there.", 1, 2), new TranscriptionSegment("Hi", 2, 3)]));
+    }
+
+    [Theory]
+    [InlineData(5, 5.9, false)] // a short interjection
+    [InlineData(5, 6, true)]
+    [InlineData(9.2, 14, false)] // the next turn starting just before the segment ends
+    public void HoldsSecondVoice_NeedsASecondOfAnotherVoice(double start, double end, bool expected) =>
+        Assert.Equal(
+            expected,
+            SpeakerAttribution.HoldsSecondVoice(new TranscriptionSegment("a", 0, 10), [new SpeakerTurn("S1", 0, 10), new SpeakerTurn("S2", start, end)])
+        );
+
+    [Fact]
+    public void HoldsSecondVoice_AddsUpEveryOtherVoice() =>
+        Assert.True(
+            SpeakerAttribution.HoldsSecondVoice(
+                new TranscriptionSegment("a", 0, 10),
+                [new SpeakerTurn("S1", 0, 8), new SpeakerTurn("S2", 8, 8.6), new SpeakerTurn("S3", 9, 9.6)]
+            )
+        );
 
     [Fact]
     public void Covers_IgnoresOnlyWhitespace()

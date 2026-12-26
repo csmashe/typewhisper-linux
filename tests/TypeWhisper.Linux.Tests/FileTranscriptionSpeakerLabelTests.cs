@@ -1,6 +1,7 @@
 using Moq;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Vocabulary;
@@ -46,7 +47,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
             p => p.ProcessAsync(It.IsAny<string>(), It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()),
             Times.Exactly(3)
         );
-        Assert.Null(result.SpeakerLabelError);
+        Assert.Null(result.SpeakerLabelWarning);
     }
 
     [Fact]
@@ -59,7 +60,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.All(result.RawResult.Segments, segment => Assert.Null(segment.Speaker));
         Assert.Equal(0, diarizer.Samples);
-        Assert.Null(result.SpeakerLabelError);
+        Assert.Null(result.SpeakerLabelWarning);
     }
 
     [Fact]
@@ -154,7 +155,95 @@ public sealed class FileTranscriptionSpeakerLabelTests
             p => p.ProcessAsync(It.IsAny<string>(), It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()),
             Times.Once
         );
-        Assert.Equal(Loc.Instance["FileTranscription.SpeakerLabelsNoVoices"], result.SpeakerLabelError);
+        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsNoVoices"]), result.SpeakerLabelWarning);
+    }
+
+    [Fact]
+    public async Task LabelSpeakers_WithTwoVoicesInOneSegment_KeepsTheRegularTranscriptAndSaysWhy()
+    {
+        var diarizer = new FakeDiarizer([new PluginSpeakerTurn("S1", 0, 2.1), new PluginSpeakerTurn("S2", 2.1, 8)]);
+        const string text = "Hello there. Hi, how are you?";
+
+        var (result, _, _) = await ProcessAsync([new PluginTranscriptionSegment(text, 0, 8)], diarizer, labelSpeakers: true, text: text);
+
+        Assert.Equal(text, result.ProcessedText);
+        Assert.All(result.RawResult.Segments, segment => Assert.Null(segment.Speaker));
+        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsMixedVoices"]), result.SpeakerLabelWarning);
+    }
+
+    [Fact]
+    public async Task LabelSpeakers_WithTwoVoicesInOneOfTheSegments_LeavesOnlyThatOneUnlabelled()
+    {
+        // S9 speaks first, but only inside the unclear segment.
+        var diarizer = new FakeDiarizer(
+            [new PluginSpeakerTurn("S9", 0, 1), new PluginSpeakerTurn("S7", 1, 3), new PluginSpeakerTurn("S3", 3, 5.5), new PluginSpeakerTurn("S7", 5.9, 8)]
+        );
+        PluginTranscriptionSegment[] segments =
+        [
+            new(" Hello there.", 0, 2), new(" Hi, how are you?", 2, 4), new(" I am fine.", 4, 5.5), new(" ", 5.5, 5.8), new(" Good to hear.", 6, 8),
+        ];
+
+        var (result, _, pipeline) = await ProcessAsync(segments, diarizer, labelSpeakers: true);
+
+        Assert.Equal(
+            "[Several speakers] Hello there. Hi, how are you?\n\nSpeaker 1: I am fine.\n\nSpeaker 2: Good to hear.",
+            result.ProcessedText
+        );
+        Assert.Equal([null, null, "Speaker 1", "Speaker 1", "Speaker 2"], result.RawResult.Segments.Select(segment => segment.Speaker));
+        // The mark is not part of what was said, so corrections never see it.
+        pipeline.Verify(
+            p => p.ProcessAsync("Hello there. Hi, how are you?", It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()),
+            Times.Once
+        );
+        Assert.Equal(Loc.Instance["FileTranscription.SpeakerLabelsPartial"], result.SpeakerLabelWarning);
+        Assert.Contains("[Several speakers] Hi, how are you?", SubtitleExporter.ToSrt(result.RawResult.Segments));
+        var vtt = SubtitleExporter.ToWebVtt(result.RawResult.Segments);
+        Assert.Contains("[Several speakers] Hi, how are you?", vtt);
+        Assert.Contains("<v Speaker 1>I am fine.", vtt);
+    }
+
+    [Fact]
+    public async Task LabelSpeakers_WithTwoVoicesInEverySpokenSegment_KeepsTheRegularTranscript()
+    {
+        var diarizer = new FakeDiarizer(
+            [new PluginSpeakerTurn("S1", 0, 1), new PluginSpeakerTurn("S2", 1, 3), new PluginSpeakerTurn("S1", 3, 6)]
+        );
+        PluginTranscriptionSegment[] segments = [new("Hello there. Hi.", 0, 2), new("How are you?", 2, 4), new(" ", 4, 6)];
+        const string text = "Hello there. Hi. How are you?";
+
+        var (result, _, _) = await ProcessAsync(segments, diarizer, labelSpeakers: true, text: text);
+
+        Assert.Equal(text, result.ProcessedText);
+        Assert.All(result.RawResult.Segments, segment => Assert.Null(segment.Speaker));
+        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsMixedVoices"]), result.SpeakerLabelWarning);
+    }
+
+    [Fact]
+    public async Task LabelSpeakers_WithAShortInterjectionInASegment_KeepsTheLabel()
+    {
+        var diarizer = new FakeDiarizer([new PluginSpeakerTurn("S1", 0, 8), new PluginSpeakerTurn("S2", 3, 3.6)]);
+
+        var (result, _, _) = await ProcessAsync([new PluginTranscriptionSegment("Hello there.", 0, 8)], diarizer, labelSpeakers: true, text: "Hello there.");
+
+        Assert.Equal("Speaker 1: Hello there.", result.ProcessedText);
+        Assert.Null(result.SpeakerLabelWarning);
+    }
+
+    [Fact]
+    public async Task LabelSpeakers_WithTwoVoicesInOneSegmentAndWordTimings_SplitsTheSegment()
+    {
+        var diarizer = new FakeDiarizer([new PluginSpeakerTurn("S1", 0, 2.1), new PluginSpeakerTurn("S2", 2.1, 8)]);
+        VocabularyTokenTiming[] words = [new(" Hello", 0.5, 1), new(" there.", 1, 1.5), new(" Hi,", 2.5, 3), new(" you.", 3, 3.5)];
+        const string text = "Hello there. Hi, you.";
+
+        var (result, _, _) = await ProcessAsync([new PluginTranscriptionSegment(text, 0, 8)], diarizer, labelSpeakers: true, words, text);
+
+        Assert.Equal("Speaker 1: Hello there.\n\nSpeaker 2: Hi, you.", result.ProcessedText);
+        Assert.Equal(
+            [new TranscriptionSegment("Hello there.", 0, 1.5) { Speaker = "Speaker 1" }, new TranscriptionSegment("Hi, you.", 2.5, 8) { Speaker = "Speaker 2" }],
+            result.RawResult.Segments
+        );
+        Assert.Null(result.SpeakerLabelWarning);
     }
 
     [Fact]
@@ -167,7 +256,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.Equal(0, diarizer.Samples);
-        Assert.Equal(Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"], result.SpeakerLabelError);
+        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"]), result.SpeakerLabelWarning);
     }
 
     [Fact]
@@ -179,7 +268,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.All(result.RawResult.Segments, segment => Assert.Null(segment.Speaker));
-        Assert.Equal("boom", result.SpeakerLabelError);
+        Assert.Equal(NoLabels("boom"), result.SpeakerLabelWarning);
     }
 
     [Fact]
@@ -191,7 +280,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.Equal(0, diarizer.Samples);
-        Assert.Equal(Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"], result.SpeakerLabelError);
+        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"]), result.SpeakerLabelWarning);
     }
 
     [Fact]
@@ -199,7 +288,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
     {
         var (result, _, _) = await ProcessAsync([], new FakeDiarizer([]), labelSpeakers: true, text: "");
 
-        Assert.Null(result.SpeakerLabelError);
+        Assert.Null(result.SpeakerLabelWarning);
     }
 
     [Fact]
@@ -214,6 +303,8 @@ public sealed class FileTranscriptionSpeakerLabelTests
         Assert.Contains("Nemotron", error.Message);
         Assert.Equal(0, diarizer.Samples);
     }
+
+    private static string NoLabels(string reason) => Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", reason);
 
     private static async Task<(
         FileTranscriptionProcessResult Result,

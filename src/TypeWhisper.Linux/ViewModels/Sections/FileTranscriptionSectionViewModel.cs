@@ -399,7 +399,7 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
                     item.DetectedLanguage = result.RawResult.DetectedLanguage;
                     item.ProcessingTime = result.RawResult.ProcessingTime;
                     item.AudioDuration = result.RawResult.Duration;
-                    item.SpeakerLabelError = result.SpeakerLabelError;
+                    item.SpeakerLabelWarning = result.SpeakerLabelWarning;
                     item.RefreshExportState();
                     SetStatus(item, FileTranscriptionQueueItemStatus.Completed, item.CompletedStatusText());
                 }
@@ -604,9 +604,7 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
                 result.RawResult.Segments,
                 CleanSettingValue(_settings.Current.WatchFolderEngineOverride),
                 CleanSettingValue(_settings.Current.WatchFolderModelOverride),
-                result.SpeakerLabelError is { } labelError
-                    ? Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", labelError)
-                    : null
+                result.SpeakerLabelWarning
             );
         }
         finally

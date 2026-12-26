@@ -46,7 +46,7 @@ public sealed class VocabularyRescoringService : IVocabularyRescoringService
             ? null
             : "engine";
 
-    // Local Parakeet TDT models are the only engines that produce token timings.
+    // Local Parakeet TDT models are the only engines whose token timings the rescorer supports.
     private static bool IsParakeet(string? providerId, string? modelId) =>
         providerId == "sherpa-onnx" && ParakeetModels.IsParakeetTdt(modelId);
 

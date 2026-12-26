@@ -24,10 +24,12 @@ public static class SpeakerAttribution
     /// <param name="segments">The transcript's segments, in any order.</param>
     /// <param name="turns">The diarizer's turns.</param>
     /// <param name="label">Turns a speaker number into its display label.</param>
+    /// <param name="skipMixed">Leaves a segment that <see cref="HoldsSecondVoice" /> without a speaker.</param>
     public static IReadOnlyList<TranscriptionSegment> Label(
         IReadOnlyList<TranscriptionSegment> segments,
         IReadOnlyList<SpeakerTurn> turns,
-        Func<int, string> label
+        Func<int, string> label,
+        bool skipMixed = false
     )
     {
         var valid = turns.Where(turn => turn.End > turn.Start).ToArray();
@@ -36,17 +38,100 @@ public static class SpeakerAttribution
             return segments;
         }
 
-        var voices = segments.Select(segment => VoiceOf(segment, valid)).ToArray();
+        var voices = segments
+            .Select(segment => skipMixed && HoldsSecondVoice(segment, valid) ? null : VoiceOf(segment, valid))
+            .ToArray();
         var numbers = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var index in Enumerable.Range(0, segments.Count).OrderBy(index => segments[index].Start))
         {
-            numbers.TryAdd(voices[index], numbers.Count + 1);
+            if (voices[index] is { } voice)
+            {
+                numbers.TryAdd(voice, numbers.Count + 1);
+            }
         }
 
         return segments
-            .Select((segment, index) => segment with { Speaker = label(numbers[voices[index]]) })
+            .Select((segment, index) => voices[index] is { } voice ? segment with { Speaker = label(numbers[voice]) } : segment)
             .ToArray();
     }
+
+    /// <summary>
+    ///     Carries the speakers of the labelled <paramref name="words" /> over to the segments they
+    ///     spell, splitting a segment wherever the speaker changes. Returns the pieces in time
+    ///     order, or null when the words don't spell the segments one after another.
+    /// </summary>
+    public static IReadOnlyList<TranscriptionSegment>? SplitBySpeaker(
+        IReadOnlyList<TranscriptionSegment> segments,
+        IReadOnlyList<TranscriptionSegment> words
+    )
+    {
+        var pieces = new List<TranscriptionSegment>(segments.Count);
+        var next = 0;
+        foreach (var segment in segments.OrderBy(segment => segment.Start))
+        {
+            var text = Compact(segment.Text);
+            var runs = new List<List<TranscriptionSegment>>();
+            for (var position = 0; position < text.Length; next++)
+            {
+                var word = next < words.Count ? Compact(words[next].Text) : "";
+                if (word.Length == 0 || string.CompareOrdinal(text, position, word, 0, word.Length) != 0)
+                {
+                    return null;
+                }
+
+                position += word.Length;
+                if (runs.Count > 0 && runs[^1][0].Speaker == words[next].Speaker)
+                {
+                    runs[^1].Add(words[next]);
+                }
+                else
+                {
+                    runs.Add([words[next]]);
+                }
+            }
+
+            if (runs.Count < 2)
+            {
+                pieces.Add(runs.Count == 0 ? segment : segment with { Speaker = runs[0][0].Speaker });
+                continue;
+            }
+
+            for (var index = 0; index < runs.Count; index++)
+            {
+                var run = runs[index];
+                var start = index == 0 ? segment.Start : run[0].Start;
+                var end = index == runs.Count - 1 ? segment.End : run[^1].End;
+                // Words can share an audio frame. The piece then ends where the next one starts,
+                // unless that would leave it without any time.
+                if (index < runs.Count - 1 && runs[index + 1][0].Start is var following && following > start)
+                {
+                    end = Math.Min(end, following);
+                }
+
+                pieces.Add(
+                    segment with
+                    {
+                        Text = Join(run.ConvertAll(word => word.Text)),
+                        Start = start,
+                        End = end,
+                        Speaker = run[0].Speaker,
+                    }
+                );
+            }
+        }
+
+        return next == words.Count ? pieces : null;
+    }
+
+    /// <summary>
+    ///     Whether voices other than the segment's longest one speak in it for
+    ///     <see cref="SecondVoiceSeconds" /> or more, so one label would put several people's
+    ///     words under one speaker. Shorter interjections and imprecise segment edges pass.
+    /// </summary>
+    public static bool HoldsSecondVoice(TranscriptionSegment segment, IReadOnlyList<SpeakerTurn> turns) =>
+        Overlaps(segment, turns).Skip(1).Sum(voice => voice.Overlap) >= SecondVoiceSeconds;
+
+    private const double SecondVoiceSeconds = 1;
 
     /// <summary>Joins consecutive segments of the same speaker into paragraphs, in time order.</summary>
     public static IReadOnlyList<SpeakerParagraph> Paragraphs(IReadOnlyList<TranscriptionSegment> segments)
@@ -99,7 +184,8 @@ public static class SpeakerAttribution
     /// <summary>
     ///     Joins timed subword tokens into timed words, for engines that return token timings but
     ///     no segments. A token that starts with a space or the SentencePiece marker (U+2581)
-    ///     starts a word, as does the token after a whitespace-only one.
+    ///     starts a word, as does the token after a whitespace-only one. Chinese and Japanese
+    ///     write no spaces, so there every token does, apart from punctuation.
     /// </summary>
     public static IReadOnlyList<TranscriptionSegment> Words(IReadOnlyList<TranscriptionSegment> tokens)
     {
@@ -114,7 +200,11 @@ public static class SpeakerAttribution
                 continue;
             }
 
-            if (boundary || char.IsWhiteSpace(text[0]))
+            if (
+                boundary
+                || char.IsWhiteSpace(text[0])
+                || (char.IsLetter(text[0]) && IsUnspaced(text[0]) && IsUnspaced(words[^1].Text[^1]))
+            )
             {
                 words.Add(new TranscriptionSegment(text.Trim(), token.Start, token.End));
                 boundary = false;
@@ -209,15 +299,7 @@ public static class SpeakerAttribution
 
     private static string VoiceOf(TranscriptionSegment segment, SpeakerTurn[] turns)
     {
-        var overlaps = turns
-            .GroupBy(turn => turn.Speaker, StringComparer.Ordinal)
-            .Select(group => (
-                Speaker: group.Key,
-                Overlap: group.Sum(turn => Math.Max(0, Math.Min(turn.End, segment.End) - Math.Max(turn.Start, segment.Start)))
-            ))
-            .Where(candidate => candidate.Overlap > 0)
-            .OrderByDescending(candidate => candidate.Overlap)
-            .ToArray();
+        var overlaps = Overlaps(segment, turns);
         if (overlaps.Length > 0)
         {
             return overlaps[0].Speaker;
@@ -230,4 +312,16 @@ public static class SpeakerAttribution
             .First()
             .Speaker;
     }
+
+    // The voices heard in the segment, longest first.
+    private static (string Speaker, double Overlap)[] Overlaps(TranscriptionSegment segment, IEnumerable<SpeakerTurn> turns) =>
+        turns
+            .GroupBy(turn => turn.Speaker, StringComparer.Ordinal)
+            .Select(group => (
+                Speaker: group.Key,
+                Overlap: group.Sum(turn => Math.Max(0, Math.Min(turn.End, segment.End) - Math.Max(turn.Start, segment.Start)))
+            ))
+            .Where(candidate => candidate.Overlap > 0)
+            .OrderByDescending(candidate => candidate.Overlap)
+            .ToArray();
 }

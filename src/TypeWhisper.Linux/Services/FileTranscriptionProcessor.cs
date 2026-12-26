@@ -34,11 +34,11 @@ public sealed record FileTranscriptionProcessProgress(
     string StatusText
 );
 
-/// <param name="SpeakerLabelError">Why a requested speaker labelling left the text unlabelled, else null.</param>
+/// <param name="SpeakerLabelWarning">Says that requested speaker labels are missing, in part or entirely, and why; else null.</param>
 public sealed record FileTranscriptionProcessResult(
     TranscriptionResult RawResult,
     string ProcessedText,
-    string? SpeakerLabelError = null
+    string? SpeakerLabelWarning = null
 );
 
 public sealed class FileTranscriptionProcessor(
@@ -242,12 +242,11 @@ public sealed class FileTranscriptionProcessor(
         // Silence has no words to label.
         if (diarizer is not null && !string.IsNullOrWhiteSpace(pluginResult.Text))
         {
+            var words = SpeakerAttribution.Words(
+                pluginResult.TokenTimings.Select(token => new TranscriptionSegment(token.Text, token.StartSeconds, token.EndSeconds)).ToArray()
+            );
             // Engines without segments, such as Parakeet, still time their tokens; words carry the labels then.
-            var timed = result.Segments.Count > 0
-                ? result.Segments
-                : SpeakerAttribution.Words(
-                    pluginResult.TokenTimings.Select(token => new TranscriptionSegment(token.Text, token.StartSeconds, token.EndSeconds)).ToArray()
-                );
+            var timed = result.Segments.Count > 0 ? result.Segments : words;
             if (timed.Count == 0)
             {
                 Trace.WriteLine("[FileTranscription] No speaker labels: the engine reported no segment or token timing.");
@@ -269,7 +268,12 @@ public sealed class FileTranscriptionProcessor(
                 IReadOnlyList<TranscriptionSegment>? labelled = null;
                 try
                 {
-                    labelled = await LabelSpeakersAsync(diarizer, timed, result.DetectedLanguage, wav, cancellationToken);
+                    labelled = await LabelSpeakersAsync(diarizer, result.Segments, words, result.DetectedLanguage, wav, cancellationToken);
+                    if (labelled is null)
+                    {
+                        Trace.WriteLine("[FileTranscription] No speaker labels: every segment holds several voices and none has word timing.");
+                        speakerLabelError = Loc.Instance["FileTranscription.SpeakerLabelsMixedVoices"];
+                    }
                 }
                 // A failed diarization must not throw away the finished transcription.
                 catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -290,9 +294,23 @@ public sealed class FileTranscriptionProcessor(
                             rescoreReplacements.Select(replacement => (replacement.Start, replacement.Length, replacement.Term)).ToArray()
                         )
                         : null;
+                    string? partialWarning = null;
                     if (result.Segments.Count > 0)
                     {
-                        result = result with { Segments = labelled };
+                        // The mark keeps an unlabelled cue from reading as the previous speaker's.
+                        var mark = Loc.Instance["FileTranscription.SeveralSpeakers"];
+                        result = result with
+                        {
+                            Segments = labelled
+                                .Select(segment => IsUnlabelled(segment) ? segment with { Text = $"{mark} {segment.Text.Trim()}" } : segment)
+                                .ToArray(),
+                        };
+                        var unlabelled = labelled.Count(IsUnlabelled);
+                        if (unlabelled > 0)
+                        {
+                            Trace.WriteLine($"[FileTranscription] {unlabelled} of {labelled.Count} segments hold several voices and have no speaker label.");
+                            partialWarning = Loc.Instance["FileTranscription.SpeakerLabelsPartial"];
+                        }
                     }
 
                     var speakerOptions = refined is not null
@@ -303,7 +321,8 @@ public sealed class FileTranscriptionProcessor(
                         };
                     return new FileTranscriptionProcessResult(
                         result,
-                        await SpeakerTranscriptAsync(refined ?? labelled, speakerOptions, cancellationToken)
+                        await SpeakerTranscriptAsync(refined ?? labelled, speakerOptions, cancellationToken),
+                        partialWarning
                     );
                 }
 
@@ -317,13 +336,22 @@ public sealed class FileTranscriptionProcessor(
             cancellationToken
         );
 
-        return new FileTranscriptionProcessResult(result, pipelineResult.Text, speakerLabelError);
+        return new FileTranscriptionProcessResult(
+            result,
+            pipelineResult.Text,
+            speakerLabelError is null ? null : Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", speakerLabelError)
+        );
     }
 
+    private static bool IsUnlabelled(TranscriptionSegment segment) =>
+        segment.Speaker is null && !string.IsNullOrWhiteSpace(segment.Text);
+
     // Runs after the transcription lease ends, so a dictation can load its model meanwhile.
-    private static async Task<IReadOnlyList<TranscriptionSegment>> LabelSpeakersAsync(
+    // A segment that holds several voices and has no word timing to split it stays unlabelled; null when all do.
+    private static async Task<IReadOnlyList<TranscriptionSegment>?> LabelSpeakersAsync(
         IAudioDiarizationProvider diarizer,
-        IReadOnlyList<TranscriptionSegment> timed,
+        IReadOnlyList<TranscriptionSegment> segments,
+        IReadOnlyList<TranscriptionSegment> words,
         string? language,
         byte[] wav,
         CancellationToken cancellationToken
@@ -340,9 +368,29 @@ public sealed class FileTranscriptionProcessor(
             .Turns.Select(turn => new SpeakerTurn(turn.SpeakerLabel, turn.Start, turn.End))
             .ToArray();
         return await Task.Run(
-            () => SpeakerAttribution.Label(timed, turns, number => Loc.Instance.GetString("FileTranscription.SpeakerLabel", number)),
+            () =>
+            {
+                var labelledWords = Label(words);
+                if (segments.Count == 0)
+                {
+                    return labelledWords;
+                }
+
+                if (SpeakerAttribution.SplitBySpeaker(segments, labelledWords) is { } split)
+                {
+                    return split;
+                }
+
+                var spoken = segments.Where(segment => !string.IsNullOrWhiteSpace(segment.Text));
+                return spoken.All(segment => SpeakerAttribution.HoldsSecondVoice(segment, turns))
+                    ? null
+                    : Label(segments, skipMixed: true);
+            },
             cancellationToken
         );
+
+        IReadOnlyList<TranscriptionSegment> Label(IReadOnlyList<TranscriptionSegment> pieces, bool skipMixed = false) =>
+            SpeakerAttribution.Label(pieces, turns, number => Loc.Instance.GetString("FileTranscription.SpeakerLabel", number), skipMixed);
     }
 
     private IAudioDiarizationProvider RequireDiarizer() =>
@@ -363,7 +411,11 @@ public sealed class FileTranscriptionProcessor(
             var text = (await pipeline.ProcessAsync(paragraph.Text, pipelineOptions, cancellationToken)).Text.Trim();
             if (text.Length > 0)
             {
-                paragraphs.Add(paragraph.Speaker is null ? text : $"{paragraph.Speaker}: {text}");
+                paragraphs.Add(
+                    paragraph.Speaker is null
+                        ? $"{Loc.Instance["FileTranscription.SeveralSpeakers"]} {text}"
+                        : $"{paragraph.Speaker}: {text}"
+                );
             }
         }
 

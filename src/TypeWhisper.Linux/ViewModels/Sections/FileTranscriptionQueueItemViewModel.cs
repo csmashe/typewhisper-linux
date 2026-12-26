@@ -109,15 +109,13 @@ public sealed partial class FileTranscriptionQueueItemViewModel : ObservableObje
         }
     }
 
-    /// <summary>Why the finished transcript has no requested speaker labels, or null.</summary>
-    public string? SpeakerLabelError { get; set; }
+    /// <summary>Says that the finished transcript lacks requested speaker labels, in part or entirely, or null.</summary>
+    public string? SpeakerLabelWarning { get; set; }
 
     internal string CompletedStatusText()
     {
         var done = Loc.Instance.GetString("FileTranscription.DoneIn", ProcessingTime, AudioDuration);
-        return SpeakerLabelError is null
-            ? done
-            : done + " " + Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", SpeakerLabelError);
+        return SpeakerLabelWarning is null ? done : done + " " + SpeakerLabelWarning;
     }
 
     partial void OnStatusChanged(FileTranscriptionQueueItemStatus value)

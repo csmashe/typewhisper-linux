@@ -4,7 +4,10 @@ Local speaker diarization: tells who spoke when in a recording, for up to 8 spea
 `IAudioDiarizationProvider`, which File Transcription uses for **Label speakers**: each transcript segment gets the
 speaker whose turns overlap it most (or, for engines such as Parakeet that return token timings but no segments,
 each word does), the transcript is written as one paragraph per speaker, and SRT and VTT exports carry the label
-(`Speaker 1: …`, `<v Speaker 1>…`) when the engine returns segments. The audio never leaves the computer.
+(`Speaker 1: …`, `<v Speaker 1>…`) when the engine returns segments. A segment in which the speaker changes is split
+at that point when the engine also times its words, as GigaAM does. Without word timing, a segment in which other
+voices speak for a second or more gets no speaker: it is marked `[Several speakers]`, a warning is shown, and a watch
+folder keeps the recording. The audio never leaves the computer.
 
 ## Model
 
