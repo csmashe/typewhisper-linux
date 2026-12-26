@@ -1,0 +1,16 @@
+{
+  "Settings.ApiKey": "API-Schlüssel",
+  "Settings.ApiKeyDescription": "Einen Schlüssel erstellst du auf fish.audio unter API Keys. Fish Audio rechnet die Transkription über dein API-Guthaben ab.",
+  "Settings.TranscriptionMode": "Transkription",
+  "Settings.TranscriptionModeDescription": "Live streamt Diktate an Transcribe Stream 2, während du sprichst, und zeigt eine Live-Vorschau; der fertige Text ist meist einen Sekundenbruchteil nach dem Stoppen da. Aufnahmen, Dateien und Diktate ohne Vorschau gehen an Transcribe 2 Pro, wenn sie enden. Nach der Aufnahme sendet jede Aufnahme an Transcribe 2 Pro, wenn du stoppst, und streamt nicht an Fish Audio.",
+  "Settings.ModeLive": "Live",
+  "Settings.ModeBatch": "Nach der Aufnahme",
+  "Settings.EnterApiKey": "Gib zuerst einen API-Schlüssel ein.",
+  "Settings.ApiKeyValid": "API-Schlüssel ist gültig.",
+  "Settings.ApiKeyInvalid": "Fish Audio hat den API-Schlüssel abgelehnt.",
+  "Settings.ApiKeyNoSpeechScope": "Dieser API-Schlüssel darf keine Spracherkennung nutzen. Gib ihm auf fish.audio den Bereich stt:write.",
+  "Settings.CheckFailed": "Der API-Schlüssel konnte nicht geprüft werden: {0}",
+  "Settings.NotConfigured": "Richte zuerst einen Fish-Audio-API-Schlüssel ein.",
+  "Manifest.Name": "Fish Audio",
+  "Manifest.Description": "Cloud-Transkription mit Fish Audio: Transcribe 2 Pro für Aufnahmen und Dateien, Transcribe Stream 2 für Live-Diktate, in 29 Sprachen mit Wörterbuchbegriffen. Erfordert einen API-Schlüssel von Fish Audio."
+}

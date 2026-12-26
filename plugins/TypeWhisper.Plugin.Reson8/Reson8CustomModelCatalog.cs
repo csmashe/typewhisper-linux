@@ -74,6 +74,8 @@ public sealed partial class Reson8Plugin
             return Loc.L("Settings.InvalidApiKeyCharacters");
         if (!IsValidBaseUrl(connection.BaseUrl))
             return Loc.L("Settings.InvalidBaseUrl");
+        if (!IsSecureServer(new Uri(connection.BaseUrl)))
+            return Loc.L("Settings.InsecureBaseUrl");
         return IsValidHeaderName(connection.AuthHeader) ? null : Loc.L("Settings.InvalidAuthHeader");
     }
 

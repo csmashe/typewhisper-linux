@@ -24,6 +24,14 @@ internal sealed class Reson8StreamingSession : IStreamingSession, IStreamingSess
 
     private const int MaxRejectionReasonLength = 300;
 
+    // A followed redirect keeps a custom key header (only Authorization is dropped), so a local
+    // server could pass the key on to another computer over plain ws://.
+    private static readonly HttpMessageInvoker s_handshakeInvoker = CreateHandshakeInvoker(useProxy: true);
+    private static readonly HttpMessageInvoker s_localHandshakeInvoker = CreateHandshakeInvoker(useProxy: false);
+
+    private static HttpMessageInvoker CreateHandshakeInvoker(bool useProxy) =>
+        new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = useProxy });
+
     private readonly WebSocketSessionPump _pump;
 
     private Reson8StreamingSession(WebSocketSessionPump pump)
@@ -52,6 +60,7 @@ internal sealed class Reson8StreamingSession : IStreamingSession, IStreamingSess
     {
         var adapter = new Reson8WebSocketAdapter(apiKey, baseUrl, authHeader, modelId, language, phrases, options);
         var connection = await adapter.GetConnectionOptionsAsync(ct);
+        Reson8Plugin.EnsureSecureServer(connection.Uri);
 
         // Connected here, not by the pump: only the socket exposes a refused upgrade's X-Error-Message.
         var ws = new ClientWebSocket();
@@ -60,9 +69,8 @@ internal sealed class Reson8StreamingSession : IStreamingSession, IStreamingSess
             foreach (var (name, value) in connection.Headers ?? new Dictionary<string, string>())
                 ws.Options.SetRequestHeader(name, value);
             ws.Options.CollectHttpResponseDetails = true;
-            if (LoopbackEndpoint.IsLoopback(new UriBuilder(connection.Uri) { Scheme = Uri.UriSchemeHttp }.Uri))
-                ws.Options.Proxy = null;
-            await ws.ConnectAsync(connection.Uri, ct);
+            var loopback = LoopbackEndpoint.IsLoopback(new UriBuilder(connection.Uri) { Scheme = Uri.UriSchemeHttp }.Uri);
+            await ws.ConnectAsync(connection.Uri, loopback ? s_localHandshakeInvoker : s_handshakeInvoker, ct);
         }
         catch (WebSocketException ex) when (RejectionOf((int)ws.HttpStatusCode, ws.HttpResponseHeaders, ex) is { } rejection)
         {

@@ -414,17 +414,20 @@ public sealed class LocalDataExportServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Legacy_plain_text_webhook_headers_are_removed()
+    public async Task Legacy_plain_text_webhook_headers_and_urls_are_removed()
     {
         Write(
             "PluginData/com.typewhisper.webhook/webhooks.json",
-            """[{"name":"Hook","url":"https://example.invalid/hook","headers":{"Authorization":"Bearer plain"}}]"""
+            """[{"name":"Hook","url":"https://example.invalid/hook/private-token","headers":{"Authorization":"Bearer plain"}},"""
+                + """{"name":"Moved","url":"","urlSecretReference":"webhook-url:1:2"}]"""
         );
 
         await Export(includeRecordings: true);
 
         var webhooks = ReadEntries()["data/PluginData/com.typewhisper.webhook/webhooks.json"];
-        Assert.Contains("https://example.invalid/hook", webhooks);
+        Assert.Contains("\"name\": \"Hook\"", webhooks);
+        Assert.Contains("webhook-url:1:2", webhooks);
+        Assert.DoesNotContain("private-token", webhooks);
         Assert.DoesNotContain("Bearer plain", webhooks);
     }
 

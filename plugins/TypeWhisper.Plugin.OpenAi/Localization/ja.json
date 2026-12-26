@@ -35,6 +35,8 @@
   "Settings.VoiceDescription": "OpenAIの音声合成の音声を選択します。",
   "Settings.VoiceInstructions": "音声の指示",
   "Settings.VoiceInstructionsDescription": "任意。音声合成の音声に適用するスタイルの指示です。",
+  "Settings.VoiceNoLongerAvailable": "{0}(利用できなくなりました)",
+  "Settings.VoiceRetired": "OpenAI は {0} の音声を提供しなくなりました。別の音声を選択してください。",
   "Settings.Optional": "任意",
   "Settings.ForgetChatGptLogin": "ChatGPTログインを削除",
   "Settings.ForgetChatGptLoginDescription": "オンにすると、次回の検証時に保存されたChatGPTログインが削除されます。",
