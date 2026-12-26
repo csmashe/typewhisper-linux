@@ -1,6 +1,6 @@
 {
   "Settings.Webhooks": "Webhooks",
-  "Settings.WebhooksDescription": "Endpoints HTTP que reciben una notificación cuando se completa una transcripción. Cada transcripción tiene 10 segundos para llegar a todos los webhooks. Un webhook se reintenta una vez, solo si falló la conexión o respondió HTTP 429 o 503. No se siguen las redirecciones.",
+  "Settings.WebhooksDescription": "Endpoints HTTP que reciben una notificación cuando se completa una transcripción. Cada webhook tiene 10 segundos para aceptar una transcripción. Un webhook se reintenta una vez, solo si falló la conexión o respondió HTTP 429 o 503. No se siguen las redirecciones.",
   "Settings.Name": "Nombre",
   "Settings.Url": "URL",
   "Settings.Method": "Método",
@@ -43,6 +43,8 @@
   "Outcome.ConnectionFailed": "No se pudo conectar.",
   "Outcome.HeaderSecretUnavailable": "Un valor de encabezado guardado no está disponible; vuelve a introducirlo.",
   "Outcome.Failed": "La solicitud falló.",
+  "Outcome.QueueFull": "No enviado: ya había demasiados textos en espera para este webhook.",
+  "Outcome.NotDelivered": "Sin entregar antes de que se cerrara TypeWhisper o se desactivara el plugin. Textos: {0}.",
   "Manifest.Name": "Webhook",
   "Manifest.Description": "Envía notificaciones de eventos a una URL de webhook"
 }
