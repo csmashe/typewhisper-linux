@@ -20,7 +20,7 @@
             <TextBlock x:Name="MessageTextBlock"
                        TextWrapping="Wrap"
                        MaxWidth="380"
-                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                       Foreground="{DynamicResource TwTextMutedBrush}" />
             <CheckBox x:Name="AcknowledgementCheckBox"
                       IsVisible="False"
                       IsCheckedChanged="AcknowledgementCheckBox_OnIsCheckedChanged" />

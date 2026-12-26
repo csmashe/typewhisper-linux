@@ -20,7 +20,7 @@
                                FontSize="18"
                                FontWeight="SemiBold" />
                     <TextBlock Text="{Binding SelectedProfileSummary}"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Foreground="{DynamicResource TwTextMutedBrush}"
                                TextWrapping="Wrap" />
                 </StackPanel>
                 <Border Grid.Column="1"
@@ -38,7 +38,7 @@
                        Text="{loc:Str ProfilesContext.SelectProfileFirst}"
                        Margin="0,0,0,14"
                        TextWrapping="Wrap"
-                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                       Foreground="{DynamicResource TwTextMutedBrush}"
                        IsVisible="{Binding ShowLiveContextProfileHint}" />
 
             <Border Grid.Row="2"
@@ -51,7 +51,7 @@
                         <TextBlock Text="{loc:Str ProfilesContext.CurrentApp}" FontWeight="SemiBold" />
                         <TextBlock Text="{Binding CurrentProcessName}" />
                         <TextBlock Text="{Binding CurrentWindowTitle}"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    TextWrapping="Wrap"
                                    IsVisible="{Binding HasCurrentWindowTitle}" />
                     </StackPanel>
@@ -76,11 +76,11 @@
                         <!-- Window title is shown here too as context for which
                              browser tab/page the URL was extracted from. -->
                         <TextBlock Text="{Binding CurrentWindowTitle}"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    TextWrapping="Wrap"
                                    IsVisible="{Binding HasCurrentWindowTitle}" />
                         <TextBlock Text="{loc:Str ProfilesContext.NoBrowserUrl}"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    IsVisible="{Binding ShowNoBrowserUrlHint}" />
                     </StackPanel>
                     <Button Grid.Column="1"
