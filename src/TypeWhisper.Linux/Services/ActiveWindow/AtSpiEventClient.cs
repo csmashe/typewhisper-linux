@@ -711,9 +711,13 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         try
         {
             var characterCount = await GetCharacterCountAsync(conn, element).ConfigureAwait(false);
-            if (characterCount <= 0)
+            switch (characterCount)
             {
-                return null;
+                case < 0:
+                    return null;
+                // An emptied field (a chat box after Enter sent it) is readable and holds no text.
+                case 0:
+                    return "";
             }
 
             var end = Math.Min(characterCount, maxLength);

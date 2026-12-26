@@ -5,7 +5,9 @@
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using TypeWhisper.Plugins.Shared.Cuda;
 using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
@@ -23,7 +25,7 @@ internal sealed record WhisperCppTranscriptionSegment(
     float NoSpeechProbability
 );
 
-public sealed class WhisperCppPlugin
+public sealed partial class WhisperCppPlugin
     : ITranscriptionEnginePlugin,
         ITranscriptionLanguageSelectionCapabilities,
         IPluginSettingsProvider,
@@ -33,161 +35,193 @@ public sealed class WhisperCppPlugin
     private const float DefaultNoSpeechThreshold = 0.6f;
     // Below this the host's WhisperHallucinationFilter treats a transcript as confident speech.
     private const float ConfidentSpeechNoSpeechProbability = 0.3f;
+    // Downloads use this fixed revision of the whisper.net model repository, so the sizes and
+    // SHA-256 values below describe the served files. Each download is verified before it is published.
+    // https://huggingface.co/sandrohanea/whisper.net/tree/a28c1f379c0359332f8d101184249cba28b1ff53
+    internal const string ModelRevision = "a28c1f379c0359332f8d101184249cba28b1ff53";
     private static readonly IReadOnlyList<ModelDefinition> s_models =
     [
         new(
             "tiny",
             "Tiny",
             GgmlType.Tiny,
-            QuantizationType.NoQuantization,
             "ggml-tiny.bin",
             "~75 MB",
             75,
             99,
-            false
+            false,
+            77691713,
+            "classic/ggml-tiny.bin",
+            "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"
         ),
         new(
             "tiny.en",
             "Tiny (English)",
             GgmlType.TinyEn,
-            QuantizationType.NoQuantization,
             "ggml-tiny.en.bin",
             "~75 MB",
             75,
             1,
-            false
+            false,
+            77704715,
+            "classic/ggml-tiny.en.bin",
+            "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"
         ),
         new(
             "tiny-q5_0",
             "Tiny (Q5_0)",
             GgmlType.Tiny,
-            QuantizationType.Q5_0,
             "ggml-tiny-q5_0.bin",
             "~31 MB",
             31,
             99,
-            false
+            false,
+            29875721,
+            "q5_0/ggml-tiny.bin",
+            "bf65504605bf1b8c7775b641aae82990010ea27d589e3b84ac82592cbdd38ed0"
         ),
         new(
             "base",
             "Base",
             GgmlType.Base,
-            QuantizationType.NoQuantization,
             "ggml-base.bin",
             "~142 MB",
             142,
             99,
-            true
+            true,
+            147951465,
+            "classic/ggml-base.bin",
+            "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"
         ),
         new(
             "base.en",
             "Base (English)",
             GgmlType.BaseEn,
-            QuantizationType.NoQuantization,
             "ggml-base.en.bin",
             "~142 MB",
             142,
             1,
-            false
+            false,
+            147964211,
+            "classic/ggml-base.en.bin",
+            "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"
         ),
         new(
             "base-q5_0",
             "Base (Q5_0)",
             GgmlType.Base,
-            QuantizationType.Q5_0,
             "ggml-base-q5_0.bin",
             "~57 MB",
             57,
             99,
-            false
+            false,
+            55295433,
+            "q5_0/ggml-base.bin",
+            "0238cb211a43e8ec0c64c0c4f98d4dbd22682579fa2ab20b49f083c529e7d1f3"
         ),
         new(
             "small",
             "Small",
             GgmlType.Small,
-            QuantizationType.NoQuantization,
             "ggml-small.bin",
             "~466 MB",
             466,
             99,
-            false
+            false,
+            487601967,
+            "classic/ggml-small.bin",
+            "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"
         ),
         new(
             "small.en",
             "Small (English)",
             GgmlType.SmallEn,
-            QuantizationType.NoQuantization,
             "ggml-small.en.bin",
             "~466 MB",
             466,
             1,
-            false
+            false,
+            487614201,
+            "classic/ggml-small.en.bin",
+            "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d"
         ),
         new(
             "small-q5_0",
             "Small (Q5_0)",
             GgmlType.Small,
-            QuantizationType.Q5_0,
             "ggml-small-q5_0.bin",
             "~182 MB",
             182,
             99,
-            false
+            false,
+            175209663,
+            "q5_0/ggml-small.bin",
+            "23ad5215d37677f8eb8cbc41b4d0d4e451229f811be5206ff116dd9337eba748"
         ),
         new(
             "medium",
             "Medium",
             GgmlType.Medium,
-            QuantizationType.NoQuantization,
             "ggml-medium.bin",
             "~1.5 GB",
             1530,
             99,
-            false
+            false,
+            1533763059,
+            "classic/ggml-medium.bin",
+            "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208"
         ),
         new(
             "medium.en",
             "Medium (English)",
             GgmlType.MediumEn,
-            QuantizationType.NoQuantization,
             "ggml-medium.en.bin",
             "~1.5 GB",
             1530,
             1,
-            false
+            false,
+            1533774781,
+            "classic/ggml-medium.en.bin",
+            "cc37e93478338ec7700281a7ac30a10128929eb8f427dda2e865faa8f6da4356"
         ),
         new(
             "medium-q5_0",
             "Medium (Q5_0)",
             GgmlType.Medium,
-            QuantizationType.Q5_0,
             "ggml-medium-q5_0.bin",
             "~601 MB",
             601,
             99,
-            false
+            false,
+            539212467,
+            "q5_0/ggml-medium.bin",
+            "22f1cfcb5cd29dcb9728c459ccf449ee9da4015008d784070627d41de364f0db"
         ),
         new(
             "large-v3-turbo",
             "Large V3 Turbo",
             GgmlType.LargeV3Turbo,
-            QuantizationType.NoQuantization,
             "ggml-large-v3-turbo.bin",
             "~1.6 GB",
             1620,
             100,
-            false
+            false,
+            1624555275,
+            "classic/ggml-large-v3-turbo.bin",
+            "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
         ),
         new(
             "large-v3-turbo-q5_0",
             "Large V3 Turbo (Q5_0)",
             GgmlType.LargeV3Turbo,
-            QuantizationType.Q5_0,
             "ggml-large-v3-turbo-q5_0.bin",
             "~684 MB",
             684,
             100,
-            false
+            false,
+            574041195,
+            "q5_0/ggml-large-v3-turbo.bin",
+            "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
         ),
         // Full large-v3 (32-layer decoder, not turbo's distilled 4-layer) garbles
         // far less on short cue words; fits a 1070's 8 GB VRAM under NVIDIA CUDA.
@@ -195,23 +229,27 @@ public sealed class WhisperCppPlugin
             "large-v3",
             "Large V3",
             GgmlType.LargeV3,
-            QuantizationType.NoQuantization,
             "ggml-large-v3.bin",
             "~3.1 GB",
             3095,
             100,
-            false
+            false,
+            3095033483,
+            "classic/ggml-large-v3.bin",
+            "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2"
         ),
         new(
             "large-v3-q5_0",
             "Large V3 (Q5_0)",
             GgmlType.LargeV3,
-            QuantizationType.Q5_0,
             "ggml-large-v3-q5_0.bin",
             "~1.1 GB",
             1081,
             100,
-            false
+            false,
+            1081140203,
+            "q5_0/ggml-large-v3.bin",
+            "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1"
         ),
     ];
 
@@ -220,12 +258,9 @@ public sealed class WhisperCppPlugin
     private readonly SemaphoreSlim _downloadGate = new(1, 1);
     private CancellationTokenSource _downloadLifetime = new();
 
-    // Drives the on-demand CUDA runtime downloads (cudart/cuBLAS wheels + the ~167 MB
-    // whisper CUDA nupkg). HttpClient.Timeout bounds the WHOLE request including the
-    // streamed body, so a short ceiling would cancel these multi-hundred-MB fetches
-    // mid-stream; use a generous 2 h ceiling and rely on the per-call token for
-    // cancellation. ConnectTimeout bounds a socket that never establishes, and
-    // ResilientDownloader's idle watchdog bounds a half-open socket mid-body to seconds.
+    // Drives the model downloads and the on-demand CUDA runtime downloads. They read the body
+    // after the headers arrive (ResponseHeadersRead), where Timeout no longer applies, so each file
+    // download stops on silence itself: ResilientDownloader for CUDA, DownloadStallLimit for models.
     private readonly HttpClient _httpClient =
         new(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(30) })
         {
@@ -383,6 +418,7 @@ public sealed class WhisperCppPlugin
         // on it), not only after a download has been attempted. Both are cheap to build;
         // fakes that tests injected before are kept.
         ResolveGpuRuntimes(host);
+        DeleteAbandonedPartialFiles(Path.Join(host.PluginAssetDirectory, "Models"));
 
         host.Log(PluginLogLevel.Info, "Activated");
         return Task.CompletedTask;
@@ -559,6 +595,9 @@ public sealed class WhisperCppPlugin
                 return;
             }
 
+            // Before the space check, because leftovers take up the space this download needs.
+            DeleteAbandonedPartialFiles(modelDirectory);
+
             // The ggml stream exposes no length, so check against the catalog size.
             var spaceDescription = $"the {model.DisplayName} model";
             DownloadSpace.EnsureAvailable(
@@ -575,21 +614,15 @@ public sealed class WhisperCppPlugin
 
             try
             {
-                await using var modelStream = await WhisperGgmlDownloader.Default.GetGgmlModelAsync(
-                    model.Type,
-                    model.Quantization,
+                await using var modelStream = await WithStallLimitAsync(
+                    token => (OpenModelDownloadAsync ?? OpenPinnedModelAsync)(GetModelDownloadUri(modelId), token),
                     ct
                 );
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
 
                 var buffer = new byte[81920];
                 long bytesCopied = 0;
-                // The download stream isn't seekable, so its Length is unavailable;
-                // fall back to the model's known size as the denominator so the
-                // progress bar grows instead of jumping 0% → 100%. Report(1.0)
-                // below snaps it to exactly 100% regardless of estimate drift.
-                var totalBytes = modelStream.CanSeek
-                    ? modelStream.Length
-                    : model.EstimatedSizeMB * 1024L * 1024L;
+                var (totalBytes, expectedSha256) = ExpectedModelArtifact(modelId);
 
                 await using (
                     var fileStream = new FileStream(
@@ -604,19 +637,33 @@ public sealed class WhisperCppPlugin
                 {
                     while (true)
                     {
-                        var read = await modelStream.ReadAsync(buffer, ct);
+                        var read = await WithStallLimitAsync(
+                            token => modelStream.ReadAsync(buffer, token).AsTask(),
+                            ct
+                        );
                         if (read == 0)
                             break;
+                        if (bytesCopied > totalBytes - read)
+                            throw new InvalidDataException(
+                                "The model download is larger than expected. Please retry the download."
+                            );
 
                         await fileStream.WriteAsync(buffer.AsMemory(0, read), ct);
+                        hash.AppendData(buffer, 0, read);
                         bytesCopied += read;
 
-                        if (totalBytes > 0)
-                            progress?.Report(Math.Min(1.0, (double)bytesCopied / totalBytes));
+                        progress?.Report((double)bytesCopied / totalBytes);
                     }
 
                     await fileStream.FlushAsync(ct);
                 }
+
+                ValidateModelDownload(
+                    bytesCopied,
+                    hash.GetHashAndReset(),
+                    totalBytes,
+                    expectedSha256
+                );
 
                 // Atomic on the same filesystem: a crash between delete and move
                 // would otherwise leave no model in place. Move(overwrite: true)
@@ -639,6 +686,74 @@ public sealed class WhisperCppPlugin
         finally
         {
             _downloadGate.Release();
+        }
+    }
+
+    /// <summary>Limits one wait for the server, so slow disk writes don't count as a stall.</summary>
+    private async Task<T> WithStallLimitAsync<T>(Func<CancellationToken, Task<T>> receive, CancellationToken ct)
+    {
+        using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var received = receive(stall.Token);
+        try
+        {
+            return await received.WaitAsync(DownloadStallLimit, CancellationToken.None);
+        }
+        catch (TimeoutException ex)
+        {
+            if (received.IsCompleted)
+                return await received;
+
+            // Canceling can close the connection, so only do it once the wait has counted as a stall.
+            await stall.CancelAsync();
+            await ((Task)received).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            // ReSharper disable once MergeIntoPattern -- a pattern may read Result first, which throws after a cancellation.
+            if (received.IsCompletedSuccessfully && received.Result is IAsyncDisposable lateResponse)
+                await lateResponse.DisposeAsync();
+            ct.ThrowIfCancellationRequested();
+            throw new TimeoutException(DownloadStalledMessage(), ex);
+        }
+    }
+
+    private string DownloadStalledMessage()
+    {
+        var seconds = DownloadStallLimit.TotalSeconds;
+        return Loc is null
+            ? $"The server sent no data for {seconds} seconds, so the model download was stopped. Please retry the download."
+            : Loc.L("Errors.DownloadStalled", seconds);
+    }
+
+    internal static Uri GetModelDownloadUri(string modelId) =>
+        new($"https://huggingface.co/sandrohanea/whisper.net/resolve/{ModelRevision}/{GetModel(modelId).RemotePath}");
+
+    // ReSharper disable ParameterOnlyUsedForPreconditionCheck.Global -- this method is the download's size and hash check.
+    internal static void ValidateModelDownload(long actualBytes, byte[] actualSha256, long expectedBytes, string expectedSha256)
+    {
+        if (actualBytes != expectedBytes)
+            throw new InvalidDataException(
+                "The model download is incomplete. Please retry the download."
+            );
+        if (!Convert.ToHexString(actualSha256).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(
+                "The model download failed its integrity check. Please retry the download."
+            );
+    }
+    // ReSharper restore ParameterOnlyUsedForPreconditionCheck.Global
+
+    private async Task<Stream> OpenPinnedModelAsync(Uri uri, CancellationToken ct)
+    {
+        var response = await _httpClient
+            .GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
+        try
+        {
+            response.EnsureSuccessStatusCode();
+            // Disposing the content stream releases the connection.
+            return await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
         }
     }
 
@@ -1525,6 +1640,14 @@ public sealed class WhisperCppPlugin
     // Test seam: free-space probe for model downloads (null = the real filesystem).
     internal Func<string, long?>? SpaceProbe { get; set; }
 
+    internal Func<Uri, CancellationToken, Task<Stream>>? OpenModelDownloadAsync { get; set; }
+
+    // How long a model download may wait for the server's response or its next bytes.
+    internal TimeSpan DownloadStallLimit { get; set; } = TimeSpan.FromSeconds(60);
+
+    internal Func<string, (long Bytes, string Sha256)> ExpectedModelArtifact { get; set; } =
+        modelId => (GetModel(modelId).ExpectedSizeBytes, GetModel(modelId).Sha256);
+
     // Test seam: pre-seed the CUDA provisioner + installer with fakes before ActivateAsync
     // (whose ??= lazy-create then skips), so the LoadModelAsync provisioning/fallback state
     // machine can be driven without a network or GPU.
@@ -1652,6 +1775,62 @@ public sealed class WhisperCppPlugin
         _ => "CPU",
     };
 
+    // A killed app never reaches the download's own cleanup.
+    private void DeleteAbandonedPartialFiles(string modelDirectory)
+    {
+        try
+        {
+            if (!Directory.Exists(modelDirectory))
+                return;
+
+            var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (var path in Directory.EnumerateFiles(modelDirectory, "*.tmp", options))
+                if (IsPartialFileName(Path.GetFileName(path)))
+                    TryDeleteAbandonedPartialFile(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _host?.Log(PluginLogLevel.Warning, $"Could not look for abandoned model downloads: {ex.Message}");
+        }
+    }
+
+    // <model file>.<id>.tmp, with the id as Guid.NewGuid() and the "N" format write it.
+    [GeneratedRegex(@"^(.+)\.[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\.tmp\z")]
+    private static partial Regex PartialFileNameRegex();
+
+    private static bool IsPartialFileName(string name) =>
+        PartialFileNameRegex().Match(name) is { Success: true } match
+        && s_models.Any(model => model.FileName == match.Groups[1].Value);
+
+    // Another running copy may be downloading. It locks its file, except for a moment before the first
+    // write and before the final rename, so a file must also have been untouched for this long.
+    private static readonly TimeSpan s_abandonedAfter = TimeSpan.FromDays(1);
+
+    private static bool IsRecent(DateTime lastWriteUtc) => DateTime.UtcNow - lastWriteUtc < s_abandonedAfter;
+
+    private void TryDeleteAbandonedPartialFile(string path)
+    {
+        try
+        {
+            // Checked before opening: the open itself could make another copy's new download fail.
+            if (IsRecent(File.GetLastWriteTimeUtc(path)))
+                return;
+
+            // Fails while any process still downloads into the file.
+            using var partial = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None);
+            // A stalled download may have resumed and finished since the first check.
+            if (IsRecent(File.GetLastWriteTimeUtc(partial.SafeFileHandle)))
+                return;
+
+            File.Delete(path);
+            _host?.Log(PluginLogLevel.Info, $"Removed abandoned model download {Path.GetFileName(path)}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // In use or not deletable; the next start or download tries again.
+        }
+    }
+
     private static void TryDeleteFile(string path)
     {
         try
@@ -1669,12 +1848,14 @@ public sealed class WhisperCppPlugin
         string Id,
         string DisplayName,
         GgmlType Type,
-        QuantizationType Quantization,
         string FileName,
         string SizeDescription,
         // ReSharper disable once InconsistentNaming -- MB (megabyte) is the correct unit; the suggested Mb means megabit.
         long EstimatedSizeMB,
         int LanguageCount,
-        bool IsRecommended
+        bool IsRecommended,
+        long ExpectedSizeBytes,
+        string RemotePath,
+        string Sha256
     );
 }
