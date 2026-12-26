@@ -92,9 +92,9 @@ public interface IAtSpiEventClient
 
     /// <summary>
     ///     One-shot read of an element's text via org.a11y.atspi.Text, clamped to
-    ///     <paramref name="maxLength" /> characters. Returns <c>null</c> when the
-    ///     element does not expose readable text (e.g. Electron, terminals) or the
-    ///     read fails.
+    ///     <paramref name="maxLength" /> characters. Returns an empty string when the
+    ///     element holds no text, and <c>null</c> when the element does not expose
+    ///     readable text (e.g. Electron, terminals) or the read fails.
     /// </summary>
     Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength);
 

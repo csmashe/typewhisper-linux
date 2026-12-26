@@ -1440,6 +1440,29 @@ public class ModelManagerServiceTests
     }
 
     [Fact]
+    public async Task CanceledDownloadThatEndsInANetworkError_IsNotPassedToAWaiter()
+    {
+        using var sut = CreateServiceWithLoadableModel(out var fullModelId, out var plugin);
+        var fake = (FakeTranscriptionPlugin)plugin;
+        fake.ModelDownloaded = false;
+        fake.DownloadObservesCancellation = false;
+        fake.DownloadGate = new TaskCompletionSource();
+        fake.DownloadFault = new HttpRequestException("connection closed");
+        using var owner = new CancellationTokenSource();
+
+        var download = sut.DownloadModelAsync(fullModelId, owner.Token);
+        await fake.DownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+        var waiter = sut.DownloadModelAsync(fullModelId, CancellationToken.None);
+        await owner.CancelAsync();
+        fake.DownloadGate.SetResult();
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => download);
+        await Assert.ThrowsAsync<HttpRequestException>(() => waiter);
+        // The waiter's error comes from its own attempt.
+        Assert.Equal(2, fake.DownloadCallCount);
+    }
+
+    [Fact]
     public async Task CanceledLoadWaitingOnDownload_LeavesTheDownloadsStatus()
     {
         using var sut = CreateServiceWithLoadableModel(out var fullModelId, out var plugin);
