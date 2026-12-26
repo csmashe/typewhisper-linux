@@ -26,9 +26,11 @@ public sealed partial class SherpaOnnxPlugin
         "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8/resolve/9077164e0d3dd1d5353743e89ceaa1d3a770838c";
 
     // Upstream TypeWhisper's export of moondream/parakeet-ultra (retrained parakeet-tdt-0.6b-v3)
-    // with the sherpa-onnx v3 script, mirrored unchanged; it shares the TDT tokenizer.
+    // with the sherpa-onnx v3 script, mirrored unchanged; it shares the TDT tokenizer. v2 quantizes
+    // only the encoder's MatMuls and keeps its convolutions in float, which lowered upstream's FLEURS
+    // word error rate from 14.9 % to 11.5 %; its decoder, joiner and tokens.txt are v1's.
     private const string ParakeetUltraRepo =
-        "https://github.com/csmashe/typewhisper-linux/releases/download/model-parakeet-ultra-int8-v1";
+        "https://github.com/csmashe/typewhisper-linux/releases/download/model-parakeet-ultra-int8-v2";
 
     // Q8_0 GGUFs for the Vulkan path, pinned by size and SHA-256 like the ONNX files. The transcribe.cpp
     // project's conversion of nvidia/parakeet-tdt-0.6b-v3 at commit 90f08245, and upstream TypeWhisper's
@@ -132,8 +134,8 @@ public sealed partial class SherpaOnnxPlugin
         new(
             "parakeet-ultra-0.6b",
             "Parakeet Ultra 0.6B",
-            "~670 MB",
-            670,
+            "~900 MB",
+            900,
             25,
             true,
             false,
@@ -142,8 +144,10 @@ public sealed partial class SherpaOnnxPlugin
                 new ModelFileDefinition(
                     "encoder.int8.onnx",
                     $"{ParakeetUltraRepo}/encoder.int8.onnx",
-                    652_282_332,
-                    "b42621d3c0f40fe0236a629fd6c3fad13575e5f9d22ed1a5addba14091931211"
+                    879_747_336,
+                    "04f2c974fddac63b39620d4c834d3a99c4270aec7d16725e9a4081a70b105bc9",
+                    // v1's encoder was 652,282,332 bytes.
+                    ReplacesOlderDownload: true
                 ),
                 new ModelFileDefinition(
                     "decoder.int8.onnx",
@@ -293,6 +297,13 @@ public sealed partial class SherpaOnnxPlugin
         [.. s_qwenFileNames.Zip(pins, (name, pin) => new ModelFileDefinition(name, $"{repo}/{name}", pin.Size, pin.Sha256))];
 
     private readonly Lock _sync = new();
+
+    // The background replacement of the loaded model's older files, if one runs.
+    private readonly Lock _replacementSync = new();
+    private (CancellationTokenSource Source, Task Task)? _replacement;
+
+    // Bumped on deactivation, so a load that finishes afterwards starts no replacement.
+    private int _replacementGeneration;
 
     // Drives the model-file downloads and the on-demand CUDA runtime fetches (the
     // ~224 MB sherpa tarball plus CUDA wheels up to ~685 MB). HttpClient.Timeout bounds
@@ -458,10 +469,12 @@ public sealed partial class SherpaOnnxPlugin
         );
     }
 
-    public Task DeactivateAsync()
+    public async Task DeactivateAsync()
     {
+        lock (_replacementSync)
+            _replacementGeneration++;
+        await StopReplacingOlderDownloads().ConfigureAwait(false);
         UnloadRecognizer();
-        return Task.CompletedTask;
     }
 
     public void SelectModel(string modelId)
@@ -539,10 +552,12 @@ public sealed partial class SherpaOnnxPlugin
         return model.Files.All(f => File.Exists(Path.Join(dir, f.FileName)));
     }
 
-    public Task DeleteModelAsync(string modelId, CancellationToken ct)
+    public async Task DeleteModelAsync(string modelId, CancellationToken ct)
     {
         _ = GetModelDefinition(modelId);
         var dir = GetModelDirectory(modelId);
+        // It would recreate the file being deleted.
+        await StopReplacingOlderDownloads().ConfigureAwait(false);
 
         lock (_sync)
         {
@@ -555,8 +570,6 @@ public sealed partial class SherpaOnnxPlugin
 
         if (Directory.Exists(dir))
             Directory.Delete(dir, recursive: true);
-
-        return Task.CompletedTask;
     }
 
     public async Task DownloadModelAsync(
@@ -583,7 +596,7 @@ public sealed partial class SherpaOnnxPlugin
         // Checked before any request; each file re-checks its declared remainder.
         var spaceDescription = $"the {model.DisplayName} model";
         var missingBytes = model.Files
-            .Where(f => !File.Exists(Path.Join(dir, f.FileName)))
+            .Where(f => NeedsDownload(Path.Join(dir, f.FileName), f))
             .Sum(f => RemainingBytes(f, Path.Join(dir, f.FileName)));
         DownloadSpace.EnsureAvailable(dir, missingBytes, spaceDescription, SpaceProbe);
 
@@ -592,7 +605,7 @@ public sealed partial class SherpaOnnxPlugin
             foreach (var file in model.Files)
             {
                 var filePath = Path.Join(dir, file.FileName);
-                if (File.Exists(filePath))
+                if (!NeedsDownload(filePath, file))
                 {
                     // Kept whichever version downloaded it; the load still checks its structure.
                     cumulativeBytesRead += new FileInfo(filePath).Length;
@@ -647,6 +660,129 @@ public sealed partial class SherpaOnnxPlugin
         }
 
         progress?.Report(1.0);
+    }
+
+    private static bool NeedsDownload(string path, ModelFileDefinition file) =>
+        !File.Exists(path) || IsOlderDownload(path, file);
+
+    // Every file at its final name matched the pin of the version that downloaded it, so a size
+    // other than the current pin's marks an earlier version, with no need to hash it.
+    private static bool IsOlderDownload(string path, ModelFileDefinition file) =>
+        file.ReplacesOlderDownload && new FileInfo(path) is { Exists: true } info && info.Length != file.SizeBytes;
+
+    // The older file keeps working until its replacement is verified and moved over it, so this runs
+    // after a load instead of making the user wait for it. A failure is retried on the next load.
+    private void StartReplacingOlderDownloads(ModelDefinition model, string dir, int generation)
+    {
+        if (!model.Files.Any(f => IsOlderDownload(Path.Join(dir, f.FileName), f)))
+            return;
+
+        var source = new CancellationTokenSource();
+        lock (_replacementSync)
+        {
+            if (_replacement is not null || generation != _replacementGeneration)
+            {
+                source.Dispose();
+                return;
+            }
+
+            // Not started with its own token: a task cancelled before it runs would skip the cleanup
+            // below and throw at the awaits in StopReplacingOlderDownloads' callers.
+            _replacement = (source, Task.Run(async () =>
+            {
+                try
+                {
+                    await ReplaceOlderDownloadsAsync(model, dir, source.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (_replacementSync)
+                    {
+                        if (_replacement?.Source == source)
+                            _replacement = null;
+                    }
+
+                    source.Dispose();
+                }
+            }, CancellationToken.None));
+        }
+    }
+
+    private Task StopReplacingOlderDownloads()
+    {
+        (CancellationTokenSource Source, Task Task)? running;
+        lock (_replacementSync)
+        {
+            running = _replacement;
+            _replacement = null;
+        }
+
+        if (running is not var (source, task))
+            return Task.CompletedTask;
+
+        try
+        {
+            source.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // It finished first.
+        }
+
+        return task;
+    }
+
+    private async Task ReplaceOlderDownloadsAsync(ModelDefinition model, string dir, CancellationToken ct)
+    {
+        try
+        {
+            await using var lease = await InterProcessFileLock
+                .AcquireAsync(Path.Join(Path.GetDirectoryName(dir), $".{model.Id}.download.lock"), ct)
+                .ConfigureAwait(false);
+            foreach (var file in model.Files)
+            {
+                var path = Path.Join(dir, file.FileName);
+                // Another process may have replaced it while this waited for the lock.
+                if (!IsOlderDownload(path, file))
+                    continue;
+
+                _host?.Log(
+                    PluginLogLevel.Info,
+                    $"sherpa-onnx: downloading the newer {file.FileName} of {model.DisplayName} in the background"
+                );
+                await ResilientDownloader.DownloadToFileAsync(
+                    _httpClient,
+                    file.DownloadUrl,
+                    path,
+                    approxTotalBytes: file.SizeBytes,
+                    idleTimeout: TimeSpan.FromSeconds(60),
+                    allowResume: true,
+                    onBytesOnDisk: null,
+                    verifyComplete: downloaded =>
+                    {
+                        VerifyPinnedFile(downloaded, file);
+                        VerifyModelArtifact(downloaded, file.FileName, model.RequiresBlankToken);
+                    },
+                    ct,
+                    new DownloadSpaceRequirement($"the newer {file.FileName} of {model.DisplayName}", 0, SpaceProbe)
+                ).ConfigureAwait(false);
+                _host?.Log(
+                    PluginLogLevel.Info,
+                    $"sherpa-onnx: replaced {file.FileName} of {model.DisplayName}; the next load uses it"
+                );
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // The partial stays for the next load to resume.
+        }
+        catch (Exception ex)
+        {
+            _host?.Log(
+                PluginLogLevel.Warning,
+                $"sherpa-onnx: keeping the older {model.DisplayName} files until the next load ({ex.Message})"
+            );
+        }
     }
 
     private static long RemainingBytes(ModelFileDefinition file, string filePath)
@@ -705,6 +841,11 @@ public sealed partial class SherpaOnnxPlugin
     {
         var model = GetModelDefinition(modelId);
         var dir = GetModelDirectory(modelId);
+        int generation;
+        lock (_replacementSync)
+            generation = _replacementGeneration;
+        // It holds the model's download lock, which the Vulkan download below may need.
+        await StopReplacingOlderDownloads().ConfigureAwait(false);
 
         if (!model.Files.All(f => File.Exists(Path.Join(dir, f.FileName))))
             throw new FileNotFoundException($"Model files not found for: {modelId}");
@@ -897,6 +1038,8 @@ public sealed partial class SherpaOnnxPlugin
             DeleteInvalidModelArtifacts(model, dir, ex);
             throw;
         }
+
+        StartReplacingOlderDownloads(model, dir, generation);
     }
 
     public async Task EnsureCudaRuntimeReadyAsync(IProgress<double>? progress, CancellationToken ct)
@@ -1384,6 +1527,7 @@ public sealed partial class SherpaOnnxPlugin
 
     public void Dispose()
     {
+        _ = StopReplacingOlderDownloads();
         UnloadRecognizer();
         _httpClient.Dispose();
     }
@@ -1513,6 +1657,15 @@ public sealed partial class SherpaOnnxPlugin
 
     // ReSharper disable once ConvertToAutoPropertyWhenPossible -- a test-only view; the catalog stays a private field beside the other static data.
     internal static IReadOnlyList<ModelDefinition> DefaultModelsForTests => s_models;
+
+    internal Task OlderDownloadReplacementForTests
+    {
+        get
+        {
+            lock (_replacementSync)
+                return _replacement?.Task ?? Task.CompletedTask;
+        }
+    }
 
     // Test seam: download a catalog whose hashes the test controls from a fake server.
     internal void SetDownloadSourceForTests(
@@ -2273,6 +2426,8 @@ public sealed partial class SherpaOnnxPlugin
         string FileName,
         string DownloadUrl,
         long SizeBytes,
-        string Sha256
+        string Sha256,
+        // A download of an earlier pin is replaced instead of kept; see IsOlderDownload.
+        bool ReplacesOlderDownload = false
     );
 }
