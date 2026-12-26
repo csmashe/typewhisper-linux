@@ -140,7 +140,10 @@ internal sealed class SherpaDecodeCoordinator
         {
             if (!audioSamples.AsSpan(chunk.Start, chunk.End - chunk.Start).ContainsAnyExcept(0f))
                 continue;
-            var text = DecodeChunk(audioSamples, chunk, parseCanaryPayload: false, ct, QwenTargetPeak).Text.Trim();
+            var text = DecodeChunk(audioSamples, chunk, parseCanaryPayload: false, ct, QwenTargetPeak).Text;
+            // A window may continue generating unrelated text after the end token.
+            var end = text.IndexOf("<|endoftext|>", StringComparison.Ordinal);
+            text = (end < 0 ? text : text[..end]).Trim();
             if (text.Length > 0)
                 parts.Add(text);
         }
