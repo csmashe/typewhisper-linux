@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Dialogs;
 using Avalonia.Headless;
 using TypeWhisper.Linux;
@@ -20,6 +21,13 @@ public sealed class UiTestApp : App
             .UseManagedSystemDialogs()
             .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false });
 #pragma warning restore CA1416
+
+    public override void RegisterServices()
+    {
+        // Lets a test name its window as the main window that owns confirmation dialogs.
+        ApplicationLifetime = new ClassicDesktopStyleApplicationLifetime();
+        base.RegisterServices();
+    }
 
     public override void OnFrameworkInitializationCompleted()
     {
