@@ -2467,8 +2467,7 @@ public sealed partial class HttpApiService : IDisposable
             ? parsedOffset
             : 0;
 
-        // Checked before the records: a read that succeeds is cached, so they cannot fail after it.
-        var fileProblem = _history.FileProblem;
+        var (matches, fileProblem) = _history.SearchWithStatus(query);
         if (fileProblem is { IsUnreadable: true })
         {
             return (503, Serialize(new { error = "The History file could not be read" }));
@@ -2476,7 +2475,7 @@ public sealed partial class HttpApiService : IDisposable
 
         // Failed records exist so the History UI can offer a retry; they carry no usable text, so
         // the API sees only successes — the same rule the exports and TotalRecords follow.
-        var records = (string.IsNullOrWhiteSpace(query) ? _history.Records : _history.Search(query))
+        var records = matches
             .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
             .ToArray();
 

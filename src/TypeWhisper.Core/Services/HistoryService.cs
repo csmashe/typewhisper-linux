@@ -320,9 +320,13 @@ public sealed partial class HistoryService : IHistoryService
         RaiseRecordsChanged();
     }
 
-    public IReadOnlyList<TranscriptionRecord> Search(string query)
+    public (IReadOnlyList<TranscriptionRecord> Records, HistoryFileProblem? Problem) SearchWithStatus(string query) =>
+        ReadRecords(out var records, out _)
+            ? (Filter(records, query), FindDamagedCopy())
+            : ([], new HistoryFileProblem(IsUnreadable: true, _store.FilePath));
+
+    private static IReadOnlyList<TranscriptionRecord> Filter(ImmutableArray<TranscriptionRecord> records, string query)
     {
-        var records = ReadRecords();
         if (string.IsNullOrWhiteSpace(query))
         {
             return records.ToArray();

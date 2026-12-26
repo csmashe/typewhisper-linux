@@ -61,8 +61,8 @@ public interface IHistoryService
 
     void ClearAll();
 
-    /// <summary>Case-insensitive search over record text.</summary>
-    IReadOnlyList<TranscriptionRecord> Search(string query);
+    /// <summary>Returns case-insensitive matches and the read status of the same history snapshot.</summary>
+    (IReadOnlyList<TranscriptionRecord> Records, HistoryFileProblem? Problem) SearchWithStatus(string query);
 
     /// <summary>Deletes records (and their audio) older than <paramref name="retention" />; a <c>null</c> retention keeps everything.</summary>
     void PurgeOldRecords(TimeSpan? retention);
