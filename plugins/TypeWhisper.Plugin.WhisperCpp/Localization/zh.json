@@ -4,6 +4,8 @@
   "Settings.UsingDefaultThreshold": "正在使用默认阈值{0}。",
   "Settings.ThresholdSet": "阈值已设为{0}。",
   "Settings.ThresholdInvalid": "无语音阈值必须是0.0到1.0之间的数字。",
+  "Errors.GpuRuntimeLoadFailed": "无法加载{0}运行时。要使用Whisper，请在“本地模型加速”中选择CPU，然后重启TypeWhisper。",
+  "Status.CudaLoadFailed": "无法加载CUDA运行时，它可能已损坏。要重新使用显卡，请选择“清除GPU运行时”，然后重新启动TypeWhisper。",
   "Errors.TranslationUnsupported": "{0}无法翻译为英语。请选择Turbo以外的多语言模型，例如Small或Medium。",
   "Errors.DownloadStalled": "服务器已有{0}秒未发送数据，模型下载已停止。请重新下载。",
   "Provider.DisplayName": "本地（whisper.cpp）",

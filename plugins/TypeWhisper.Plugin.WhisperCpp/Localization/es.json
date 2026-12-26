@@ -4,6 +4,8 @@
   "Settings.UsingDefaultThreshold": "Usando el umbral predeterminado {0}.",
   "Settings.ThresholdSet": "Umbral establecido en {0}.",
   "Settings.ThresholdInvalid": "El umbral de ausencia de voz debe ser un número entre 0.0 y 1.0.",
+  "Errors.GpuRuntimeLoadFailed": "No se pudo cargar el runtime de {0}. Elige CPU en «Aceleración de modelos locales» y reinicia TypeWhisper para usar Whisper.",
+  "Status.CudaLoadFailed": "No se pudo cargar el runtime de CUDA y puede estar dañado. Para volver a usar la tarjeta gráfica, elige «Borrar runtime de GPU» y reinicia TypeWhisper.",
   "Errors.TranslationUnsupported": "{0} no puede traducir al inglés. Elige un modelo multilingüe que no sea Turbo, como Small o Medium.",
   "Errors.DownloadStalled": "El servidor no envió datos durante {0} segundos, por lo que se detuvo la descarga del modelo. Vuelve a intentar la descarga.",
   "Provider.DisplayName": "Local (whisper.cpp)",
