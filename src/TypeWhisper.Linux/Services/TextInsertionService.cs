@@ -1314,7 +1314,7 @@ public sealed class TextInsertionService
             return InsertionResult.MissingPasteTool;
         }
 
-        if (!await FocusTargetWindowAsync(targetWindowId) || !await IsStillTargetedAsync(targetStillFocused))
+        if (!await FocusTargetWindowAsync(targetWindowId))
         {
             LogInsertionFallback("Enter command failed: target window could not be focused.");
             return InsertionResult.ActionFailed;
@@ -1322,9 +1322,15 @@ public sealed class TextInsertionService
 
         if (lockedTarget is null || await RestoreLockedFocusAsync(lockedTarget, targetWindowId) is not false)
         {
-            return await _platform.SendEnterAsync()
-                ? InsertionResult.ActionHandled
-                : InsertionResult.ActionFailed;
+            if (await IsStillTargetedAsync(targetStillFocused))
+            {
+                return await _platform.SendEnterAsync()
+                    ? InsertionResult.ActionHandled
+                    : InsertionResult.ActionFailed;
+            }
+
+            LogInsertionFallback("Enter command failed: focus left the target.");
+            return InsertionResult.ActionFailed;
         }
 
         LastFailureReason = InsertionFailureReason.LockedFieldUnavailable;

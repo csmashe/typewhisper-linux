@@ -549,6 +549,28 @@ public sealed class TextInsertionServiceTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EnterOnly_ChecksTheWindowAfterRestoringTheLockedField(bool grabBringsWindowBack)
+    {
+        var focused = false;
+        var client = new FakeAtSpiEventClient { FocusedResult = false };
+        client.OnGrabFocus = () =>
+        {
+            client.FocusedResult = true;
+            focused = grabBringsWindowBack;
+        };
+        var platform = new FakeTextInsertionPlatform();
+
+        await new TextInsertionService(platform, atSpiClient: client).InsertTextAsync(new TextInsertionRequest(
+            "", AutoEnter: true, LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field")),
+            TargetStillFocused: () => Task.FromResult(focused)
+        ));
+
+        Assert.Equal(grabBringsWindowBack, platform.EnterSent);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task EnterOnly_UnrestorableLockedField_DoesNotSendEnter(bool hasElement)
@@ -887,11 +909,10 @@ public sealed class TextInsertionServiceTests
             PasteResults = new Queue<bool>([false, true]),
         };
         var sut = new TextInsertionService(platform);
-        var checks = 0;
 
-        // The first check passes before the paste; the user switches away during the retry delay.
+        // Focus leaves after the first paste attempt, regardless of how often focus is checked.
         var result = await sut.InsertTextAsync(
-            new TextInsertionRequest("new text", TargetStillFocused: () => Task.FromResult(++checks == 1))
+            new TextInsertionRequest("new text", TargetStillFocused: () => Task.FromResult(!platform.PasteSent))
         );
 
         Assert.Equal(InsertionResult.CopiedToClipboard, result);
@@ -925,11 +946,10 @@ public sealed class TextInsertionServiceTests
             PasteResults = new Queue<bool>([false, true]),
         };
         var sut = new TextInsertionService(platform);
-        var checks = 0;
 
         var result = await sut.InsertTextAsync(
             new TextInsertionRequest("line1\nline2", TargetProcessName: "konsole",
-                TargetStillFocused: () => Task.FromResult(++checks == 1))
+                TargetStillFocused: () => Task.FromResult(!platform.PasteSent))
         );
 
         Assert.Equal(InsertionResult.CopiedToClipboard, result);
