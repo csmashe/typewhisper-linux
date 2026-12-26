@@ -95,9 +95,9 @@ public sealed class GeminiPlugin
     private long _connectionRevision;
     private List<GeminiFetchedModel> _fetchedLlmModels = [];
     private List<GeminiFetchedTranscriptionModel> _fetchedTranscriptionModels = [];
+    // The saved choices. They stay when a model list lacks them and apply again once a list offers them;
+    // meanwhile SupportedModels and SelectedTranscriptionModel fall back to the list's default.
     private string? _selectedLlmModel;
-    // The saved choice. It stays when a model list lacks it and applies again once a list offers it;
-    // meanwhile SelectedTranscriptionModel falls back to the list's default.
     private string? _preferredTranscriptionModelId;
     private GeminiTranscriptionMode _transcriptionMode = GeminiTranscriptionMode.Smart;
     private IPluginHostServices? _host;
@@ -143,7 +143,7 @@ public sealed class GeminiPlugin
         ApiKey = string.IsNullOrWhiteSpace(loaded) ? null : loaded.Trim();
         _fetchedLlmModels = NormalizeFetchedLlmModels(
             host.GetSetting<List<GeminiFetchedModel>>(FetchedLlmModelsSettingName) ?? []);
-        _selectedLlmModel = host.GetSetting<string>(SelectedLlmModelSettingName);
+        _selectedLlmModel = NormalizePreferredModelId(host.GetSetting<string>(SelectedLlmModelSettingName));
         lock (_transcriptionSelectionSync)
         {
             _fetchedTranscriptionModels = NormalizeFetchedTranscriptionModels(
@@ -233,17 +233,20 @@ public sealed class GeminiPlugin
 
     public void SelectModel(string modelId)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(modelId);
         var normalized = NormalizeModelId(modelId);
         lock (_transcriptionSelectionSync)
         {
-            var match = AvailableTranscriptionModels.FirstOrDefault(model =>
-                    string.Equals(model.Id, normalized, StringComparison.OrdinalIgnoreCase))
-                ?? throw new ArgumentException($"Unknown transcription model: {modelId}", nameof(modelId));
-            if (string.Equals(_preferredTranscriptionModelId, match.Id, StringComparison.OrdinalIgnoreCase))
+            // The app selects its own saved model before each dictation, so an unlisted one is kept, not refused.
+            // An API call that names only the engine selects the model in use, which may only stand in for the saved one.
+            if (string.Equals(_preferredTranscriptionModelId, normalized, StringComparison.OrdinalIgnoreCase)
+                || (_preferredTranscriptionModelId is not null
+                    && string.Equals(SelectedModelId, normalized, StringComparison.OrdinalIgnoreCase)))
                 return;
 
-            _host?.SetSetting(SelectedTranscriptionModelSettingName, match.Id);
-            _preferredTranscriptionModelId = match.Id;
+            var selected = FindTranscriptionModel(AvailableTranscriptionModels, normalized)?.Id ?? normalized;
+            _host?.SetSetting(SelectedTranscriptionModelSettingName, selected);
+            _preferredTranscriptionModelId = selected;
         }
 
         _host?.NotifyCapabilitiesChanged();
@@ -637,83 +640,37 @@ public sealed class GeminiPlugin
             if (automatic && ArrivedTooLate(ct))
                 return false;
 
-            var catalogChanged = !ModelCatalogsEqual(_fetchedLlmModels, normalized);
-            var selectedModel = normalized.FirstOrDefault(model => string.Equals(
-                model.Id, _selectedLlmModel, StringComparison.OrdinalIgnoreCase))?.Id
-                ?? (normalized.Count > 0 ? ResolveDefaultModelId(normalized) : DefaultModel);
-            var selectionChanged = !string.Equals(_selectedLlmModel, selectedModel, StringComparison.Ordinal);
-            if (!catalogChanged && !selectionChanged)
+            // Like the transcription model, the saved model is not rewritten when the list lacks it.
+            if (ModelCatalogsEqual(_fetchedLlmModels, normalized))
                 return true;
 
-            PersistCatalogAndSelection(
-                "model catalog",
-                FetchedLlmModelsSettingName,
-                normalized,
-                _fetchedLlmModels,
-                catalogChanged,
-                SelectedLlmModelSettingName,
-                selectedModel,
-                _selectedLlmModel,
-                selectionChanged);
+            try
+            {
+                _host?.SetSetting(FetchedLlmModelsSettingName, normalized);
+            }
+            catch (Exception writeException)
+            {
+                try
+                {
+                    _host?.SetSetting(FetchedLlmModelsSettingName, _fetchedLlmModels);
+                }
+                catch (Exception rollbackException)
+                {
+                    throw new InvalidOperationException(
+                        "Failed to persist the model catalog and restore the previous value.",
+                        new AggregateException(writeException, rollbackException));
+                }
+
+                throw;
+            }
 
             _fetchedLlmModels = normalized;
-            _selectedLlmModel = selectedModel;
-            if (catalogChanged)
-                _host?.NotifyCapabilitiesChanged();
+            _host?.NotifyCapabilitiesChanged();
             return true;
         }
         finally
         {
             _configurationGate.Release();
-        }
-    }
-
-    // Both catalogs persist the same pair -- the catalog and the selection repaired against it --
-    // and restore whichever of the two was already written when the second write fails.
-    private void PersistCatalogAndSelection<TModel>(
-        string catalogLabel,
-        string catalogSettingName,
-        List<TModel> catalog,
-        List<TModel> previousCatalog,
-        bool catalogChanged,
-        string selectionSettingName,
-        string? selection,
-        string? previousSelection,
-        bool selectionChanged)
-    {
-        if (_host is null)
-            return;
-
-        var selectionWriteAttempted = false;
-        try
-        {
-            if (catalogChanged)
-                _host.SetSetting(catalogSettingName, catalog);
-            // ReSharper disable once InvertIf -- an early return out of this try would hide that
-            // both writes share one rollback; the positive form keeps them side by side.
-            if (selectionChanged)
-            {
-                selectionWriteAttempted = true;
-                _host.SetSetting(selectionSettingName, selection);
-            }
-        }
-        catch (Exception writeException)
-        {
-            try
-            {
-                if (catalogChanged)
-                    _host.SetSetting(catalogSettingName, previousCatalog);
-                if (selectionWriteAttempted)
-                    _host.SetSetting(selectionSettingName, previousSelection);
-            }
-            catch (Exception rollbackException)
-            {
-                throw new InvalidOperationException(
-                    $"Failed to persist the {catalogLabel} and restore the previous value.",
-                    new AggregateException(writeException, rollbackException));
-            }
-
-            throw;
         }
     }
 
@@ -1418,7 +1375,7 @@ public sealed class GeminiPlugin
             key switch
             {
                 ApiKeySecretName => ApiKey,
-                SelectedLlmModelSettingName => _selectedLlmModel ?? SupportedModels[0].Id,
+                SelectedLlmModelSettingName => SupportedModels[0].Id,
                 LlmStreamingSettings.StreamResponsesSettingKey
                     => _streamResponses ? "true" : "false",
                 SelectedTranscriptionModelSettingName => SelectedModelId,
@@ -1453,7 +1410,7 @@ public sealed class GeminiPlugin
         }
     }
 
-    // Unlike SelectModel this repairs an unknown id instead of throwing: a stale saved value
+    // Unlike SelectModel this replaces an unknown id with the default: a stale saved value
     // must not block the settings pane from saving.
     private void SelectTranscriptionModelFromSettings(string? value)
     {
@@ -1501,6 +1458,10 @@ public sealed class GeminiPlugin
                 : SupportedModels.FirstOrDefault(model =>
                         string.Equals(model.Id, requested, StringComparison.OrdinalIgnoreCase))?.Id
                     ?? SupportedModels[0].Id;
+            // The pane saves the shown model back; it may only stand in for the saved one.
+            if (_selectedLlmModel is not null && modelId == SupportedModels[0].Id)
+                return;
+
             _host?.SetSetting(SelectedLlmModelSettingName, modelId);
             _selectedLlmModel = modelId;
         }
@@ -1553,7 +1514,7 @@ public sealed class GeminiPlugin
 
     private string ResolveRequestModel(string model) =>
         string.IsNullOrWhiteSpace(model)
-            ? _selectedLlmModel ?? SupportedModels[0].Id
+            ? SupportedModels[0].Id
             : NormalizeModelId(model);
 
     private static OpenAiChatRequestOptions CreateRequestOptions(
