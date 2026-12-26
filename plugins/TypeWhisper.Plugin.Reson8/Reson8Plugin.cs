@@ -839,8 +839,21 @@ public sealed partial class Reson8Plugin
             : trimmed;
     }
 
+    // The key goes with every request, so it travels only over TLS or to this computer.
+    internal static bool IsSecureServer(Uri uri) =>
+        uri.Scheme is "https" or "wss" || (uri.Scheme is "http" or "ws" && uri.IsLoopback);
+
+    internal static void EnsureSecureServer(Uri? uri)
+    {
+        if (uri is null || !IsSecureServer(uri))
+            throw new PluginRequestException(
+                "The Reson8 server URL uses HTTP to another computer, so the API key was not sent.",
+                PluginRequestFailureKind.Configuration);
+    }
+
     internal static void AddAuthHeader(HttpRequestMessage request, string apiKey, string authHeader)
     {
+        EnsureSecureServer(request.RequestUri);
         var normalizedHeader = NormalizeAuthHeader(authHeader);
         if (string.Equals(normalizedHeader, DefaultAuthHeader, StringComparison.OrdinalIgnoreCase))
         {

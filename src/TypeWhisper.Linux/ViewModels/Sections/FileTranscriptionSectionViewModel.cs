@@ -275,7 +275,8 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
     [RelayCommand]
     private void Cancel()
     {
-        foreach (var item in Items.Where(item => item.CanCancel).ToList())
+        // Last to first: cancelling the running file can start the next one before this loop gets there.
+        foreach (var item in Items.Where(item => item.CanCancel).Reverse().ToList())
         {
             CancelItem(item);
         }
@@ -291,15 +292,17 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
 
         if (item.Status == FileTranscriptionQueueItemStatus.Queued)
         {
+            // The new status is posted, so the queue could still pick this file up before it lands.
+            item.ProcessingAttempted = true;
             SetStatus(
                 item,
                 FileTranscriptionQueueItemStatus.Cancelled,
                 Loc.Instance["FileTranscription.Cancelled"]
             );
             RefreshStatusText();
-            return;
         }
 
+        // Also set while the file still reads as Queued but waits for the watch folder.
         item.Cancellation?.Cancel();
     }
 
@@ -312,6 +315,7 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
         }
 
         Items.Remove(item);
+        item.Cancellation?.Cancel();
         if (SelectedItem == item)
         {
             SelectedItem = Items.FirstOrDefault();
@@ -375,6 +379,8 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
                 {
                     await _transcriptionGate.WaitAsync(item.Cancellation.Token);
                     gateHeld = true;
+                    // A cancel can land after the gate opened but before this continuation runs.
+                    item.Cancellation.Token.ThrowIfCancellationRequested();
 
                     var result = await _processor.ProcessAsync(
                         item.FilePath,
