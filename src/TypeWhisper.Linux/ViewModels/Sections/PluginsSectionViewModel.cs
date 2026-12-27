@@ -161,7 +161,7 @@ public partial class PluginsSectionViewModel : ObservableObject
             if (
                 refreshKind == PluginListRefreshKind.Ambient
                 && existingRows.TryGetValue(plugin.Manifest.Id, out var existingRow)
-                && (existingRow.HasUnsavedSettings || IsRefreshingModels(plugin.Manifest.Id, plugin))
+                && (existingRow.IsToggling || existingRow.HasUnsavedSettings || IsRefreshingModels(plugin.Manifest.Id, plugin))
                 && ReferenceEquals(existingRow.LoadedPlugin, plugin)
             )
             {
@@ -277,6 +277,15 @@ public partial class PluginsSectionViewModel : ObservableObject
             }
         }
 
+        // Settings status belongs to the expander. Toggle feedback also belongs to
+        // collapsed cards and survives refresh only for this plugin instance and state.
+        foreach (var row in plugins)
+        {
+            if (existingRows.TryGetValue(row.Id, out var previous) && previous.ToggleMessageKey is { } key
+                && ReferenceEquals(previous.LoadedPlugin, row.LoadedPlugin) && previous.IsEnabled == row.IsEnabled)
+                row.SetToggleFeedback(key, previous.IsToggling);
+        }
+
         // A kept row with unsaved edits can still belong to a plugin that was just disabled.
         foreach (var stale in existingRows.Values.Where(existing => !plugins.Contains(existing) || !existing.IsEnabled))
         {
@@ -307,6 +316,7 @@ public partial class PluginsSectionViewModel : ObservableObject
         }
 
         OnPropertyChanged(nameof(HasLoadFailures));
+        OnPropertyChanged(nameof(ToggleSaveWarning));
 
         Summary = Loc.Instance.GetString("Plugins.SummaryLoaded", plugins.Count);
         if (LoadFailures.Count > 0)
@@ -351,7 +361,7 @@ public partial class PluginsSectionViewModel : ObservableObject
         expandedPlugin.IsExpanded = true;
         // The explicit refresh reloads once on completion. Ambient notifications must
         // not start overlapping loads or replace controls while the user edits them.
-        if (IsRefreshingModels(expandedPlugin.Id, expandedPlugin.LoadedPlugin))
+        if (expandedPlugin.IsToggling || IsRefreshingModels(expandedPlugin.Id, expandedPlugin.LoadedPlugin))
             return;
         BeginObservedSettingsLoad(
             expandedPlugin,
@@ -443,7 +453,7 @@ public partial class PluginsSectionViewModel : ObservableObject
     internal void RefreshExpandedSettings()
     {
         var row = AllRows.FirstOrDefault(plugin => plugin.IsExpanded);
-        if (row is null || IsRefreshingModels(row.Id, row.LoadedPlugin))
+        if (row is null || row.IsToggling || IsRefreshingModels(row.Id, row.LoadedPlugin))
         {
             return;
         }
@@ -507,24 +517,94 @@ public partial class PluginsSectionViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(IsEnabledTabSelected));
         OnPropertyChanged(nameof(IsDisabledTabSelected));
+        OnPropertyChanged(nameof(ToggleSaveWarning));
     }
 
-    [RelayCommand]
+    private const string UnsavedToggleKey = "Plugins.ToggleNotSaved";
+
+    // A successful lifecycle change moves the card to the opposite tab. Show
+    // its warning here while that card is hidden, including after a refresh.
+    public string? ToggleSaveWarning
+    {
+        get
+        {
+            var hidden = IsEnabledTabSelected ? DisabledGroups : EnabledGroups;
+            var names = string.Join(" · ", DistinctRows(hidden)
+                .Where(row => row.ToggleMessageKey == UnsavedToggleKey)
+                .Select(row => row.Name));
+            return names.Length == 0 ? null : names + Environment.NewLine + Loc.Instance[UnsavedToggleKey];
+        }
+    }
+
+    private static bool CanToggle(PluginRow? row) => row is { IsToggling: false };
+
+    [RelayCommand(AllowConcurrentExecutions = true, CanExecute = nameof(CanToggle))]
     private async Task ToggleEnabled(PluginRow row)
     {
-        if (row.IsEnabled)
+        if (!CanToggle(row) || !ReferenceEquals(row, FindRow(row.Id))
+            || !ReferenceEquals(row.LoadedPlugin, _pluginManager.GetPlugin(row.Id)))
+            return;
+
+        var enable = !row.IsEnabled;
+        if (_pluginManager.IsEnabled(row.Id) == enable)
         {
-            await _pluginManager.DisablePluginAsync(row.Id);
+            Refresh();
+            return;
         }
-        else
+
+        var busy = !enable ? "Plugins.Disabling"
+            : row.Id == PluginManager.CtcPluginId ? "Plugins.EnablingCtc" : "Plugins.Enabling";
+        row.SetToggleFeedback(busy, true);
+        ToggleEnabledCommand.NotifyCanExecuteChanged();
+        var result = PluginToggleResult.Failed;
+        try
         {
-            await _pluginManager.EnablePluginAsync(row.Id);
+            // A plugin may do synchronous work before returning its activation task.
+            result = await Task.Run(() => enable
+                ? _pluginManager.EnablePluginAsync(row.Id)
+                : _pluginManager.DisablePluginAsync(row.Id));
         }
+        catch (Exception ex)
+        {
+            // Unexpected host failures must not escape an async UI command.
+            Trace.WriteLine($"[Plugins] Toggle of {row.Id} failed ({ex.GetType().Name}).");
+        }
+        finally
+        {
+            var actual = _pluginManager.IsEnabled(row.Id);
+            row.IsEnabled = actual;
+            row.SetToggleFeedback(ToggleMessageKey(result, enable, actual), false);
+            ToggleEnabledCommand.NotifyCanExecuteChanged();
+            // The manager can announce a move before this continuation. An
+            // ambient refresh retained the busy row, so reload its capabilities now.
+            if (ReferenceEquals(row, FindRow(row.Id)) && (actual == enable || row.IsExpanded))
+                Refresh();
+        }
+    }
+
+    private static string? ToggleMessageKey(PluginToggleResult result, bool enable, bool actual)
+    {
+        if (result == PluginToggleResult.NotSaved)
+            return UnsavedToggleKey;
+        if (actual == enable)
+            return null;
+        if (!enable)
+            return "Plugins.DisableFailed";
+
+        return result switch
+        {
+            PluginToggleResult.Timeout => "Plugins.EnableTimedOut",
+            PluginToggleResult.Network => "Plugins.EnableNetworkFailed",
+            PluginToggleResult.FileAccess => "Plugins.EnableFileFailed",
+            _ => "Plugins.EnableFailed",
+        };
     }
 
     [RelayCommand]
     private async Task ToggleExpandedAsync(PluginRow row)
     {
+        if (row.IsToggling)
+            return;
         if (row.IsExpanded)
         {
             row.IsExpanded = false;
@@ -1708,6 +1788,22 @@ public partial class PluginRow : ObservableObject
     private bool _isEnabled;
 
     [ObservableProperty]
+    private bool _isToggling;
+
+    internal string? ToggleMessageKey { get; private set; }
+    public string? ToggleMessage => ToggleMessageKey is { } key ? Loc.Instance[key] : null;
+
+    internal void SetToggleFeedback(string? key, bool busy)
+    {
+        ToggleMessageKey = key;
+        IsToggling = busy;
+        OnPropertyChanged(nameof(ToggleMessage));
+        // ToggleSwitch flips before executing its command. Reassert the real
+        // state even on failure, when the IsEnabled setter has no change to publish.
+        OnPropertyChanged(nameof(IsEnabled));
+    }
+
+    [ObservableProperty]
     private bool _isExpanded;
 
     [ObservableProperty]
@@ -2004,6 +2100,8 @@ public partial class PluginRow : ObservableObject
 
     partial void OnIsEnabledChanged(bool value)
     {
+        if (!IsToggling && ToggleMessageKey is not null)
+            SetToggleFeedback(null, false);
         foreach (var action in Actions)
         {
             action.NotifyCanRunChanged();
