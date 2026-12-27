@@ -269,10 +269,8 @@ public sealed class FileTranscriptionProcessor(
             var model = string.IsNullOrWhiteSpace(options.ModelId)
                 ? engine.SelectedModelId ?? (engine.TranscriptionModels.Count > 0 ? engine.TranscriptionModels[0] : null)?.Id
                 : options.ModelId;
-            if (
-                string.IsNullOrWhiteSpace(model)
-                || engine.TranscriptionModels.All(candidate => candidate.Id != model)
-            )
+            // A saved model the engine no longer lists is passed on: the engine falls back or refuses it.
+            if (string.IsNullOrWhiteSpace(model))
             {
                 throw new InvalidOperationException(
                     $"Unknown model for engine {options.EngineId}: {options.ModelId}"

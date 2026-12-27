@@ -219,7 +219,7 @@ public sealed class GeminiPluginTests
         await sut.SetFetchedLlmModelsAsync([new GeminiFetchedModel("gemini-3.7-flash", "Gemini 3.7 Flash")]);
         await sut.SetFetchedLlmModelsAsync([new GeminiFetchedModel("models/gemini-3.7-flash", "Gemini 3.7 Flash")]);
 
-        Assert.Equal(2, host.SetSettingCount);
+        Assert.Equal(1, host.SetSettingCount);
         Assert.Equal(1, host.NotifyCapabilitiesChangedCount);
     }
 
@@ -652,7 +652,7 @@ public sealed class GeminiPluginTests
     [InlineData(false, "gemini-2.5-pro", "gemini-3.7-flash")]
     [InlineData(true, "gemini-2.5-pro", "gemini-3.7-flash")]
     [InlineData(false, "gemma-3-27b-it", "gemma-3-27b-it")]
-    public async Task RefreshModelCatalogAsync_NormalizesAndPersistsCachedSelection(
+    public async Task RefreshModelCatalogAsync_UsesAListedModelAndKeepsTheSavedOne(
         bool unchangedCatalog, string selectedModel, string expectedModel)
     {
         string? capturedBody = null;
@@ -674,7 +674,7 @@ public sealed class GeminiPluginTests
         await sut.RefreshModelCatalogAsync();
 
         Assert.Equal(expectedModel, await sut.GetSettingValueAsync("selectedLLMModel"));
-        Assert.Equal(expectedModel, host.GetSetting<string>("selectedLLMModel"));
+        Assert.Equal(selectedModel, host.GetSetting<string>("selectedLLMModel"));
         await sut.ProcessAsync("system", "user", "", CancellationToken.None);
         using var body = JsonDocument.Parse(Assert.IsType<string>(capturedBody));
         Assert.Equal(expectedModel, body.RootElement.GetProperty("model").GetString());

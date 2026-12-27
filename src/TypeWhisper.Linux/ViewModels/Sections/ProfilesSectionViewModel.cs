@@ -728,6 +728,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     partial void OnEditModelIdChanged(string? value)
     {
+        // A saved model its engine no longer lists stays selected, so saving the profile keeps it.
+        if (ModelOptions.All(option => option.Value != value) && FindEngine(value) is not null)
+        {
+            RefreshModelOptions();
+        }
+
         OnPropertyChanged(nameof(SelectedModelOption));
     }
 
@@ -1467,8 +1473,23 @@ public partial class ProfilesSectionViewModel : ObservableObject
             }
         }
 
+        if (ModelOptions.All(option => option.Value != selected)
+            && FindEngine(selected) is { } owner)
+        {
+            var modelId = selected![ModelIdPrefix(owner).Length..];
+            ModelOptions.Add(new ProfileModelOption(selected, $"{owner.ProviderDisplayName} — {modelId}"));
+        }
+
         EditModelId = ModelOptions.Any(option => option.Value == selected) ? selected : null;
     }
+
+    private ITranscriptionEngineRole? FindEngine(string? modelId) =>
+        _pluginManager.TranscriptionEngines.FirstOrDefault(engine =>
+            modelId?.StartsWith(ModelIdPrefix(engine), StringComparison.Ordinal) == true
+        );
+
+    private static string ModelIdPrefix(ITranscriptionEngineRole engine) =>
+        ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), "");
 
     private void RefreshPromptActionOptions()
     {
