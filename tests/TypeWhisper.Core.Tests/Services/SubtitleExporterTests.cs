@@ -124,6 +124,58 @@ public sealed class SubtitleExporterTests
         Assert.True(vtt.IndexOf("first", StringComparison.Ordinal) < vtt.IndexOf("second", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("AT&T", "AT&amp;T")]
+    [InlineData("x is < 5 and y is > 10", "x is &lt; 5 and y is &gt; 10")]
+    [InlineData("Use List<int> here.", "Use List&lt;int&gt; here.")]
+    [InlineData("Press File --> Save now.", "Press File --&gt; Save now.")]
+    [InlineData("Write &lt; in HTML.", "Write &amp;lt; in HTML.")]
+    public void Export_MarkupCharacters_EscapedInWebVttOnly(string text, string escaped)
+    {
+        var segments = new List<TranscriptionSegment> { new(text, 0, 1) };
+
+        Assert.Equal(
+            $"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n{escaped}\n\n",
+            SubtitleExporter.ToWebVtt(segments).ReplaceLineEndings("\n")
+        );
+        Assert.Equal(
+            $"1\n00:00:00,000 --> 00:00:01,000\n{text}\n\n",
+            SubtitleExporter.ToSrt(segments).ReplaceLineEndings("\n")
+        );
+    }
+
+    [Theory]
+    [InlineData("First\n\nsecond", "First\nsecond")]
+    [InlineData("First\r\n\r\nsecond", "First\nsecond")]
+    [InlineData("First\r\rsecond", "First\nsecond")]
+    [InlineData("First\n \t\nsecond", "First\nsecond")]
+    [InlineData("\n\nFirst\nsecond\r\n \n", "First\nsecond")]
+    public void Export_BlankLinesInText_AreRemoved(string text, string expected)
+    {
+        var segments = new List<TranscriptionSegment> { new(text, 0, 1) };
+
+        Assert.Equal(
+            $"1\n00:00:00,000 --> 00:00:01,000\n{expected}\n\n",
+            SubtitleExporter.ToSrt(segments).ReplaceLineEndings("\n")
+        );
+        Assert.Equal(
+            $"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n{expected}\n\n",
+            SubtitleExporter.ToWebVtt(segments).ReplaceLineEndings("\n")
+        );
+    }
+
+    [Theory]
+    [InlineData(" First\nsecond ")]
+    [InlineData("First\r\nsecond")]
+    [InlineData("First\rsecond")]
+    public void Export_SingleLineBreaks_StayAsWritten(string text)
+    {
+        var segments = new List<TranscriptionSegment> { new(text, 0, 1) };
+
+        Assert.Contains($"00:00:01,000{Environment.NewLine}{text}{Environment.NewLine}", SubtitleExporter.ToSrt(segments));
+        Assert.Contains($"00:00:01.000{Environment.NewLine}{text}{Environment.NewLine}", SubtitleExporter.ToWebVtt(segments));
+    }
+
     [Fact]
     public void ToSrt_SegmentUnder24Hours_FormatsNormally()
     {

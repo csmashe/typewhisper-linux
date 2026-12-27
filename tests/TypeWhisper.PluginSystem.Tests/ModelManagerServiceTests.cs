@@ -88,6 +88,69 @@ public class ModelManagerServiceTests
     }
 
     [Fact]
+    public async Task AcquireTranscriptionAsync_WithAFormerModelId_LoadsTheCurrentModel()
+    {
+        var sut = CreateServiceWithLoadableModel(out var fullModelId, out var plugin);
+        var formerModelId = ModelManagerService.GetPluginModelId("com.typewhisper.sherpa-onnx", "parakeet-retired");
+
+        await using (var lease = await sut.AcquireTranscriptionAsync(formerModelId))
+        {
+            Assert.Same(plugin, lease.Plugin);
+        }
+
+        Assert.Equal(fullModelId, sut.ActiveModelId);
+        Assert.Equal("parakeet", plugin.SelectedModelId);
+        Assert.Equal("parakeet", ((FakeTranscriptionPlugin)plugin).LastLoadedModelId);
+        // The live preview's no-load acquire matches the loaded model under either ID.
+        await using var preview = await sut.TryAcquireTranscriptionAsync(formerModelId);
+        Assert.NotNull(preview);
+    }
+
+    [Fact]
+    public async Task EnsureModelLoadedAsync_WithAFormerGlobalSelection_LoadsTheCurrentModel()
+    {
+        var sut = CreateServiceWithLoadableModel(out var fullModelId, out var plugin);
+        _settings.Setup(s => s.Current).Returns(new AppSettings
+        {
+            SelectedModelId = ModelManagerService.GetPluginModelId("com.typewhisper.sherpa-onnx", "parakeet-retired"),
+        });
+
+        Assert.True(await sut.EnsureModelLoadedAsync());
+
+        Assert.Equal(fullModelId, sut.ActiveModelId);
+        Assert.Equal("parakeet", plugin.SelectedModelId);
+    }
+
+    [Theory]
+    [InlineData("plugin:com.typewhisper.sherpa-onnx:parakeet-retired", "plugin:com.typewhisper.sherpa-onnx:parakeet")]
+    [InlineData("plugin:com.typewhisper.sherpa-onnx:parakeet", "plugin:com.typewhisper.sherpa-onnx:parakeet")]
+    [InlineData("plugin:com.typewhisper.sherpa-onnx:unknown", "plugin:com.typewhisper.sherpa-onnx:unknown")]
+    [InlineData("plugin:com.typewhisper.missing:parakeet-retired", "plugin:com.typewhisper.missing:parakeet-retired")]
+    [InlineData("plugin:malformed", "plugin:malformed")]
+    [InlineData("parakeet-retired", "parakeet-retired")]
+    [InlineData(null, null)]
+    public void ResolveCurrentModelId_MapsOnlyAFormerIdOfAKnownModel(string? modelId, string? expected)
+    {
+        using var sut = CreateServiceWithLoadableModel(out _, out _);
+
+        Assert.Equal(expected, sut.ResolveCurrentModelId(modelId));
+    }
+
+    [Fact]
+    public void FindTranscriptionModel_PrefersAModelsCurrentIdOverAnotherModelsFormerId()
+    {
+        PluginModelInfo[] models =
+        [
+            new("v2", "Version 2") { FormerIds = ["v1"] },
+            new("v1", "Version 1, still offered"),
+        ];
+
+        Assert.Same(models[1], ModelManagerService.FindTranscriptionModel(models, "v1"));
+        Assert.Same(models[0], ModelManagerService.FindTranscriptionModel(models, "v2"));
+        Assert.Null(ModelManagerService.FindTranscriptionModel(models, "v0"));
+    }
+
+    [Fact]
     public async Task AcquireTranscriptionAsync_ReturnsLease_PinningLoadedPlugin()
     {
         var sut = CreateServiceWithLoadableModel(out var fullModelId, out var plugin);
@@ -1440,6 +1503,29 @@ public class ModelManagerServiceTests
     }
 
     [Fact]
+    public async Task CanceledDownloadThatEndsInANetworkError_IsNotPassedToAWaiter()
+    {
+        using var sut = CreateServiceWithLoadableModel(out var fullModelId, out var plugin);
+        var fake = (FakeTranscriptionPlugin)plugin;
+        fake.ModelDownloaded = false;
+        fake.DownloadObservesCancellation = false;
+        fake.DownloadGate = new TaskCompletionSource();
+        fake.DownloadFault = new HttpRequestException("connection closed");
+        using var owner = new CancellationTokenSource();
+
+        var download = sut.DownloadModelAsync(fullModelId, owner.Token);
+        await fake.DownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+        var waiter = sut.DownloadModelAsync(fullModelId, CancellationToken.None);
+        await owner.CancelAsync();
+        fake.DownloadGate.SetResult();
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => download);
+        await Assert.ThrowsAsync<HttpRequestException>(() => waiter);
+        // The waiter's error comes from its own attempt.
+        Assert.Equal(2, fake.DownloadCallCount);
+    }
+
+    [Fact]
     public async Task CanceledLoadWaitingOnDownload_LeavesTheDownloadsStatus()
     {
         using var sut = CreateServiceWithLoadableModel(out var fullModelId, out var plugin);
@@ -1848,7 +1934,7 @@ public class ModelManagerServiceTests
             SupportsModelDownload = supportsModelDownload;
             TranscriptionModels =
             [
-                new PluginModelInfo("parakeet", "Parakeet"),
+                new PluginModelInfo("parakeet", "Parakeet") { FormerIds = ["parakeet-retired"] },
                 new PluginModelInfo("whisper", "Whisper"),
             ];
         }

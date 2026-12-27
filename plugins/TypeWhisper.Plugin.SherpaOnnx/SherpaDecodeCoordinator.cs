@@ -410,8 +410,8 @@ internal sealed class SherpaDecodeCoordinator
             return null;
         if (
             !string.Equals(
-                CollapseWhitespace(string.Concat(decoded.Tokens).Replace('▁', ' ')),
-                CollapseWhitespace(text),
+                NormalizeSpelling(string.Concat(decoded.Tokens).Replace('▁', ' ')),
+                NormalizeSpelling(text),
                 StringComparison.Ordinal
             )
         )
@@ -455,7 +455,18 @@ internal sealed class SherpaDecodeCoordinator
             );
         }
 
-        return groups.Select(group => new TimedWord(group)).Where(word => word.Text.Length > 0).ToList();
+        var words = groups.Select(group => new TimedWord(group)).Where(word => word.Text.Length > 0).ToList();
+        var spelling = string.Join(' ', SplitTokens(text));
+        var position = 0;
+        foreach (var word in words)
+        {
+            var spaced = position < spelling.Length && spelling[position] == ' ';
+            word.AttachedInText =
+                position > 0 && !spaced && word.Text.StartsWith("<unk>", StringComparison.Ordinal);
+            position += word.Text.Length + (spaced ? 1 : 0);
+        }
+
+        return words;
     }
 
     // Replaces the earlier chunk's words in the shared audio with one reading of it.
@@ -634,11 +645,11 @@ internal sealed class SherpaDecodeCoordinator
         // The next chunk may restate only part of the tail, or only owned words; seam on
         // the longest tail prefix it overlaps rather than duplicating.
         var tailLength = tail.Length;
-        while (tailLength > 0 && CountTokenOverlap(JoinWords([.. owned, .. tail[..tailLength]]), next) == 0)
+        while (tailLength > 0 && CountTokenOverlap(SpellAsText([.. owned, .. tail[..tailLength]]), next) == 0)
             tailLength--;
-        if (CountTokenOverlap(JoinWords([.. owned, .. tail[..tailLength]]), next) == 0)
+        if (CountTokenOverlap(SpellAsText([.. owned, .. tail[..tailLength]]), next) == 0)
             tailLength = tail.Length;
-        return JoinWords([.. owned, .. tail[..tailLength]]);
+        return SpellAsText([.. owned, .. tail[..tailLength]]);
     }
 
     // Each chunk's own timings are ordered, but the two chunks' clocks drift, so a word
@@ -683,7 +694,13 @@ internal sealed class SherpaDecodeCoordinator
     private static string JoinWords(List<TimedWord> words) =>
         string.Join(' ', words.Select(word => word.Text));
 
-    private static string CollapseWhitespace(string text) => string.Join(' ', SplitTokens(text));
+    // Spaces timed words as their chunks' texts did, so they match a chunk that has only text.
+    private static string SpellAsText(List<TimedWord> words) =>
+        string.Concat(words.Select(word => word.AttachedInText ? word.Text : " " + word.Text)).Trim();
+
+    // sherpa's text drops the space before a separate unknown-token marker; its tokens keep it.
+    private static string NormalizeSpelling(string text) =>
+        string.Join(' ', SplitTokens(text)).Replace(" <unk>", "<unk>", StringComparison.Ordinal);
 
     // Untimed fallback: drop the longest run (up to the shared audio's capacity) that
     // ends the accumulated text and begins the next chunk, ignoring case and edge
@@ -758,6 +775,8 @@ internal sealed class SherpaDecodeCoordinator
         internal string Text { get; } =
             string.Concat(tokens.Select(token => token.Timing.Text)).Replace('▁', ' ').Trim();
         internal string Key => WordKey(Text);
+        // An unknown-token marker the chunk's text wrote without a space before it.
+        internal bool AttachedInText { get; set; }
     }
 
     private static SherpaDecodeResult ParseCanaryResult(string rawText)

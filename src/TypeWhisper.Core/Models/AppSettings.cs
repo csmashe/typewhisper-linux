@@ -96,6 +96,15 @@ public record AppSettings
 
     // Model
     public string? SelectedModelId { get; init; }
+
+    // One-time model moves already applied, so a later choice of the old model sticks.
+    public string[] CompletedModelMigrations
+    {
+        get;
+        // JsonSerializer passes null for a null JSON value.
+        // ReSharper disable once NullCoalescingConditionIsAlwaysNotNullAccordingToAPIContract
+        init => field = value ?? [];
+    } = [];
     public string LocalModelAcceleration { get; init; } = LocalModelAccelerationAuto;
 
     // Custom on-disk location for large local model assets. Null = default app-data path.

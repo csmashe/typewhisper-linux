@@ -35,6 +35,8 @@
   "Settings.VoiceDescription": "Wählen Sie die OpenAI-Text-to-Speech-Stimme.",
   "Settings.VoiceInstructions": "Stimmanweisungen",
   "Settings.VoiceInstructionsDescription": "Optional. Stilvorgaben, die auf die Text-to-Speech-Stimme angewendet werden.",
+  "Settings.VoiceNoLongerAvailable": "{0} (nicht mehr verfügbar)",
+  "Settings.VoiceRetired": "OpenAI bietet die Stimme {0} nicht mehr an. Wähle eine andere Stimme.",
   "Settings.Optional": "Optional",
   "Settings.ForgetChatGptLogin": "ChatGPT-Anmeldung vergessen",
   "Settings.ForgetChatGptLoginDescription": "Wenn aktiviert, entfernt die nächste Validierung die gespeicherte ChatGPT-Anmeldung.",

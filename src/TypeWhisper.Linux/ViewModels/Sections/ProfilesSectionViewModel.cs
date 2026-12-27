@@ -675,7 +675,11 @@ public partial class ProfilesSectionViewModel : ObservableObject
         EditTask = value.SelectedTask;
         EditTranslationTarget = value.TranslationTarget;
         EditWhisperModeOverride = value.WhisperModeOverride;
-        EditModelId = value.TranscriptionModelOverride;
+        // A model the provider renamed since shows, and saves, under its current ID.
+        EditModelId = ModelManagerService.ResolveCurrentModelId(
+            _pluginManager.TranscriptionEngines,
+            value.TranscriptionModelOverride
+        );
         EditPromptActionId = value.PromptActionId;
         EditMemorySourceId = value.MemorySourceId;
         EditHotkeyData = value.HotkeyData;
@@ -728,6 +732,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     partial void OnEditModelIdChanged(string? value)
     {
+        // A saved model its engine no longer lists stays selected, so saving the profile keeps it.
+        if (ModelOptions.All(option => option.Value != value) && FindEngine(value) is not null)
+        {
+            RefreshModelOptions();
+        }
+
         OnPropertyChanged(nameof(SelectedModelOption));
     }
 
@@ -1450,7 +1460,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     private void RefreshModelOptions()
     {
-        var selected = EditModelId;
+        // The catalog can arrive after the profile was selected.
+        var selected = ModelManagerService.ResolveCurrentModelId(_pluginManager.TranscriptionEngines, EditModelId);
         ModelOptions.Clear();
         ModelOptions.Add(new ProfileModelOption(null, Loc.Instance["Profiles.UseGlobalDefault"]));
 
@@ -1467,8 +1478,23 @@ public partial class ProfilesSectionViewModel : ObservableObject
             }
         }
 
+        if (ModelOptions.All(option => option.Value != selected)
+            && FindEngine(selected) is { } owner)
+        {
+            var modelId = selected![ModelIdPrefix(owner).Length..];
+            ModelOptions.Add(new ProfileModelOption(selected, $"{owner.ProviderDisplayName} — {modelId}"));
+        }
+
         EditModelId = ModelOptions.Any(option => option.Value == selected) ? selected : null;
     }
+
+    private ITranscriptionEngineRole? FindEngine(string? modelId) =>
+        _pluginManager.TranscriptionEngines.FirstOrDefault(engine =>
+            modelId?.StartsWith(ModelIdPrefix(engine), StringComparison.Ordinal) == true
+        );
+
+    private static string ModelIdPrefix(ITranscriptionEngineRole engine) =>
+        ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), "");
 
     private void RefreshPromptActionOptions()
     {
@@ -1480,7 +1506,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
             var action in _promptActions
                 .Actions.Where(action => !action.IsManualOnly)
                 .OrderBy(action => action.SortOrder)
-                .ThenBy(action => action.Name)
+                .ThenBy(action => action.Name, StringComparer.CurrentCulture)
         )
         {
             PromptActionOptions.Add(new PromptActionOption(action.Id, action.Name));

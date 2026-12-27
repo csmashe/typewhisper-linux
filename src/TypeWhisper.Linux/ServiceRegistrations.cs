@@ -76,7 +76,8 @@ internal static class ServiceRegistrations
         services.AddSingleton<IHistoryService>(
             new HistoryService(
                 Path.Join(dataPath, "history.json"),
-                TypeWhisperEnvironment.AudioPath
+                TypeWhisperEnvironment.AudioPath,
+                errorLog
             )
         );
         services.AddSingleton<RecentTranscriptionStore>();
@@ -234,6 +235,7 @@ internal static class ServiceRegistrations
         services.AddSingleton<ISetupTask, KwinActiveWindowSetupTask>();
         services.AddSingleton<ISetupTask, FfmpegSetupTask>();
         services.AddSingleton<TrayIconService>();
+        services.AddSingleton<RecorderIndicatorService>();
         services.AddSingleton<OverlayCoordinator>();
         services.AddSingleton<SentryTelemetryService>();
         services.AddSingleton<LocalDiagnosticLogService>();

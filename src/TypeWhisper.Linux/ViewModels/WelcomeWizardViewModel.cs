@@ -394,7 +394,8 @@ public partial class WelcomeWizardViewModel : ObservableObject
 
     private void LoadModels()
     {
-        var previousSelectedId = _userSelectedModelId ?? _settings.Current.SelectedModelId;
+        var previousSelectedId = _models.ResolveCurrentModelId(
+            _userSelectedModelId ?? _settings.Current.SelectedModelId);
 
         AvailableModels.Clear();
         var localModelIds = new HashSet<string>(StringComparer.Ordinal);
