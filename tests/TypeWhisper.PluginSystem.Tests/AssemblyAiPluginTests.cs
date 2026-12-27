@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Moq;
+using TypeWhisper.Linux.Services;
 using TypeWhisper.Plugin.AssemblyAi;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
@@ -283,6 +284,24 @@ public sealed class AssemblyAiPluginTests
 
         Assert.Equal("assemblyai-stt-3-7", sut.SelectedModelId);
         Assert.Throws<ArgumentException>(() => sut.SelectModel("universal-3"));
+    }
+
+    [Theory]
+    [InlineData("universal-3-pro", "assemblyai-stt-3-7")]
+    [InlineData("universal-3-5-pro", "assemblyai-stt-3-7")]
+    [InlineData("universal-2", "universal-2")]
+    public void RequestsNamingARetiredProId_ResolveToTheDefault(string requested, string expected)
+    {
+        using var sut = new AssemblyAiPlugin();
+
+        var (engine, model) = Assert.Single(ModelManagerService.FindTranscriptionModels([sut], requested));
+
+        Assert.Same(sut, engine);
+        Assert.Equal(expected, model.Id);
+        Assert.Equal(expected, ModelManagerService.FindTranscriptionModel(sut.TranscriptionModels, requested)?.Id);
+        Assert.Equal(
+            ModelManagerService.GetPluginModelId(sut.PluginId, expected),
+            ModelManagerService.ResolveCurrentModelId([sut], ModelManagerService.GetPluginModelId(sut.PluginId, requested)));
     }
 
     [Fact]

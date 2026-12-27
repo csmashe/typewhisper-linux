@@ -242,7 +242,7 @@ public sealed class FileTranscriptionProcessor(
             && ModelManagerService.IsPluginModel(options.ModelId)
         )
         {
-            return options.ModelId;
+            return modelManager.ResolveCurrentModelId(options.ModelId);
         }
 
         if (!string.IsNullOrWhiteSpace(options?.EngineId))
@@ -277,7 +277,8 @@ public sealed class FileTranscriptionProcessor(
                 );
             }
 
-            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), model);
+            var current = ModelManagerService.FindTranscriptionModel(engine.TranscriptionModels, model)?.Id ?? model;
+            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), current);
         }
 
         if (string.IsNullOrWhiteSpace(options?.ModelId))
@@ -288,11 +289,8 @@ public sealed class FileTranscriptionProcessor(
         // A bare model id is no longer globally unique: multiple engines/profiles
         // can advertise the same id. Don't silently route to the first match —
         // require the caller to disambiguate with an explicit engine.
-        var matches = modelManager
-            .PluginManager.TranscriptionEngines.Where(candidate =>
-                candidate.TranscriptionModels.Any(model => model.Id == options.ModelId)
-            )
-            .ToList();
+        var matches = ModelManagerService.FindTranscriptionModels(modelManager.PluginManager.TranscriptionEngines, options.ModelId);
+
         return matches.Count switch
         {
             0 => throw new InvalidOperationException(
@@ -302,7 +300,7 @@ public sealed class FileTranscriptionProcessor(
                 $"Ambiguous transcription model '{options.ModelId}': provided by multiple engines. "
                     + "Specify the engine explicitly or use the full plugin-qualified model id."
             ),
-            _ => ModelManagerService.GetPluginModelId(matches[0].GetTranscriptionSelectionId(), options.ModelId),
+            _ => ModelManagerService.GetPluginModelId(matches[0].Engine.GetTranscriptionSelectionId(), matches[0].Model.Id),
         };
     }
 }

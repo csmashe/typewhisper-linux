@@ -179,7 +179,8 @@ public sealed partial class WorkerProbePlugin : ITranscriptionEnginePlugin
                 $"prompt={prompt}",
                 $"preference={AccelerationPreference}",
                 $"setting={setting}",
-                $"backend={_computeBackend}"
+                $"backend={_computeBackend}",
+                $"purpose={TranscriptionRequestContext.Purpose}"
             ),
             language,
             1.5,
