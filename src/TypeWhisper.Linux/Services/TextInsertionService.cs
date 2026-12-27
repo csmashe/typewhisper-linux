@@ -197,58 +197,58 @@ public sealed class TextInsertionService
 
     // true = restored and still eligible; false = the field cannot be restored (callers fall back);
     // null = consent was withdrawn while the restore was in flight (callers proceed as if no field had been locked).
-    private async Task<bool?> RestoreLockedFocusAsync(LockedFocusTarget lockedTarget, string? targetWindowId)
+    private async Task<bool?> RestoreLockedFocusAsync(
+        LockedFocusTarget lockedTarget, string? targetWindowId, bool allowGrab = true)
     {
         if (!_learningConsent())
         {
             return null;
         }
 
-        if (_atSpiClient is null)
-        {
+        if (_atSpiClient?.IsRunning != true)
             return false;
-        }
 
         if (lockedTarget.Element is not { } target)
         {
             return lockedTarget.WindowOnly ? await IsWindowFallbackSafeAsync(lockedTarget, targetWindowId) : false;
         }
 
-        // Consent can be withdrawn at any point while the restore is in flight (a window-focus wait
-        // precedes it, and every AT-SPI call below awaits), so it is re-read before each call that
-        // touches the element; a withdrawal turns the restore into "no field was locked".
-        var focused = await _atSpiClient.IsElementFocusedAsync(target) == true;
-        if (!_learningConsent())
-        {
-            return null;
-        }
-
-        // The field's role and state can change between capture and paste (a password toggle, a
-        // control turning read-only), so eligibility is checked again on the field that is about to
-        // receive text — on the already-focused path and after a grab has settled.
-        if (focused)
-        {
-            return await IsLockableIfConsentedAsync(target);
-        }
-
-        if (_isRecording() || !await _atSpiClient.TryGrabFocusAsync(target))
-        {
+        if (!target.IsValid)
             return false;
-        }
+
+        var focused = await _atSpiClient.IsElementFocusedAsync(target);
+        if (!_learningConsent())
+            return null;
+
+        if (!_atSpiClient.IsRunning || focused is null)
+            return false;
+
+        // A field in a hidden browser tab can still claim focus. Only try to
+        // restore a field that explicitly lost it, never one that disagrees
+        // with a newer event despite reporting itself focused.
+        if (focused.Value)
+            return await IsLockableIfConsentedAsync(target);
+
+        if (!allowGrab || _isRecording() || !await _atSpiClient.TryGrabFocusAsync(target))
+            return false;
 
         await _platform.DelayAsync(s_focusDelay);
         if (!_learningConsent())
-        {
             return null;
-        }
 
-        if (await _atSpiClient.IsElementFocusedAsync(target) != true)
-        {
+        if (!IsTrackedFocus(target) || await _atSpiClient.IsElementFocusedAsync(target) != true)
             return false;
-        }
 
         return _learningConsent() ? await IsLockableIfConsentedAsync(target) : null;
     }
+
+    private bool IsTrackedFocus(AtSpiElementRef target) =>
+        _atSpiClient?.IsRunning == true && _atSpiClient.CurrentFocusedElement == target;
+
+    // Retries and Enter may follow a long wait. The user may have switched
+    // fields meanwhile, so never grab focus again for these later keystrokes.
+    private async Task<bool> CanContinueInputAsync(LockedFocusTarget? lockedTarget, string? targetWindowId) =>
+        lockedTarget is null || await RestoreLockedFocusAsync(lockedTarget, targetWindowId, allowGrab: false) is not false;
 
     // No field was found at recording start, so its window stands in for one: a field focused in it
     // since must be positively not a password field, and the window must hold focus once it has been restored.
@@ -290,17 +290,22 @@ public sealed class TextInsertionService
     // between the two AT-SPI reads.
     private async Task<bool?> IsLockableIfConsentedAsync(AtSpiElementRef target)
     {
-        if (await _atSpiClient!.IsPasswordFieldAsync(target) != false)
-        {
+        if (!IsTrackedFocus(target))
             return false;
-        }
 
+        // An unsafe or unknown verdict still rules out input if consent was
+        // withdrawn during the call. Never issue a further read after withdrawal.
+        if (await _atSpiClient!.IsPasswordFieldAsync(target) != false)
+            return false;
         if (!_learningConsent())
-        {
             return null;
-        }
+        if (!IsTrackedFocus(target))
+            return false;
 
-        return await _atSpiClient.IsElementEditableAsync(target) == true;
+        if (await _atSpiClient.IsElementEditableAsync(target) != true)
+            return false;
+
+        return _learningConsent() ? IsTrackedFocus(target) : null;
     }
 
     public async Task<InsertionResult> InsertTextAsync(
@@ -465,6 +470,7 @@ public sealed class TextInsertionService
             if (
                 strategy is TextInsertionStrategy.DirectTyping
                 || directResult is not InsertionResult.Failed
+                || LastFailureReason == InsertionFailureReason.LockedFieldUnavailable
                 // Partial delivery already happened under the failed backend; falling
                 // through would clipboard-paste the complete text again and duplicate
                 // the prefix that's already in the target app. (Keyed on the delivery
@@ -598,7 +604,7 @@ public sealed class TextInsertionService
         var watchHandedOff = false;
         try
         {
-            if (!await TrySendPasteAsync(targetIsTerminal))
+            if (!await TrySendPasteAsync(targetIsTerminal, request.LockedFocusTarget, targetWindowId))
             {
                 // Prefer the platform's diagnostic (e.g. "compositor unsupported")
                 // over the generic retries-exhausted reason.
@@ -607,9 +613,9 @@ public sealed class TextInsertionService
                     LastFailureReason = InsertionFailureReason.PasteRetriesExhausted;
                 }
 
-                LogInsertionFallback(
-                    $"Auto paste fell back to clipboard: {pasteShortcut} could not be sent after retries."
-                );
+                LogInsertionFallback(LastFailureReason == InsertionFailureReason.LockedFieldUnavailable
+                    ? "Auto paste fell back to clipboard: the locked field lost focus before the paste."
+                    : $"Auto paste fell back to clipboard: {pasteShortcut} could not be sent after retries.");
                 return requiresSafeTerminalPaste
                     ? await HandleTerminalMultilinePasteFailureAsync(
                         text,
@@ -631,7 +637,8 @@ public sealed class TextInsertionService
                     $"enter gate: {(deliveryConfirmed.Value ? "confirmed" : "floor")} after {stopwatch?.ElapsedMilliseconds ?? 0} ms"
                 );
 
-                if (!await _platform.SendEnterAsync())
+                if (!await CanContinueInputAsync(request.LockedFocusTarget, targetWindowId)
+                    || !await _platform.SendEnterAsync())
                 {
                     LogInsertionFallback(
                         $"Auto paste sent {pasteShortcut}, but Enter could not be sent."
@@ -1146,10 +1153,19 @@ public sealed class TextInsertionService
         return confirmed;
     }
 
-    private async Task<bool> TrySendPasteAsync(bool useTerminalShortcut)
+    private async Task<bool> TrySendPasteAsync(
+        bool useTerminalShortcut, LockedFocusTarget? lockedTarget, string? targetWindowId)
     {
         for (var attempt = 1; attempt <= PasteAttemptCount; attempt++)
         {
+            // Beginning the confirmation watch can also observe a newer focus event.
+            if ((attempt > 1 && !await CanContinueInputAsync(lockedTarget, targetWindowId))
+                || (lockedTarget?.Element is { } field && _learningConsent() && !IsTrackedFocus(field)))
+            {
+                LastFailureReason = InsertionFailureReason.LockedFieldUnavailable;
+                return false;
+            }
+
             if (await _platform.SendPasteAsync(useTerminalShortcut))
             {
                 return true;
@@ -1233,7 +1249,8 @@ public sealed class TextInsertionService
             return InsertionResult.Failed;
         }
 
-        if (autoEnter && !await _platform.SendEnterAsync())
+        if (autoEnter && (!await CanContinueInputAsync(lockedTarget, targetWindowId)
+            || !await _platform.SendEnterAsync()))
         {
             LogInsertionFallback("Direct typing succeeded, but Enter could not be sent.");
         }
