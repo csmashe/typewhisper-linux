@@ -153,18 +153,9 @@ public sealed class NemotronDiarizationPluginTests : IDisposable
     [Fact]
     public async Task AFailedRunReleasesTheModelSoTheNextRunOpensItAgain()
     {
-        var opened = new List<string>();
         var fail = true;
-        using var plugin = new NemotronDiarizationPlugin(
-            new HttpClient(new FileServer(ModelBytes())),
-            model =>
-            {
-                opened.Add(model);
-                // ReSharper disable once AccessToModifiedClosure -- the test flips it to make only the first run fail.
-                return new SilentStep(() => fail);
-            },
-            Assets(new FileServer(ModelBytes()), Definitions(ModelBytes()))
-        );
+        // ReSharper disable once AccessToModifiedClosure -- the test flips it to make only the first run fail.
+        using var plugin = Plugin(new FileServer(ModelBytes()), out var opened, fail: () => fail);
         await plugin.ActivateAsync(Host().Object);
         await plugin.ExecuteSettingsActionAsync(NemotronDiarizationPlugin.DownloadActionId, CancellationToken.None);
 
@@ -176,6 +167,33 @@ public sealed class NemotronDiarizationPluginTests : IDisposable
 
         Assert.Equal(PluginDiarizationFailureKind.ProcessingFailed, failure.FailureKind);
         Assert.Equal(2, opened.Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AThrowingModelIsReleasedOnceAndTheHttpClientIsDisposed(bool deactivateFirst)
+    {
+        var server = new FileServer(ModelBytes());
+        var closeAttempts = 0;
+        using (var plugin = Plugin(server, out _, onDispose: () =>
+        {
+            closeAttempts++;
+            throw new InvalidOperationException("The session failed to close.");
+        }))
+        {
+            await plugin.ActivateAsync(Host().Object);
+            await plugin.ExecuteSettingsActionAsync(NemotronDiarizationPlugin.DownloadActionId, CancellationToken.None);
+            await plugin.DiarizeAsync(new PluginDiarizationRequest(new float[16000]), null, CancellationToken.None);
+
+            if (deactivateFirst)
+                await Assert.ThrowsAsync<InvalidOperationException>(plugin.DeactivateAsync);
+            else
+                Assert.Throws<InvalidOperationException>(plugin.Dispose);
+        }
+
+        Assert.Equal(1, closeAttempts);
+        Assert.True(server.Disposed);
     }
 
     [Fact]
@@ -212,24 +230,34 @@ public sealed class NemotronDiarizationPluginTests : IDisposable
     private static NemotronDiarizationPlugin Plugin(
         FileServer server,
         out List<string> opened,
-        NemotronModelFile[]? files = null
+        NemotronModelFile[]? files = null,
+        Func<bool>? fail = null,
+        Action? onDispose = null
     )
     {
         var paths = new List<string>();
         opened = paths;
-        return new NemotronDiarizationPlugin(
-            new HttpClient(server),
-            model =>
-            {
-                paths.Add(model);
-                return new SilentStep(() => false);
-            },
-            Assets(server, files ?? Definitions(server.Files))
-        );
+        // The plugin owns the client used by the model downloader.
+        var http = new HttpClient(server);
+        try
+        {
+            var assets = new NemotronModelAssets(http, FixtureUrl, files ?? Definitions(server.Files), _ => null);
+            return new NemotronDiarizationPlugin(
+                http,
+                model =>
+                {
+                    paths.Add(model);
+                    return new SilentStep(fail ?? (() => false), onDispose);
+                },
+                assets
+            );
+        }
+        catch
+        {
+            http.Dispose();
+            throw;
+        }
     }
-
-    private static NemotronModelAssets Assets(FileServer server, NemotronModelFile[] files) =>
-        new(new HttpClient(server), FixtureUrl, files, _ => null);
 
     private Mock<IPluginHostServices> Host()
     {
@@ -256,7 +284,7 @@ public sealed class NemotronDiarizationPluginTests : IDisposable
             .ToArray();
 
     // Returns silence: every logit strongly negative, so no speaker is ever active.
-    private sealed class SilentStep(Func<bool> fail) : INemotronStep, IDisposable
+    private sealed class SilentStep(Func<bool> fail, Action? onDispose) : INemotronStep, IDisposable
     {
         public NemotronStepOutput Run(
             float[] features,
@@ -281,13 +309,20 @@ public sealed class NemotronDiarizationPluginTests : IDisposable
             );
         }
 
-        public void Dispose() { }
+        public void Dispose() => onDispose?.Invoke();
     }
 
     private sealed class FileServer(Dictionary<string, byte[]> files) : HttpMessageHandler
     {
         public Dictionary<string, byte[]> Files => files;
         public List<string> Requests { get; } = [];
+        public bool Disposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed |= disposing;
+            base.Dispose(disposing);
+        }
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -300,11 +335,13 @@ public sealed class NemotronDiarizationPluginTests : IDisposable
                 Requests.Add(name);
             }
 
-            return Task.FromResult(
-                files.TryGetValue(name, out var bytes)
-                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) }
-                    : new HttpResponseMessage(HttpStatusCode.NotFound)
-            );
+            return Task.FromResult(CreateResponse(name));
         }
+
+        // Ownership passes to the HTTP caller, which disposes the response after reading it.
+        private HttpResponseMessage CreateResponse(string name) =>
+            files.TryGetValue(name, out var bytes)
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) }
+                : new HttpResponseMessage(HttpStatusCode.NotFound);
     }
 }

@@ -1,5 +1,4 @@
-// Verbatim port of upstream typewhisper-win #793 (MelFrontend.cs); kept as written there so later upstream
-// fixes diff cleanly, so its style differs from this repo's conventions.
+// Port of upstream typewhisper-win #793 (MelFrontend.cs). Keep its layout for future upstream diffs.
 // ReSharper disable ArrangeRedundantParentheses, InconsistentNaming, ConvertToConstant.Local, MemberCanBePrivate.Global
 namespace TypeWhisper.Plugin.NemotronDiarization;
 
@@ -196,7 +195,7 @@ internal static class MelFrontend
             int first = -1, last = -1;
             for (var b = 0; b < Bins; b++)
             {
-                if (Filters[m, b] == 0) continue;
+                if (Filters[m, b] <= 0) continue;
                 if (first < 0) first = b;
                 last = b;
             }

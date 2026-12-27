@@ -95,17 +95,19 @@ public sealed class NemotronDiarizationPlugin
 
     public async Task DeactivateAsync()
     {
-        var activation = EndActivation();
+        using var activation = Interlocked.Exchange(ref _activation, null);
+        if (activation is not null)
+            await activation.CancelAsync().ConfigureAwait(false);
+
         // ReSharper disable once MethodSupportsCancellation -- deactivation has no token and must wait for the cancelled work to leave.
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
             ReleaseStep();
-            _host = null;
-            activation?.Dispose();
         }
         finally
         {
+            _host = null;
             _gate.Release();
         }
     }
@@ -367,17 +369,12 @@ public sealed class NemotronDiarizationPlugin
         return activation.Token;
     }
 
-    private CancellationTokenSource? EndActivation()
-    {
-        var activation = Interlocked.Exchange(ref _activation, null);
-        activation?.Cancel();
-        return activation;
-    }
-
     private void ReleaseStep()
     {
-        (_step as IDisposable)?.Dispose();
+        // Detach before disposal so a failed close cannot be retried on the same session.
+        var step = _step;
         _step = null;
+        (step as IDisposable)?.Dispose();
     }
 
     private void ReportActivity(string message, double progress)
@@ -413,23 +410,29 @@ public sealed class NemotronDiarizationPlugin
 
     public void Dispose()
     {
-        var activation = EndActivation();
+        using var activation = Interlocked.Exchange(ref _activation, null);
+        activation?.Cancel();
         // ReSharper disable once MethodSupportsCancellation -- Dispose has no token and must wait for the cancelled work to leave.
         _gate.Wait();
         try
         {
-            activation?.Dispose();
             if (_disposed)
             {
                 return;
             }
 
             _disposed = true;
-            _idle?.Dispose();
-            _idle = null;
-            ReleaseStep();
-            _host = null;
-            _http.Dispose();
+            try
+            {
+                _idle?.Dispose();
+                _idle = null;
+                ReleaseStep();
+            }
+            finally
+            {
+                _host = null;
+                _http.Dispose();
+            }
         }
         finally
         {
