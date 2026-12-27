@@ -36,9 +36,20 @@ public class App : Application
 
     /// <summary>
     ///     Tray-menu Exit flips this; Close-button handler checks it to decide
-    ///     whether to actually quit or hide to the tray. Access is UI-thread-only.
+    ///     whether to actually quit or hide to the tray. Socket handlers also
+    ///     read it to reject a legacy toggle already in flight at shutdown.
     /// </summary>
-    private static bool ShuttingDown { get; set; }
+    internal static bool ShuttingDown
+    {
+        get => Volatile.Read(ref field);
+        private set
+        {
+            // Launchers must see the closing marker before a socket request can be refused.
+            if (value)
+                Program.Instance?.SetAccepting(false);
+            Volatile.Write(ref field, value);
+        }
+    }
 
     /// <summary>
     ///     While teardown runs, the Closing handler cancels closes (see the race
@@ -377,8 +388,10 @@ public class App : Application
             );
 
             // A second `typewhisper --page` lands here; a first launch takes the same path below.
+            // Acknowledge only after the UI has accepted the request. If shutdown
+            // won the race, the launcher sees the closed gate and retries instead.
             controlSocket.SettingsPageRequested += page =>
-                Dispatcher.UIThread.Post(() =>
+                Dispatcher.UIThread.Invoke(() =>
                 {
                     if (ShuttingDown)
                     {
@@ -389,7 +402,7 @@ public class App : Application
                     FireAndForget(
                         OpenSettingsPageAsync(main, page, pluginsReady, bootstrapFinished.Task)
                     );
-                });
+                }, DispatcherPriority.Send, CancellationToken.None, TimeSpan.FromMilliseconds(1500));
 
             // The bind doubles as the single-instance guard; AddressAlreadyInUse means
             // a live peer got here first — shut this instance down cleanly.
@@ -427,6 +440,13 @@ public class App : Application
                 Debug.WriteLine($"[App] Control socket start failed: {ex.Message}");
             }
 
+            // Wait for the UI to start accepting page requests. Even a non-fatal
+            // socket failure ends startup: subsequent launches can report it promptly.
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!ShuttingDown)
+                    Program.Instance?.SetAccepting(true);
+            });
             BootTrace.Stage("controlSocket.Start");
 
             if (Program.StartPage is { } startPage)

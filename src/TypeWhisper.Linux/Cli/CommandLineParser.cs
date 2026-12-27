@@ -63,11 +63,13 @@ internal static class CommandLineParser
         + "       history, dictionary, snippets, profiles, prompts, plugins, general,\n"
         + "       appearance, advanced, about";
 
-    public static CliAction Parse(string[] args)
+    public static CliAction Parse(string[] args, bool relaunched = false)
     {
         if (args.Length == 0)
         {
-            return new CliAction(CliActionKind.BareToggle);
+            // A reset may race a manual launch. Its internal restart must not
+            // begin recording if that other launch has already opened the GUI.
+            return new CliAction(relaunched ? CliActionKind.LaunchGui : CliActionKind.BareToggle);
         }
 
         // --help short-circuits even alongside other flags like --minimized.
