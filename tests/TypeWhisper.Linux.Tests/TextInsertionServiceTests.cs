@@ -3891,23 +3891,26 @@ public sealed class TextInsertionServiceTests
     }
 
     [Theory]
-    [InlineData("Wayland", false, true, true)]
-    [InlineData("Wayland", false, false, true)]
-    [InlineData("Wayland", false, true, false)]
-    [InlineData("X11", true, false, false)]
-    public void LinuxTextInsertionPlatform_HasAsciiOnlyTypingBackend_WhenChainHasYdotool(
+    [InlineData("Wayland", false, true, true, true)]
+    [InlineData("Wayland", false, false, true, true)]
+    [InlineData("Wayland", false, true, false, false)]
+    [InlineData("Wayland", true, true, false, false)]
+    [InlineData("X11", true, false, false, true)]
+    [InlineData("X11", false, false, true, false)]
+    public void LinuxTextInsertionPlatform_HasAsciiOnlyTypingBackend_WhenChainHasXdotoolOrYdotool(
         string sessionType,
         bool hasXdotool,
         bool hasWtype,
-        bool ydotoolUsable
+        bool ydotoolUsable,
+        bool expected
     )
     {
-        ITextInsertionPlatform platform = new LinuxTextInsertionPlatform(
+        var platform = new LinuxTextInsertionPlatform(
             SnapshotFor(sessionType, hasXdotool, hasWtype, "hyprland", ydotoolUsable, ydotoolUsable),
             new RecordingProcessRunner().Run
         );
 
-        Assert.Equal(ydotoolUsable, platform.HasAsciiOnlyTypingBackend);
+        Assert.Equal(expected, platform.HasAsciiOnlyTypingBackend);
     }
 
     [Fact]
@@ -5021,6 +5024,29 @@ public sealed class TextInsertionServiceTests
             ],
             runner.Calls.Select(c => c.Arguments).ToArray()
         );
+    }
+
+    [Theory]
+    [InlineData("Müller läuft über die Straße.")]
+    [InlineData("日本語の文")]
+    [InlineData("Привет мир")]
+    [InlineData("Hello 👋")]
+    [InlineData("ASCII first\r\nthen cafe\u0301")]
+    public async Task LinuxTextInsertionPlatform_XdotoolSkipsEntireUnicodeTextBeforeAnyKeystroke(string text)
+    {
+        var runner = new RecordingProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("X11", true, false), runner.Run);
+        var insertion = new TextInsertionService(platform);
+
+        var (success, partial) = await insertion.TypeStreamChunkAsync(text);
+
+        Assert.False(success);
+        Assert.False(partial);
+        Assert.Equal(InsertionFailureReason.None, platform.LastFailureReason);
+        Assert.Empty(runner.Calls);
+        // Skipping a single string must leave the backend available for ASCII.
+        Assert.True(await platform.TypeTextAsync("next"));
+        Assert.Equal("xdotool", Assert.Single(runner.Calls).FileName);
     }
 
     [Fact]

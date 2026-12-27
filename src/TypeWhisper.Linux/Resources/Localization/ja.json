@@ -1465,7 +1465,7 @@
   "TextInsertion.InstallYdotoolFirst": "先にydotoolをインストール",
   "TextInsertion.InstallYdotoolFirstHint": "ydotoolはまだインストールされていません。パッケージマネージャーでインストールしてから、ここに戻ってワンクリックセットアップを完了してください。",
   "TextInsertion.Installed": "インストール済みです。",
-  "TextInsertion.NonAsciiTypingClipboardFallback": "クリップボードにコピーしました。ydotoolは米国キーボード配列でのみ入力するため、ここでは直接入力でこれらの文字を入力できません。Ctrl+Vで貼り付けるか、このアプリを自動またはクリップボードから貼り付けに切り替えてください。",
+  "TextInsertion.NonAsciiTypingClipboardFallback": "クリップボードにコピーしました。ここでは直接入力すると一部の文字が抜けることがあります。手動で貼り付けるか、このアプリで「クリップボードから貼り付け」を選択してください。",
   "TextInsertion.NotInstalled": "インストールされていません。",
   "TextInsertion.PasteToolAvailable": "{0} を利用可能",
   "TextInsertion.RefreshStatus": "状態を更新",
