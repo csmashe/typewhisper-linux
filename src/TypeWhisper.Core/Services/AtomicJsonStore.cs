@@ -507,11 +507,13 @@ public sealed class AtomicJsonStore<T>
             {
                 try
                 {
+                    // ReSharper disable once InvertIf -- inverting would need a continue inside the try.
                     if (
                         new FileInfo(candidate).Length == corruptBytes.Length
                         && File.ReadAllBytes(candidate).AsSpan().SequenceEqual(corruptBytes)
                     )
                     {
+                        MarkPreservedNow(candidate);
                         return candidate;
                     }
                 }
@@ -527,6 +529,19 @@ public sealed class AtomicJsonStore<T>
         }
 
         return null;
+    }
+
+    // A reused copy stands for the latest damage, so its time must not stay that of the first.
+    private static void MarkPreservedNow(string copy)
+    {
+        try
+        {
+            File.SetLastWriteTimeUtc(copy, DateTime.UtcNow);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best effort.
+        }
     }
 
     /// <summary>
