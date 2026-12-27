@@ -243,7 +243,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     ///     when the feature is disabled, AT-SPI is unavailable, the focused element is a
     ///     password field, or its text can't be read.
     /// </summary>
-    public async Task ArmAsync(string insertedText)
+    public async Task ArmAsync(string insertedText, DictionaryCorrectionTrace? trace = null)
     {
         if (IsOptedOut())
         {
@@ -454,6 +454,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             // Acquire the text-changed lease now that we are committed to installing this state:
             // ArmedState owns it and releases it on every drop path (DropArmed). This is what keeps
             // AT-SPI text events registered only while a window is actually being tracked.
+            trace?.ConfirmInsertion(insertedText);
             _armed = new ArmedState(
                 anchoredElement,
                 baseline,
@@ -462,6 +463,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 _client.AcquireTextChangedEvents()
             )
             {
+                CorrectionTrace = trace,
                 TargetWindowHandle = targetWindowTask,
                 AnchoredOnFocusedElement = anchoredElement.Equals(element),
             };
@@ -582,7 +584,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // merge/split fix (e.g. "type whisper" -> "TypeWhisper") is never speculatively broken up.
     private static List<(string Original, string Replacement)> SplitAtLearnedWords(
         CorrectionSuggestion suggestion,
-        Dictionary<string, LearnedEntry> learned
+        Dictionary<string, LearnedDictionaryCorrection> learned
     )
     {
         var originals = suggestion.Original.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -689,7 +691,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // SplitAtLearnedWords drops as settled.
     private static bool RepeatsLearnedWord(
         CorrectionSuggestion suggestion,
-        Dictionary<string, LearnedEntry> learned
+        Dictionary<string, LearnedDictionaryCorrection> learned
     )
     {
         var replacements = suggestion.Replacement.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -1119,10 +1121,8 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             var (finalText, sent) = sentText is not null
                 ? (sentText, true)
                 : await ReadFinalTextAsync(state).ConfigureAwait(false);
-            if (finalText is null || string.Equals(finalText, state.Baseline, StringComparison.Ordinal))
-            {
+            if (finalText is null || IsOptedOut())
                 return false;
-            }
 
             // Confine the diff to the dictated span: find the inserted text inside the baseline
             // and read back only the segment the user edited in place. Diffing the whole field
@@ -1138,11 +1138,27 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 finalText,
                 allowMissingPad: state.AnchoredOnFocusedElement
             );
-            if (editedSpan is null
-                || string.Equals(state.InsertedText, editedSpan, StringComparison.Ordinal))
-            {
+            if (editedSpan is null)
                 return false;
+
+            var reverted = finalText == state.Baseline || editedSpan == state.InsertedText
+                || state.InsertedText.EndsWith(' ') && editedSpan == state.InsertedText[..^1];
+            if (state.LearnedByOriginal.Count > 0 && !IsOptedOut())
+            {
+                // Another word may still be edited after the original spelling is back.
+                var words = state.LearnedByOriginal.Keys;
+                var restored = reverted ? words.ToArray()
+                    : CorrectionSuggestionService.RestoredWords(state.InsertedText, editedSpan, words).ToArray();
+                if (restored.Length > 0)
+                {
+                    _dictionary.UndoLearnedCorrections(restored.Select(word => state.LearnedByOriginal[word]).ToArray());
+                    foreach (var word in restored)
+                        state.LearnedByOriginal.Remove(word);
+                }
             }
+
+            if (reverted)
+                return false;
 
             var suggestions = CorrectionSuggestionService.GenerateSuggestions(
                 state.InsertedText,
@@ -1207,12 +1223,6 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 return sent && holdsLearnedCorrection;
             }
 
-            // Entries this session already created are the only ones the dictionary may overwrite
-            // (the idle→final self-heal); every other existing correction is left untouched.
-            var replaceableIds = state.LearnedByOriginal.Values
-                .Select(e => e.Id)
-                .ToHashSet(StringComparer.Ordinal);
-
             // Final consent gate before persisting: the text read awaited too, so an opt-out that
             // landed while it was pending must stop the write. No await follows, so this closes the
             // window down to nothing.
@@ -1221,7 +1231,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 return false;
             }
 
-            var learned = _dictionary.LearnCorrections(batch, replaceableIds);
+            var learned = _dictionary.LearnObservedCorrections(batch, state.CorrectionTrace, state.LearnedByOriginal);
             if (learned.Count == 0)
             {
                 // The dictionary rejected every pair (unsafe token, existing non-session entry):
@@ -1231,9 +1241,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
             foreach (var entry in learned)
             {
-                state.LearnedByOriginal[entry.Original] =
-                    new LearnedEntry(entry.Id, entry.Replacement);
+                state.LearnedByOriginal[entry.Original] = entry;
             }
+
+            // Reverting a previous rule removes it, rather than learning its inverse.
+            var additions = learned.Where(entry => !entry.Removed).ToArray();
+            if (additions.Length == 0)
+                return sent;
 
             Trace.WriteLine("[TargetAppLearning] Learned corrections from a target-app edit.");
 
@@ -1264,7 +1278,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             }
 
             RaiseCorrectionsLearned(
-                new LearnedCorrectionsBatch(learned, extents) { TargetWindowFrame = windowFrame }
+                new LearnedCorrectionsBatch(additions, extents) { TargetWindowFrame = windowFrame }
             );
             return sent;
         }
@@ -1517,6 +1531,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         // this span within the field so an unrelated edit elsewhere in the document is not
         // learned as a correction of the dictation.
         public string InsertedText { get; } = insertedText;
+        public DictionaryCorrectionTrace? CorrectionTrace { get; init; }
         public int Generation { get; } = generation;
         public bool Edited { get; set; }
 
@@ -1540,11 +1555,10 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         // False when ArmAsync fell back to a recently focused sibling of the focused element.
         public bool AnchoredOnFocusedElement { get; init; }
 
-        // What we persisted for each original during this armed session: the last replacement
-        // (to ignore identical repeats and widenings) plus the dictionary entry id we created
-        // (so an idle→final self-heal overwrites the SAME entry rather than adding a new one).
+        // Keyed by the word in the inserted text, which can itself be the output
+        // of a previous dictation's correction. Each receipt retains its own rule.
         // Touched only inside the serialized commit chain, so it needs no synchronization.
-        public Dictionary<string, LearnedEntry> LearnedByOriginal { get; } =
+        public Dictionary<string, LearnedDictionaryCorrection> LearnedByOriginal { get; } =
             new(StringComparer.OrdinalIgnoreCase);
 
         public void Dispose()
@@ -1552,6 +1566,4 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             _textEventsLease.Dispose();
         }
     }
-
-    private readonly record struct LearnedEntry(string Id, string Replacement);
 }

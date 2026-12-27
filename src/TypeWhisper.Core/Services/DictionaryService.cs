@@ -226,6 +226,15 @@ public sealed partial class DictionaryService : IDictionaryService
                 return false;
             }
 
+            var prior = entries[idx];
+            if (prior.Source == DictionaryEntrySource.AutoLearned && entry.Source == prior.Source
+                && (prior.Original != entry.Original || prior.Replacement != entry.Replacement
+                    || prior.IsRegex != entry.IsRegex || prior.CaseSensitive != entry.CaseSensitive
+                    || prior.ExpandEscapes != entry.ExpandEscapes))
+            {
+                entry = entry with { Source = DictionaryEntrySource.Manual };
+            }
+
             entries[idx] = SanitizeEntry(entry);
             return true;
         });
@@ -254,7 +263,7 @@ public sealed partial class DictionaryService : IDictionaryService
     }
 
     /// <summary>
-    ///     Side-effect-free variant of <see cref="ApplyCorrections" />: never records usage
+    ///     Side-effect-free variant of <see cref="ApplyCorrections(string)" />: never records usage
     ///     counts or writes the dictionary file (audit §2 M3).
     /// </summary>
     public string PreviewCorrections(string text)
@@ -269,6 +278,14 @@ public sealed partial class DictionaryService : IDictionaryService
         return texts;
     }
 
+    public string ApplyCorrections(string text, DictionaryCorrectionTrace trace)
+    {
+        string[] texts = [text];
+        ApplyCorrectionsCore(texts, recordUsage: true, trace);
+        trace.Complete(texts[0]);
+        return texts[0];
+    }
+
     private string ApplyCorrectionsCore(string text, bool recordUsage)
     {
         string[] texts = [text];
@@ -276,7 +293,7 @@ public sealed partial class DictionaryService : IDictionaryService
         return texts[0];
     }
 
-    private void ApplyCorrectionsCore(string[] texts, bool recordUsage)
+    private void ApplyCorrectionsCore(string[] texts, bool recordUsage, DictionaryCorrectionTrace? trace = null)
     {
         var corrections = ReadEntries()
                 .Where(e =>
@@ -299,7 +316,7 @@ public sealed partial class DictionaryService : IDictionaryService
         {
             for (var index = 0; index < texts.Length && clock.Elapsed < s_correctionBudget; index++)
             {
-                if (!TryApplyCorrection(entry, ref texts[index], lengthLimits[index], recordUsage, usedCounts))
+                if (!TryApplyCorrection(entry, ref texts[index], lengthLimits[index], recordUsage, usedCounts, trace))
                 {
                     break;
                 }
@@ -318,7 +335,8 @@ public sealed partial class DictionaryService : IDictionaryService
         ref string text,
         long lengthLimit,
         bool recordUsage,
-        Dictionary<string, int> usedCounts
+        Dictionary<string, int> usedCounts,
+        DictionaryCorrectionTrace? trace
     )
     {
         var comparison = entry.CaseSensitive
@@ -390,6 +408,8 @@ public sealed partial class DictionaryService : IDictionaryService
         {
             return true;
         }
+
+        trace?.Record(entry, replacement, matchCount, replaced);
 
         text = replaced;
         usedCounts[entry.Id] = usedCounts.TryGetValue(entry.Id, out var prior)
@@ -645,6 +665,8 @@ public sealed partial class DictionaryService : IDictionaryService
                     Replacement = replacement,
                     CaseSensitive = caseSensitive,
                     IsEnabled = true,
+                    Source = existing.Source == DictionaryEntrySource.AutoLearned
+                        ? DictionaryEntrySource.Manual : existing.Source,
                     // Upserted text is literal: never inherit expansion from a UI-created entry.
                     ExpandEscapes = false,
                 };
@@ -713,6 +735,7 @@ public sealed partial class DictionaryService : IDictionaryService
                     newCache[idx] = existing with
                     {
                         Replacement = replacement,
+                        Source = DictionaryEntrySource.CorrectionSuggestion,
                         UsageCount = existing.UsageCount + 1,
                         TimesCorrected = existing.TimesCorrected + 1,
                         LastCorrectedAt = DateTime.UtcNow,
@@ -742,6 +765,19 @@ public sealed partial class DictionaryService : IDictionaryService
     public IReadOnlyList<LearnedDictionaryCorrection> LearnCorrections(
         IEnumerable<CorrectionSuggestion> suggestions,
         IReadOnlySet<string>? replaceableEntryIds = null
+    ) => LearnCorrectionsCore(suggestions, replaceableEntryIds, null, null);
+
+    public IReadOnlyList<LearnedDictionaryCorrection> LearnObservedCorrections(
+        IEnumerable<CorrectionSuggestion> suggestions,
+        DictionaryCorrectionTrace? trace,
+        IReadOnlyDictionary<string, LearnedDictionaryCorrection> previous
+    ) => LearnCorrectionsCore(suggestions, null, trace, previous);
+
+    private List<LearnedDictionaryCorrection> LearnCorrectionsCore(
+        IEnumerable<CorrectionSuggestion> suggestions,
+        IReadOnlySet<string>? replaceableEntryIds,
+        DictionaryCorrectionTrace? trace,
+        IReadOnlyDictionary<string, LearnedDictionaryCorrection>? previous
     )
     {
         var suggestionList = suggestions.ToList();
@@ -769,40 +805,72 @@ public sealed partial class DictionaryService : IDictionaryService
                     continue;
                 }
 
-                var existing = newCache.FirstOrDefault(e =>
-                    e is { EntryType: DictionaryEntryType.Correction, IsRegex: false }
-                    && e.Original.Equals(original, StringComparison.OrdinalIgnoreCase)
-                );
+                var prior = previous?.GetValueOrDefault(original);
+                DictionaryEntry? applied = null;
+                if (trace is not null && trace.TryGetSource(original, out applied) && applied is null)
+                    continue;
+
+                // A later edit is expressed relative to the visible text. Only the
+                // actual dictionary pass can identify the original rule behind it.
+                var expected = prior is null ? applied : prior.Current;
+                var key = expected?.Original ?? prior?.Previous?.Original ?? original;
+                var idx = newCache.FindIndex(e => IsLiteralCorrection(e, key));
+                var existing = idx < 0 ? null : newCache[idx];
+                if (expected is not null && !Unchanged(existing, expected))
+                    continue;
+
+                if (prior is { Removed: true, Previous: { } removed })
+                {
+                    // The user changed their mind again after removing the applied rule.
+                    if (existing is not null || newCache.Any(e => e.Id == removed.Id))
+                        continue;
+                    existing = removed;
+                }
+                else if (existing is not null &&
+                         (existing.Source != DictionaryEntrySource.AutoLearned
+                          || expected is null && replaceableEntryIds?.Contains(existing.Id) != true))
+                {
+                    continue;
+                }
 
                 if (existing is not null)
                 {
-                    // The only entries we may overwrite are the session-created ones the caller is
-                    // self-healing (idle then final commit of the same utterance). Every other
-                    // existing correction is left as-is, regardless of source.
-                    if (replaceableEntryIds is null || !replaceableEntryIds.Contains(existing.Id))
+                    var before = prior is null ? applied : prior.Previous;
+                    DictionaryEntry? updated = null;
+                    if (string.Equals(key, replacement, StringComparison.OrdinalIgnoreCase))
                     {
-                        continue;
+                        if (idx < 0)
+                            continue;
+                        newCache.RemoveAt(idx);
+                    }
+                    else
+                    {
+                        updated = existing with
+                        {
+                            Replacement = replacement,
+                            TimesCorrected = existing.TimesCorrected + 1,
+                            LastCorrectedAt = DateTime.UtcNow,
+                        };
+                        if (idx < 0)
+                            newCache.Add(updated);
+                        else
+                            newCache[idx] = updated;
                     }
 
-                    var idx = newCache.FindIndex(e => e.Id == existing.Id);
-                    if (idx < 0)
+                    learned.Add(new LearnedDictionaryCorrection(existing.Id, original, replacement)
                     {
-                        continue;
-                    }
-
-                    var updated = existing with
-                    {
-                        Replacement = replacement,
-                        TimesCorrected = existing.TimesCorrected + 1,
-                        LastCorrectedAt = DateTime.UtcNow,
-                    };
-                    newCache[idx] = updated;
-                    learned.Add(
-                        new LearnedDictionaryCorrection(updated.Id, updated.Original, replacement)
-                    );
+                        Previous = before,
+                        Current = updated,
+                    });
                     changed = true;
                     continue;
                 }
+
+                // Without evidence of an applied rule, never guess an owner from
+                // its replacement or learn a competing inverse for a literal word.
+                if (newCache.Any(e => e.IsEnabled && IsLiteralCorrection(e, replacement)
+                    && string.Equals(e.Replacement, original, StringComparison.OrdinalIgnoreCase)))
+                    continue;
 
                 var entry = new DictionaryEntry
                 {
@@ -815,7 +883,7 @@ public sealed partial class DictionaryService : IDictionaryService
                     Source = DictionaryEntrySource.AutoLearned,
                 };
                 newCache.Add(entry);
-                learned.Add(new LearnedDictionaryCorrection(entry.Id, entry.Original, replacement));
+                learned.Add(new LearnedDictionaryCorrection(entry.Id, entry.Original, replacement) { Current = entry });
                 changed = true;
             }
 
@@ -827,26 +895,58 @@ public sealed partial class DictionaryService : IDictionaryService
 
     public void UndoLearnedCorrections(IEnumerable<LearnedDictionaryCorrection> learnedCorrections)
     {
-        var learnedIds = learnedCorrections
-            .Select(c => c.Id)
-            .ToHashSet(StringComparer.Ordinal);
-        if (learnedIds.Count == 0)
-        {
+        var changes = learnedCorrections.ToList();
+        if (changes.Count == 0)
             return;
-        }
 
         Commit(entries =>
         {
-            return entries.RemoveAll(e =>
-                    e.EntryType == DictionaryEntryType.Correction && learnedIds.Contains(e.Id)
-                )
-                > 0;
+            var changed = false;
+            foreach (var change in changes)
+            {
+                var index = entries.FindIndex(e => e.Id == change.Id);
+                if (change is { Removed: true, Previous: { } removed })
+                {
+                    if (index < 0 && !entries.Any(e => IsLiteralCorrection(e, removed.Original)))
+                    {
+                        entries.Add(removed);
+                        changed = true;
+                    }
+                    continue;
+                }
+
+                if (index < 0 || change.Current is not { } expected || !Unchanged(entries[index], expected))
+                    continue;
+
+                if (change.Previous is { } previous)
+                    entries[index] = WithUsage(previous, entries[index]);
+                else
+                    entries.RemoveAt(index);
+                changed = true;
+            }
+            return changed;
         });
     }
 
+    private static bool IsLiteralCorrection(DictionaryEntry entry, string original) =>
+        entry is { EntryType: DictionaryEntryType.Correction, IsRegex: false }
+        && entry.Original.Equals(original, StringComparison.OrdinalIgnoreCase);
+
+    // Applying a rule changes usage counters. Any other change invalidates the receipt.
+    private static bool Unchanged(DictionaryEntry? current, DictionaryEntry expected) =>
+        current is { Source: DictionaryEntrySource.AutoLearned, IsEnabled: true }
+        && current == WithUsage(expected, current);
+
+    private static DictionaryEntry WithUsage(DictionaryEntry entry, DictionaryEntry current) => entry with
+    {
+        UsageCount = current.UsageCount,
+        TimesApplied = current.TimesApplied,
+        LastUsedAt = current.LastUsedAt,
+    };
+
     // Guards silent auto-learning against picking up punctuation-fenced or multi-word fragments:
     // the first and last chars must be alphanumeric and the interior only letters/digits/hyphen/apostrophe.
-    private static bool IsSafeAutomaticallyLearnedToken(string token)
+    internal static bool IsSafeAutomaticallyLearnedToken(string token)
     {
         if (token.Length == 0
             || !char.IsLetterOrDigit(token[0])

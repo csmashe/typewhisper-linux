@@ -106,7 +106,10 @@ public sealed partial class DictationOrchestrator
         {
             DictionaryCorrector = SelectFinalDictionaryCorrector(
                 usedPreviewFallback,
-                recordUsage ? _dictionary.ApplyCorrections : _dictionary.PreviewCorrections
+                !recordUsage ? _dictionary.PreviewCorrections
+                : _settings.Current.TargetAppCorrectionLearningEnabled
+                    ? text => _dictionary.ApplyCorrections(text, context.CorrectionTrace = new DictionaryCorrectionTrace())
+                    : _dictionary.ApplyCorrections
             ),
             VocabularyBooster = !skipVocabularyBooster && _settings.Current.VocabularyBoostingEnabled
                 ? _vocabularyBoosting.Apply
