@@ -9,15 +9,20 @@ public sealed class TranscriptionRequestContextTests
     {
         Assert.Equal(TranscriptionPurpose.Verbatim, TranscriptionRequestContext.Purpose);
         var outer = TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation);
-        await Task.Yield();
-        Assert.Equal(TranscriptionPurpose.Dictation, await Task.Run(() => TranscriptionRequestContext.Purpose));
-        using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Verbatim))
+        using (outer)
         {
-            Assert.Equal(TranscriptionPurpose.Verbatim, TranscriptionRequestContext.Purpose);
+            await Task.Yield();
+            Assert.Equal(TranscriptionPurpose.Dictation, await Task.Run(() => TranscriptionRequestContext.Purpose));
+            using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Verbatim))
+            {
+                Assert.Equal(TranscriptionPurpose.Verbatim, TranscriptionRequestContext.Purpose);
+            }
+
+            Assert.Equal(TranscriptionPurpose.Dictation, TranscriptionRequestContext.Purpose);
         }
 
-        Assert.Equal(TranscriptionPurpose.Dictation, TranscriptionRequestContext.Purpose);
-        outer.Dispose();
+        Assert.Equal(TranscriptionPurpose.Verbatim, TranscriptionRequestContext.Purpose);
+
         // A second dispose must not restore over a value a later scope set.
         using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
         {
