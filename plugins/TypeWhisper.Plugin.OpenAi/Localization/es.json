@@ -41,6 +41,7 @@
   "Settings.ForgetChatGptLogin": "Olvidar el inicio de sesión de ChatGPT",
   "Settings.ForgetChatGptLoginDescription": "Cuando está activado, la siguiente validación elimina el inicio de sesión de ChatGPT almacenado.",
   "Settings.EnterApiKey": "Introduce primero una clave de API.",
+  "Settings.ApiKeyUnavailable": "No se pudo verificar la clave de API con OpenAI. Comprueba tu conexión e inténtalo de nuevo más tarde.",
   "Settings.ApiKeyInvalid": "La clave de API no es válida.",
   "Settings.ApiKeyValidFetched": "¡Clave API válida! Se han cargado {0} modelos de lenguaje y los modelos de audio disponibles.",
   "Settings.ApiKeyValidLanguageModelsOnly": "¡Clave API válida! Se cargaron {0} modelos de lenguaje; la lista de modelos de audio no ha cambiado.",

@@ -7,6 +7,7 @@ using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -336,24 +337,11 @@ public sealed class OpenRouterPlugin
         }
     }
 
-    internal async Task<bool> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
+    internal async Task<bool?> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/auth/key");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        try
-        {
-            using var response = await _httpClient.SendAsync(request, ct);
-            return response.IsSuccessStatusCode;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (TaskCanceledException)
-        {
-            return false;
-        }
-        catch (HttpRequestException)
-        {
-            return false;
-        }
+        return await ApiKeyValidation.CheckAsync(_httpClient, request, ct);
     }
 
     internal void SelectLlmModel(string modelId)
@@ -999,8 +987,8 @@ public sealed class OpenRouterPlugin
             return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterApiKey"));
 
         var valid = await ValidateApiKeyAsync(ApiKey, ct);
-        if (!valid)
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
+        if (valid != true)
+            return ApiKeyValidation.Failure(Loc, valid);
 
         var llmModels = await FetchModelsAsync(ct);
         if (llmModels.Count > 0)

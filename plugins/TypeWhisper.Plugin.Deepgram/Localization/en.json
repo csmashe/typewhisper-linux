@@ -5,6 +5,7 @@
   "Settings.ModelDescription": "Choose the Deepgram model.",
   "Settings.EnterApiKey": "Enter an API key first.",
   "Settings.ApiKeyValid": "API key is valid.",
+  "Settings.ApiKeyUnavailable": "Could not verify the API key with Deepgram. Check your connection and try again later.",
   "Settings.ApiKeyInvalid": "API key is invalid.",
   "Manifest.Name": "Deepgram",
   "Manifest.Description": "Deepgram Nova transcription engine"

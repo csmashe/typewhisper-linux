@@ -502,6 +502,55 @@ public sealed class GeminiPluginTests
             && entry.Message.Contains("503", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.OK)]
+    public async Task ValidateAsync_DoesNotReportThePreviousKeysResultAfterAnEdit(HttpStatusCode status)
+    {
+        var handler = new BlockingHandler(new HttpResponseMessage(status));
+        using var client = new HttpClient(handler);
+        using var sut = new GeminiPlugin(client);
+        await sut.SetApiKeyAsync("old-synthetic-key");
+
+        var validation = sut.ValidateAsync();
+        try
+        {
+            await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await sut.SetApiKeyAsync("new-synthetic-key");
+        }
+        finally
+        {
+            handler.Release();
+        }
+
+        var result = await validation.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotNull(result);
+        Assert.False(result.IsSuccess);
+        Assert.Equal("Settings.ApiKeyChanged", result.Message);
+        Assert.Equal("new-synthetic-key", sut.ApiKey);
+    }
+
+    [Theory]
+    [InlineData("""{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}""", "Settings.ApiKeyInvalid")]
+    [InlineData("""{"error":{"message":"API_KEY_INVALID"}}""", "Settings.ApiKeyUnavailable")]
+    [InlineData("""{"error":{"details":[{"reason":"INVALID_ARGUMENT"}]}}""", "Settings.ApiKeyUnavailable")]
+    [InlineData("not JSON", "Settings.ApiKeyUnavailable")]
+    public async Task ValidateAsync_OnlyTreatsAnExplicitBadRequestReasonAsRejection(string body, string expected)
+    {
+        var handler = new CapturingHandler((_, _) => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent(body),
+        });
+        using var client = new HttpClient(handler);
+        using var sut = new GeminiPlugin(client);
+        await sut.SetApiKeyAsync("synthetic-key");
+
+        var result = await sut.ValidateAsync();
+        Assert.NotNull(result);
+        Assert.False(result.IsSuccess);
+        Assert.Equal(expected, result.Message);
+    }
+
     [Fact]
     public async Task ValidateApiKeyAsync_ReturnsFalseForUnauthorizedResponse()
     {

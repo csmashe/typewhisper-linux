@@ -5,6 +5,8 @@
   "Settings.StreamResponsesDescription": "プロンプトアクションの出力を、完全な応答を待たずに生成されたトークンから順に表示します。",
   "Settings.EnterApiKey": "先にAPIキーを入力してください。",
   "Settings.ApiKeyValid": "APIキーは有効です。",
+  "Settings.ApiKeyUnavailable": "Gemini で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
+  "Settings.ApiKeyChanged": "確認中に API キーが変更されました。もう一度確認してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
   "Settings.ApiKeyNotConfigured": "APIキーが設定されていません",
   "Manifest.Name": "Google Gemini",

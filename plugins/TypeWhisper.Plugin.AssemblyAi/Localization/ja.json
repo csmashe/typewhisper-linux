@@ -18,6 +18,7 @@
   "Settings.SpeakerLabelsDescription": "各発話の先頭に話者を付け（「Speaker A: …」）、発話のタイムスタンプを保持します。AssemblyAIは追加料金を請求します。リアルタイム音声入力はオフになり、テキストは録音後に表示されます。",
   "Settings.EnterApiKey": "先にAPIキーを入力してください。",
   "Settings.ApiKeyValid": "APIキーは有効です。",
+  "Settings.ApiKeyUnavailable": "AssemblyAI で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
   "Settings.NotConfiguredApiKeyRequired": "プラグインが設定されていません。APIキーが必要です。",
   "Manifest.Name": "AssemblyAI",

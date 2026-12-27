@@ -41,6 +41,7 @@
   "Settings.ForgetChatGptLogin": "ChatGPTログインを削除",
   "Settings.ForgetChatGptLoginDescription": "オンにすると、次回の検証時に保存されたChatGPTログインが削除されます。",
   "Settings.EnterApiKey": "先にAPIキーを入力してください。",
+  "Settings.ApiKeyUnavailable": "OpenAI で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
   "Settings.ApiKeyValidFetched": "APIキーは有効です。言語モデル{0}件と利用可能な音声モデルを読み込みました。",
   "Settings.ApiKeyValidLanguageModelsOnly": "APIキーは有効です。言語モデルを{0}件読み込みました。音声モデルの一覧は変更されていません。",

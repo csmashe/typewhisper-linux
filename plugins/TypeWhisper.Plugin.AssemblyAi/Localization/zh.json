@@ -18,6 +18,7 @@
   "Settings.SpeakerLabelsDescription": "在每段话语开头标注说话人（“Speaker A: …”），并保留话语时间戳。AssemblyAI会额外收费。此选项会关闭实时听写，文本将在录音结束后显示。",
   "Settings.EnterApiKey": "请先输入API密钥。",
   "Settings.ApiKeyValid": "API密钥有效。",
+  "Settings.ApiKeyUnavailable": "暂时无法通过 AssemblyAI 验证 API 密钥。请检查网络连接，稍后重试。",
   "Settings.ApiKeyInvalid": "API密钥无效。",
   "Settings.NotConfiguredApiKeyRequired": "插件未配置。需要API密钥。",
   "Manifest.Name": "AssemblyAI",
