@@ -187,6 +187,8 @@ public sealed class OpenAiCompatiblePlugin
     }
 
     public bool SupportsStreaming => UsesRealtime(_transcriptionMode, SelectedModelId);
+    // A realtime 413 rejects the handshake before any audio is sent. Smaller chunks cannot help.
+    public bool SupportsHostSplitting => !SupportsStreaming;
     public bool SupportsTranslation => !SupportsStreaming;
     public bool SupportsLanguageHints => SupportsStreaming
         && OpenAiRealtimeStreamingSession.IsLiveModel(SelectedModelId ?? "", _realtimeProtocol);
@@ -279,7 +281,7 @@ public sealed class OpenAiCompatiblePlugin
                 endpoint, AuthenticationHeaders(endpoint, apiKey), modelId, languageHints, prompt,
                 useServerVad: true, realtimeProtocol, ct, _transportFactory);
         }
-        catch (Exception ex) when (WithheldKeyRejection(baseUrl, apiKey, ex) is { } rejection)
+        catch (Exception ex) when (RequestRejection(baseUrl, apiKey, ex) is { } rejection)
         {
             throw rejection;
         }
@@ -367,7 +369,7 @@ public sealed class OpenAiCompatiblePlugin
                 timeout.Token
             );
         }
-        catch (Exception ex) when (WithheldKeyRejection(baseUrl, apiKey, ex) is { } rejection)
+        catch (Exception ex) when (RequestRejection(baseUrl, apiKey, ex) is { } rejection)
         {
             throw rejection;
         }
@@ -420,7 +422,7 @@ public sealed class OpenAiCompatiblePlugin
             {
                 hasNext = await enumerator.MoveNextAsync();
             }
-            catch (Exception ex) when (WithheldKeyRejection(baseUrl, apiKey, ex) is { } rejection)
+            catch (Exception ex) when (RequestRejection(baseUrl, apiKey, ex) is { } rejection)
             {
                 throw rejection;
             }
@@ -772,7 +774,7 @@ public sealed class OpenAiCompatiblePlugin
         {
             return await request(timeout.Token);
         }
-        catch (Exception ex) when (WithheldKeyRejection(baseUrl, apiKey, ex) is { } rejection)
+        catch (Exception ex) when (RequestRejection(baseUrl, apiKey, ex) is { } rejection)
         {
             throw rejection;
         }
@@ -900,8 +902,7 @@ public sealed class OpenAiCompatiblePlugin
     internal static bool WithholdsApiKey(Uri uri, string? key) =>
         !string.IsNullOrWhiteSpace(key) && !SendsApiKeyTo(uri);
 
-    // A server that rejects a request without the withheld key says nothing about the key itself.
-    private PluginRequestException? WithheldKeyRejection(string baseUrl, string? apiKey, Exception failure)
+    private PluginRequestException? RequestRejection(string baseUrl, string? apiKey, Exception failure)
     {
         var status = failure switch
         {
@@ -909,13 +910,38 @@ public sealed class OpenAiCompatiblePlugin
             WebSocketException { InnerException: HttpRequestException handshake } => (int?)handshake.StatusCode,
             _ => null,
         };
-        if (status is not (401 or 403) || !WithholdsApiKey(new Uri(baseUrl), apiKey))
-            return null;
-        return new PluginRequestException(
-            Loc.L("Settings.ApiKeyWithheldRejected"),
-            status == 401 ? PluginRequestFailureKind.Authentication : PluginRequestFailureKind.Permission,
-            status,
-            innerException: failure);
+        // A server that rejects a request without the withheld key says nothing about the key itself.
+        if (status is 401 or 403 && WithholdsApiKey(new Uri(baseUrl), apiKey))
+            return new PluginRequestException(
+                Loc.L("Settings.ApiKeyWithheldRejected"),
+                status == 401 ? PluginRequestFailureKind.Authentication : PluginRequestFailureKind.Permission,
+                status,
+                innerException: failure as PluginRequestException);
+
+        return failure is WebSocketException && status is { } code
+            ? RealtimeRejection(code, !string.IsNullOrWhiteSpace(apiKey))
+            : null;
+    }
+
+    private static PluginRequestException RealtimeRejection(int status, bool hasApiKey)
+    {
+        // The refused upgrade has no usable response body. Match the batch HTTP failure kinds
+        // without exposing the raw WebSocket error or the server's reason phrase.
+        var (kind, message) = status switch
+        {
+            401 when !hasApiKey => (PluginRequestFailureKind.Authentication, "No API key configured for this server."),
+            401 => (PluginRequestFailureKind.Authentication, "Invalid API key"),
+            403 => (PluginRequestFailureKind.Permission, "API error 403: Forbidden"),
+            404 => (PluginRequestFailureKind.InvalidRequest, "API error 404: Realtime endpoint not found"),
+            408 => (PluginRequestFailureKind.Timeout, "API error 408: Realtime request timed out"),
+            413 => (PluginRequestFailureKind.RequestTooLarge, "API error 413: Realtime request too large"),
+            429 => (PluginRequestFailureKind.RateLimit, "Rate limit reached, please wait"),
+            503 => (PluginRequestFailureKind.ServerError, "API error 503: Service unavailable"),
+            >= 500 and <= 599 => (PluginRequestFailureKind.ServerError, $"API error {status}: Realtime server error"),
+            >= 400 and <= 499 => (PluginRequestFailureKind.InvalidRequest, $"API error {status}: Realtime request rejected"),
+            _ => (PluginRequestFailureKind.Unknown, $"API error {status}"),
+        };
+        return new PluginRequestException(message, kind, status);
     }
 
     // The shared helpers get an empty key: they add "Bearer <key>" whenever these headers carry no
@@ -1752,7 +1778,7 @@ public sealed class OpenAiCompatiblePlugin
                 timeout.Token
             );
         }
-        catch (Exception ex) when (WithheldKeyRejection(profile.BaseUrl, apiKey, ex) is { } rejection)
+        catch (Exception ex) when (RequestRejection(profile.BaseUrl, apiKey, ex) is { } rejection)
         {
             throw rejection;
         }
@@ -1812,7 +1838,7 @@ public sealed class OpenAiCompatiblePlugin
             {
                 hasNext = await enumerator.MoveNextAsync();
             }
-            catch (Exception ex) when (WithheldKeyRejection(profile.BaseUrl, apiKey, ex) is { } rejection)
+            catch (Exception ex) when (RequestRejection(profile.BaseUrl, apiKey, ex) is { } rejection)
             {
                 throw rejection;
             }
@@ -2243,6 +2269,7 @@ public sealed class OpenAiCompatiblePlugin
         public IReadOnlyList<PluginModelInfo> TranscriptionModels => owner.ProfileTranscriptionModels(profileId);
         public string? SelectedModelId => owner.ProfileSelectedModel(profileId);
         public bool SupportsStreaming => owner.ProfileSupportsStreaming(profileId);
+        public bool SupportsHostSplitting => !SupportsStreaming;
         public bool SupportsTranslation => !SupportsStreaming;
         public bool SupportsLanguageHints => owner.ProfileSupportsLanguageHints(profileId);
 
