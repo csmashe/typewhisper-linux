@@ -8,6 +8,7 @@ using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.SmallestAi;
 
@@ -37,17 +38,20 @@ public sealed partial class SmallestAiPlugin
 
     private readonly HttpClient _httpClient;
     private readonly SemaphoreSlim _apiKeyWriteLock = new(1, 1);
+    private readonly ModelCatalogAutoRefresh _voiceRefresh;
     private IPluginHostServices? _host;
     private string _selectedModelId = DefaultModelId;
 
     public SmallestAiPlugin()
-        : this(CreateHttpClient())
+        : this(CreateHttpClient(), refreshVoicesAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
-    internal SmallestAiPlugin(HttpClient httpClient)
+    // Tests keep the background refresh off unless they opt in, so they never reach Smallest AI.
+    internal SmallestAiPlugin(HttpClient httpClient, bool refreshVoicesAutomatically = false, TimeProvider? clock = null)
     {
         _httpClient = httpClient;
+        _voiceRefresh = new ModelCatalogAutoRefresh(refreshVoicesAutomatically, clock);
     }
 
     // ITypeWhisperPlugin
@@ -63,12 +67,36 @@ public sealed partial class SmallestAiPlugin
         _selectedModelId = DefaultModelId;
         RestoreSpeechSettings(host);
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured})");
+
+        await _apiKeyWriteLock.WaitAsync();
+        try
+        {
+            StartVoiceRefreshIfStale();
+        }
+        finally
+        {
+            _apiKeyWriteLock.Release();
+        }
+
+        // The app often runs for days without activating plugins again.
+        _voiceRefresh.StartRechecks(RecheckVoices);
     }
 
-    public Task DeactivateAsync()
+    public async Task DeactivateAsync()
     {
-        _host = null;
-        return Task.CompletedTask;
+        // Under the lock, so an hourly check on a timer thread either started its refresh before this
+        // cancels it, or finds the plugin deactivated.
+        await _apiKeyWriteLock.WaitAsync();
+        try
+        {
+            _voiceRefresh.StopRechecks();
+            _voiceRefresh.Cancel();
+            _host = null;
+        }
+        finally
+        {
+            _apiKeyWriteLock.Release();
+        }
     }
 
     // ITranscriptionEnginePlugin
@@ -160,9 +188,14 @@ public sealed partial class SmallestAiPlugin
             }
 
             ApiKey = normalized;
-            var catalogReset = changed && ResetVoiceCatalog();
+            if (changed)
+            {
+                // The voice lists are public and the same for every account, so a key change keeps them.
+                _voiceRefresh.Cancel();
+                StartVoiceRefreshIfStale();
+            }
 
-            if (_host is not null && changed && (wasConfigured != IsConfigured || catalogReset))
+            if (wasConfigured != IsConfigured)
                 hostToNotify = _host;
         }
         finally
@@ -404,6 +437,7 @@ public sealed partial class SmallestAiPlugin
 
     public void Dispose()
     {
+        _voiceRefresh.Dispose();
         _httpClient.Dispose();
         _apiKeyWriteLock.Dispose();
     }

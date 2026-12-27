@@ -424,8 +424,7 @@ public sealed class SupertonicTtsPlugin
             or System.Security.SecurityException
             or InvalidOperationException
             or OperationCanceledException
-            or DownloadStalledException
-            or DownloadIncompleteException;
+            or DownloadStalledException;
 
     internal void SetLicenseAccepted(bool accepted)
     {

@@ -14,6 +14,9 @@ public interface IDictionaryService
 {
     IReadOnlyList<DictionaryEntry> Entries { get; }
 
+    /// <summary>Why earlier entries are missing from <see cref="Entries" />, or <c>null</c> when nothing is known to be missing.</summary>
+    DictionaryFileProblem? FileProblem => null;
+
     /// <summary>Reads the entries and reports whether the read succeeded; an unreadable store yields none.</summary>
     /// <returns><c>false</c> when the store was unreadable or reset after corruption, not merely empty.</returns>
     bool TryGetEntries(out IReadOnlyList<DictionaryEntry> entries)
@@ -42,6 +45,12 @@ public interface IDictionaryService
     ///     text that may still change or never be inserted (audit §2 M3).
     /// </summary>
     string PreviewCorrections(string text);
+
+    /// <summary>
+    ///     Like <see cref="PreviewCorrections" /> for the segments of one transcription, which share
+    ///     one time budget. A rule that times out is skipped for the remaining segments.
+    /// </summary>
+    IReadOnlyList<string> PreviewSegmentCorrections(IReadOnlyList<string> segments);
 
     /// <summary>Comma-separated enabled terms for seeding an STT/LLM prompt, or <c>null</c> when there are none.</summary>
     // ReSharper disable once UnusedMemberInSuper.Global -- callers hold the concrete service today; kept so every implementer honors the prompt-seeding contract.

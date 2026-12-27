@@ -15,6 +15,9 @@ public interface ITranslationService
     ///     local), the call is recorded to <paramref name="capture" /> so the history
     ///     Inspect panel can show what left the machine.
     /// </summary>
+    /// <exception cref="TypeWhisper.Core.Services.UnusableTranslationException">
+    ///     The local model gave no usable translation.
+    /// </exception>
     Task<string> TranslateAsync(
         string text,
         string sourceLang,
@@ -25,12 +28,13 @@ public interface ITranslationService
 
     /// <summary>
     ///     Translates each text independently with neighbouring context, preserving count
-    ///     and order. Returns the input when the languages match.
+    ///     and order. Returns the input when the languages match. An entry is null when the
+    ///     local model gave no usable translation for that text.
     /// </summary>
     /// <exception cref="TypeWhisper.Core.Services.SegmentTranslationMismatchException">
     ///     An LLM reply cannot be aligned with the input segments.
     /// </exception>
-    Task<IReadOnlyList<string>> TranslateSegmentsAsync(
+    Task<IReadOnlyList<string?>> TranslateSegmentsAsync(
         IReadOnlyList<string> texts,
         string sourceLang,
         string targetLang,

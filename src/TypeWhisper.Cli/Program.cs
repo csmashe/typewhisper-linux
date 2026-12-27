@@ -16,6 +16,8 @@ public static class Program
 {
     private static Task<int> Main(string[] args)
     {
+        Console.SetOut(TerminalWriter.ForConsole(Console.Out, Console.IsOutputRedirected));
+        Console.SetError(TerminalWriter.ForConsole(Console.Error, Console.IsErrorRedirected));
         return RunAsync(args);
     }
 
