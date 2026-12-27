@@ -214,13 +214,15 @@ public sealed class OpenRouterPlugin
         return await SendChatCompletionAsync(modelId, systemPrompt, userText, ct);
     }
 
+    public bool StreamsResponse(string model) => _streamResponses;
+
     public async IAsyncEnumerable<string> ProcessStreamingAsync(
         string systemPrompt,
         string userText,
         string model,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
-        if (!_streamResponses)
+        if (!StreamsResponse(model))
         {
             yield return await ProcessAsync(systemPrompt, userText, model, ct);
             yield break;

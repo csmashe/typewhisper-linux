@@ -640,6 +640,8 @@ internal sealed class CopilotProviderRole(GitHubCopilotPlugin owner, string? pro
     public IReadOnlyList<PluginModelInfo> SupportedModels => owner.ModelsFor(profileId);
     public string LlmSelectionId => selectionId;
 
+    public bool StreamsResponse(string model) => false;
+
     public Task<string> ProcessAsync(string systemPrompt, string userText, string model, CancellationToken ct) =>
         owner.ProcessForAsync(profileId, systemPrompt, userText, model, ct);
 }

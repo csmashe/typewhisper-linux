@@ -637,7 +637,8 @@ public sealed class LocalDataExportService
                 content = Encoding.UTF8.GetBytes(document.ToJsonString(s_jsonOptions));
                 return true;
             }
-            catch (JsonException)
+            // JsonObject reports a repeated key with an ArgumentException.
+            catch (Exception ex) when (ex is JsonException or ArgumentException)
             {
                 return false;
             }

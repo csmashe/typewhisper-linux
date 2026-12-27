@@ -77,4 +77,12 @@ public interface ILlmProviderRole
     {
         yield return await ProcessAsync(systemPrompt, userText, model, ct);
     }
+
+    /// <summary>
+    ///     Whether <see cref="ProcessStreamingAsync" /> currently streams for <paramref name="model" />.
+    ///     After a failed stream the host may repeat the request through <see cref="ProcessAsync" />;
+    ///     return false when both send the same request, so a failure is not sent twice.
+    /// </summary>
+    // ReSharper disable once UnusedMemberInSuper.Global
+    bool StreamsResponse(string model) => true;
 }

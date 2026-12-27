@@ -80,15 +80,44 @@ public class App : Application
         BootTrace.Stage("App.Initialize end");
     }
 
+    private static void InitializeLanguage(string? uiLanguage)
+    {
+        Loc.SystemLanguage = Loc.CatalogLanguageFor(System.Globalization.CultureInfo.CurrentUICulture);
+        Loc.Instance.Initialize();
+        Loc.Instance.CurrentLanguage = Loc.Instance.ResolveLanguage(uiLanguage);
+    }
+
+    // A null uiLanguage means the system's language.
+    internal static MessageDialogWindow ShowUnreadableFile(string path, string? uiLanguage)
+    {
+        InitializeLanguage(uiLanguage);
+        var dialog = new MessageDialogWindow
+        {
+            ShowInTaskbar = true, WindowStartupLocation = WindowStartupLocation.CenterScreen,
+        };
+        dialog.Opened += (_, _) => LinuxStartupNotification.NotifyComplete();
+        _ = dialog.ShowMessageAsync(
+            Loc.Instance["Startup.FileUnreadableTitle"],
+            Loc.Instance.GetString("Startup.FileUnreadable", path)
+        );
+        return dialog;
+    }
+
     public override void OnFrameworkInitializationCompleted()
     {
         BootTrace.Stage("OnFrameworkInitializationCompleted begin");
+        if (Program.UnreadableFile is { } unreadableFile)
+        {
+            // Closing the message is closing the last window, which ends the app.
+            ShowUnreadableFile(unreadableFile.Path, unreadableFile.UiLanguage);
+            base.OnFrameworkInitializationCompleted();
+            return;
+        }
+
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             var services = Program.Services;
             var settings = services.GetRequiredService<ISettingsService>();
-            settings.Load();
-            BootTrace.Stage("settings.Load");
             try
             {
                 services.GetRequiredService<SentryTelemetryService>().Start();
@@ -105,9 +134,7 @@ public class App : Application
             // override (so "Auto (System)" can restore it), load the JSON
             // catalogs, then apply the saved preference. Must run before
             // MainWindow is built so the first render is in the right language.
-            Loc.SystemLanguage = Loc.CatalogLanguageFor(System.Globalization.CultureInfo.CurrentUICulture);
-            Loc.Instance.Initialize();
-            Loc.Instance.CurrentLanguage = Loc.Instance.ResolveLanguage(settings.Current.UiLanguage);
+            InitializeLanguage(settings.Current.UiLanguage);
             BootTrace.Stage("Loc.Initialize");
 
             // Before any window exists, so the first render already uses the saved theme.
@@ -1457,7 +1484,7 @@ public class App : Application
 
         try
         {
-            services.GetService<SessionAudioFileService>()?.ApplyRetention(services.GetRequiredService<ISettingsService>().Current.DictationRecoveryRetentionDays);
+            services.GetService<SessionAudioFileService>()?.ApplyRetention(services.GetRequiredService<ISettingsService>().Current);
         }
         catch (Exception ex)
         {
@@ -1616,7 +1643,7 @@ public class App : Application
                 {
                     services
                         .GetRequiredService<SessionAudioFileService>()
-                        .ApplyRetention(services.GetRequiredService<ISettingsService>().Current.DictationRecoveryRetentionDays);
+                        .ApplyRetention(services.GetRequiredService<ISettingsService>().Current);
                     return Task.CompletedTask;
                 },
                 Required: false
@@ -1714,7 +1741,7 @@ public class App : Application
                 {
                     var settings = services.GetRequiredService<ISettingsService>();
                     var modelManager = services.GetRequiredService<ModelManagerService>();
-                    var selectedModel = settings.Current.SelectedModelId;
+                    var selectedModel = modelManager.ResolveCurrentModelId(settings.Current.SelectedModelId);
                     if (
                         !string.IsNullOrEmpty(selectedModel)
                         && modelManager.IsDownloaded(selectedModel)

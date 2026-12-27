@@ -16,7 +16,7 @@ public partial class Reson8PluginTests
     private const string CatalogJson = """[{ "id": "domain-model", "name": "Domain Model" }]""";
 
     [Fact]
-    public async Task ValidateAsync_LoadsCatalogAndDropsSelectionTheAccountNoLongerHas()
+    public async Task ValidateAsync_RunsTheDefaultWhileTheAccountLacksTheSavedModel()
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
         using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
@@ -31,7 +31,11 @@ public partial class Reson8PluginTests
         Assert.Equal("Settings.ApiKeyValidWithModels", result.Message);
         Assert.Equal("other-model", Assert.Single(sut.FetchedCustomModels).Id);
         Assert.Equal(Reson8Plugin.DefaultModelId, sut.SelectedModelId);
-        Assert.Equal(Reson8Plugin.DefaultModelId, host.GetSetting<string>("selectedModel"));
+        Assert.Equal("domain-model", host.GetSetting<string>("selectedModel"));
+        Assert.Equal("domain-model", await sut.GetSettingValueAsync("selectedModel"));
+
+        sut.SetFetchedCustomModels([new Reson8CustomModel("domain-model", "Domain Model", null, null)]);
+        Assert.Equal("domain-model", sut.SelectedModelId);
     }
 
     [Theory]
@@ -373,15 +377,13 @@ public partial class Reson8PluginTests
         await AssertCatalogKeptAsync(sut, host);
     }
 
-    [Theory]
-    [InlineData("selectedModel")]
-    [InlineData("customModelCatalog")]
-    public async Task FailedRefreshWriteThatDropsTheSelectionKeepsBoth(string setting)
+    [Fact]
+    public async Task FailedRefreshWriteThatLacksTheSelectionKeepsBoth()
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
         var sut = await ActivateWithCatalogAsync(host, new HttpClient());
         var notifications = host.NotifyCapabilitiesChangedCount;
-        host.FailSettingName = setting;
+        host.FailSettingName = "customModelCatalog";
 
         Assert.Throws<IOException>(() => sut.SetFetchedCustomModels([new Reson8CustomModel("other-model", "Other", null, null)]));
 
