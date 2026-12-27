@@ -259,6 +259,44 @@ public sealed class OpenRouterModelRefreshTests
         Assert.Equal(action == "deactivate" ? null : s_start, host.GetSetting<DateTimeOffset?>(TextDateSetting));
     }
 
+    [Fact]
+    public async Task FailedWrite_StillNotifiesTheHostOnceTheRetrySucceeds()
+    {
+        var clock = new SteppingClock(s_start);
+        var host = HostWithLists(null, null);
+        host.FailingSettingKey = AudioDateSetting;
+        using var sut = CreatePlugin(new ProviderListHandler(Answer("new/text", "new/audio")), clock);
+        await sut.ActivateAsync(host);
+        await sut.CatalogRefreshTask;
+        Assert.Equal(0, host.CapabilityChanges);
+        Assert.Equal(["openrouter/free", "old/text"], sut.SupportedModels.Select(m => m.Id));
+        Assert.Equal(["old/audio"], sut.TranscriptionModels.Select(m => m.Id));
+
+        host.FailingSettingKey = null;
+        clock.Advance(TimeSpan.FromHours(1));
+        await sut.CatalogRefreshTask;
+
+        Assert.Equal(1, host.CapabilityChanges);
+        Assert.Equal(["openrouter/free", "new/text"], sut.SupportedModels.Select(m => m.Id));
+        Assert.Equal(["new/audio"], sut.TranscriptionModels.Select(m => m.Id));
+    }
+
+    [Fact]
+    public async Task KeyChange_SurvivesDeactivationWhileTheKeyIsStored()
+    {
+        var host = HostWithLists(s_start, s_start);
+        // Only going from no key to a key notifies the host.
+        host.Secrets.Clear();
+        using var sut = CreatePlugin(new ProviderListHandler(Answer("new/text", "new/audio")), new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        host.BeforeSecretStored = sut.DeactivateAsync;
+
+        await sut.SetApiKeyAsync("key-b");
+
+        Assert.Equal("key-b", host.Secrets["api-key"]);
+        Assert.Equal(0, host.CapabilityChanges);
+    }
+
     private static Func<HttpRequestMessage, HttpResponseMessage> Answer(string text, params string[] audio) => request =>
         request.RequestUri!.Query.Length > 0 ? Models(audio) : Models(text);
 

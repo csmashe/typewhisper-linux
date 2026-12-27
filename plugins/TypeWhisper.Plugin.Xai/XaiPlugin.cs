@@ -438,15 +438,16 @@ public sealed class XaiPlugin
             }
         }
 
-        if (_host is not null)
+        if (_host is { } host)
         {
             if (normalized is null)
-                await _host.DeleteSecretAsync(ApiKeySecretName);
+                await host.DeleteSecretAsync(ApiKeySecretName);
             else
-                await _host.StoreSecretAsync(ApiKeySecretName, normalized);
+                await host.StoreSecretAsync(ApiKeySecretName, normalized);
 
+            // Read again: the plugin may have been deactivated meanwhile.
             if (changed && (wasConfigured != IsConfigured || hadCatalog))
-                _host.NotifyCapabilitiesChanged();
+                _host?.NotifyCapabilitiesChanged();
         }
 
         if (changed)
@@ -528,6 +529,17 @@ public sealed class XaiPlugin
             {
                 host.SetSetting(FetchedLlmModelsSettingName, models);
                 host.SetSetting(LlmModelsFetchSettingName, fetch);
+            }
+
+            if (voices.Count > 0)
+            {
+                host.SetSetting(FetchedVoicesSettingName, voices);
+                host.SetSetting(VoicesFetchSettingName, fetch);
+            }
+
+            // Only after every write: if one fails, the retry must still see a change and notify the host.
+            if (models.Count > 0)
+            {
                 changed = !_fetchedLlmModels.SequenceEqual(models);
                 _fetchedLlmModels = models;
                 LlmModelsFetchedAt = fetch.FetchedAt;
@@ -535,8 +547,6 @@ public sealed class XaiPlugin
 
             if (voices.Count > 0)
             {
-                host.SetSetting(FetchedVoicesSettingName, voices);
-                host.SetSetting(VoicesFetchSettingName, fetch);
                 changed |= !_fetchedVoices.SequenceEqual(voices);
                 _fetchedVoices = voices;
                 VoicesFetchedAt = fetch.FetchedAt;

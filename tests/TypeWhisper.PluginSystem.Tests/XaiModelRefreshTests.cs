@@ -227,6 +227,42 @@ public sealed class XaiModelRefreshTests
         Assert.DoesNotContain("grok-late", saved);
     }
 
+    [Fact]
+    public async Task FailedWrite_StillNotifiesTheHostOnceTheRetrySucceeds()
+    {
+        var clock = new SteppingClock(s_start);
+        var host = HostWithLists(null, null);
+        // Only the models change, so the retry has nothing else to notify the host about.
+        host.SetSetting(VoicesSetting, new List<XaiFetchedVoice> { new("ara", null, null), new("eve", null, null) });
+        host.FailingSettingKey = VoicesFetchSetting;
+        using var sut = CreatePlugin(new ProviderListHandler(Answer("grok-4.3", "eve")), clock);
+        await sut.ActivateAsync(host);
+        await sut.CatalogRefreshTask;
+        Assert.Equal(0, host.CapabilityChanges);
+
+        host.FailingSettingKey = null;
+        clock.Advance(TimeSpan.FromHours(1));
+        await sut.CatalogRefreshTask;
+
+        Assert.Equal(1, host.CapabilityChanges);
+        Assert.Equal(["grok-4.3", "grok-new"], sut.SupportedModels.Select(m => m.Id));
+        Assert.Equal(["ara", "eve"], sut.AvailableVoices.Select(v => v.Id));
+    }
+
+    [Fact]
+    public async Task KeyChange_SurvivesDeactivationWhileTheKeyIsStored()
+    {
+        var host = HostWithLists(s_start, s_start);
+        using var sut = CreatePlugin(new ProviderListHandler(Answer("grok-4.3", "eve")), new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        host.BeforeSecretStored = sut.DeactivateAsync;
+
+        await sut.SetApiKeyAsync("key-b");
+
+        Assert.Equal("key-b", host.Secrets["api-key"]);
+        Assert.Equal(0, host.CapabilityChanges);
+    }
+
     private static Func<HttpRequestMessage, HttpResponseMessage> Answer(string model, string voice) => request =>
         request.RequestUri!.AbsolutePath.EndsWith("/voices", StringComparison.Ordinal)
             ? Json($$"""{"voices":[{"voice_id":"{{voice}}"},{"voice_id":"ara"}]}""")

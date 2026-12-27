@@ -268,6 +268,40 @@ public sealed class OpenAiModelRefreshTests
         Assert.Equal(expected, Assert.Single(host.GetSetting<List<OpenAiFetchedModel>>(LlmSetting)!).Id);
     }
 
+    [Fact]
+    public async Task FailedWrite_StillNotifiesTheHostOnceTheRetrySucceeds()
+    {
+        var clock = new SteppingClock(s_start);
+        var host = HostWithList(null);
+        host.FailingSettingKey = DateSetting;
+        using var sut = CreatePlugin(new ProviderListHandler(_ => Models("gpt-5.5", "gpt-transcribe")), clock);
+        await sut.ActivateAsync(host);
+        await sut.ModelRefreshTask;
+        Assert.Equal(0, host.CapabilityChanges);
+
+        host.FailingSettingKey = null;
+        clock.Advance(TimeSpan.FromHours(1));
+        await sut.ModelRefreshTask;
+
+        Assert.Equal(1, host.CapabilityChanges);
+        Assert.Equal(["gpt-5.5"], sut.SupportedModels.Select(m => m.Id));
+        Assert.Equal(["gpt-transcribe"], sut.TranscriptionModels.Select(m => m.Id));
+    }
+
+    [Fact]
+    public async Task KeyChange_SurvivesDeactivationWhileTheKeyIsStored()
+    {
+        var host = HostWithList(s_start);
+        using var sut = CreatePlugin(new ProviderListHandler(_ => Models("gpt-5.5", "gpt-transcribe")), new SteppingClock(s_start));
+        await sut.ActivateAsync(host);
+        host.BeforeSecretStored = sut.DeactivateAsync;
+
+        await sut.SetApiKeyAsync("key-b");
+
+        Assert.Equal("key-b", host.Secrets["api-key"]);
+        Assert.Equal(0, host.CapabilityChanges);
+    }
+
     private static OpenAiPlugin CreatePlugin(HttpMessageHandler handler, SteppingClock clock) =>
         new(new HttpClient(handler), refreshModelsAutomatically: true, clock: clock);
 

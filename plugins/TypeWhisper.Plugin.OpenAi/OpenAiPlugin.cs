@@ -880,26 +880,30 @@ public sealed class OpenAiPlugin
             .Where(model => CreateDiscoveredTranscriptionModelEntry(model.Id) is not null)
             .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
             .ToList();
-        if (llmModels.Count > 0 && !llmModels.SequenceEqual(_fetchedLlmModels))
-        {
+        var llmChanged = llmModels.Count > 0 && !llmModels.SequenceEqual(_fetchedLlmModels);
+        var transcriptionChanged = transcriptionModels.Count > 0
+            && !transcriptionModels.SequenceEqual(_fetchedTranscriptionModels);
+        if (llmChanged)
             _host?.SetSetting(FetchedLlmModelsSettingName, llmModels);
-            _fetchedLlmModels = llmModels;
-            hostToNotify = _host;
-        }
-        if (transcriptionModels.Count > 0 && !transcriptionModels.SequenceEqual(_fetchedTranscriptionModels))
-        {
+        if (transcriptionChanged)
             _host?.SetSetting(FetchedTranscriptionModelsSettingName, transcriptionModels);
-            _fetchedTranscriptionModels = transcriptionModels;
-            ApplyTranscriptionCatalog(transcriptionModels);
-            hostToNotify = _host;
-        }
-        // ReSharper disable once InvertIf -- subjective nesting-style suggestion; kept as-is.
         if (llmModels.Count > 0 || transcriptionModels.Count > 0)
         {
             var fetchedAt = _modelRefresh.UtcNow;
             _host?.SetSetting<DateTimeOffset?>(ApiModelsFetchedAtSettingName, fetchedAt);
             ApiModelsFetchedAt = fetchedAt;
         }
+
+        // Only after every write: if one fails, the retry must still see a change and notify the host.
+        if (llmChanged)
+            _fetchedLlmModels = llmModels;
+        if (transcriptionChanged)
+        {
+            _fetchedTranscriptionModels = transcriptionModels;
+            ApplyTranscriptionCatalog(transcriptionModels);
+        }
+        if (llmChanged || transcriptionChanged)
+            hostToNotify = _host;
         return new CatalogRefreshResult(true, llmModels.Count, transcriptionModels.Count);
     }
 
@@ -1323,15 +1327,16 @@ public sealed class OpenAiPlugin
             notify = changed && (wasConfigured != IsConfigured || hadFetchedModels);
         }
 
-        if (_host is not null)
+        if (_host is { } host)
         {
             if (normalized is null)
-                await _host.DeleteSecretAsync(ApiKeySecretName);
+                await host.DeleteSecretAsync(ApiKeySecretName);
             else
-                await _host.StoreSecretAsync(ApiKeySecretName, normalized);
+                await host.StoreSecretAsync(ApiKeySecretName, normalized);
 
+            // Read again: the plugin may have been deactivated meanwhile.
             if (notify)
-                _host.NotifyCapabilitiesChanged();
+                _host?.NotifyCapabilitiesChanged();
         }
 
         if (changed)

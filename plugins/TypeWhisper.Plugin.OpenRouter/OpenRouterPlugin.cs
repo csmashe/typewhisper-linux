@@ -376,7 +376,7 @@ public sealed class OpenRouterPlugin
                 return false;
 
             host = _host;
-            changed = StoreModels(models) | StoreTranscriptionModels(transcriptionModels);
+            changed = StoreCatalogs(models, transcriptionModels);
         }
 
         if (changed)
@@ -434,15 +434,16 @@ public sealed class OpenRouterPlugin
             }
             ApiKey = normalized;
         }
-        if (_host is not null)
+        if (_host is { } host)
         {
             if (normalized is null)
-                await _host.DeleteSecretAsync(ApiKeySecretName);
+                await host.DeleteSecretAsync(ApiKeySecretName);
             else
-                await _host.StoreSecretAsync(ApiKeySecretName, normalized);
+                await host.StoreSecretAsync(ApiKeySecretName, normalized);
 
+            // Read again: the plugin may have been deactivated meanwhile.
             if (changed && wasAvailable != IsAvailable)
-                _host.NotifyCapabilitiesChanged();
+                _host?.NotifyCapabilitiesChanged();
         }
 
         if (changed)
@@ -487,52 +488,53 @@ public sealed class OpenRouterPlugin
     {
         bool changed;
         lock (_catalogLock)
-            changed = StoreModels(models);
+            changed = StoreCatalogs(models, []);
         if (changed)
             _host?.NotifyCapabilitiesChanged();
-    }
-
-    // Caller holds _catalogLock. True when the list changed.
-    private bool StoreModels(List<OpenRouterFetchedModel> models)
-    {
-        var normalized = NormalizeFetchedModels(models);
-        if (normalized.Count == 0)
-            return false;
-
-        var changed = !_fetchedModels.SequenceEqual(normalized);
-        if (changed)
-            _host?.SetSetting(FetchedModelsSettingName, normalized);
-        _fetchedModels = normalized;
-        var fetchedAt = _catalogRefresh.UtcNow;
-        _host?.SetSetting<DateTimeOffset?>(ModelsFetchedAtSettingName, fetchedAt);
-        ModelsFetchedAt = fetchedAt;
-        return changed;
     }
 
     internal void SetFetchedTranscriptionModels(List<OpenRouterFetchedModel> models)
     {
         bool changed;
         lock (_catalogLock)
-            changed = StoreTranscriptionModels(models);
+            changed = StoreCatalogs([], models);
         if (changed)
             _host?.NotifyCapabilitiesChanged();
     }
 
-    // Caller holds _catalogLock. True when the list changed.
-    private bool StoreTranscriptionModels(List<OpenRouterFetchedModel> models)
+    // Caller holds _catalogLock. An empty list keeps the current one. True when a list changed.
+    private bool StoreCatalogs(
+        List<OpenRouterFetchedModel> fetchedModels,
+        List<OpenRouterFetchedModel> fetchedTranscriptionModels)
     {
-        var normalized = NormalizeFetchedTranscriptionModels(models);
-        if (normalized.Count == 0)
-            return false;
-
-        var changed = !_fetchedTranscriptionModels.SequenceEqual(normalized);
-        if (changed)
-            _host?.SetSetting(FetchedTranscriptionModelsSettingName, normalized);
-        _fetchedTranscriptionModels = normalized;
+        var models = NormalizeFetchedModels(fetchedModels);
+        var transcriptionModels = NormalizeFetchedTranscriptionModels(fetchedTranscriptionModels);
+        var modelsChanged = models.Count > 0 && !_fetchedModels.SequenceEqual(models);
+        var transcriptionModelsChanged = transcriptionModels.Count > 0
+            && !_fetchedTranscriptionModels.SequenceEqual(transcriptionModels);
         var fetchedAt = _catalogRefresh.UtcNow;
-        _host?.SetSetting<DateTimeOffset?>(TranscriptionModelsFetchedAtSettingName, fetchedAt);
-        TranscriptionModelsFetchedAt = fetchedAt;
-        return changed;
+        if (modelsChanged)
+            _host?.SetSetting(FetchedModelsSettingName, models);
+        if (models.Count > 0)
+            _host?.SetSetting<DateTimeOffset?>(ModelsFetchedAtSettingName, fetchedAt);
+        if (transcriptionModelsChanged)
+            _host?.SetSetting(FetchedTranscriptionModelsSettingName, transcriptionModels);
+        if (transcriptionModels.Count > 0)
+            _host?.SetSetting<DateTimeOffset?>(TranscriptionModelsFetchedAtSettingName, fetchedAt);
+
+        // Only after every write: if one fails, the retry must still see a change and notify the host.
+        if (models.Count > 0)
+        {
+            _fetchedModels = models;
+            ModelsFetchedAt = fetchedAt;
+        }
+        // ReSharper disable once InvertIf -- subjective nesting-style suggestion; kept as-is.
+        if (transcriptionModels.Count > 0)
+        {
+            _fetchedTranscriptionModels = transcriptionModels;
+            TranscriptionModelsFetchedAt = fetchedAt;
+        }
+        return modelsChanged || transcriptionModelsChanged;
     }
 
     internal void SetTemperatureMode(string? mode)
