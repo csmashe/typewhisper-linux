@@ -26,6 +26,12 @@ public sealed partial class DictionaryService : IDictionaryService
 
     private static readonly TimeSpan s_correctionRegexTimeout = TimeSpan.FromMilliseconds(250);
 
+    // Shared by all corrections of one text.
+    private static readonly TimeSpan s_correctionBudget = TimeSpan.FromSeconds(1);
+
+    // A correction may grow the text to 4x plus this, enough for one full-length replacement in a short dictation.
+    private const int CorrectionGrowthAllowance = 16_384;
+
     private const int MaxCachedCorrectionPatterns = 512;
 
     private readonly AtomicJsonStore<ImmutableArray<DictionaryEntry>> _store;
@@ -36,6 +42,12 @@ public sealed partial class DictionaryService : IDictionaryService
     // 15 patterns and thrashes once a user has more corrections than that.
     private readonly ConcurrentDictionary<(string Original, bool CaseSensitive, bool IsRegex, bool SwallowCommandPunctuation), Regex>
         _correctionPatterns = new();
+
+    // Timed-out patterns, skipped until the dictionary changes so later dictations don't pay the timeout again.
+    private readonly ConcurrentDictionary<(string Original, bool CaseSensitive, bool IsRegex, bool SwallowCommandPunctuation), byte>
+        _suspendedPatterns = new();
+
+    internal int SuspendedCorrectionCount => _suspendedPatterns.Count;
 
     public DictionaryService(string filePath) : this(filePath, AtomicFileWrite.WriteAllText)
     {
@@ -165,7 +177,7 @@ public sealed partial class DictionaryService : IDictionaryService
         catch (AtomicFileWriteIndeterminateCommitException)
         {
             // The entries are in the published file the store now reloads; only crash durability is unknown.
-            EntriesChanged?.Invoke();
+            OnEntriesChanged();
             return DictionaryImportCommitResult.ImportedNotDurable;
         }
 
@@ -250,7 +262,21 @@ public sealed partial class DictionaryService : IDictionaryService
         return ApplyCorrectionsCore(text, recordUsage: false);
     }
 
+    public IReadOnlyList<string> PreviewSegmentCorrections(IReadOnlyList<string> segments)
+    {
+        var texts = segments.ToArray();
+        ApplyCorrectionsCore(texts, recordUsage: false);
+        return texts;
+    }
+
     private string ApplyCorrectionsCore(string text, bool recordUsage)
+    {
+        string[] texts = [text];
+        ApplyCorrectionsCore(texts, recordUsage);
+        return texts[0];
+    }
+
+    private void ApplyCorrectionsCore(string[] texts, bool recordUsage)
     {
         var corrections = ReadEntries()
                 .Where(e =>
@@ -265,65 +291,111 @@ public sealed partial class DictionaryService : IDictionaryService
 
         // Accumulate usage increments and persist once at the end to avoid N file writes per dictation.
         var usedCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var lengthLimits = Array.ConvertAll(texts, text => 4L * text.Length + CorrectionGrowthAllowance);
+        var clock = Stopwatch.StartNew();
 
+        // Rule by rule, so a spent budget drops the lowest-priority rules rather than the last texts.
         foreach (var entry in corrections)
         {
-            var comparison = entry.CaseSensitive
-                ? StringComparison.Ordinal
-                : StringComparison.OrdinalIgnoreCase;
-
-            // Regex patterns need not appear literally in the input.
-            if (!entry.IsRegex && !text.Contains(entry.Original, comparison))
+            for (var index = 0; index < texts.Length && clock.Elapsed < s_correctionBudget; index++)
             {
-                continue;
+                if (!TryApplyCorrection(entry, ref texts[index], lengthLimits[index], recordUsage, usedCounts))
+                {
+                    break;
+                }
             }
-
-            // MatchEvaluator overload: prevents "$1"/"$&" in user replacements from being
-            // interpreted as regex substitution tokens; also counts each match individually.
-            var replacement = entry.ExpandEscapes ? ExpandReplacementEscapes(entry.Replacement!) : entry.Replacement!;
-            var swallowCommandPunctuation = !entry.IsRegex
-                && replacement.Length > 0
-                && (replacement.Contains('\r') || replacement.Contains('\n'))
-                && replacement.All(char.IsWhiteSpace);
-            var matchCount = 0;
-            string replaced;
-            // A broken or slow rule must not prevent the remaining corrections from running.
-            try
-            {
-                replaced = GetCorrectionRegex(entry.Original, entry.CaseSensitive, entry.IsRegex, swallowCommandPunctuation).Replace(
-                    text,
-                    _ =>
-                    {
-                        matchCount++;
-                        return replacement;
-                    }
-                );
-            }
-            catch (ArgumentException) when (entry.IsRegex)
-            {
-                continue;
-            }
-            catch (RegexMatchTimeoutException)
-            {
-                continue;
-            }
-            if (matchCount == 0 || string.Equals(replaced, text, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            text = replaced;
-            usedCounts[entry.Id] = usedCounts.TryGetValue(entry.Id, out var prior)
-                ? prior + matchCount
-                : matchCount;
         }
 
         if (recordUsage && usedCounts.Count > 0)
         {
             IncrementUsageCounts(usedCounts);
         }
+    }
 
-        return text;
+    /// <returns><c>false</c> when the rule must not run on further texts.</returns>
+    private bool TryApplyCorrection(
+        DictionaryEntry entry,
+        ref string text,
+        long lengthLimit,
+        bool recordUsage,
+        Dictionary<string, int> usedCounts
+    )
+    {
+        var comparison = entry.CaseSensitive
+            ? StringComparison.Ordinal
+            : StringComparison.OrdinalIgnoreCase;
+
+        // Regex patterns need not appear literally in the input.
+        if (!entry.IsRegex && !text.Contains(entry.Original, comparison))
+        {
+            return true;
+        }
+
+        // MatchEvaluator overload: prevents "$1"/"$&" in user replacements from being
+        // interpreted as regex substitution tokens; also counts each match individually.
+        var replacement = entry.ExpandEscapes ? ExpandReplacementEscapes(entry.Replacement!) : entry.Replacement!;
+        var swallowCommandPunctuation = !entry.IsRegex
+            && replacement.Length > 0
+            && (replacement.Contains('\r') || replacement.Contains('\n'))
+            && replacement.All(char.IsWhiteSpace);
+        var patternKey = (entry.Original, entry.CaseSensitive, entry.IsRegex, swallowCommandPunctuation);
+        if (_suspendedPatterns.ContainsKey(patternKey))
+        {
+            return false;
+        }
+
+        var matchCount = 0;
+        var growth = 0L;
+        string replaced;
+        // A broken or slow rule must not prevent the remaining corrections from running.
+        try
+        {
+            replaced = GetCorrectionRegex(patternKey).Replace(
+                text,
+                match =>
+                {
+                    // The output so far only grows, so this stops early, e.g. for a pattern matching between every character.
+                    if (match.Index + growth + replacement.Length > lengthLimit)
+                    {
+                        throw new CorrectionTooLongException();
+                    }
+
+                    growth += replacement.Length - match.Length;
+
+                    matchCount++;
+                    return replacement;
+                }
+            );
+        }
+        catch (ArgumentException) when (entry.IsRegex)
+        {
+            return false;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // A live preview's provisional text doesn't set the rule aside for the final one.
+            if (recordUsage)
+            {
+                _suspendedPatterns.TryAdd(patternKey, 0);
+            }
+
+            return false;
+        }
+        catch (CorrectionTooLongException)
+        {
+            // The text keeps its state from before this rule.
+            return true;
+        }
+        if (matchCount == 0 || replaced.Length > lengthLimit || string.Equals(replaced, text, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        text = replaced;
+        usedCounts[entry.Id] = usedCounts.TryGetValue(entry.Id, out var prior)
+            ? prior + matchCount
+            : matchCount;
+        return true;
     }
 
     // Expansion is apply-time only so stored/exported values stay literal.
@@ -374,7 +446,9 @@ public sealed partial class DictionaryService : IDictionaryService
         return builder.ToString();
     }
 
-    private Regex GetCorrectionRegex(string original, bool caseSensitive, bool isRegex, bool swallowCommandPunctuation)
+    private Regex GetCorrectionRegex(
+        (string Original, bool CaseSensitive, bool IsRegex, bool SwallowCommandPunctuation) patternKey
+    )
     {
         // Bounded only against a pathological session that edits thousands of distinct originals;
         // a clear costs nothing but a rebuild on next use.
@@ -384,7 +458,7 @@ public sealed partial class DictionaryService : IDictionaryService
         }
 
         return _correctionPatterns.GetOrAdd(
-            (original, caseSensitive, isRegex, swallowCommandPunctuation),
+            patternKey,
             static key =>
             {
                 var (text, isCaseSensitive, useRegex, swallowPunctuation) = key;
@@ -891,22 +965,40 @@ public sealed partial class DictionaryService : IDictionaryService
     )
     {
         var changed = false;
-        _store.Update(
-            current =>
-            {
-                var next = current.ToList();
-                changed = update(next);
-                return changed ? [.. next] : current;
-            }
-        );
+        try
+        {
+            _store.Update(
+                current =>
+                {
+                    var next = current.ToList();
+                    changed = update(next);
+                    return changed ? [.. next] : current;
+                }
+            );
+        }
+        catch (AtomicFileWriteIndeterminateCommitException ex)
+            when (changed && raiseEvent && ex.PublishedPath == _store.FilePath)
+        {
+            // The edit is published and reloaded; only its durability is unknown.
+            _suspendedPatterns.Clear();
+            throw;
+        }
 
         if (changed && raiseEvent)
         {
-            EntriesChanged?.Invoke();
+            OnEntriesChanged();
         }
 
         return changed;
     }
+
+    private void OnEntriesChanged()
+    {
+        _suspendedPatterns.Clear();
+        EntriesChanged?.Invoke();
+    }
+
+    private sealed class CorrectionTooLongException : Exception;
 
     private static List<string> NormalizeTerms(IEnumerable<string> terms)
     {

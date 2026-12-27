@@ -488,7 +488,14 @@ internal static partial class TranscriptionWorkerServer
                     _loadedModelId = modelId;
                     return null;
                 case TranscriptionWorkerCommands.Transcribe:
+                {
                     await EnsureModelAsync(message.ModelId, ct).ConfigureAwait(false);
+                    // The engine reads the request's purpose as it would in the app.
+                    using var purpose = TranscriptionRequestContext.Begin(
+                        message.Purpose == TranscriptionWorkerPurposes.Dictation
+                            ? TranscriptionPurpose.Dictation
+                            : TranscriptionPurpose.Verbatim
+                    );
                     var result = message.LanguageHints is { } hints
                         ? await engine
                             .TranscribeWithLanguageHintsAsync(payload, hints, message.Translate, message.Prompt, ct)
@@ -497,6 +504,7 @@ internal static partial class TranscriptionWorkerServer
                             .TranscribeAsync(payload, message.Language, message.Translate, message.Prompt, ct)
                             .ConfigureAwait(false);
                     return TranscriptionWorkerProtocol.ToResult(result);
+                }
                 default:
                     throw new NotSupportedException("Unknown transcription worker command.");
             }

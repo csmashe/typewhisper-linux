@@ -347,9 +347,9 @@ public sealed class SupportReportService
             ).ToArray(),
         };
 
-    private static Report.ModelInfo CollectModel(ModelManagerService models, AppSettings settings, IReadOnlySet<string> trusted)
+    internal static Report.ModelInfo CollectModel(ModelManagerService models, AppSettings settings, IReadOnlySet<string> trusted)
     {
-        var selected = settings.SelectedModelId;
+        var selected = models.ResolveCurrentModelId(settings.SelectedModelId);
         var engine = models.GetTranscriptionPlugin(selected);
         var (engineId, modelId) = SplitSelection(selected, trusted);
         return new Report.ModelInfo(

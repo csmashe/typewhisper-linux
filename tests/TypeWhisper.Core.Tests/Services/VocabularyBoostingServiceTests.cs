@@ -783,6 +783,11 @@ public class VocabularyBoostingServiceTests
             return text;
         }
 
+        public IReadOnlyList<string> PreviewSegmentCorrections(IReadOnlyList<string> segments)
+        {
+            return segments;
+        }
+
         public string? GetTermsForPrompt()
         {
             return null;

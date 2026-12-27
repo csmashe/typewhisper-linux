@@ -2,14 +2,18 @@
   "Settings.ApiKey": "API key",
   "Settings.ApiKeyDescription": "Required for AssemblyAI transcription and streaming.",
   "Settings.TranscriptionModel": "Transcription model",
-  "Settings.ModelDescription": "Choose the AssemblyAI speech model. Universal-3.5 Pro covers 18 languages and Universal-2 about 100. Real-time dictation uses Universal-3.6 Pro Streaming with Universal-3.5 Pro, and Universal-Streaming with Universal-2 when English, Spanish, German, French, Portuguese or Italian is selected; with automatic detection or other languages, Universal-2 transcribes after recording.",
+  "Settings.ModelDescription": "Choose the AssemblyAI speech model. AssemblyAI-STT-3.7 covers 32 languages; with automatic detection, recordings in a language it does not support go to Universal-2. Universal-2 covers about 100 languages and always transcribes after recording, with no real-time dictation.",
   "Settings.UseDictionaryTerms": "Send dictionary terms as keyterms",
-  "Settings.UseDictionaryTermsDescription": "Biases transcription toward your dictionary terms, each sent whole (commas included). AssemblyAI charges extra for keyterms on recorded audio and in English real-time dictation with Universal-2; other real-time dictation includes them. Real-time dictation sends at most 100 terms of up to 50 characters. When off, AssemblyAI receives no dictionary terms.",
+  "Settings.UseDictionaryTermsDescription": "Biases transcription toward your dictionary terms, each sent whole (commas included). AssemblyAI charges extra for keyterms on recorded audio. Real-time dictation sends at most 100 terms of up to 50 characters. When off, AssemblyAI receives no dictionary terms.",
   "Settings.TranscriptionMode": "Transcription",
   "Settings.TranscriptionModeDescription": "Live streams dictations to AssemblyAI for live text. AssemblyAI bills it for as long as the connection is open, so it costs the most. Sync sends the recording when you stop and usually returns the text in under a second. Async costs the least but takes a few seconds longer. In Live and Sync, recordings, files and dictations that don't stream use the Sync API. Universal-2, speaker labels, more than 100 dictionary terms, recordings over 20 minutes and languages the Sync API does not support use the async API, which also takes over when a Sync request fails. Sync needs a selected spoken language: with automatic detection, recordings use the async API, since only it reports the language it heard.",
   "Settings.TranscriptionMode.Live": "Live (streams while you speak)",
   "Settings.TranscriptionMode.Sync": "Sync (lower cost)",
   "Settings.TranscriptionMode.Async": "Async (lowest cost, slower)",
+  "Settings.LiveModel": "Live model",
+  "Settings.LiveModelDescription": "The real-time model Live dictation streams to. Realtime-Agent keeps the live text steady as you speak. Realtime costs less, but the live text changes more while you speak. The final text is just as accurate.",
+  "Settings.LiveModel.RealtimeAgent": "Realtime-Agent (steadier live text)",
+  "Settings.LiveModel.Realtime": "Realtime (lower cost)",
   "Settings.SpeakerLabels": "Label speakers",
   "Settings.SpeakerLabelsDescription": "Starts each utterance with its speaker (\"Speaker A: …\") and keeps utterance timestamps. AssemblyAI charges extra. Turns off real-time dictation, so text appears after recording.",
   "Settings.EnterApiKey": "Enter an API key first.",
@@ -17,5 +21,5 @@
   "Settings.ApiKeyInvalid": "API key is invalid.",
   "Settings.NotConfiguredApiKeyRequired": "Plugin not configured. API key required.",
   "Manifest.Name": "AssemblyAI",
-  "Manifest.Description": "AssemblyAI Universal-3.5 Pro and Universal-2 transcription engine"
+  "Manifest.Description": "AssemblyAI-STT-3.7 and Universal-2 transcription engine"
 }

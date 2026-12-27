@@ -200,7 +200,11 @@ public sealed partial class PromptProcessingService
 
         var started = Stopwatch.GetTimestamp();
         var source = LlmRequestRetryPolicy.ExecuteStreamingAsync(
-            token => provider.ProcessStreamingAsync(systemPrompt, userPrompt, modelId, token), ct, retryBudget);
+            token =>
+            {
+                retryBudget?.RequestStreamed = provider.StreamsResponse(modelId);
+                return provider.ProcessStreamingAsync(systemPrompt, userPrompt, modelId, token);
+            }, ct, retryBudget);
 
         // Accumulate the streamed reply so the Inspect panel can show the full
         // response. A mid-stream fault or cancel still records whatever arrived
@@ -512,8 +516,13 @@ public sealed partial class PromptProcessingService
         }
 
         // A saved alias or retired model the provider now lists under another ID still resolves.
-        return provider.ResolveSavedModelId(modelId) is { } resolved && IsListed(provider, resolved)
-            ? (provider, resolved)
+        if (provider.ResolveSavedModelId(modelId) is { } resolved && IsListed(provider, resolved))
+        {
+            return (provider, resolved);
+        }
+
+        return provider.ModelForUnlistedSelection(modelId) is { Length: > 0 } substitute
+            ? (provider, substitute)
             : (null, string.Empty);
     }
 
