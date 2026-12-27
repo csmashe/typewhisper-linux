@@ -615,7 +615,7 @@ public sealed class LocalDataExportService
                 [var name] when s_rootSettingsFiles.Contains(name) => RemoveRootSecrets,
                 ["PluginData", _, var name] when IsStoreFile(name, "settings.json") => RemovePluginSecrets,
                 ["PluginData", WebhookPluginFolder, var name] when IsStoreFile(name, "webhooks.json") =>
-                    RemoveLegacyWebhookHeaders,
+                    RemoveLegacyWebhookSecrets,
                 _ => null,
             };
 
@@ -638,7 +638,8 @@ public sealed class LocalDataExportService
                 content = Encoding.UTF8.GetBytes(document.ToJsonString(s_jsonOptions));
                 return true;
             }
-            catch (JsonException)
+            // JsonObject reports a repeated key with an ArgumentException.
+            catch (Exception ex) when (ex is JsonException or ArgumentException)
             {
                 return false;
             }
@@ -680,9 +681,9 @@ public sealed class LocalDataExportService
             return true;
         }
 
-        // Webhooks saved before header values moved to the secret store kept them in plain text;
-        // they stay there until the plugin is next activated.
-        private static bool RemoveLegacyWebhookHeaders(JsonNode document)
+        // Webhooks saved before header values and URLs moved to the secret store kept them in
+        // plain text; they stay there until the plugin is next activated. A URL often carries a token.
+        private static bool RemoveLegacyWebhookSecrets(JsonNode document)
         {
             if (document is not JsonArray webhooks || webhooks.Any(webhook => webhook is not JsonObject))
             {
@@ -697,6 +698,14 @@ public sealed class LocalDataExportService
                              .ToList())
                 {
                     webhook.Remove(key);
+                }
+
+                foreach (var key in webhook
+                             .Select(property => property.Key)
+                             .Where(key => string.Equals(key, "url", StringComparison.OrdinalIgnoreCase))
+                             .ToList())
+                {
+                    webhook[key] = "";
                 }
             }
 
@@ -903,8 +912,9 @@ public sealed class LocalDataExportService
 
             text.Append("  - files TypeWhisper keeps outside its data folder: the autostart entry, ")
                 .Append("environment settings, browser launcher copies and the local API discovery file\n")
-                .Append("\nWebhook URLs and other plugin settings are copied as they are; ")
-                .Append("a webhook URL that carries a token still carries it here.\n");
+                .Append("\nPlugin settings are copied as each plugin saved them and can hold the addresses of your ")
+                .Append("services, such as server URLs, and folder paths, so keep this archive private. ")
+                .Append("Webhook URLs, keys and other secrets stay in the encrypted secret store, which is not exported.\n");
 
             if (result.Unrecognized.Count > 0)
             {

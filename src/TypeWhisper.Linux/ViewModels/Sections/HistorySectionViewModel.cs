@@ -63,6 +63,10 @@ public partial class HistorySectionViewModel : ObservableObject
     private string _notice = "";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasFileProblem))]
+    private string _fileProblemText = "";
+
+    [ObservableProperty]
     private bool _isLoading;
 
     [ObservableProperty]
@@ -162,7 +166,10 @@ public partial class HistorySectionViewModel : ObservableObject
 
     // The search or app filter can hide every record, which is not the same as having none.
     public string EmptyStateText =>
-        Loc.Instance[_history.Records.Count > 0 ? "History.NoMatches" : "History.EmptyState"];
+        Loc.Instance[_history.Records.Count > 0 ? "History.NoMatches"
+            : HasFileProblem ? "History.EntriesNotLoaded" : "History.EmptyState"];
+
+    public bool HasFileProblem => FileProblemText.Length > 0;
 
     // Exposed to entry rows so the Inspect panel can explain an empty prompt list as
     // "capture is off" (and point at the setting) rather than implying the LLM simply
@@ -796,6 +803,10 @@ public partial class HistorySectionViewModel : ObservableObject
 
     private void Refresh()
     {
+        // Checked before the records: a read that succeeds is cached, so they cannot fail after it.
+        FileProblemText = _history.FileProblem is { } problem
+            ? Loc.Instance.GetString(problem.IsUnreadable ? "History.FileUnreadable" : "History.FileDamaged", problem.Path)
+            : "";
         RebuildAppFilter();
 
         var visible = GetVisibleRecords().ToList();

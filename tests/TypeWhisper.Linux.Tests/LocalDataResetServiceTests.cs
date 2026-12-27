@@ -241,6 +241,22 @@ public sealed class LocalDataResetServiceTests : IDisposable
     }
 
     [Fact]
+    public void A_repeated_key_in_settings_refuses_the_reset_and_keeps_the_custom_model_folder()
+    {
+        var modelFolder = Path.Join(_dataDir, "Data", "my-models");
+        Write("settings.json", $$"""{"autoPaste":true,"autoPaste":true,"localModelStoragePath":"{{modelFolder}}"}""");
+        Write("Data/my-models/ggml-large.bin", "model");
+        var sut = CreateService();
+
+        var error = Record.Exception(() => sut.RequestReset(new LocalDataResetOptions(DeleteModels: false)));
+        sut.FinishPendingReset();
+
+        Assert.Equal(["Data/my-models/ggml-large.bin", "settings.json"], Entries().Order(StringComparer.Ordinal));
+        Assert.IsType<ArgumentException>(error);
+        Assert.False(sut.IsResetPending);
+    }
+
+    [Fact]
     public void A_custom_model_folder_inside_the_data_folder_goes_when_models_do()
     {
         var modelFolder = Path.Join(_dataDir, "Data", "my-models");

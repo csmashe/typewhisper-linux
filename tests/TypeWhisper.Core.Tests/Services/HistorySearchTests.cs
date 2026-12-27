@@ -1037,7 +1037,7 @@ internal static class HistorySearchTestData
 
         public void DeleteRecord(string id) => throw new NotSupportedException();
         public void ClearAll() => throw new NotSupportedException();
-        public IReadOnlyList<TranscriptionRecord> Search(string query) => throw new NotSupportedException();
+        public (IReadOnlyList<TranscriptionRecord> Records, HistoryFileProblem? Problem) SearchWithStatus(string query) => throw new NotSupportedException();
         public void PurgeOldRecords(TimeSpan? retention) => throw new NotSupportedException();
         public IReadOnlyList<string> GetDistinctApps() => [];
 

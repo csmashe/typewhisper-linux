@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.WebSockets;
 
 namespace TypeWhisper.PluginSDK.WebSockets;
@@ -66,7 +67,17 @@ public sealed class ClientWebSocketTransport : IWebSocketTransport
                 _clientSocket.Options.AddSubProtocol(subProtocol);
         }
 
-        await _clientSocket.ConnectAsync(options.Uri, ct);
+        _clientSocket.Options.CollectHttpResponseDetails = true;
+        try
+        {
+            await _clientSocket.ConnectAsync(options.Uri, ct);
+        }
+        catch (WebSocketException ex) when (_clientSocket.HttpStatusCode >= HttpStatusCode.BadRequest)
+        {
+            // The original exception has the status only in its message.
+            throw new WebSocketException(ex.WebSocketErrorCode, ex.Message,
+                new HttpRequestException(ex.Message, ex, _clientSocket.HttpStatusCode));
+        }
     }
 
     public async ValueTask SendAsync(

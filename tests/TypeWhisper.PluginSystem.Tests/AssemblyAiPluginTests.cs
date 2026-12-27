@@ -46,7 +46,8 @@ public sealed class AssemblyAiPluginTests
         using var body = JsonDocument.Parse(submitBody!);
         var root = body.RootElement;
         Assert.Equal("https://cdn.example/audio", root.GetProperty("audio_url").GetString());
-        Assert.Equal("""["universal-3-5-pro"]""", root.GetProperty("speech_models").GetRawText());
+        Assert.Equal("""["assemblyai-stt-3-7","universal-2"]""", root.GetProperty("speech_models").GetRawText());
+        Assert.False(root.GetProperty("disfluencies").GetBoolean());
         Assert.Equal("de", root.GetProperty("language_code").GetString());
         Assert.False(root.TryGetProperty("prompt", out _));
         Assert.Equal(
@@ -82,7 +83,7 @@ public sealed class AssemblyAiPluginTests
         await sut.TranscribeAsync([1, 2, 3], null, false, prompt, CancellationToken.None);
 
         using var body = JsonDocument.Parse(submitBody!);
-        Assert.Equal("""["universal-3-5-pro"]""", body.RootElement.GetProperty("speech_models").GetRawText());
+        Assert.Equal("""["assemblyai-stt-3-7","universal-2"]""", body.RootElement.GetProperty("speech_models").GetRawText());
         Assert.Equal(300, body.RootElement.GetProperty("keyterms_prompt").GetArrayLength());
     }
 
@@ -90,9 +91,10 @@ public sealed class AssemblyAiPluginTests
     public void CreateSubmitBody_OmitsKeytermsWhenThereAreNone()
     {
         var body = AssemblyAiPlugin.CreateSubmitBody(
-            new AssemblyAiPlugin.SubmitOptions("https://cdn.example/audio", "universal-2", null, []));
+            new AssemblyAiPlugin.SubmitOptions("https://cdn.example/audio", ["universal-2"], null, []));
 
         Assert.True((bool)body["language_detection"]);
+        Assert.False((bool)body["disfluencies"]);
         Assert.False(body.ContainsKey("keyterms_prompt"));
         Assert.False(body.ContainsKey("speaker_labels"));
     }
@@ -100,13 +102,13 @@ public sealed class AssemblyAiPluginTests
     [Fact]
     public void KeytermsFor_IgnoresPromptTextAndLegacyCommaPrompts()
     {
-        Assert.Empty(AssemblyAiPlugin.KeytermsFor("Acme, Beta", true, AssemblyAiPlugin.BudgetFor("universal-3-5-pro")));
+        Assert.Empty(AssemblyAiPlugin.KeytermsFor("Acme, Beta", true, AssemblyAiPlugin.BudgetFor("assemblyai-stt-3-7")));
         Assert.Equal(
             ["Acme"],
             AssemblyAiPlugin.KeytermsFor(
                 PluginTranscriptionPrompt.Encode("Beta, Gamma", ["Acme"]),
                 true,
-                AssemblyAiPlugin.BudgetFor("universal-3-5-pro")));
+                AssemblyAiPlugin.BudgetFor("assemblyai-stt-3-7")));
     }
 
     [Fact]
@@ -115,7 +117,7 @@ public sealed class AssemblyAiPluginTests
         var terms = Enumerable.Range(0, 600).Select(i => $"alpha{i} beta{i}").Prepend("one two three four five six seven");
         var prompt = PluginTranscriptionPrompt.Encode(null, terms);
 
-        var pro = AssemblyAiPlugin.KeytermsFor(prompt, true, AssemblyAiPlugin.BudgetFor("universal-3-5-pro"));
+        var pro = AssemblyAiPlugin.KeytermsFor(prompt, true, AssemblyAiPlugin.BudgetFor("assemblyai-stt-3-7"));
         var universal2 = AssemblyAiPlugin.KeytermsFor(prompt, true, AssemblyAiPlugin.BudgetFor("universal-2"));
 
         Assert.Equal(500, pro.Count);
@@ -151,11 +153,11 @@ public sealed class AssemblyAiPluginTests
         var keyterms = AssemblyAiPlugin.StreamingKeytermsFor(
             PluginTranscriptionPrompt.Encode(null, ["Washington, D.C.", "Zoë & Co", new string('x', 51)]),
             true);
-        var options = await new AssemblyAiWebSocketAdapter("key", "de", keyterms, "universal-2")
+        var options = await new AssemblyAiWebSocketAdapter("key", "de", keyterms)
             .GetConnectionOptionsAsync(CancellationToken.None);
 
         var query = System.Web.HttpUtility.ParseQueryString(options.Uri.Query);
-        Assert.Equal("universal-streaming-multilingual", query["speech_model"]);
+        Assert.Equal("assemblyai-stt-3-7-realtime-agent", query["speech_model"]);
         var keytermsPrompt = JsonSerializer.Deserialize<string[]>(query["keyterms_prompt"]!);
         Assert.NotNull(keytermsPrompt);
         Assert.Equal(["Washington, D.C.", "Zoë & Co"], keytermsPrompt);
@@ -173,11 +175,11 @@ public sealed class AssemblyAiPluginTests
 
     [Theory]
     // 150 two-word terms fit the recorded-audio budget, but a stream takes only 100 terms.
-    [InlineData("universal-3-5-pro", 150, true, false, true)]
-    // Universal-2's 200-word budget keeps the same 100 terms a stream would send.
-    [InlineData("universal-2", 150, true, true, false)]
-    [InlineData("universal-3-5-pro", 10, true, true, false)]
-    [InlineData("universal-3-5-pro", 150, false, true, false)]
+    [InlineData("assemblyai-stt-3-7", 150, true, false, true)]
+    // Universal-2 has no live sessions.
+    [InlineData("universal-2", 150, true, false, false)]
+    [InlineData("assemblyai-stt-3-7", 10, true, true, false)]
+    [InlineData("assemblyai-stt-3-7", 150, false, true, false)]
     public async Task StreamingForPrompt_PreviewsWhenTheStreamWouldDropTerms(
         string model, int termCount, bool useDictionaryTerms, bool streams, bool previews)
     {
@@ -242,19 +244,21 @@ public sealed class AssemblyAiPluginTests
     }
 
     [Fact]
-    public void Catalog_ListsUniversal35ProFirstAndRecommended()
+    public void Catalog_ListsAssemblyAiStt37FirstAndRecommended()
     {
         using var sut = new AssemblyAiPlugin();
 
-        Assert.Equal(["universal-3-5-pro", "universal-2"], sut.TranscriptionModels.Select(model => model.Id));
+        Assert.Equal(["assemblyai-stt-3-7", "universal-2"], sut.TranscriptionModels.Select(model => model.Id));
         Assert.True(sut.TranscriptionModels[0].IsRecommended);
-        Assert.Equal(18, sut.TranscriptionModels[0].LanguageCount);
-        Assert.Equal("universal-3-5-pro", sut.SelectedModelId);
+        Assert.False(sut.TranscriptionModels[1].IsRecommended);
+        Assert.Equal(32, sut.TranscriptionModels[0].LanguageCount);
+        Assert.Equal("assemblyai-stt-3-7", sut.SelectedModelId);
     }
 
     [Theory]
-    [InlineData("universal-3-pro", "universal-3-5-pro")]
-    [InlineData("retired-model", "universal-3-5-pro")]
+    [InlineData("universal-3-pro", "assemblyai-stt-3-7")]
+    [InlineData("universal-3-5-pro", "assemblyai-stt-3-7")]
+    [InlineData("retired-model", "assemblyai-stt-3-7")]
     [InlineData("universal-2", "universal-2")]
     public async Task ActivateAsync_MovesRetiredOrUnknownSavedModelsToTheDefault(string saved, string expected)
     {
@@ -267,15 +271,17 @@ public sealed class AssemblyAiPluginTests
         Assert.Equal(expected, settings["selectedModel"]);
     }
 
-    [Fact]
-    public void SelectModel_AcceptsTheRetiredProIdAndRejectsUnknownIds()
+    [Theory]
+    [InlineData("universal-3-pro")]
+    [InlineData("universal-3-5-pro")]
+    public void SelectModel_AcceptsTheRetiredProIdsAndRejectsUnknownIds(string retired)
     {
         using var sut = new AssemblyAiPlugin();
         sut.SelectModel("universal-2");
 
-        sut.SelectModel("universal-3-pro");
+        sut.SelectModel(retired);
 
-        Assert.Equal("universal-3-5-pro", sut.SelectedModelId);
+        Assert.Equal("assemblyai-stt-3-7", sut.SelectedModelId);
         Assert.Throws<ArgumentException>(() => sut.SelectModel("universal-3"));
     }
 
@@ -284,50 +290,95 @@ public sealed class AssemblyAiPluginTests
     {
         using var sut = new AssemblyAiPlugin();
 
-        Assert.Contains("ja", sut.SupportedLanguages);
-        Assert.DoesNotContain("ru", sut.SupportedLanguages);
+        Assert.Contains("yue", sut.SupportedLanguages);
+        Assert.DoesNotContain("pl", sut.SupportedLanguages);
         sut.SelectModel("universal-2");
-        Assert.Contains("ru", sut.SupportedLanguages);
+        Assert.Contains("pl", sut.SupportedLanguages);
     }
 
     [Theory]
-    [InlineData("universal-3-5-pro", null, "universal-3-6-pro", null, false)]
-    [InlineData("universal-3-5-pro", "en", "universal-3-6-pro", """["en"]""", false)]
-    [InlineData("universal-3-5-pro", "ja", "universal-3-6-pro", """["ja"]""", false)]
-    [InlineData("universal-2", "en", "universal-streaming-english", null, true)]
-    [InlineData("universal-2", "de", "universal-streaming-multilingual", null, true)]
-    [InlineData("universal-2", null, "universal-streaming-multilingual", null, true)]
-    public async Task StreamingUri_NamesTheModelForTheSelection(
-        string modelId,
+    [InlineData("assemblyai-stt-3-7-realtime-agent", null, "assemblyai-stt-3-7-realtime-agent", null)]
+    [InlineData("assemblyai-stt-3-7-realtime", "en-US", "assemblyai-stt-3-7-realtime", """["en"]""")]
+    [InlineData("assemblyai-stt-3-7-realtime-agent", "ja", "assemblyai-stt-3-7-realtime-agent", """["ja"]""")]
+    // Universal-Streaming retires on 1 February 2027; anything else streams to the default live model.
+    [InlineData("universal-streaming-multilingual", "de", "assemblyai-stt-3-7-realtime-agent", """["de"]""")]
+    public async Task StreamingUri_NamesTheLiveModel(
+        string liveModel,
         string? language,
         string expectedSpeechModel,
-        string? expectedLanguageCodes,
-        bool expectFormatTurns)
+        string? expectedLanguageCodes)
     {
-        var options = await new AssemblyAiWebSocketAdapter("key", language, null, modelId)
+        var options = await new AssemblyAiWebSocketAdapter("key", language, null, liveModel)
             .GetConnectionOptionsAsync(CancellationToken.None);
 
         var query = System.Web.HttpUtility.ParseQueryString(options.Uri.Query);
         Assert.Equal(expectedSpeechModel, query["speech_model"]);
         Assert.Equal("pcm_s16le", query["encoding"]);
         Assert.Equal(expectedLanguageCodes, query["language_codes"]);
-        Assert.Equal(expectFormatTurns ? "true" : null, query["format_turns"]);
-        Assert.Equal(
-            expectedSpeechModel == "universal-streaming-english" ? null : "true",
-            query["language_detection"]);
+        Assert.Null(query["format_turns"]);
+        Assert.Equal("true", query["language_detection"]);
     }
 
     [Fact]
-    public async Task StartStreaming_RejectsUniversal2AutoAndLanguagesOutsideUniversalStreamingBeforeConnecting()
+    public async Task StartStreaming_RejectsUniversal2AndLanguagesWithoutLiveSessionsBeforeConnecting()
     {
-        using var sut = new AssemblyAiPlugin();
-        await sut.ActivateAsync(CreateHost(new Dictionary<string, object?> { ["selectedModel"] = "universal-2" }).Object);
+        using var universal2 = new AssemblyAiPlugin();
+        await universal2.ActivateAsync(CreateHost(new Dictionary<string, object?> { ["selectedModel"] = "universal-2" }).Object);
 
+        Assert.False(universal2.SupportsStreaming);
         await Assert.ThrowsAsync<NotSupportedException>(() =>
-            sut.StartStreamingWithLanguageHintsAndPromptAsync(["ru"], null, CancellationToken.None));
-        // Automatic detection could hear any of Universal-2's languages.
+            universal2.StartStreamingWithLanguageHintsAndPromptAsync(["en"], null, CancellationToken.None));
+
+        using var stt37 = new AssemblyAiPlugin();
+        await stt37.ActivateAsync(CreateHost(new Dictionary<string, object?>()).Object);
         await Assert.ThrowsAsync<NotSupportedException>(() =>
-            sut.StartStreamingWithLanguageHintsAndPromptAsync([], null, CancellationToken.None));
+            stt37.StartStreamingWithLanguageHintsAndPromptAsync(["pl"], null, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task SelectModel_ReportsTheStreamingChangeToTheHost()
+    {
+        var host = CreateHost(new Dictionary<string, object?>());
+        using var sut = new AssemblyAiPlugin();
+        await sut.ActivateAsync(host.Object);
+
+        sut.SelectModel("universal-2");
+        Assert.False(sut.SupportsStreaming);
+        host.Verify(h => h.NotifyCapabilitiesChanged(), Times.Once);
+
+        sut.SelectModel("universal-2");
+        host.Verify(h => h.NotifyCapabilitiesChanged(), Times.Once);
+
+        sut.SelectModel("assemblyai-stt-3-7");
+        Assert.True(sut.SupportsStreaming);
+        host.Verify(h => h.NotifyCapabilitiesChanged(), Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task LiveModel_DefaultsToRealtimeAgentAndPersists()
+    {
+        var settings = new Dictionary<string, object?>();
+        using var sut = new AssemblyAiPlugin();
+        await sut.ActivateAsync(CreateHost(settings).Object);
+
+        Assert.Equal("assemblyai-stt-3-7-realtime-agent", await sut.GetSettingValueAsync("liveModel"));
+
+        await sut.SetSettingValueAsync("liveModel", "assemblyai-stt-3-7-realtime");
+
+        Assert.Equal("assemblyai-stt-3-7-realtime", settings["liveModel"]);
+        using var reloaded = new AssemblyAiPlugin();
+        await reloaded.ActivateAsync(CreateHost(settings).Object);
+        Assert.Equal("assemblyai-stt-3-7-realtime", await reloaded.GetSettingValueAsync("liveModel"));
+
+        settings["liveModel"] = "universal-streaming-english";
+        using var unknown = new AssemblyAiPlugin();
+        await unknown.ActivateAsync(CreateHost(settings).Object);
+        Assert.Equal("assemblyai-stt-3-7-realtime-agent", await unknown.GetSettingValueAsync("liveModel"));
+
+        var definition = sut.GetSettingDefinitions().Single(static setting => setting.Key == "liveModel");
+        Assert.Equal(
+            ["assemblyai-stt-3-7-realtime-agent", "assemblyai-stt-3-7-realtime"],
+            definition.Options!.Select(static option => option.Value));
     }
 
     [Fact]
@@ -487,7 +538,7 @@ public sealed class AssemblyAiPluginTests
     [Fact]
     public void StreamingTurns_AcceptAnEmptyUnfinishedClosingTurn()
     {
-        var adapter = new AssemblyAiWebSocketAdapter("key", "en", null, "universal-2");
+        var adapter = new AssemblyAiWebSocketAdapter("key", "en");
         Handle(adapter, """{"type":"Turn","turn_order":0,"transcript":"Done.","end_of_turn":true,"turn_is_formatted":true}""");
         var closing = Handle(adapter, """{"type":"Turn","turn_order":1,"transcript":"","end_of_turn":false,"turn_is_formatted":false}""");
 
@@ -506,6 +557,7 @@ public sealed class AssemblyAiPluginTests
             "Settings.UseDictionaryTerms", "Settings.UseDictionaryTermsDescription", "Settings.SpeakerLabels",
             "Settings.SpeakerLabelsDescription", "Settings.TranscriptionMode", "Settings.TranscriptionModeDescription",
             "Settings.TranscriptionMode.Live", "Settings.TranscriptionMode.Sync", "Settings.TranscriptionMode.Async",
+            "Settings.LiveModel", "Settings.LiveModelDescription", "Settings.LiveModel.RealtimeAgent", "Settings.LiveModel.Realtime",
         ];
         foreach (var language in new[] { "en", "de", "es", "ru", "ja", "zh" })
         {
@@ -665,16 +717,16 @@ public sealed class AssemblyAiPluginTests
     }
 
     [Theory]
-    [InlineData("async", false, "universal-3-5-pro", "en", 0, 60, false)]
-    [InlineData("live", true, "universal-3-5-pro", "en", 0, 60, false)]
+    [InlineData("async", false, "assemblyai-stt-3-7", "en", 0, 60, false)]
+    [InlineData("live", true, "assemblyai-stt-3-7", "en", 0, 60, false)]
     [InlineData("live", false, "universal-2", "en", 0, 60, false)]
-    [InlineData("live", false, "universal-3-5-pro", "pl", 0, 60, false)]
-    [InlineData("live", false, "universal-3-5-pro", "en", 101, 60, false)]
-    [InlineData("live", false, "universal-3-5-pro", "en", 0, 1201, false)]
-    [InlineData("live", false, "universal-3-5-pro", "en", 100, 1200, true)]
+    [InlineData("live", false, "assemblyai-stt-3-7", "pl", 0, 60, false)]
+    [InlineData("live", false, "assemblyai-stt-3-7", "en", 101, 60, false)]
+    [InlineData("live", false, "assemblyai-stt-3-7", "en", 0, 1201, false)]
+    [InlineData("live", false, "assemblyai-stt-3-7", "en", 100, 1200, true)]
     // Only the async API reports the language it detected.
-    [InlineData("sync", false, "universal-3-5-pro", null, 0, 60, false)]
-    [InlineData("sync", false, "universal-3-5-pro", "de", 0, 60, true)]
+    [InlineData("sync", false, "assemblyai-stt-3-7", null, 0, 60, false)]
+    [InlineData("sync", false, "assemblyai-stt-3-7", "de", 0, 60, true)]
     public void SyncRequestFor_RoutesWhatTheSyncApiRejectsToTheAsyncApi(
         string mode, bool speakerLabels, string modelId, string? language, int termCount, int seconds, bool expected)
     {
@@ -689,7 +741,7 @@ public sealed class AssemblyAiPluginTests
     [Fact]
     public void SyncRequestFor_SendsLargeOrUnmeasuredRecordingsOnlyWithinTheSyncLimits()
     {
-        var model = AssemblyAiModels.Resolve("universal-3-5-pro");
+        var model = AssemblyAiModels.Resolve("assemblyai-stt-3-7");
         string[] longTerms = [new('a', 4000), new('b', 4001)];
 
         Assert.Null(AssemblyAiPlugin.SyncRequestFor(model, "live", false, "en", [], null, 256L * 1024 * 1024 + 1));

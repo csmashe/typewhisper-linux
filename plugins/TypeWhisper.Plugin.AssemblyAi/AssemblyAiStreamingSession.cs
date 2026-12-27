@@ -36,14 +36,14 @@ internal sealed class AssemblyAiStreamingSession : IStreamingSession, IStreaming
 
     public static async Task<AssemblyAiStreamingSession> ConnectAsync(
         string apiKey,
-        string modelId,
+        string liveModel,
         string? language,
         IReadOnlyList<string> keyterms,
         CancellationToken ct
     )
     {
         var pump = await WebSocketSessionPump.ConnectAsync(
-            new AssemblyAiWebSocketAdapter(apiKey, language, keyterms, modelId),
+            new AssemblyAiWebSocketAdapter(apiKey, language, keyterms, liveModel),
             ct
         );
         return new AssemblyAiStreamingSession(pump);
@@ -61,7 +61,7 @@ internal sealed class AssemblyAiWebSocketAdapter(
     string apiKey,
     string? language,
     IReadOnlyList<string>? keyterms = null,
-    string modelId = AssemblyAiModels.DefaultId
+    string liveModel = AssemblyAiLiveModels.RealtimeAgent
 ) : IWebSocketSessionAdapter
 {
     // AssemblyAI accepts 50-1000 ms per message (16 kHz PCM16).
@@ -87,7 +87,7 @@ internal sealed class AssemblyAiWebSocketAdapter(
         CancellationToken ct
     )
     {
-        var url = "wss://streaming.assemblyai.com/v3/ws?" + ModelQuery(modelId, AssemblyAiModels.NormalizeLanguage(language));
+        var url = "wss://streaming.assemblyai.com/v3/ws?" + ModelQuery(liveModel, AssemblyAiModels.NormalizeLanguage(language));
         if (keyterms is { Count: > 0 })
             url += "&keyterms_prompt=" + Uri.EscapeDataString(JsonSerializer.Serialize(keyterms));
 
@@ -101,18 +101,13 @@ internal sealed class AssemblyAiWebSocketAdapter(
         );
     }
 
-    // Always named: AssemblyAI's default model has changed price before.
-    private static string ModelQuery(string modelId, string? language)
+    // Always named: AssemblyAI's default model has changed price before. language_detection makes turns
+    // report the spoken language, also with a fixed one.
+    private static string ModelQuery(string liveModel, string? language)
     {
-        var query = "sample_rate=16000&encoding=pcm_s16le";
-        if (AssemblyAiModels.Find(modelId) is { IsPro: false })
-        {
-            return language is not null && AssemblyAiModels.IsEnglish(language)
-                ? query + "&speech_model=universal-streaming-english&format_turns=true"
-                : query + "&speech_model=universal-streaming-multilingual&format_turns=true&language_detection=true";
-        }
-
-        query += "&speech_model=" + AssemblyAiModels.ProStreamingModelId + "&language_detection=true";
+        var query = "sample_rate=16000&encoding=pcm_s16le&speech_model="
+            + Uri.EscapeDataString(AssemblyAiLiveModels.Normalize(liveModel))
+            + "&language_detection=true";
         if (language is not null)
         {
             query += "&language_codes="

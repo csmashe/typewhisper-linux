@@ -1,0 +1,16 @@
+{
+  "Settings.ApiKey": "APIキー",
+  "Settings.ApiKeyDescription": "fish.audio の API Keys でキーを作成します。Fish Audio は文字起こし料金を API クレジットから差し引きます。",
+  "Settings.TranscriptionMode": "文字起こし",
+  "Settings.TranscriptionModeDescription": "ライブは話している間に音声入力を Transcribe Stream 2 へストリーミングし、ライブプレビューを表示します。最終テキストは通常、停止後すぐに用意されます。録音、ファイル、プレビューのない音声入力は終了時に Transcribe 2 Pro へ送られます。録音後は停止時にすべての録音を Transcribe 2 Pro へ送り、Fish Audio へはストリーミングしません。",
+  "Settings.ModeLive": "ライブ",
+  "Settings.ModeBatch": "録音後",
+  "Settings.EnterApiKey": "先にAPIキーを入力してください。",
+  "Settings.ApiKeyValid": "APIキーは有効です。",
+  "Settings.ApiKeyInvalid": "Fish Audio が API キーを拒否しました。",
+  "Settings.ApiKeyNoSpeechScope": "この API キーは音声認識を使用できません。fish.audio で stt:write スコープを付与してください。",
+  "Settings.CheckFailed": "APIキーを確認できませんでした: {0}",
+  "Settings.NotConfigured": "先に Fish Audio の API キーを設定してください。",
+  "Manifest.Name": "Fish Audio",
+  "Manifest.Description": "Fish Audio によるクラウド文字起こし: 録音とファイルには Transcribe 2 Pro、ライブ音声入力には Transcribe Stream 2。29 言語と辞書用語に対応。Fish Audio の API キーが必要です。"
+}

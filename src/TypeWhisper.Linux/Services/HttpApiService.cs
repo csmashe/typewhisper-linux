@@ -200,6 +200,7 @@ public sealed partial class HttpApiService : IDisposable
     internal const int MaxConcurrentRequests = 2;
     internal const long MaxTranscribeRequestBytes = 100 * 1024 * 1024;
     private const string ApiVersion = "1.0";
+    private const string UploadFilePrefix = "typewhisper-api-";
     private static readonly string[] s_responseFormats = ["json", "verbose_json", "text", "srt", "vtt"];
     private const int LifecycleRunning = 0;
     private const int LifecycleQuiescing = 1;
@@ -213,6 +214,8 @@ public sealed partial class HttpApiService : IDisposable
     private const string AllowedCorsHeaders =
         "Authorization, Content-Type, X-Language, X-Language-Hints, X-Task, X-Target-Language, "
         + "X-Response-Format, X-Prompt, X-Engine, X-Model, X-Apply-Corrections";
+
+    private const string UntranslatedSegmentsHeader = "X-Untranslated-Segments";
 
     private static readonly JsonSerializerOptions s_jsonOptions = new()
     {
@@ -250,6 +253,7 @@ public sealed partial class HttpApiService : IDisposable
     private readonly IVocabularyBoostingService _vocabularyBoosting;
     private readonly IVocabularyRescoringService _vocabularyRescoring;
     private readonly string? _apiSocketPathOverride;
+    private int _leftoverUploadsChecked;
     private readonly Func<Socket, bool> _validateUnixPeer;
     private readonly string _secretProtectionKeyFilePath;
     private bool _disposeStarted;
@@ -556,6 +560,14 @@ public sealed partial class HttpApiService : IDisposable
                 throw new IOException(
                     $"API socket path {socketPath} could not be prepared ({cleanup})."
                 );
+            }
+
+            // Owning the user's real API socket means no other instance has uploads in flight.
+            if (_apiSocketPathOverride is null && Interlocked.Exchange(ref _leftoverUploadsChecked, 1) == 0)
+            {
+                using var process = Process.GetCurrentProcess();
+                var processStartUtc = process.StartTime.ToUniversalTime();
+                _ = Task.Run(() => RemoveLeftoverUploads(Path.GetTempPath(), processStartUtc), CancellationToken.None);
             }
 
             host = BuildHost(port, socketPath);
@@ -1319,6 +1331,14 @@ public sealed partial class HttpApiService : IDisposable
             var path = request.Path.Value ?? "";
             var method = request.Method;
             var allowedOrigin = GetAllowedOrigin(request);
+            var isPublicRoute = method == "GET" && path is "/docs" or "/docs/";
+
+            // Before the preflight and auth, so every request another page triggers gets 403.
+            if (!isPublicRoute && !IsAllowedFetchSite(request))
+            {
+                await WriteJsonAsync(response, 403, Serialize(new { error = "Forbidden" }), null, ct);
+                return;
+            }
 
             // CORS preflight: respond before auth so browsers can complete the handshake.
             if (string.Equals(method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
@@ -1337,7 +1357,6 @@ public sealed partial class HttpApiService : IDisposable
                 return;
             }
 
-            var isPublicRoute = method == "GET" && path is "/docs" or "/docs/";
             if (!isPublicRoute && !IsAuthorized(request))
             {
                 response.Headers["WWW-Authenticate"] = "Bearer";
@@ -1476,6 +1495,26 @@ public sealed partial class HttpApiService : IDisposable
                 ct
             );
         }
+        catch (Exception ex) when (
+            !ct.IsCancellationRequested
+            && ModelManagerService.IsDownloadFailure(ex)
+            && DescribeDownloadFailure(ex) is not null)
+        {
+            Trace.WriteLine($"[HttpApiService] Model download failed: {ex}");
+            await WriteJsonAsync(
+                response,
+                503,
+                Serialize(
+                    new
+                    {
+                        error = DescribeDownloadFailure(ex),
+                        reason = "model_download_failed",
+                    }
+                ),
+                GetAllowedOrigin(context.Request),
+                ct
+            );
+        }
         catch (Exception ex)
         {
             Trace.WriteLine($"[HttpApiService] Request failed: {ex}");
@@ -1495,6 +1534,26 @@ public sealed partial class HttpApiService : IDisposable
             await response.CompleteAsync();
         }
     }
+
+    // Plugin messages can name local paths and URLs, so callers get a fixed text per kind of failure.
+    // Null: not a recognized kind.
+    private static string? DescribeDownloadFailure(Exception ex) =>
+        ex switch
+        {
+            // ENOSPC and EDQUOT; .NET reports the errno as the HResult.
+            IOException { HResult: 28 or 122 } => "The model download failed: there is not enough disk space.",
+            HttpRequestException { StatusCode: { } status } =>
+                $"The model download failed: the server answered HTTP {(int)status}.",
+            HttpRequestException or HttpIOException or EndOfStreamException
+                or IOException { InnerException: SocketException } =>
+                "The model download failed: the connection to the server failed or was interrupted.",
+            TimeoutException or OperationCanceledException { InnerException: TimeoutException } =>
+                "The model download failed: the server stopped responding.",
+            OperationCanceledException => "The model download was stopped before it finished.",
+            InvalidDataException =>
+                "The model download failed: the downloaded files did not pass verification. Please retry the download.",
+            _ => null,
+        };
 
     private static (int, string) HandleCapabilities()
     {
@@ -1789,7 +1848,7 @@ public sealed partial class HttpApiService : IDisposable
 
         var tempPath = Path.Join(
             Path.GetTempPath(),
-            $"typewhisper-api-{Guid.NewGuid():N}.{SanitizeExtension(transcribeRequest.FileExtension)}"
+            $"{UploadFilePrefix}{Guid.NewGuid():N}.{SanitizeExtension(transcribeRequest.FileExtension)}"
         );
         try
         {
@@ -1829,6 +1888,43 @@ public sealed partial class HttpApiService : IDisposable
             DeleteTemporaryFileBestEffort(tempPath);
             throw;
         }
+    }
+
+    /// <summary>
+    ///     Deletes uploads a crash or kill left in <paramref name="directory" />: this user's
+    ///     regular files with the upload prefix written before <paramref name="cutoffUtc" />.
+    ///     Each request deletes its own upload, so only leftovers match.
+    /// </summary>
+    internal static int RemoveLeftoverUploads(string directory, DateTime cutoffUtc)
+    {
+        var removed = 0;
+        try
+        {
+            foreach (var path in Directory.EnumerateFiles(directory, UploadFilePrefix + "*"))
+            {
+                try
+                {
+                    // No symlinks, other users' files, or uploads an in-flight request may still own.
+                    if (!NativeFile.IsOwnedRegularFile(path) || File.GetLastWriteTimeUtc(path) >= cutoffUtc)
+                    {
+                        continue;
+                    }
+
+                    File.Delete(path);
+                    removed++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Trace.WriteLine($"[HttpApiService] Could not remove leftover upload: {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Trace.WriteLine($"[HttpApiService] Could not scan for leftover uploads: {ex.Message}");
+        }
+
+        return removed;
     }
 
     private static void DeleteTemporaryFileBestEffort(string tempPath)
@@ -1980,57 +2076,6 @@ public sealed partial class HttpApiService : IDisposable
             return (400, Serialize(new { error = "Missing required field: path" }));
         }
 
-        if (!File.Exists(payload.Path))
-        {
-            return (400, Serialize(new { error = "File not found" }));
-        }
-
-        // File.Exists admits FIFOs and device nodes, whose opens can block
-        // ffmpeg indefinitely and pin a dispatcher slot — reject them up front.
-        if (!NativeFile.IsRegularFile(payload.Path))
-        {
-            return (
-                400,
-                Serialize(
-                    new
-                    {
-                        error = "Not a regular file",
-                        reason = "not_a_regular_file",
-                    }
-                )
-            );
-        }
-
-        try
-        {
-            if (!await _audioFiles.IsSupportedAsync(payload.Path, ct))
-            {
-                return (
-                    400,
-                    Serialize(
-                        new
-                        {
-                            error = "Unsupported format",
-                            reason = "unsupported_audio_format",
-                        }
-                    )
-                );
-            }
-        }
-        catch (TimeoutException)
-        {
-            return (
-                503,
-                Serialize(
-                    new
-                    {
-                        error = "Audio probe timed out",
-                        reason = "audio_probe_timeout",
-                    }
-                )
-            );
-        }
-
         var (task, responseFormat) = HttpApiRequestParser.ParseTranscriptionOptions(
             payload.Task,
             payload.ResponseFormat
@@ -2048,7 +2093,7 @@ public sealed partial class HttpApiService : IDisposable
             payload.AwaitDownload,
             payload.ApplyCorrections ?? true
         );
-        return await RunTranscriptionAsync(payload.Path, opts, ct);
+        return await RunTranscriptionAsync(payload.Path, opts, ct, isLocalFile: true);
     }
 
     // Plugin messages are already credential-redacted, so they can be returned as-is.
@@ -2070,10 +2115,55 @@ public sealed partial class HttpApiService : IDisposable
         return (status, Serialize(new { error = ex.Message, reason }));
     }
 
+    // One answer for every unusable local file, given after the model and option checks,
+    // so a caller cannot probe which paths exist.
+    private static HttpApiResponse UnreadableLocalFileResponse()
+    {
+        return (
+            422,
+            Serialize(
+                new
+                {
+                    error = "The audio file could not be read or decoded. Use an existing, readable audio or video file.",
+                    reason = "audio_file_unreadable",
+                }
+            )
+        );
+    }
+
+    private async Task<HttpApiResponse?> CheckLocalFileAsync(string path, CancellationToken ct)
+    {
+        // File.Exists admits FIFOs and device nodes, whose opens can block ffmpeg
+        // indefinitely and pin a dispatcher slot — reject them before any probe.
+        if (!File.Exists(path) || !NativeFile.IsRegularFile(path))
+        {
+            return UnreadableLocalFileResponse();
+        }
+
+        try
+        {
+            return await _audioFiles.IsSupportedAsync(path, ct) ? null : UnreadableLocalFileResponse();
+        }
+        catch (TimeoutException)
+        {
+            return (
+                503,
+                Serialize(
+                    new
+                    {
+                        error = "Audio probe timed out",
+                        reason = "audio_probe_timeout",
+                    }
+                )
+            );
+        }
+    }
+
     private async Task<HttpApiResponse> RunTranscriptionAsync(
         string audioPath,
         TranscriptionRunOptions opts,
-        CancellationToken ct
+        CancellationToken ct,
+        bool isLocalFile = false
     )
     {
         var modelId = ResolveRequestedModelId(opts.Engine, opts.Model);
@@ -2130,12 +2220,23 @@ public sealed partial class HttpApiService : IDisposable
             );
         }
 
+        if (isLocalFile && await CheckLocalFileAsync(audioPath, ct) is { } refused)
+        {
+            return refused;
+        }
+
         // Decode audio before acquiring the lease — ffmpeg shells out and
         // must not hold the model lock while no transcription runs.
         byte[] wav;
         try
         {
             wav = await _audioFiles.LoadAudioAsWavAsync(audioPath, ct);
+        }
+        catch (Exception ex) when (isLocalFile && ex is AudioDecodeException or IOException or UnauthorizedAccessException)
+        {
+            // ffmpeg's message names the file, so it stays in the log.
+            Trace.WriteLine($"[HttpApiService] Local file could not be decoded: {ex.Message}");
+            return UnreadableLocalFileResponse();
         }
         catch (TimeoutException)
         {
@@ -2178,7 +2279,7 @@ public sealed partial class HttpApiService : IDisposable
         {
             lease = await _models.AcquireTranscriptionAsync(modelId, cancellationToken: ct);
         }
-        catch (InvalidOperationException)
+        catch (InvalidOperationException ex) when (!ModelManagerService.IsDownloadFailure(ex))
         {
             return (503, Serialize(new { error = "No model loaded" }));
         }
@@ -2292,28 +2393,46 @@ public sealed partial class HttpApiService : IDisposable
         );
 
         var finalText = processed.Text;
+        string? untranslatedSegments = null;
         var sourceLanguage = result.DetectedLanguage ?? configuredLanguage ?? "en";
         var outputLanguage = !string.IsNullOrWhiteSpace(opts.TargetLanguage)
             && sourceLanguage != opts.TargetLanguage
                 ? opts.TargetLanguage
                 : result.DetectedLanguage;
         var responseSegments = result.Segments;
-        if (opts.ApplyCorrections && result.Segments.Count > 0)
+        var returnsSegments = opts.ResponseFormat is "verbose_json" or "srt" or "vtt";
+        if (opts.ApplyCorrections && returnsSegments && result.Segments.Count > 0)
         {
             // Preview avoids double-counting dictionary usage already recorded by the full-text pass.
-            responseSegments = result.Segments.Select(segment =>
-                segment with { Text = _dictionary.PreviewCorrections(segment.Text) }).ToList();
+            var corrected = _dictionary.PreviewSegmentCorrections(result.Segments.Select(s => s.Text).ToList());
+            responseSegments = result.Segments.Select((segment, index) =>
+                segment with { Text = corrected[index] }).ToList();
         }
         if (!string.IsNullOrWhiteSpace(opts.TargetLanguage))
         {
             try
             {
-                finalText = await _translation.TranslateAsync(
-                    finalText,
-                    sourceLanguage,
-                    opts.TargetLanguage,
-                    ct: ct
-                );
+                var fullTextTranslated = false;
+                // Subtitles are built from the segments alone.
+                if (opts.ResponseFormat is not ("srt" or "vtt"))
+                {
+                    try
+                    {
+                        finalText = await _translation.TranslateAsync(
+                            finalText,
+                            sourceLanguage,
+                            opts.TargetLanguage,
+                            ct: ct
+                        );
+                        fullTextTranslated = true;
+                    }
+                    catch (UnusableTranslationException)
+                        when (opts.ResponseFormat == "verbose_json" && responseSegments.Count > 0)
+                    {
+                        // The translated segments supply the text below.
+                    }
+                }
+
                 // The API translates after the pipeline, so respell the translated text here —
                 // but only when the translator actually ran: it returns the input untouched when
                 // source and target are equal, and that text already carries the dictionary's
@@ -2339,8 +2458,7 @@ public sealed partial class HttpApiService : IDisposable
                         opts.TargetLanguage
                     );
 
-                    if (opts.ResponseFormat is "verbose_json" or "srt" or "vtt"
-                        && responseSegments.Count > 0)
+                    if (returnsSegments && responseSegments.Count > 0)
                     {
                         var translated = await _translation.TranslateSegmentsAsync(
                             responseSegments.Select(s => s.Text).ToList(),
@@ -2348,10 +2466,28 @@ public sealed partial class HttpApiService : IDisposable
                             opts.TargetLanguage,
                             ct: ct
                         );
+                        var untranslated = Enumerable.Range(0, translated.Count)
+                            .Where(index => translated[index] is null).ToList();
+                        if (untranslated.Count > 0)
+                        {
+                            // One short segment must not fail a whole file, but nothing translated is a failure.
+                            if (!fullTextTranslated && translated.All(string.IsNullOrWhiteSpace))
+                            {
+                                throw new UnusableTranslationException(sourceLanguage, opts.TargetLanguage);
+                            }
+
+                            untranslatedSegments = string.Join(',', untranslated);
+                        }
+
                         responseSegments = responseSegments.Select((segment, index) =>
                         {
+                            if (translated[index] is not { } translatedText)
+                            {
+                                return segment;
+                            }
+
                             var text = EnglishOutputNormalizationService.NormalizeText(
-                                translated[index],
+                                translatedText,
                                 settings.EnglishOutputVariant,
                                 effectiveTask,
                                 result.DetectedLanguage,
@@ -2370,6 +2506,10 @@ public sealed partial class HttpApiService : IDisposable
                             );
                             return segment with { Text = text };
                         }).ToList();
+                        if (!fullTextTranslated)
+                        {
+                            finalText = string.Join(' ', responseSegments.Select(segment => segment.Text.Trim()));
+                        }
                     }
                 }
             }
@@ -2419,12 +2559,14 @@ public sealed partial class HttpApiService : IDisposable
 
             return opts.ResponseFormat == "srt"
                 ? new HttpApiResponse(200, SubtitleExporter.ToSrt(subtitles), "application/x-subrip; charset=utf-8")
-                : new HttpApiResponse(200, SubtitleExporter.ToWebVtt(subtitles), "text/vtt; charset=utf-8");
+                    { UntranslatedSegments = untranslatedSegments }
+                : new HttpApiResponse(200, SubtitleExporter.ToWebVtt(subtitles), "text/vtt; charset=utf-8")
+                    { UntranslatedSegments = untranslatedSegments };
         }
 
         if (opts.ResponseFormat.Equals("verbose_json", StringComparison.OrdinalIgnoreCase))
         {
-            return (
+            return new HttpApiResponse(
                 200,
                 Serialize(
                     new
@@ -2444,7 +2586,7 @@ public sealed partial class HttpApiService : IDisposable
                         }),
                     }
                 )
-            );
+            ) { UntranslatedSegments = untranslatedSegments };
         }
 
         return (
@@ -2473,13 +2615,18 @@ public sealed partial class HttpApiService : IDisposable
             ? parsedOffset
             : 0;
 
+        var (matches, fileProblem) = _history.SearchWithStatus(_historySearch is null ? query : "");
+        if (fileProblem is { IsUnreadable: true })
+        {
+            return (503, Serialize(new { error = "The History file could not be read" }));
+        }
+
         // Failed records exist so the History UI can offer a retry; they carry no usable text, so
         // the API sees only successes — the same rule the exports and TotalRecords follow.
         // A search lists ranked full-text matches first; see HistorySearchService. Offset paging over a search is
         // best-effort: the ranking shifts while the index catches up, even with History unchanged, so pages can
         // repeat or skip an entry.
-        var records = (string.IsNullOrWhiteSpace(query) ? _history.Records
-                : _historySearch?.Search(_history.Records, query) ?? _history.Search(query))
+        var records = (string.IsNullOrWhiteSpace(query) ? matches : _historySearch?.Search(matches, query) ?? matches)
             .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
             .ToArray();
 
@@ -2500,6 +2647,14 @@ public sealed partial class HttpApiService : IDisposable
                 profile = record.ProfileName,
                 words = record.WordCount,
             });
+
+        // ReSharper disable once InvertIf -- the warning is the special case; the normal answer stays last.
+        if (fileProblem is not null)
+        {
+            const string warning =
+                "The History file was damaged and set aside, so earlier entries are missing. See the History page.";
+            return (200, Serialize(new { total = records.Length, offset, limit, records = paged, warning }));
+        }
 
         return (
             200,
@@ -2636,7 +2791,7 @@ public sealed partial class HttpApiService : IDisposable
 
         try
         {
-            if (!await _recorder.StartAsync())
+            if (!await _recorder.StartAsync(RecorderStartSource.Api))
             {
                 return (409, Serialize(new { error = "Failed to start recording" }));
             }
@@ -3175,6 +3330,12 @@ public sealed partial class HttpApiService : IDisposable
         {
             response.Headers["Access-Control-Allow-Origin"] = origin;
             response.Headers["Access-Control-Allow-Headers"] = AllowedCorsHeaders;
+            response.Headers["Access-Control-Expose-Headers"] = UntranslatedSegmentsHeader;
+        }
+
+        if (apiResponse.UntranslatedSegments is not null)
+        {
+            response.Headers[UntranslatedSegmentsHeader] = apiResponse.UntranslatedSegments;
         }
 
         var bytes = Encoding.UTF8.GetBytes(apiResponse.Body);
@@ -3395,6 +3556,26 @@ public sealed partial class HttpApiService : IDisposable
             || string.Equals(origin, GetAllowedOrigin(request), StringComparison.OrdinalIgnoreCase);
     }
 
+    // Images, links and forms from other pages carry Sec-Fetch-Site but no Origin. Only "none"
+    // (user-started) and "same-origin" (the docs page) pass; local tools send neither header.
+    // IsValidOrigin covers requests with an Origin.
+    private static bool IsAllowedFetchSite(HttpRequest request)
+    {
+        if (!string.IsNullOrWhiteSpace(request.Headers.Origin.ToString()))
+        {
+            return true;
+        }
+
+        if (!request.Headers.TryGetValue("Sec-Fetch-Site", out var values))
+        {
+            return true;
+        }
+
+        var fetchSite = values.ToString().Trim();
+        return fetchSite.Equals("none", StringComparison.OrdinalIgnoreCase)
+            || fetchSite.Equals("same-origin", StringComparison.OrdinalIgnoreCase);
+    }
+
     // Web pages (http(s) or "null" origin) stay blocked. Extensions call with host permission, so they need no
     // CORS headers; the token is still required.
     private static bool IsBrowserExtensionOrigin(string origin)
@@ -3444,7 +3625,9 @@ public sealed partial class HttpApiService : IDisposable
     private static partial class NativeFile
     {
         private const int AtCurrentWorkingDirectory = -100;
+        private const int AtSymlinkNoFollow = 0x100;
         private const uint StatxType = 0x0001;
+        private const uint StatxUid = 0x0008;
         private const ushort FileTypeMask = 0xF000;
         private const ushort FileTypeRegular = 0x8000;
 
@@ -3452,6 +3635,19 @@ public sealed partial class HttpApiService : IDisposable
         // transcode — the threat is opens that block (FIFOs, device nodes),
         // not path identity. Fails closed on statx errors or an unreported
         // type field.
+        // NOFOLLOW: a symlink is never an upload this process wrote.
+        internal static bool IsOwnedRegularFile(string path)
+        {
+            if (statx(AtCurrentWorkingDirectory, path, AtSymlinkNoFollow, StatxType | StatxUid, out var stat) != 0)
+            {
+                return false;
+            }
+
+            return (stat.Mask & (StatxType | StatxUid)) == (StatxType | StatxUid)
+                   && (ushort)(stat.Mode & FileTypeMask) == FileTypeRegular
+                   && stat.UserId == geteuid();
+        }
+
         internal static bool IsRegularFile(string path)
         {
             if (statx(AtCurrentWorkingDirectory, path, 0, StatxType, out var stat) != 0)
@@ -3490,6 +3686,10 @@ public sealed partial class HttpApiService : IDisposable
             uint mask,
             out StatxBuffer buffer
         );
+
+        // ReSharper disable once InconsistentNaming -- native libc function name; LibraryImport EntryPoint defaults to the method name.
+        [LibraryImport("libc")]
+        private static partial uint geteuid();
     }
 
     /// <summary>Host lifetime that owns no process signals — the desktop app owns shutdown.</summary>
