@@ -1022,11 +1022,8 @@ public partial class PluginsSectionViewModel : ObservableObject
         row.IsRefreshingModels = IsRefreshingModels(pluginId, loaded);
     }
 
-    // Deferred over a snapshot of the rows: Save and Validate submit each value as it is read and
-    // reload anyway, and a reload clearing the collection meanwhile must not break the enumeration.
-    // Refresh materialises both payloads before its first await so they match the draft it baselines.
     private static IEnumerable<(string Key, string? Value)> FlatFieldValues(PluginRow row) =>
-        row.SettingFields.ToList().Select<PluginSettingFieldRow, (string Key, string? Value)>(field => (field.Key, field.Value));
+        row.SettingFields.Select<PluginSettingFieldRow, (string Key, string? Value)>(field => (field.Key, field.Value));
 
     private async Task<bool> TrySaveFlatSettingsAsync(
         PluginRow row,
@@ -1035,25 +1032,74 @@ public partial class PluginsSectionViewModel : ObservableObject
         IEnumerable<(string Key, string? Value)> fields
     )
     {
-        foreach (var field in fields)
+        // Check the same values that will be sent, even if a setter yields
+        // and the user continues typing. No plugin writes precede this check.
+        var submitted = fields.ToArray();
+        var labels = row.SettingFields.Select(field => field.Label).ToArray();
+        if (BundledPluginSettingsValidation.Check(loaded.Manifest.Id, submitted) is { } error)
         {
+            row.Status = error;
+            return false;
+        }
+
+        for (var index = 0; index < submitted.Length; index++)
+        {
+            var field = submitted[index];
             var setResult = await TryInvokePluginBoundaryAsync(
                 loaded,
                 new PluginOperation("save setting", field.Key),
                 async ct =>
                 {
-                    await provider.SetSettingValueAsync(field.Key, field.Value, ct)
-                        .ConfigureAwait(false);
-                    return true;
+                    try
+                    {
+                        await provider.SetSettingValueAsync(field.Key, field.Value, ct)
+                            .ConfigureAwait(false);
+                        return true;
+                    }
+                    catch (ArgumentException)
+                    {
+                        // Untrusted exception messages can include the value, even for secrets.
+                        return false;
+                    }
+                    catch (Exception ex)
+                    {
+                        // Keep diagnostics for unexpected failures without logging the payload.
+                        throw new InvalidOperationException($"Setting write failed ({ex.GetType().Name}).");
+                    }
                 }
             );
-            // ReSharper disable once InvertIf -- guard clause; inverting would bury the failure path.
-            if (!setResult.IsSuccess)
+            if (setResult is { IsSuccess: true, Value: true })
+                continue;
+
+            var visible = AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded));
+            if (visible is null)
+                return false;
+
+            if (!setResult.IsSuccess && index == 0)
             {
-                row.Status = Loc.Instance["Plugins.SettingsSaveFailed"];
-                await ReloadCurrentVisibleRowAsync(row, loaded, true);
+                visible.Status = row.Status = Loc.Instance["Plugins.SettingsSaveFailed"];
+                if (!visible.HasUnsavedSettings)
+                    await ReloadCurrentVisibleRowAsync(row, loaded, true);
+                else
+                    visible.HasPartialSettingsWrite = row.HasPartialSettingsWrite = true;
                 return false;
             }
+
+            // Even a user who restores the old values must resubmit them if a
+            // previous setter already completed before this refusal.
+            if (index > 0)
+                visible.HasPartialSettingsWrite = row.HasPartialSettingsWrite = true;
+
+            // The SDK writes one setting at a time. Only completed setters
+            // can be reported as saved. A timed-out setter may still finish.
+            var reason = Loc.Instance.GetString(
+                setResult.IsSuccess ? "Plugins.SettingRejected" : "Plugins.SettingSaveUnconfirmed",
+                labels[index]
+            );
+            visible.Status = row.Status = index == 0
+                ? reason
+                : reason + " " + Loc.Instance.GetString("Plugins.FieldsAccepted", string.Join(", ", labels.Take(index)));
+            return false;
         }
 
         return true;
@@ -1840,8 +1886,10 @@ public partial class PluginRow : ObservableObject
     partial void OnIsRefreshingModelsChanged(bool value) => OnPropertyChanged(nameof(CanRefreshModels));
     partial void OnCanEditSettingsChanged(bool value) => OnPropertyChanged(nameof(CanRefreshModels));
     partial void OnCanValidateSettingsChanged(bool value) => OnPropertyChanged(nameof(CanRefreshModels));
+    internal bool HasPartialSettingsWrite { get; set; }
+
     internal bool HasUnsavedSettings =>
-        _settingsBaseline is not null
+        HasPartialSettingsWrite || _settingsBaseline is not null
         && !_settingsBaseline.SequenceEqual(CaptureSettingsDraft());
 
     // Replaced item rows can no longer show a test result.
@@ -1855,7 +1903,7 @@ public partial class PluginRow : ObservableObject
 
     internal void CaptureSettingsBaseline()
     {
-        _settingsBaseline = CaptureSettingsDraft();
+        SetSettingsBaseline(CaptureSettingsDraft());
     }
 
     internal int CurrentSettingsLoad { get; private set; }
@@ -1871,6 +1919,7 @@ public partial class PluginRow : ObservableObject
 
     internal void SetSettingsBaseline(PluginSettingsDraftEntry[] draft)
     {
+        HasPartialSettingsWrite = false;
         _settingsBaseline = draft;
     }
 
@@ -1878,6 +1927,7 @@ public partial class PluginRow : ObservableObject
     internal void CaptureFlatSettingsBaseline()
     {
         var draft = CaptureSettingsDraft();
+        HasPartialSettingsWrite = false;
         _settingsBaseline = _settingsBaseline is null
             ? draft
             :
