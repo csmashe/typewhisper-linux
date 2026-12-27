@@ -258,6 +258,7 @@ public sealed class IsolatedTranscriptionEngineRecoveryTests
     ) : ITranscriptionWorkerConnection
     {
         public TranscriptionAccelerationPreference Acceleration { get; } = acceleration;
+        public string AssetDirectory => "";
         public int ProcessId => 1;
         public bool IsAlive { get; private set; } = true;
 

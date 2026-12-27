@@ -93,7 +93,14 @@ public sealed class LocalModelStorageService
     /// <summary>
     /// Moves known large local model assets to the target path and saves it as the active storage path.
     /// </summary>
-    public async Task MoveDownloadsAndUsePathAsync(string targetPath, CancellationToken ct = default)
+    public Task MoveDownloadsAndUsePathAsync(string targetPath, CancellationToken ct = default) =>
+        MoveDownloadsAndUsePathAsync(targetPath, () =>
+        {
+            _unloadActiveModels?.Invoke();
+            return Task.CompletedTask;
+        }, ct);
+
+    internal async Task MoveDownloadsAndUsePathAsync(string targetPath, Func<Task> beforeMove, CancellationToken ct)
     {
         var targetRoot = PrepareWritableTarget(targetPath);
         var migrated = new MigratedTargets();
@@ -111,7 +118,7 @@ public sealed class LocalModelStorageService
             // would strand it. Once already custom, the asset roots coincide; nothing to move.
             if (currentIsDefault)
             {
-                _unloadActiveModels?.Invoke();
+                await beforeMove();
                 await Task.Run(() =>
                 {
                     ct.ThrowIfCancellationRequested();
@@ -166,7 +173,7 @@ public sealed class LocalModelStorageService
                 currentPath: sourceRoot);
         }
 
-        _unloadActiveModels?.Invoke();
+        await beforeMove();
 
         await Task.Run(() =>
         {

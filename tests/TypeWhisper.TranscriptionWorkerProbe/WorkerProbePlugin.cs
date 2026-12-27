@@ -36,6 +36,7 @@ public sealed partial class WorkerProbePlugin : ITranscriptionEnginePlugin
 
     public string? SelectedModelId { get; private set; }
     public bool SupportsTranslation => true;
+    public bool SupportsModelDownload => true;
 
     public IReadOnlyList<TranscriptionAccelerationBackend> SupportedAccelerationBackends { get; } =
         [TranscriptionAccelerationBackend.Cpu, TranscriptionAccelerationBackend.NvidiaCuda];
@@ -172,6 +173,7 @@ public sealed partial class WorkerProbePlugin : ITranscriptionEnginePlugin
                 ';',
                 $"pid={Environment.ProcessId}",
                 $"model={_loadedModelId}",
+                $"assets={Uri.EscapeDataString(_host!.PluginAssetDirectory)}",
                 $"selected={SelectedModelId}",
                 $"length={wavAudio.Length.ToString(CultureInfo.InvariantCulture)}",
                 $"language={language}",

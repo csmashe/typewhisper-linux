@@ -124,6 +124,10 @@ public sealed class PluginHostServices : IPluginHostServices
 #pragma warning restore CA1416
     }
 
+    // Comparing a running worker's path must not probe the disk or recreate a missing folder.
+    internal string ConfiguredAssetDirectory =>
+        LocalModelStoragePaths.ResolvePluginAssetDirectory(_settings?.Current, _pluginId, _pluginDataRoot);
+
     // Large model/runtime assets follow the user-configured storage path when set;
     // falls back to PluginDataDirectory (under AppData) when no custom path is configured
     // or no settings service was provided.

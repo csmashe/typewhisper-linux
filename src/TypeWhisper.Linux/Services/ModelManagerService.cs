@@ -6,7 +6,9 @@ using System.Runtime.ExceptionServices;
 using TypeWhisper.Core.Audio;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services.Plugins;
+using TypeWhisper.Linux.Services.Plugins.TranscriptionWorkers;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 using Timer = System.Timers.Timer;
@@ -55,6 +57,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     // Every download and delete registers here, so two of them never touch one model's files.
     private readonly Lock _fileOperationGate = new();
     private readonly Dictionary<string, ModelFileOperation> _fileOperations = [];
+    private Task<ModelFileOperationOutcome>? _storageMove;
 
     // Tagged rather than wrapped, so callers keep seeing the plugin's own exception.
     private static readonly ConditionalWeakTable<Exception, object> s_downloadFailures = [];
@@ -158,8 +161,11 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     ///     False once plugin settings changed the active engine's selection since the load; the
     ///     next acquire restores it.
     /// </summary>
-    public bool ActiveEngineSelectionIsCurrent =>
-        ActiveTranscriptionPlugin?.SelectedModelId == _activeModelEngineSelection;
+    public bool ActiveEngineSelectionIsCurrent => SelectionIsCurrent(ActiveTranscriptionPlugin);
+
+    private bool SelectionIsCurrent(ITranscriptionEngineRole? plugin) =>
+        plugin?.SelectedModelId == _activeModelEngineSelection
+        && plugin is not IsolatedTranscriptionEngine { WorkerUsesCurrentStorage: false };
 
     /// <summary>
     ///     Resolves the transcription plugin that owns <paramref name="modelId" /> (a
@@ -547,7 +553,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         var (_, pluginModelId) = ParsePluginModelId(modelId);
         // Every dictation passes here; skip the slot when nothing is pending.
-        if (plugin.IsModelDownloaded(pluginModelId) && !HasFileOperation(modelId))
+        if (!HasFileOperation(modelId) && plugin.IsModelDownloaded(pluginModelId))
         {
             return;
         }
@@ -559,7 +565,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     {
         lock (_fileOperationGate)
         {
-            return _fileOperations.ContainsKey(modelId);
+            return _storageMove is not null || _fileOperations.ContainsKey(modelId);
         }
     }
 
@@ -598,6 +604,14 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         bool begun;
         lock (_fileOperationGate)
         {
+            // Downloads can start outside _modelLock. Wait for a move like any other
+            // file operation, then check the model again at the resulting path.
+            if (operation.Download is not null && _storageMove is { } move)
+            {
+                running = move;
+                return false;
+            }
+
             begun = _fileOperations.TryAdd(modelId, operation);
             running = begun ? Task.FromResult(ModelFileOperationOutcome.Ended) : _fileOperations[modelId].Completion;
         }
@@ -750,6 +764,49 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         finally
         {
             _modelLock.Release();
+        }
+    }
+
+    // Wait for the current transcription lease and keep new loads out until the path
+    // has been committed. Previously used engines can still have their own workers.
+    internal async Task MoveModelStorageAsync(LocalModelStorageService storage, string path)
+    {
+        var completion = new TaskCompletionSource<ModelFileOperationOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await _modelLock.WaitAsync();
+        try
+        {
+            // A download may have started while waiting for a transcription to finish.
+            // Check and reserve storage atomically with download admission.
+            lock (_fileOperationGate)
+            {
+                if (_fileOperations.Count != 0)
+                    throw new InvalidOperationException("Wait for the model download to finish or cancel it first.");
+
+                _storageMove = completion.Task;
+            }
+
+            await storage.MoveDownloadsAndUsePathAsync(path, UnloadForMoveAsync, CancellationToken.None);
+        }
+        finally
+        {
+            lock (_fileOperationGate)
+                _storageMove = null;
+            completion.SetResult(ModelFileOperationOutcome.Ended);
+            _modelLock.Release();
+        }
+    }
+
+    private async Task UnloadForMoveAsync()
+    {
+        var active = ActiveTranscriptionPlugin;
+        await UnloadModelCoreAsync();
+        if (ActiveModelId is not null)
+            throw new InvalidOperationException("The active model could not be unloaded.");
+
+        foreach (var engine in PluginManager.TranscriptionEngines.OfType<IsolatedTranscriptionEngine>())
+        {
+            if (!ReferenceEquals(engine, active))
+                await engine.UnloadModelAsync();
         }
     }
 
@@ -1086,7 +1143,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 !string.IsNullOrWhiteSpace(targetModelId)
                 && ActiveModelId == targetModelId
                 && ActiveTranscriptionPlugin is { } plugin
-                && plugin.SelectedModelId == _activeModelEngineSelection
+                && SelectionIsCurrent(plugin)
             )
             {
                 CancelAutoUnload();

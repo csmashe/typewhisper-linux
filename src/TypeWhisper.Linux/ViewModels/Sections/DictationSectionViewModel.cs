@@ -364,7 +364,7 @@ public partial class DictationSectionViewModel : ObservableObject
         _a11yBus = a11yBus;
         // Unload the active local model before moving its files so the source
         // path isn't held open during migration.
-        _modelStorage = new LocalModelStorageService(_settings, () => _models.UnloadModel());
+        _modelStorage = new LocalModelStorageService(_settings);
 
         _dictation.RecordingStateChanged += (_, recording) =>
             Dispatcher.UIThread.Post(() =>
@@ -1812,7 +1812,7 @@ public partial class DictationSectionViewModel : ObservableObject
         ModelStorageStatusText = Loc.Instance["Dictation.ModelStorageMoving"];
         try
         {
-            await _modelStorage.MoveDownloadsAndUsePathAsync(folderPath);
+            await _models.MoveModelStorageAsync(_modelStorage, folderPath);
             ModelStorageStatusText = Loc.Instance["Dictation.ModelStorageUpdated"];
         }
         catch (LocalModelStorageUnavailableException ex)

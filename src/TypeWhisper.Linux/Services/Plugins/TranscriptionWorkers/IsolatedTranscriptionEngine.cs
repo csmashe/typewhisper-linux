@@ -32,6 +32,7 @@ internal sealed class IsolatedTranscriptionEngine
     private readonly Action<PluginLogLevel, string> _log;
     private readonly Action _statusChanged;
     private readonly Func<string> _settings;
+    private readonly Func<string>? _assetDirectory;
     private readonly TimeProvider _time;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private ITranscriptionWorkerConnection? _worker;
@@ -65,7 +66,8 @@ internal sealed class IsolatedTranscriptionEngine
         Action<PluginLogLevel, string> log,
         Action? statusChanged = null,
         TimeProvider? time = null,
-        Func<string>? settings = null
+        Func<string>? settings = null,
+        Func<string>? assetDirectory = null
     )
     {
         // Streaming sessions are callback objects that cannot cross the process boundary.
@@ -79,6 +81,7 @@ internal sealed class IsolatedTranscriptionEngine
         _log = log;
         _statusChanged = statusChanged ?? (() => { });
         _settings = settings ?? (() => "");
+        _assetDirectory = assetDirectory;
         _time = time ?? TimeProvider.System;
     }
 
@@ -106,6 +109,10 @@ internal sealed class IsolatedTranscriptionEngine
 
     /// <summary>The process id of the running worker, or null when none runs.</summary>
     internal int? WorkerProcessId => _worker is { IsAlive: true } worker ? worker.ProcessId : null;
+
+    // Compare the path actually passed at launch, even if storage changed during startup.
+    internal bool WorkerUsesCurrentStorage =>
+        _worker is not { } worker || _assetDirectory is null || worker.AssetDirectory == _assetDirectory();
 
     public string PluginId => _inner.PluginId;
     public string TranscriptionSelectionId => _inner.GetTranscriptionSelectionId();
@@ -581,6 +588,7 @@ internal sealed class IsolatedTranscriptionEngine
             && running.Acceleration == preference
             && _workerComputeBackend == computeBackend
             && _workerSettings == settings
+            && WorkerUsesCurrentStorage
         )
         {
             return running;

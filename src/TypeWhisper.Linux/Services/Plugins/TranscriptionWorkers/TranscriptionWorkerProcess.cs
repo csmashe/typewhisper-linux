@@ -38,6 +38,7 @@ internal sealed class TranscriptionWorkerRequestTimeoutException(string message)
 internal interface ITranscriptionWorkerConnection : IAsyncDisposable
 {
     TranscriptionAccelerationPreference Acceleration { get; }
+    string AssetDirectory { get; }
     int ProcessId { get; }
     bool IsAlive { get; }
     TranscriptionWorkerState? State { get; }
@@ -157,6 +158,7 @@ internal sealed partial class TranscriptionWorkerProcess : ITranscriptionWorkerC
     }
 
     public TranscriptionAccelerationPreference Acceleration { get; }
+    public string AssetDirectory => _launch.AssetDirectory;
     public int ProcessId { get; }
     public bool IsAlive => !_terminating && !_ended.Task.IsCompleted && _session.IsRunning;
     public TranscriptionWorkerState? State { get; private set; }
