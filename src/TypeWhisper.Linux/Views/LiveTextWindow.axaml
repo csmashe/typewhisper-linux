@@ -17,10 +17,8 @@
         Topmost="True"
         CanResize="True"
         SizeToContent="Manual"
-        Width="420"
-        Height="220"
-        MinWidth="280"
-        MinHeight="140">
+        Width="1"
+        Height="1">
     <!-- No margin or border stroke, for the same NVIDIA + XWayland compositing reasons as
          DictationOverlayWindow: the dark fill fills the window exactly. -->
     <Grid IsVisible="{Binding HasVisibleContent}">
