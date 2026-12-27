@@ -39,7 +39,8 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         bool soundFeedbackEnabled = false,
         (string Process, string? Title)? focusedApp = null,
         IPostProcessingPipeline? pipeline = null,
-        string? focusedWindowId = null
+        string? focusedWindowId = null,
+        Func<ScriptedActiveWindowProvider, string?>? readAddressBar = null
     )
     {
         IntegrationEnvironment.ResetApplicationState();
@@ -114,6 +115,9 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
             // decide the snapshot before the scripted one is reached.
             ActiveWindow = new ScriptedActiveWindowProvider(focused.Process, focused.Title, focusedWindowId);
             services.Insert(0, ServiceDescriptor.Singleton<IActiveWindowProvider>(ActiveWindow));
+            if (readAddressBar is not null)
+                services.Replace(ServiceDescriptor.Singleton(
+                    new AtSpiUrlExtractor(ProcessRunner, null, _ => readAddressBar(ActiveWindow))));
         }
 
         services.Replace(
