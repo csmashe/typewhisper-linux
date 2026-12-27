@@ -131,6 +131,63 @@ public sealed class ParakeetCtcLifecycleTests : IDisposable
         Assert.Equal(1, _messages.Count(message => message == "CTC model unloaded after idle"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OnlyReleasingALoadedModelTrimsMemoryAfterDisposal(bool idle)
+    {
+        var events = new ConcurrentQueue<string>();
+        using var plugin = new ParakeetCtcPlugin(
+            new HttpClient(),
+            idleUnload: idle ? TimeSpan.FromMilliseconds(50) : Timeout.InfiniteTimeSpan,
+            modelFactory: _ => new NemoCtcModel(s_metadata, () => events.Enqueue("dispose")),
+            trimMemory: () => events.Enqueue("trim")
+        );
+
+        await plugin.ActivateAsync(_host.Object);
+        await plugin.DeactivateAsync();
+        Assert.Empty(events);
+        await plugin.ActivateAsync(_host.Object);
+        await plugin.RescoreAsync(Request(), CancellationToken.None);
+        if (idle)
+            await WaitForAsync(() => _messages.Contains("CTC model unloaded after idle"));
+        else
+        {
+            await plugin.RescoreAsync(Request(), CancellationToken.None);
+            Assert.Empty(events);
+        }
+
+        await plugin.DeactivateAsync();
+        await plugin.DeactivateAsync();
+        Assert.Equal(["dispose", "trim"], events);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MissingAllocatorSupportDoesNotPreventDeactivation(bool missingLibrary)
+    {
+        var attempts = 0;
+        using var plugin = new ParakeetCtcPlugin(
+            new HttpClient(),
+            modelFactory: _ => new NemoCtcModel(s_metadata, () => { }),
+            trimMemory: () =>
+            {
+                attempts++;
+                if (missingLibrary)
+                    throw new DllNotFoundException();
+                throw new EntryPointNotFoundException();
+            }
+        );
+
+        await plugin.ActivateAsync(_host.Object);
+        await plugin.RescoreAsync(Request(), CancellationToken.None);
+        await plugin.DeactivateAsync();
+
+        Assert.Equal(1, attempts);
+        Assert.False(plugin.IsReady);
+    }
+
     [Fact]
     public async Task RequestsResetIdleDeadlineAndDisposeCancelsTimer()
     {
