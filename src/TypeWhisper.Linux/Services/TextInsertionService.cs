@@ -1949,9 +1949,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
             return await WaylandDataControlClipboard.TrySetAsync(formats, stillOwnsClipboard).ConfigureAwait(false);
         }
 
-        return await RichClipboardWriter.TrySetAsync(text, formats).ConfigureAwait(false)
-            ? RichClipboardRestoreResult.Restored
-            : RichClipboardRestoreResult.Failed;
+        return await RichClipboardWriter.TrySetAsync(text, formats, stillOwnsClipboard).ConfigureAwait(false);
     }
 
     // Captures every listed type wl-paste can read exactly, text encodings included: the Wayland
