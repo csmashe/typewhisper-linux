@@ -246,9 +246,16 @@ public sealed partial class LocalizationResourcesTests
     public void Catalogs_HaveSelectedProviderFailureStringsWithRequiredPlaceholder(string language)
     {
         var catalog = Load(language);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.NoProviderConfigure"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.ProviderWarning"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.SelectedProviderDisabled"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.SelectedProviderUnavailable"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.SelectedModelMissing"]);
         var keys = new[]
         {
             "Prompts.ProviderUnavailableFormat",
+            "Prompts.ProviderDisabledFormat",
+            "Prompts.SelectedProviderDisabled",
             "Prompts.SelectedProviderMissing",
             "Prompts.SelectedModelMissing",
             "Prompts.SelectedProviderUnavailable",

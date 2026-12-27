@@ -592,6 +592,12 @@ public sealed partial class PromptProcessingService
                         "Prompts.SelectedProviderUnavailable",
                         installed.Provider.ProviderName
                     ),
+            null when selection.Split(':', 3) is ["plugin", var id, var model]
+                      && !string.IsNullOrWhiteSpace(model)
+                      && _pluginManager.FindInactiveLlmProvider(id) is { } inactive =>
+                inactive.Disabled
+                    ? Localization.Loc.Instance.GetString("Prompts.SelectedProviderDisabled", inactive.ExtensionName)
+                    : Localization.Loc.Instance.GetString("Prompts.SelectedProviderUnavailable", inactive.Name),
             null => Localization.Loc.Instance.GetString(
                 "Prompts.SelectedProviderMissing",
                 DescribeSelection(selection)

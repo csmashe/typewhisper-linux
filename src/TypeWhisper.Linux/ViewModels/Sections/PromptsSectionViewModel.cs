@@ -954,26 +954,32 @@ public partial class PromptsSectionViewModel : ObservableObject
 
     private ProviderOption MissingSelectionOption(string value)
     {
-        if (value.Split(':', 3) is not ["plugin", var selectionId, var modelId]
-            || _pluginManager.LlmProviders.FirstOrDefault(p => p.GetLlmSelectionId() == selectionId)
-                is not { IsAvailable: true } provider
-            || provider.ModelForUnlistedSelection(modelId) is not { Length: > 0 } used)
+        if (value.Split(':', 3) is not ["plugin", var selectionId, var modelId] || string.IsNullOrWhiteSpace(modelId))
+            return Unavailable(PromptProcessingService.DescribeSelection(value));
+
+        var provider = _pluginManager.LlmProviders.FirstOrDefault(p => p.GetLlmSelectionId() == selectionId);
+        if (provider is null)
         {
-            return new ProviderOption(
-                value,
-                Loc.Instance.GetString(
-                    "Prompts.ProviderUnavailableFormat",
-                    PromptProcessingService.DescribeSelection(value)
-                ),
-                true
-            );
+            var inactive = _pluginManager.FindInactiveLlmProvider(selectionId);
+            return inactive is null
+                ? Unavailable(PromptProcessingService.DescribeSelection(value))
+                : Unavailable($"{inactive.Name} / {modelId}", inactive.Disabled);
         }
 
         var label = $"{provider.ProviderName} / {modelId}";
+        if (!provider.IsAvailable || provider.ModelForUnlistedSelection(modelId) is not { Length: > 0 } used)
+            return Unavailable(label);
+
         var usedName = provider.SupportedModels.FirstOrDefault(m => m.Id == used)?.DisplayName ?? used;
         return new ProviderOption(
             value,
             used == modelId ? label : Loc.Instance.GetString("Prompts.ModelNotListedFormat", label, usedName)
+        );
+
+        ProviderOption Unavailable(string name, bool disabled = false) => new(
+            value,
+            Loc.Instance.GetString(disabled ? "Prompts.ProviderDisabledFormat" : "Prompts.ProviderUnavailableFormat", name),
+            true
         );
     }
 
