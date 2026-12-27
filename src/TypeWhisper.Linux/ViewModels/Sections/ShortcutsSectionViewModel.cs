@@ -1,6 +1,7 @@
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using System.ComponentModel;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services;
@@ -99,8 +100,46 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
     [ObservableProperty]
     private string _recentTranscriptionsHotkeyText = "";
 
-    [ObservableProperty]
     private string _statusMessage = "";
+    private string? _statusField;
+
+    public string StatusMessage
+    {
+        get => _statusMessage;
+        private set => ShowStatus(value);
+    }
+
+    public string? PageStatus => StatusFor(null);
+    public string? HotkeyStatus => StatusFor(nameof(HotkeyText));
+    public string? PromptPaletteHotkeyStatus => StatusFor(nameof(PromptPaletteHotkeyText));
+    public string? TransformSelectionHotkeyStatus => StatusFor(nameof(TransformSelectionHotkeyText));
+    public string? RecentTranscriptionsHotkeyStatus => StatusFor(nameof(RecentTranscriptionsHotkeyText));
+    public string? CopyLastTranscriptionHotkeyStatus => StatusFor(nameof(CopyLastTranscriptionHotkeyText));
+    public string? ReadLastTranscriptionHotkeyStatus => StatusFor(nameof(ReadLastTranscriptionHotkeyText));
+    public string? PasteLastTranscriptionHotkeyStatus => StatusFor(nameof(PasteLastTranscriptionHotkeyText));
+
+    private string? StatusFor(string? fieldName) => _statusField == fieldName ? StatusMessage : null;
+
+    private void ShowStatus(string message, string? fieldName = null)
+    {
+        _statusField = fieldName;
+        SetProperty(ref _statusMessage, message, nameof(StatusMessage));
+        OnPropertyChanged(nameof(PageStatus));
+        OnPropertyChanged(nameof(HotkeyStatus));
+        OnPropertyChanged(nameof(PromptPaletteHotkeyStatus));
+        OnPropertyChanged(nameof(TransformSelectionHotkeyStatus));
+        OnPropertyChanged(nameof(RecentTranscriptionsHotkeyStatus));
+        OnPropertyChanged(nameof(CopyLastTranscriptionHotkeyStatus));
+        OnPropertyChanged(nameof(ReadLastTranscriptionHotkeyStatus));
+        OnPropertyChanged(nameof(PasteLastTranscriptionHotkeyStatus));
+    }
+
+    protected override void OnPropertyChanged(PropertyChangedEventArgs e)
+    {
+        if (_statusField is not null && e.PropertyName == _statusField)
+            StatusMessage = "";
+        base.OnPropertyChanged(e);
+    }
 
     [ObservableProperty]
     private string _transformSelectionHotkeyText = "";
@@ -208,12 +247,12 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
     {
         if (!IsCapturingHotkey) return;
         IsCapturingHotkey = false;
-        StatusMessage = Loc.Instance["Shortcuts.CaptureCancelled"];
+        ShowStatus(Loc.Instance["Shortcuts.CaptureCancelled"], nameof(HotkeyText));
     }
 
-    public void ReportUnsupportedHotkey() => StatusMessage = Loc.Instance["Shortcuts.UnsupportedCaptureKey"];
+    public void ReportUnsupportedHotkey() => ShowStatus(Loc.Instance["Shortcuts.UnsupportedCaptureKey"], nameof(HotkeyText));
 
-    public void ReportHotkeyNeedsModifier() => StatusMessage = Loc.Instance["Shortcuts.CaptureKeyNeedsModifier"];
+    public void ReportHotkeyNeedsModifier() => ShowStatus(Loc.Instance["Shortcuts.CaptureKeyNeedsModifier"], nameof(HotkeyText));
 
     public async Task ApplyCapturedHotkeyAsync(string hotkey)
     {
@@ -225,12 +264,6 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
             // The chord is bound and saved before ApplyHotkeyAsync awaits the integration probe,
             // so capture ends now; a cancel or restart during the probe can't misreport it.
             apply = ApplyHotkeyAsync();
-            // A captured chord always parses, so a mismatch means it collided (ApplyHotkeyAsync
-            // already reported that). Show the live binding instead of the rejected chord.
-            if (HotkeyText != _hotkey.CurrentHotkeyString)
-            {
-                HotkeyText = _hotkey.CurrentHotkeyString;
-            }
         }
         finally
         {
@@ -423,6 +456,8 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
     // setup/remove commands below.
     public void RefreshSectionState()
     {
+        if (_statusField is not null)
+            StatusMessage = "";
         RefreshKeyboardAccess();
         _ = ScheduleDesktopIntegrationRefresh();
     }
@@ -885,12 +920,13 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
     [RelayCommand]
     private void ApplyRecentTranscriptionsHotkey()
     {
+        string message;
         if (_hotkey.TrySetRecentTranscriptionsHotkeyFromString(RecentTranscriptionsHotkeyText))
         {
             _settings.Update(current =>
                 current with { RecentTranscriptionsHotkey = _hotkey.CurrentRecentTranscriptionsHotkeyString }
             );
-            StatusMessage = string.IsNullOrWhiteSpace(
+            message = string.IsNullOrWhiteSpace(
                 _hotkey.CurrentRecentTranscriptionsHotkeyString
             )
                 ? Loc.Instance["Shortcuts.RecentTranscriptionsHotkeyCleared"]
@@ -898,18 +934,20 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
                     "Shortcuts.RecentTranscriptionsHotkeySet",
                     _hotkey.CurrentRecentTranscriptionsHotkeyString
                 );
-            RecentTranscriptionsHotkeyText = _hotkey.CurrentRecentTranscriptionsHotkeyString;
         }
         else
         {
-            StatusMessage =
-                RejectedHotkeyMessage("Shortcuts.HotkeyParseOrCollide", RecentTranscriptionsHotkeyText);
+            message = RejectedHotkeyMessage("Shortcuts.HotkeyParseOrCollide", RecentTranscriptionsHotkeyText);
         }
+
+        RecentTranscriptionsHotkeyText = _hotkey.CurrentRecentTranscriptionsHotkeyString;
+        ShowStatus(message, nameof(RecentTranscriptionsHotkeyText));
     }
 
     [RelayCommand]
     private void ApplyCopyLastTranscriptionHotkey()
     {
+        string message;
         if (_hotkey.TrySetCopyLastTranscriptionHotkeyFromString(CopyLastTranscriptionHotkeyText))
         {
             _settings.Update(current =>
@@ -918,7 +956,7 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
                     CopyLastTranscriptionHotkey = _hotkey.CurrentCopyLastTranscriptionHotkeyString,
                 }
             );
-            StatusMessage = string.IsNullOrWhiteSpace(
+            message = string.IsNullOrWhiteSpace(
                 _hotkey.CurrentCopyLastTranscriptionHotkeyString
             )
                 ? Loc.Instance["Shortcuts.CopyLastTranscriptionHotkeyCleared"]
@@ -926,18 +964,20 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
                     "Shortcuts.CopyLastTranscriptionHotkeySet",
                     _hotkey.CurrentCopyLastTranscriptionHotkeyString
                 );
-            CopyLastTranscriptionHotkeyText = _hotkey.CurrentCopyLastTranscriptionHotkeyString;
         }
         else
         {
-            StatusMessage =
-                RejectedHotkeyMessage("Shortcuts.HotkeyParseOrCollide", CopyLastTranscriptionHotkeyText);
+            message = RejectedHotkeyMessage("Shortcuts.HotkeyParseOrCollide", CopyLastTranscriptionHotkeyText);
         }
+
+        CopyLastTranscriptionHotkeyText = _hotkey.CurrentCopyLastTranscriptionHotkeyString;
+        ShowStatus(message, nameof(CopyLastTranscriptionHotkeyText));
     }
 
     [RelayCommand]
     private void ApplyReadLastTranscriptionHotkey()
     {
+        string message;
         if (_hotkey.TrySetReadLastTranscriptionHotkeyFromString(ReadLastTranscriptionHotkeyText))
         {
             _settings.Update(current =>
@@ -946,7 +986,7 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
                     ReadLastTranscriptionHotkey = _hotkey.CurrentReadLastTranscriptionHotkeyString,
                 }
             );
-            StatusMessage = string.IsNullOrWhiteSpace(
+            message = string.IsNullOrWhiteSpace(
                 _hotkey.CurrentReadLastTranscriptionHotkeyString
             )
                 ? Loc.Instance["Shortcuts.ReadLastTranscriptionHotkeyCleared"]
@@ -954,18 +994,20 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
                     "Shortcuts.ReadLastTranscriptionHotkeySet",
                     _hotkey.CurrentReadLastTranscriptionHotkeyString
                 );
-            ReadLastTranscriptionHotkeyText = _hotkey.CurrentReadLastTranscriptionHotkeyString;
         }
         else
         {
-            StatusMessage =
-                RejectedHotkeyMessage("Shortcuts.HotkeyParseOrCollide", ReadLastTranscriptionHotkeyText);
+            message = RejectedHotkeyMessage("Shortcuts.HotkeyParseOrCollide", ReadLastTranscriptionHotkeyText);
         }
+
+        ReadLastTranscriptionHotkeyText = _hotkey.CurrentReadLastTranscriptionHotkeyString;
+        ShowStatus(message, nameof(ReadLastTranscriptionHotkeyText));
     }
 
     [RelayCommand]
     private void ApplyPasteLastTranscriptionHotkey()
     {
+        string message;
         if (_hotkey.TrySetPasteLastTranscriptionHotkeyFromString(PasteLastTranscriptionHotkeyText))
         {
             _settings.Update(current =>
@@ -974,7 +1016,7 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
                     PasteLastTranscriptionHotkey = _hotkey.CurrentPasteLastTranscriptionHotkeyString,
                 }
             );
-            StatusMessage = string.IsNullOrWhiteSpace(
+            message = string.IsNullOrWhiteSpace(
                 _hotkey.CurrentPasteLastTranscriptionHotkeyString
             )
                 ? Loc.Instance["Shortcuts.PasteLastTranscriptionHotkeyCleared"]
@@ -982,36 +1024,39 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
                     "Shortcuts.PasteLastTranscriptionHotkeySet",
                     _hotkey.CurrentPasteLastTranscriptionHotkeyString
                 );
-            PasteLastTranscriptionHotkeyText = _hotkey.CurrentPasteLastTranscriptionHotkeyString;
         }
         else
         {
-            StatusMessage =
-                RejectedHotkeyMessage("Shortcuts.HotkeyParseOrCollide", PasteLastTranscriptionHotkeyText);
+            message = RejectedHotkeyMessage("Shortcuts.HotkeyParseOrCollide", PasteLastTranscriptionHotkeyText);
         }
+
+        PasteLastTranscriptionHotkeyText = _hotkey.CurrentPasteLastTranscriptionHotkeyString;
+        ShowStatus(message, nameof(PasteLastTranscriptionHotkeyText));
     }
 
     [RelayCommand]
     private void ApplyTransformSelectionHotkey()
     {
+        string message;
         if (_hotkey.TrySetTransformSelectionHotkeyFromString(TransformSelectionHotkeyText))
         {
             _settings.Update(current =>
                 current with { TransformSelectionHotkey = _hotkey.CurrentTransformSelectionHotkeyString }
             );
-            StatusMessage = string.IsNullOrWhiteSpace(_hotkey.CurrentTransformSelectionHotkeyString)
+            message = string.IsNullOrWhiteSpace(_hotkey.CurrentTransformSelectionHotkeyString)
                 ? Loc.Instance["Shortcuts.TransformSelectionHotkeyCleared"]
                 : Loc.Instance.GetString(
                     "Shortcuts.TransformSelectionHotkeySet",
                     _hotkey.CurrentTransformSelectionHotkeyString
                 );
-            TransformSelectionHotkeyText = _hotkey.CurrentTransformSelectionHotkeyString;
         }
         else
         {
-            StatusMessage =
-                RejectedHotkeyMessage("Shortcuts.HotkeyParseOrCollide", TransformSelectionHotkeyText);
+            message = RejectedHotkeyMessage("Shortcuts.HotkeyParseOrCollide", TransformSelectionHotkeyText);
         }
+
+        TransformSelectionHotkeyText = _hotkey.CurrentTransformSelectionHotkeyString;
+        ShowStatus(message, nameof(TransformSelectionHotkeyText));
     }
 
     [RelayCommand]
@@ -1218,11 +1263,8 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
                     // Set before Update so its SettingsChanged echo is not taken for an outside change.
                     Volatile.Write(ref _displayedToggleHotkey, hotkey);
                     _settings.Update(current => current with { ToggleHotkey = hotkey });
-                    StatusMessage = Loc.Instance.GetString(
-                        "Shortcuts.HotkeySet",
-                        _hotkey.CurrentHotkeyString
-                    );
-                    HotkeyText = _hotkey.CurrentHotkeyString;
+                    HotkeyText = hotkey;
+                    ShowStatus(Loc.Instance.GetString("Shortcuts.HotkeySet", hotkey), nameof(HotkeyText));
                     OnPropertyChanged(nameof(IntegrationPreview));
                     OnPropertyChanged(nameof(CanWriteDesktopIntegration));
                     OnPropertyChanged(nameof(CanRefreshDesktopIntegration));
@@ -1231,12 +1273,14 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
         }
         else
         {
-            StatusMessage = RejectedHotkeyMessage(
+            var message = RejectedHotkeyMessage(
                 HotkeyService.IsParsableHotkey(HotkeyText)
                     ? "Shortcuts.HotkeyCollides"
                     : "Shortcuts.HotkeyParseFailed",
                 HotkeyText
             );
+            HotkeyText = _hotkey.CurrentHotkeyString;
+            ShowStatus(message, nameof(HotkeyText));
         }
     }
 
@@ -1248,28 +1292,31 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
     [RelayCommand]
     private void ApplyPromptPaletteHotkey()
     {
+        string message;
         if (_hotkey.TrySetPromptPaletteHotkeyFromString(PromptPaletteHotkeyText))
         {
             _settings.Update(current =>
                 current with { PromptPaletteHotkey = _hotkey.CurrentPromptPaletteHotkeyString }
             );
-            StatusMessage = string.IsNullOrWhiteSpace(_hotkey.CurrentPromptPaletteHotkeyString)
+            message = string.IsNullOrWhiteSpace(_hotkey.CurrentPromptPaletteHotkeyString)
                 ? Loc.Instance["Shortcuts.PromptPaletteHotkeyCleared"]
                 : Loc.Instance.GetString(
                     "Shortcuts.PromptPaletteHotkeySet",
                     _hotkey.CurrentPromptPaletteHotkeyString
                 );
-            PromptPaletteHotkeyText = _hotkey.CurrentPromptPaletteHotkeyString;
         }
         else
         {
-            StatusMessage = RejectedHotkeyMessage(
+            message = RejectedHotkeyMessage(
                 HotkeyService.IsParsableHotkey(PromptPaletteHotkeyText)
                     ? "Shortcuts.HotkeyCollides"
                     : "Shortcuts.PromptPaletteHotkeyParseFailed",
                 PromptPaletteHotkeyText
             );
         }
+
+        PromptPaletteHotkeyText = _hotkey.CurrentPromptPaletteHotkeyString;
+        ShowStatus(message, nameof(PromptPaletteHotkeyText));
     }
 
     partial void OnModeChanged(RecordingMode value)
