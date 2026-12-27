@@ -68,6 +68,9 @@ public sealed record PipelineOptions
     /// <summary>When set, applies local spoken formatting and replaces both legacy spoken passes.</summary>
     public Func<string, string>? SpokenFormatter { get; init; }
 
+    /// <summary>Extends the English line-break and punctuation passes with the resolved language's commands.</summary>
+    public Func<string, SpokenFormattingRuleCategory, string>? AutomaticSpokenFormatter { get; init; }
+
     /// <summary>Applies cleanup before prompt actions and snippets.</summary>
     public Func<string, CancellationToken, Task<string>>? CleanupHandler { get; init; }
 

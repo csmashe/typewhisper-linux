@@ -120,7 +120,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
     ///     Deterministic because LLMs don't reliably honor these verbal commands.
     ///     Caveat: also fires when the phrase is literal content (e.g. "a new line of code").
     /// </summary>
-    private static string NormalizeSpokenLineBreaks(string text)
+    private static string NormalizeSpokenLineBreaks(string text, PipelineOptions options)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -129,7 +129,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
 
         text = NewParagraphRegex().Replace(text, "\n\n");
         text = NewLineRegex().Replace(text, "\n");
-        return text;
+        return options.AutomaticSpokenFormatter?.Invoke(text, SpokenFormattingRuleCategory.Structural) ?? text;
     }
 
     /// <summary>
@@ -138,7 +138,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
     ///     Caveat: also fires when the phrase is literal content (same trade-off as
     ///     <see cref="NormalizeSpokenLineBreaks" />). Whitespace cleanup is local to each replacement.
     /// </summary>
-    private static string NormalizeSpokenPunctuation(string text)
+    private static string NormalizeSpokenPunctuation(string text, PipelineOptions options)
     {
         if (string.IsNullOrEmpty(text))
         {
@@ -148,7 +148,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
         text = QuestionMarkRegex().Replace(text, "? ");
         text = ExclamationRegex().Replace(text, "! ");
         text = TrailingInsertedSpaceRegex().Replace(text, "$1");
-        return text;
+        return options.AutomaticSpokenFormatter?.Invoke(text, SpokenFormattingRuleCategory.Punctuation) ?? text;
     }
 
     private static List<(
@@ -187,7 +187,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                 (
                     SpokenCommandsPriority,
                     PostProcessingStepNames.SpokenCommands,
-                    (text, _) => Task.FromResult(NormalizeSpokenLineBreaks(text))
+                    (text, _) => Task.FromResult(NormalizeSpokenLineBreaks(text, options))
                 )
             );
         }
@@ -199,7 +199,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                 (
                     SpokenPunctuationPriority,
                     PostProcessingStepNames.SpokenPunctuation,
-                    (text, _) => Task.FromResult(NormalizeSpokenPunctuation(text))
+                    (text, _) => Task.FromResult(NormalizeSpokenPunctuation(text, options))
                 )
             );
         }
