@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using Moq;
 using SherpaOnnx::TypeWhisper.Plugin.SherpaOnnx;
+using DownloadSpace = SherpaOnnx::TypeWhisper.Plugins.Shared.Net.DownloadSpace;
 using TypeWhisper.PluginSDK;
 
 namespace TypeWhisper.PluginSystem.Tests;
@@ -12,7 +13,8 @@ namespace TypeWhisper.PluginSystem.Tests;
 public sealed class SherpaOnnxModelDownloadTests : IDisposable
 {
     private const string BaseUrl = "https://example.test/repo";
-    private const string ModelId = "test-model";
+    private const string ModelId = "parakeet-ultra-0.6b";
+    private const string Encoder = "encoder.int8.onnx";
 
     // Smallest artifacts the structural preflight accepts.
     private static readonly Dictionary<string, byte[]> s_content = new()
@@ -123,6 +125,101 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
     }
 
     [Fact]
+    public async Task UltraDownload_ResumesAnUnmarkedEncoderOnlyWithTheOriginalPin()
+    {
+        Directory.CreateDirectory(ModelDir);
+        await File.WriteAllBytesAsync(Path.Join(ModelDir, Encoder + ".partial"), [0x08, 0x09]);
+        using var plugin = Create(new FakeRepository());
+        using var cts = new CancellationTokenSource();
+        var server = new FakeRepository { CancelHalfway = (Encoder, cts) };
+        var ultra = SherpaOnnxPlugin.DefaultModelsForTests.Single(model => model.Id == ModelId);
+        var original = new SherpaOnnxPlugin.ModelFileDefinition(Encoder, $"{BaseUrl}/{Encoder}",
+            652_282_332, "b42621d3c0f40fe0236a629fd6c3fad13575e5f9d22ed1a5addba14091931211");
+        plugin.SetDownloadSourceForTests(server, [ultra with { Files = [original] }]);
+
+        // Stop at the first response. The synthetic repository never serves a real encoder.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            plugin.DownloadModelAsync(ModelId, null, cts.Token));
+
+        Assert.Equal("bytes=2-", Assert.Single(server.RangeHeaders));
+        Assert.Empty(Directory.GetFiles(ModelDir, "*.partial"));
+    }
+
+    [Fact]
+    public async Task UltraDownload_DoesNotFollowStagingLinksOrDeleteUnrelatedFiles()
+    {
+        Directory.CreateDirectory(ModelDir);
+        var other = Path.Join(_root, "other");
+        await File.WriteAllBytesAsync(other, [42]);
+        var pin = Convert.ToHexStringLower(SHA256.HashData(s_content[Encoder]));
+        var stage = Path.Join(ModelDir, $"{Encoder}.sha256-{pin}.partial");
+        File.CreateSymbolicLink(stage, other);
+        var unrelated = Path.Join(ModelDir, $"{Encoder}.sha256-{new string('z', 64)}.partial");
+        await File.WriteAllBytesAsync(unrelated, [24]);
+        var server = new FakeRepository();
+        using var plugin = Create(server);
+
+        await plugin.DownloadModelAsync(ModelId, null, CancellationToken.None);
+
+        Assert.Null(server.RangeHeaders[0]);
+        Assert.Equal(new byte[] { 42 }, await File.ReadAllBytesAsync(other));
+        Assert.Equal(new byte[] { 24 }, await File.ReadAllBytesAsync(unrelated));
+    }
+
+    [Fact]
+    public async Task UltraDownload_DropsUnmarkedEncoderBeforeCheckingSpaceOrSendingRange()
+    {
+        Directory.CreateDirectory(ModelDir);
+        var legacy = Path.Join(ModelDir, Encoder + ".partial");
+        await File.WriteAllBytesAsync(legacy, [0x08, 0x01]);
+        var server = new FakeRepository();
+        using var plugin = Create(server);
+        var required = DownloadSpace.ReserveBytes + s_content.Values.Sum(bytes => bytes.Length);
+        plugin.SpaceProbe = _ => required - 1;
+
+        await DownloadSpaceAssert.ThrowsInsufficientSpaceAsync(() =>
+            plugin.DownloadModelAsync(ModelId, null, CancellationToken.None));
+
+        Assert.Empty(server.RequestedPaths);
+        Assert.False(File.Exists(legacy));
+        plugin.SpaceProbe = _ => required;
+        await plugin.DownloadModelAsync(ModelId, null, CancellationToken.None);
+        Assert.Null(server.RangeHeaders[0]);
+        Assert.Equal(s_content[Encoder], await File.ReadAllBytesAsync(Path.Join(ModelDir, Encoder)));
+    }
+
+    [Fact]
+    public async Task UltraDownload_OnlyResumesTheMatchingEncoderPin()
+    {
+        var old = new FakeRepository { TruncateOnce = Encoder };
+        old.Content[Encoder] = [0x08, 0x01, 0x3a, 0x02, 0x12, 0x00];
+        using (var previous = Create(old))
+            await InterruptEncoderDownloadAsync(previous);
+
+        var unrelated = Path.Join(ModelDir, Encoder + ".backup.partial");
+        await File.WriteAllBytesAsync(unrelated, [42]);
+        var server = new FakeRepository { TruncateOnce = Encoder };
+        using var plugin = Create(server);
+        await InterruptEncoderDownloadAsync(plugin);
+        Assert.Null(Assert.Single(server.RangeHeaders));
+
+        var half = s_content[Encoder].Length / 2;
+        plugin.SpaceProbe = _ => DownloadSpace.ReserveBytes + s_content.Values.Sum(bytes => bytes.Length) - half;
+        await plugin.DownloadModelAsync(ModelId, null, CancellationToken.None);
+
+        Assert.Equal($"bytes={half}-", server.RangeHeaders[1]);
+        Assert.Equal(s_content[Encoder], await File.ReadAllBytesAsync(Path.Join(ModelDir, Encoder)));
+        Assert.Equal([unrelated], Directory.GetFiles(ModelDir, "*.partial"));
+    }
+
+    private static async Task InterruptEncoderDownloadAsync(SherpaOnnxPlugin plugin)
+    {
+        var error = await Assert.ThrowsAnyAsync<Exception>(() =>
+            plugin.DownloadModelAsync(ModelId, null, CancellationToken.None));
+        Assert.Equal("DownloadIncompleteException", error.GetType().Name);
+    }
+
+    [Fact]
     public async Task Download_ResumesAnInterruptedFileWithRange()
     {
         var server = new FakeRepository { TruncateOnce = "tokens.txt" };
@@ -145,11 +242,13 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
         );
     }
 
-    [Fact]
-    public async Task CancelledDownload_RemovesItsPartials()
+    [Theory]
+    [InlineData("tokens.txt")]
+    [InlineData(Encoder)]
+    public async Task CancelledDownload_RemovesItsPartials(string name)
     {
         using var cts = new CancellationTokenSource();
-        var server = new FakeRepository { CancelHalfway = ("tokens.txt", cts) };
+        var server = new FakeRepository { CancelHalfway = (name, cts) };
         using var plugin = Create(server);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -202,7 +301,7 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
                     false,
                     false,
                     true,
-                    s_content
+                    server.Content
                         .Select(entry => new SherpaOnnxPlugin.ModelFileDefinition(
                             entry.Key,
                             $"{BaseUrl}/{entry.Key}",
@@ -218,6 +317,7 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
 
     private sealed class FakeRepository : HttpMessageHandler
     {
+        public Dictionary<string, byte[]> Content { get; } = new(s_content);
         public string? Tamper { get; init; }
         public string? TruncateOnce { get; set; }
         public (string Name, CancellationTokenSource Source)? CancelHalfway { get; init; }
@@ -235,7 +335,7 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
             RangeHeaders.Add(request.Headers.Range?.ToString());
 
             var name = path["/repo/".Length..];
-            var body = s_content[name].ToArray();
+            var body = Content[name].ToArray();
             if (name == Tamper)
                 body[^1] ^= 0xFF;
 
