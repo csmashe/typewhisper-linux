@@ -719,6 +719,7 @@
   "FileTranscription.Transcript": "Transcript",
   "FileTranscription.UnsupportedFormat": "Unsupported format",
   "FileTranscription.WatchFolder": "Watch folder",
+  "FileTranscription.WatchFolderPermissionDenied": "TypeWhisper does not have permission to read this file. It will retry automatically.",
   "FileTranscription.WatchFolderStartFailed": "Could not start watching: {0}",
   "FileTranscription.WatchingForNewFiles": "Watching for new files",
   "General.ApiExamples": "API examples",

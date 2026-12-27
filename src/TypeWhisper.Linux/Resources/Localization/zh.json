@@ -719,6 +719,7 @@
   "FileTranscription.Transcript": "转录文本",
   "FileTranscription.UnsupportedFormat": "不支持的格式",
   "FileTranscription.WatchFolder": "监视文件夹",
+  "FileTranscription.WatchFolderPermissionDenied": "TypeWhisper 没有读取此文件的权限。稍后将自动重试。",
   "FileTranscription.WatchFolderStartFailed": "无法开始监视：{0}",
   "FileTranscription.WatchingForNewFiles": "正在监视新文件",
   "General.ApiExamples": "API示例",

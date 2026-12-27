@@ -310,7 +310,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             watcher = new FileSystemWatcher(options.WatchPath)
             {
                 NotifyFilter =
-                    NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                    NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.Attributes,
                 IncludeSubdirectories = false,
             };
             run = new WatchFolderRun(
@@ -321,7 +321,12 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             );
             watcher.Created += (_, e) => TryScanEventFolder(run, e.FullPath);
             watcher.Changed += (_, e) => TryScanEventFolder(run, e.FullPath);
-            watcher.Renamed += (_, e) => TryScanEventFolder(run, e.FullPath);
+            watcher.Deleted += (_, e) => run.ForgetDenial(e.FullPath);
+            watcher.Renamed += (_, e) =>
+            {
+                run.ForgetDenial(e.OldFullPath);
+                TryScanEventFolder(run, e.FullPath);
+            };
             watcher.EnableRaisingEvents = true;
         }
         catch
@@ -546,31 +551,31 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
     private async Task ProcessQueueAsync(WatchFolderRun run)
     {
         var ct = run.CancellationSource.Token;
+        // Keep the original two successful exclusive reads at least 250 ms apart,
+        // but wait once per pass so no recording can monopolize the worker.
+        var samples = new Dictionary<string, string>(StringComparer.Ordinal);
         while (!ct.IsCancellationRequested)
         {
-            if (!run.PendingFiles.TryDequeue(out var filePath))
+            var remaining = run.PendingFiles.Count;
+            while (remaining-- > 0 && run.PendingFiles.TryDequeue(out var filePath))
             {
-                try
+                ct.ThrowIfCancellationRequested();
+                var sample = SampleSource(run, filePath);
+                if (sample is not null && samples.GetValueOrDefault(filePath) != sample)
                 {
-                    await Task.Delay(500, ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
+                    // Keep the queued reservation so Changed events cannot duplicate it.
+                    samples[filePath] = sample;
+                    run.PendingFiles.Enqueue(filePath);
+                    continue;
                 }
 
-                continue;
+                samples.Remove(filePath);
+                run.QueuedFiles.TryRemove(filePath, out _);
+                if (sample is not null)
+                    await ProcessFileAsync(run, filePath, sample, ct);
             }
 
-            run.QueuedFiles.TryRemove(filePath, out _);
-            try
-            {
-                await ProcessFileAsync(run, filePath, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
+            await Task.Delay(run.PendingFiles.IsEmpty ? 500 : 250, ct);
         }
     }
 
@@ -678,6 +683,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
     private async Task ProcessFileAsync(
         WatchFolderRun run,
         string filePath,
+        string readyFingerprint,
         CancellationToken ct
     )
     {
@@ -695,7 +701,6 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             // Inside the try so a throwing state notification still runs the finally that
             // releases this run's reservation; _activeFiles is never cleared on stop.
             SetCurrentlyProcessing(run, fileName);
-            await WaitForFileReadyAsync(filePath, ct);
             ct.ThrowIfCancellationRequested();
             if (!IsRunCurrentAndLive(run))
             {
@@ -703,12 +708,25 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             }
 
             fingerprint = CreateFingerprint(filePath);
-            if (fingerprint is null || IsKnownFingerprint(run, fingerprint))
+            if (fingerprint != readyFingerprint || IsKnownFingerprint(run, fingerprint))
             {
                 return;
             }
 
-            var result = await TranscribeWithReadinessRetryAsync(run, filePath, ct);
+            WatchFolderTranscriptionResult result;
+            try
+            {
+                result = await TranscribeWithReadinessRetryAsync(run, filePath, ct);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or AudioDecodeException
+                && IsRunCurrentAndLive(run) && ReadAccessDenied(filePath))
+            {
+                // Access changed after sampling. A confirmed input denial can
+                // recover without a new fingerprint. Never retry an export failure.
+                ReportDeniedSource(run, filePath);
+                return;
+            }
+
             ct.ThrowIfCancellationRequested();
             if (!IsRunCurrentAndLive(run))
             {
@@ -1103,7 +1121,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         }
     }
 
-    private void AddHistory(WatchFolderRun run, WatchFolderHistoryItem item)
+    private bool AddHistory(WatchFolderRun run, WatchFolderHistoryItem item)
     {
         var added = false;
         try
@@ -1130,12 +1148,14 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         catch (Exception ex) when (IsExpectedPersistenceException(ex))
         {
             Debug.WriteLine($"Failed to save watch folder history: {ex}");
-            return;
+            // A published primary with an unconfirmed directory sync is already visible.
+            return ex is AtomicFileWriteIndeterminateCommitException published
+                && published.PublishedPath == _historyStore.FilePath;
         }
 
         if (!added)
         {
-            return;
+            return false;
         }
 
         if (IsRunCurrentAndLive(run))
@@ -1147,63 +1167,67 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         {
             OnStateChanged();
         }
+
+        return true;
     }
 
-    private static async Task WaitForFileReadyAsync(string path, CancellationToken ct)
+    // ffmpeg can report a permission denial as a decode failure. Never infer
+    // that from the message, or from failure to acquire an exclusive lock.
+    private static bool ReadAccessDenied(string path)
     {
-        // Poll until size+mtime are stable across two 250 ms reads and exclusive
-        // open succeeds — guards against files still being written by a recorder
-        // or copy. Up to 40 × 250 ms = 10 s before giving up.
-        long? previousLength = null;
-        DateTime? previousWrite = null;
-        var stableReads = 0;
-
-        for (var i = 0; i < 40; i++)
+        try
         {
-            ct.ThrowIfCancellationRequested();
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return File.Exists(path);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
 
-            if (!File.Exists(path))
-            {
-                throw new FileNotFoundException("Watch folder file no longer exists.", path);
-            }
+    private void ReportDeniedSource(WatchFolderRun run, string path)
+    {
+        if (!File.Exists(path) || !run.DeniedFiles.TryAdd(path, 0))
+            return;
 
-            try
-            {
-                var info = new FileInfo(path);
-                await using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
-                var currentLength = info.Length;
-                var currentWrite = info.LastWriteTimeUtc;
+        var recorded = AddHistory(run, new WatchFolderHistoryItem
+        {
+            Id = Guid.NewGuid().ToString(),
+            FileName = Path.GetFileName(path),
+            ProcessedAtUtc = DateTime.UtcNow,
+            OutputPath = "",
+            Success = false,
+            ErrorMessage = Loc.Instance["FileTranscription.WatchFolderPermissionDenied"],
+        });
+        if (!recorded)
+            run.ForgetDenial(path);
+    }
 
-                if (previousLength == currentLength && previousWrite == currentWrite)
-                {
-                    stableReads++;
-                }
-                else
-                {
-                    stableReads = 0;
-                }
-
-                if (stableReads >= 1)
-                {
-                    return;
-                }
-
-                previousLength = currentLength;
-                previousWrite = currentWrite;
-            }
-            catch (IOException)
-            {
-                stableReads = 0;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                stableReads = 0;
-            }
-
-            await Task.Delay(250, ct);
+    // A writer or a transient open failure is retried by the next file event
+    // or periodic scan. Permissions can change without changing the fingerprint.
+    private string? SampleSource(WatchFolderRun run, string path)
+    {
+        try
+        {
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            run.ForgetDenial(path);
+            return CreateFingerprint(path);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            ReportDeniedSource(run, path);
+        }
+        catch (IOException)
+        {
+            // In particular, an exclusive writer may still hold the file.
         }
 
-        throw new IOException("Watch folder file is still being written.");
+        return null;
     }
 
     private static string? CreateFingerprint(string path)
@@ -1297,6 +1321,9 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         internal ConcurrentDictionary<string, byte> QueuedFiles { get; } = new(
             StringComparer.Ordinal
         );
+
+        internal ConcurrentDictionary<string, byte> DeniedFiles { get; } = new(StringComparer.Ordinal);
+        internal void ForgetDenial(string path) => DeniedFiles.TryRemove(path, out _);
 
         internal Lock FailedFingerprintsGate { get; } = new();
         internal HashSet<string> FailedFingerprints { get; } = new(StringComparer.Ordinal);

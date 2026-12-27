@@ -719,6 +719,7 @@
   "FileTranscription.Transcript": "Transcripción",
   "FileTranscription.UnsupportedFormat": "Formato no compatible",
   "FileTranscription.WatchFolder": "Carpeta vigilada",
+  "FileTranscription.WatchFolderPermissionDenied": "TypeWhisper no tiene permiso para leer este archivo. Volverá a intentarlo automáticamente.",
   "FileTranscription.WatchFolderStartFailed": "No se pudo iniciar la vigilancia: {0}",
   "FileTranscription.WatchingForNewFiles": "Esperando archivos nuevos",
   "General.ApiExamples": "Ejemplos de API",

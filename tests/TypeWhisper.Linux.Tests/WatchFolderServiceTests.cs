@@ -1,6 +1,7 @@
 // ReSharper disable MethodSupportsCancellation -- every WaitAsync here uses only a test-guard timeout; there is no ambient cancellation token to pass.
 // ReSharper disable MethodHasAsyncOverload -- synchronous File.Read/WriteAllText is deliberate in these test assertions; the async overload would only add await noise with no benefit off the hot path.
 using System.Collections.Concurrent;
+using System.Runtime.Versioning;
 using System.Text.Json;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
@@ -61,6 +62,273 @@ public sealed class WatchFolderServiceTests : IDisposable
         {
             File.SetUnixFileMode(historyPath, originalMode);
         }
+    }
+
+    [Fact]
+    public async Task FileReadiness_DeniedSourceReportsOnceThenRecoversWithTheSameFingerprint()
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            return;
+
+        var folder = Directory.CreateDirectory(Path.Join(_tempDir, "watch")).FullName;
+        var output = Path.Join(_tempDir, "output");
+        var path = Path.Join(folder, "a-locked.wav");
+        byte[] original = [1, 2, 3];
+        File.WriteAllBytes(path, original);
+        var fingerprint = CreateTestFingerprint(path);
+        var mode = File.GetUnixFileMode(path);
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "data"));
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rescan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = new ConcurrentQueue<string>();
+        service.FileProcessed += (_, item) =>
+        {
+            if (!item.Success)
+                return;
+            switch (item.FileName)
+            {
+                case "b-ready.wav": ready.TrySetResult(); break;
+                case "c-rescan.wav": rescan.TrySetResult(); break;
+                case "a-locked.wav": recovered.TrySetResult(); break;
+            }
+        };
+        try
+        {
+            File.SetUnixFileMode(path, UnixFileMode.None);
+            File.WriteAllBytes(Path.Join(folder, "b-ready.wav"), [4]);
+            service.Start(CreateOptions(folder, output), (request, ct) =>
+            {
+                attempts.Enqueue(Path.GetFileName(request.FilePath));
+                return TranscribeAsync(request, ct);
+            });
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            File.WriteAllBytes(Path.Join(folder, "c-rescan.wav"), [5]);
+            await rescan.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var error = Assert.Single(service.History, item => !item.Success);
+            Assert.Equal("a-locked.wav", error.FileName);
+            Assert.Equal(Loc.Instance["FileTranscription.WatchFolderPermissionDenied"], error.ErrorMessage);
+            Assert.NotEqual("FileTranscription.WatchFolderPermissionDenied", error.ErrorMessage);
+            Assert.Empty(error.OutputPath);
+            Assert.Empty(service.CurrentRun!.FailedFingerprints);
+            Assert.Equal(["b-ready.wav", "c-rescan.wav"], attempts);
+            Assert.False(File.Exists(Path.Join(output, "a-locked.txt")));
+
+            File.SetUnixFileMode(path, mode);
+            await recovered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(fingerprint, CreateTestFingerprint(path));
+            Assert.Equal(original, File.ReadAllBytes(path));
+            Assert.Equal(["b-ready.wav", "c-rescan.wav", "a-locked.wav"], attempts);
+            Assert.Single(service.History, item => !item.Success);
+            Assert.Single(service.History, item => item is { Success: true, FileName: "a-locked.wav" });
+        }
+        finally
+        {
+            File.SetUnixFileMode(path, mode);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [UnsupportedOSPlatform("windows")]
+    public async Task FileReadiness_DenialAfterSamplingRetriesTheUnchangedSource(bool decodeError)
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            return;
+
+        var folder = Directory.CreateDirectory(Path.Join(_tempDir, "watch")).FullName;
+        var path = Path.Join(folder, "meeting.wav");
+        File.WriteAllBytes(path, [1, 2, 3]);
+        var mode = File.GetUnixFileMode(path);
+        var fingerprint = CreateTestFingerprint(path);
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "data"));
+        var denied = new TaskCompletionSource<WatchFolderHistoryItem>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var changed = false;
+        var attempts = 0;
+        service.StateChanged += (sender, _) =>
+        {
+            if (changed || sender is not WatchFolderService { CurrentlyProcessing: "meeting.wav" })
+                return;
+
+            changed = true;
+            File.SetUnixFileMode(path, UnixFileMode.None);
+        };
+        service.FileProcessed += (_, item) =>
+        {
+            if (item.Success)
+                recovered.TrySetResult();
+            else
+                denied.TrySetResult(item);
+        };
+        try
+        {
+            service.Start(CreateOptions(folder, Path.Join(_tempDir, "out")), (request, ct) =>
+            {
+                attempts++;
+                try
+                {
+                    _ = File.ReadAllBytes(request.FilePath);
+                }
+                catch (UnauthorizedAccessException) when (decodeError)
+                {
+                    // ffmpeg reports a decoder error for an unreadable input.
+                    throw new AudioDecodeException("decoder could not open input");
+                }
+                return TranscribeAsync(request, ct);
+            });
+
+            var failure = await denied.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(Loc.Instance["FileTranscription.WatchFolderPermissionDenied"], failure.ErrorMessage);
+            Assert.Empty(service.CurrentRun!.FailedFingerprints);
+            Assert.Empty(failure.OutputPath);
+            File.SetUnixFileMode(path, mode);
+            await recovered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(2, attempts);
+            Assert.Equal(2, service.History.Count);
+            Assert.Equal(fingerprint, CreateTestFingerprint(path));
+            Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(path));
+        }
+        finally
+        {
+            File.SetUnixFileMode(path, mode);
+        }
+    }
+
+    [Fact]
+    public async Task FileReadiness_DenialIsReportedAfterTheFirstHistoryWriteFails()
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            return;
+
+        var folder = Directory.CreateDirectory(Path.Join(_tempDir, "watch")).FullName;
+        var path = Path.Join(folder, "a-locked.wav");
+        File.WriteAllBytes(path, [1]);
+        File.WriteAllBytes(Path.Join(folder, "b-ready.wav"), [2]);
+        var mode = File.GetUnixFileMode(path);
+        var writes = 0;
+        await using var service = new WatchFolderService(
+            Path.Join(_tempDir, "data"),
+            static (workers, timeout) => workers.WaitAsync(timeout),
+            (target, contents) =>
+            {
+                if (Path.GetFileName(target) == "watch-folder-history.json" && ++writes == 1)
+                    throw new IOException("history temporarily unavailable");
+                AtomicFileWrite.WriteAllText(target, contents);
+            });
+        var firstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.FileProcessed += (_, item) =>
+        {
+            switch (item.FileName)
+            {
+                case "b-ready.wav": firstPass.TrySetResult(); break;
+                case "c-rescan.wav": secondPass.TrySetResult(); break;
+            }
+        };
+        try
+        {
+            File.SetUnixFileMode(path, UnixFileMode.None);
+            service.Start(CreateOptions(folder, Path.Join(_tempDir, "out")), TranscribeAsync);
+            await firstPass.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            File.WriteAllBytes(Path.Join(folder, "c-rescan.wav"), [3]);
+            await secondPass.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var failure = Assert.Single(service.History, item => !item.Success);
+            Assert.Equal("a-locked.wav", failure.FileName);
+            Assert.Equal(Loc.Instance["FileTranscription.WatchFolderPermissionDenied"], failure.ErrorMessage);
+            Assert.Empty(service.CurrentRun!.FailedFingerprints);
+        }
+        finally
+        {
+            File.SetUnixFileMode(path, mode);
+        }
+    }
+
+    [Theory]
+    [InlineData("decode")]
+    [InlineData("provider")]
+    [InlineData("export")]
+    [UnsupportedOSPlatform("windows")]
+    public async Task FileReadiness_OrdinaryFailuresStillSuppressRetries(string stage)
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            return;
+
+        var folder = Directory.CreateDirectory(Path.Join(_tempDir, "watch")).FullName;
+        var output = Directory.CreateDirectory(Path.Join(_tempDir, "out")).FullName;
+        var path = Path.Join(folder, "meeting.wav");
+        File.WriteAllBytes(path, [1]);
+        var mode = File.GetUnixFileMode(path);
+        var outputMode = File.GetUnixFileMode(output);
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "data"));
+        try
+        {
+            var result = await StartAndWaitForProcessedItemsAsync(service, 1, CreateOptions(folder, output),
+                (request, ct) =>
+                {
+                    if (stage == "decode")
+                        throw new AudioDecodeException("invalid audio");
+
+                    File.SetUnixFileMode(path, UnixFileMode.None);
+                    if (stage == "provider")
+                        throw new InvalidOperationException("provider failed");
+
+                    File.SetUnixFileMode(output, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+                    return TranscribeAsync(request, ct);
+                });
+
+            var failure = Assert.Single(result);
+            Assert.False(failure.Success);
+            Assert.NotEqual(Loc.Instance["FileTranscription.WatchFolderPermissionDenied"], failure.ErrorMessage);
+            Assert.Equal(CreateTestFingerprint(path), Assert.Single(service.CurrentRun!.FailedFingerprints));
+            Assert.True(File.Exists(path));
+        }
+        finally
+        {
+            File.SetUnixFileMode(path, mode);
+            File.SetUnixFileMode(output, outputMode);
+        }
+    }
+
+    [Fact]
+    public async Task FileReadiness_BusySourceDoesNotHoldUpTheQueueOrProduceFailureHistory()
+    {
+        var folder = Directory.CreateDirectory(Path.Join(_tempDir, "watch")).FullName;
+        var output = Path.Join(_tempDir, "output");
+        var path = Path.Join(folder, "a-recording.wav");
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "data"));
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var complete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.FileProcessed += (_, item) =>
+        {
+            if (item is { Success: true, FileName: "b-ready.wav" })
+                ready.TrySetResult();
+            if (item is { Success: true, FileName: "a-recording.wav" })
+                complete.TrySetResult();
+        };
+        await using (var writer = File.Open(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            writer.WriteByte(1);
+            writer.Flush();
+            File.WriteAllBytes(Path.Join(folder, "b-ready.wav"), [2]);
+            service.Start(CreateOptions(folder, output), TranscribeAsync);
+
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal("b-ready.wav", Assert.Single(service.History).FileName);
+            Assert.Empty(service.CurrentRun!.FailedFingerprints);
+            Assert.False(File.Exists(Path.Join(output, "a-recording.txt")));
+            writer.WriteByte(3);
+        }
+
+        await complete.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, service.History.Count);
+        Assert.All(service.History, item => Assert.True(item.Success, item.ErrorMessage));
+        Assert.Equal(new byte[] { 1, 3 }, File.ReadAllBytes(path));
     }
 
     [Fact]
