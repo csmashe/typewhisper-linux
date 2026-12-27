@@ -61,6 +61,19 @@ public sealed class AtSpiFocusedFieldProbeTests
         Assert.Equal(FocusedField.Password, await Probe(tree));
     }
 
+    [Fact]
+    public async Task PasswordFieldFoundBySearchBehindASlowElement_StillCounts()
+    {
+        var tree = Chat(
+            ("field", RoleText, Focused | Editable),
+            ("slow", RolePanel, Focused),
+            ("secret", RolePassword, Focused | Editable));
+        tree.CanSearch = true;
+        tree.SlowStates.Add("slow");
+
+        Assert.Equal(FocusedField.Password, await Probe(tree));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -263,6 +276,7 @@ public sealed class AtSpiFocusedFieldProbeTests
         public Dictionary<string, uint> Roles { get; } = [];
         public Dictionary<string, uint> States { get; } = [];
         public HashSet<string> UnreadableStates { get; } = [];
+        public HashSet<string> SlowStates { get; } = [];
         public HashSet<string> UnreadableChildren { get; } = [];
         public List<string> WalkedElements { get; } = [];
         public bool CanSearch { get; set; }
@@ -322,6 +336,12 @@ public sealed class AtSpiFocusedFieldProbeTests
             if (Hangs)
             {
                 await Task.Delay(Timeout.Infinite, ct);
+            }
+
+            if (SlowStates.Contains(element.ObjectPath))
+            {
+                // Longer than the probe looks for a second field.
+                await Task.Delay(400, ct);
             }
 
             return UnreadableStates.Contains(element.ObjectPath) ? throw new InvalidOperationException() : States[element.ObjectPath];

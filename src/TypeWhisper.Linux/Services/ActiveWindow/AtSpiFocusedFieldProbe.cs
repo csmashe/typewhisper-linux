@@ -219,7 +219,9 @@ internal sealed class AtSpiFocusedFieldProbe(
         long? editableSince = null;
         while (queue.TryDequeue(out var element))
         {
-            if (editableSince is { } since && Stopwatch.GetElapsedTime(since) > s_secondFieldLimit)
+            // Only the walk is cut short: an element the search returned as focused may be a password field.
+            if (editableSince is { } since && Stopwatch.GetElapsedTime(since) > s_secondFieldLimit
+                                           && startedFrom.IsSubsetOf(seen))
             {
                 break;
             }
