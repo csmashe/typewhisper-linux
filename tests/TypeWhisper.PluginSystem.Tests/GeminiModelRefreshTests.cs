@@ -1,9 +1,6 @@
 using System.Net;
 using System.Text;
-using System.Text.Json;
 using TypeWhisper.Plugin.Gemini;
-using TypeWhisper.PluginSDK;
-using TypeWhisper.PluginSDK.Models;
 
 namespace TypeWhisper.PluginSystem.Tests;
 
@@ -404,80 +401,5 @@ public class GeminiModelRefreshTests
 
         private static HttpResponseMessage Json(string json) =>
             new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
-    }
-
-    // Thread-safe: the background refresh writes settings and logs from the thread pool.
-    private sealed class RefreshTestHost : IPluginHostServices
-    {
-        private static readonly JsonSerializerOptions s_jsonOptions = new() { PropertyNameCaseInsensitive = true };
-        private readonly Lock _gate = new();
-        private readonly Dictionary<string, JsonElement> _settings = [];
-
-        public Dictionary<string, string?> Secrets { get; } = [];
-        public string? FailingSettingKey { get; init; }
-
-        public Task StoreSecretAsync(string key, string value)
-        {
-            lock (_gate)
-                Secrets[key] = value;
-            return Task.CompletedTask;
-        }
-
-        public Task<string?> LoadSecretAsync(string key)
-        {
-            lock (_gate)
-                return Task.FromResult(Secrets.GetValueOrDefault(key));
-        }
-
-        public Task DeleteSecretAsync(string key)
-        {
-            lock (_gate)
-                Secrets.Remove(key);
-            return Task.CompletedTask;
-        }
-
-        public T? GetSetting<T>(string key)
-        {
-            lock (_gate)
-                return _settings.TryGetValue(key, out var value) ? value.Deserialize<T>(s_jsonOptions) : default;
-        }
-
-        public void SetSetting<T>(string key, T value)
-        {
-            if (key == FailingSettingKey)
-                throw new IOException("The settings file could not be written.");
-
-            lock (_gate)
-                _settings[key] = JsonSerializer.SerializeToElement(value, s_jsonOptions);
-        }
-
-        public string PluginDataDirectory => Path.GetTempPath();
-        public string? ActiveAppProcessName => null;
-        public string? ActiveAppName => null;
-        public IPluginEventBus EventBus { get; } = new NoEventBus();
-        public IReadOnlyList<string> AvailableProfileNames => [];
-        public void Log(PluginLogLevel level, string message) { }
-        public void NotifyCapabilitiesChanged() { }
-        public IPluginLocalization Localization { get; } = new KeyLocalization();
-    }
-
-    private sealed class KeyLocalization : IPluginLocalization
-    {
-        public string CurrentLanguage => "en";
-        public IReadOnlyList<string> AvailableLanguages => ["en"];
-        public string GetString(string key) => key;
-        public string GetString(string key, params object[] args) => key;
-    }
-
-    private sealed class NoEventBus : IPluginEventBus
-    {
-        public void Publish<T>(T pluginEvent) where T : PluginEvent { }
-
-        public IDisposable Subscribe<T>(Func<T, Task> handler) where T : PluginEvent => new NoSubscription();
-    }
-
-    private sealed class NoSubscription : IDisposable
-    {
-        public void Dispose() { }
     }
 }
