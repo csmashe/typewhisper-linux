@@ -81,6 +81,23 @@ public sealed partial class LocalizationResourcesTests
         }
     }
 
+    [Theory]
+    [InlineData(CanonicalLanguage)]
+    [MemberData(nameof(NonCanonicalLanguages))]
+    public void AccelerationReady_NamesTheBackendWithoutPredictingCpuUse(string language)
+    {
+        var catalog = Load(language);
+        var cuda = catalog["Dictation.AccelCudaReady"];
+        var vulkan = catalog["Dictation.AccelVulkanReady"];
+        Assert.Contains("CUDA", cuda, StringComparison.Ordinal);
+        Assert.Contains("Vulkan", vulkan, StringComparison.Ordinal);
+        foreach (var text in new[] { cuda, vulkan })
+        {
+            Assert.DoesNotContain("CPU", text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("ЦП", text, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     [Fact]
     public void CanonicalCatalogLoadsAndIsNonEmpty()
     {
