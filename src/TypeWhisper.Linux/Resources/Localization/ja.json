@@ -1457,6 +1457,7 @@
   "TextInsertion.ClipboardInstallHint": "クリップボード経由の挿入を有効にするには、{0}をインストールしてください。",
   "TextInsertion.CompositorClipboardFallback": "クリップボードにコピーしました。コンポジターが直接入力に対応していません。自動貼り付けを有効にするには、設定 → テキスト挿入でydotoolをセットアップしてください。",
   "TextInsertion.FailedNoClipboard": "テキストを挿入できませんでした。音声入力したテキストをコピーも貼り付けもできませんでした。",
+  "TextInsertion.LongTypingClipboardFallback": "クリップボードにコピーしました。直接入力するにはテキストが長すぎます。手動で貼り付けてください。",
   "TextInsertion.FailedPartway": "入力の途中でテキストの挿入に失敗しました。音声入力したテキストの一部がすでに入力先アプリに入っている可能性があります。もう一度音声入力する前に確認してください。",
   "TextInsertion.FailedWithHint": "テキストを挿入できませんでした。{0}",
   "TextInsertion.FocusFailedClipboardFallback": "クリップボードにコピーしました。自動貼り付けのために入力先ウィンドウにフォーカスできませんでした。Ctrl+Vで貼り付けてください。",

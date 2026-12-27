@@ -19,6 +19,7 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
     private InsertionFailureReason _lastFailureReason = InsertionFailureReason.None;
 
     public bool IsClipboardSetAvailable => true;
+    public int MaxDirectTypingLength { get; set; } = int.MaxValue;
     public bool IsPasteAvailable => true;
     public bool IsKdePlasma => false;
     public bool PrefersDirectTypingForUnknownTarget => true;

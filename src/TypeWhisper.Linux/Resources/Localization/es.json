@@ -1457,6 +1457,7 @@
   "TextInsertion.ClipboardInstallHint": "Instala {0} para activar el pegado desde el portapapeles.",
   "TextInsertion.CompositorClipboardFallback": "Texto copiado al portapapeles. El compositor no admite la escritura directa: configura ydotool en Ajustes → Inserción de texto para activar el pegado automático.",
   "TextInsertion.FailedNoClipboard": "Error al insertar el texto. No se pudo copiar ni pegar el texto dictado.",
+  "TextInsertion.LongTypingClipboardFallback": "Texto copiado al portapapeles. Es demasiado largo para la escritura directa. Pégalo manualmente.",
   "TextInsertion.FailedPartway": "La inserción del texto falló a mitad de la escritura. Parte del texto dictado puede estar ya en la aplicación de destino: revísalo antes de volver a dictar.",
   "TextInsertion.FailedWithHint": "Error al insertar el texto. {0}",
   "TextInsertion.FocusFailedClipboardFallback": "Texto copiado al portapapeles. No se pudo enfocar la ventana de destino para el pegado automático: pégalo con Ctrl+V.",

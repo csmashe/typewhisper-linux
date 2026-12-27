@@ -1457,6 +1457,7 @@
   "TextInsertion.ClipboardInstallHint": "Installieren Sie {0}, um das Einfügen über die Zwischenablage zu aktivieren.",
   "TextInsertion.CompositorClipboardFallback": "In die Zwischenablage kopiert. Der Compositor unterstützt keine direkte Eingabe – richten Sie ydotool unter Einstellungen → Texteinfügung ein, um automatisches Einfügen zu aktivieren.",
   "TextInsertion.FailedNoClipboard": "Texteinfügung fehlgeschlagen. Der diktierte Text konnte weder kopiert noch eingefügt werden.",
+  "TextInsertion.LongTypingClipboardFallback": "In die Zwischenablage kopiert. Der Text ist zu lang für die direkte Eingabe. Fügen Sie ihn manuell ein.",
   "TextInsertion.FailedPartway": "Die Texteinfügung ist während des Tippens abgebrochen. Ein Teil des diktierten Textes steht möglicherweise schon in der Ziel-App – prüfen Sie das, bevor Sie erneut diktieren.",
   "TextInsertion.FailedWithHint": "Texteinfügung fehlgeschlagen. {0}",
   "TextInsertion.FocusFailedClipboardFallback": "In die Zwischenablage kopiert. Das Zielfenster konnte für das automatische Einfügen nicht fokussiert werden – fügen Sie den Text mit Strg+V ein.",

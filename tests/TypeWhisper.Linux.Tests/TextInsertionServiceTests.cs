@@ -4224,6 +4224,118 @@ public sealed class TextInsertionServiceTests
         Assert.Equal(TimeSpan.FromSeconds(60), call.Timeout);
     }
 
+    [Theory]
+    [InlineData("chrome", false)]
+    [InlineData("gnome-terminal", true)]
+    public async Task LongX11_AutoPastesOnceWithoutTypingAPrefix(string process, bool terminal)
+    {
+        var text = new string('x', 16_690);
+        var platform = new FakeTextInsertionPlatform { MaxDirectTypingLength = 2048, Clipboard = "previous" };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(text, targetProcessName: process);
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.Null(platform.TypedText);
+        Assert.Equal(1, platform.PasteAttemptCount);
+        Assert.Equal(terminal, platform.LastPasteUsedTerminalShortcut);
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
+    [Theory]
+    [InlineData("editor", "")]
+    [InlineData("konsole", "\r\n")]
+    public async Task LongX11_DirectCopiesEverythingBeforeAnyKeystroke(string process, string separator)
+    {
+        var text = new string('a', 1024) + separator + new string('z', 1025);
+        var platform = new FakeTextInsertionPlatform { MaxDirectTypingLength = 2048 };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(text, targetProcessName: process,
+            autoEnter: true, strategy: TextInsertionStrategy.DirectTyping);
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(text, platform.Clipboard);
+        Assert.Equal(1, platform.SetClipboardCount);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Theory]
+    [InlineData("xterm")]
+    [InlineData("chrome")]
+    public async Task LongX11_AutoDoesNotPasteOrSubmitWhenTargetCannotAcceptIt(string process)
+    {
+        var text = new string('x', 11_890);
+        var platform = new FakeTextInsertionPlatform
+        {
+            MaxDirectTypingLength = 2048, ActiveWindowId = "other", ActivateSucceeds = false,
+        };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(text, targetProcessName: process, targetWindowId: "target", autoEnter: true);
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(text, platform.Clipboard);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Theory]
+    [InlineData(false, InsertionResult.MissingClipboardTool)]
+    [InlineData(true, InsertionResult.Failed)]
+    public async Task LongX11_DirectDoesNotClaimSuccessIfCopyFails(bool available, InsertionResult expected)
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            MaxDirectTypingLength = 2048, ClipboardSetAvailable = available, ClipboardSetResults = new Queue<bool>([false]),
+        };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(new string('x', 16_690),
+            autoEnter: true, strategy: TextInsertionStrategy.DirectTyping);
+
+        Assert.Equal(expected, result);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Theory]
+    [InlineData("possibly typed", "type")]
+    [InlineData("\nnext line", "key")]
+    public async Task LongX11_FirstTypingProcessTimeoutCannotReplayTheText(string text, string operation)
+    {
+        var runner = CreateTimedOutProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("X11", true, false), runner);
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(text, targetProcessName: "firefox", autoEnter: true);
+
+        Assert.True(sut.LastTypingDeliveredPartialText);
+        Assert.Equal(InsertionResult.Failed, result);
+        Assert.Equal(InsertionFailureReason.PartialTypingFailure, sut.LastFailureReason);
+        Assert.Equal(["getactivewindow", operation], runner.Invocations.Select(call => call.Args[0]));
+    }
+
+    [Theory]
+    [InlineData("X11", 2048, true)]
+    [InlineData("X11", 2049, false)]
+    [InlineData("Wayland", 2049, true)]
+    public async Task LongX11_StreamChunkRespectsPlatformLimit(string session, int count, bool expected)
+    {
+        var runner = new RecordingProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor(session, true, true), runner.Run);
+        var sut = new TextInsertionService(platform);
+
+        var outcome = await sut.TypeStreamChunkAsync(new string('a', count));
+
+        Assert.Equal((expected, false), outcome);
+        Assert.Equal(expected ? 1 : 0, runner.Calls.Count);
+    }
+
     [Fact]
     public async Task LinuxTextInsertionPlatform_WaylandWithWtype_PasteCallsWtype()
     {
@@ -5535,6 +5647,7 @@ public sealed class TextInsertionServiceTests
         public bool IsPasteAvailable => PasteAvailable;
 
         public bool IsKdePlasma => false;
+        public int MaxDirectTypingLength { get; init; } = int.MaxValue;
 
         public bool PrefersDirectTypingForUnknownTarget { get; init; }
 

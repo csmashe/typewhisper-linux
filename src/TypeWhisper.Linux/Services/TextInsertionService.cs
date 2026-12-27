@@ -41,6 +41,7 @@ public enum InsertionFailureReason
     WtypeXWaylandTarget,
     NonAsciiTypingUnavailable,
     WtypeGtk3PasteTarget,
+    TextTooLongToType,
 }
 
 public sealed record TextInsertionRequest(
@@ -187,8 +188,8 @@ public sealed class TextInsertionService
     public InsertionFailureReason LastFailureReason { get; private set; } =
         InsertionFailureReason.None;
 
-    // Whether the last direct-typing attempt aborted mid-sequence after already
-    // delivering part of the text. Both the clipboard-fallback suppression and the
+    // Whether the last direct-typing attempt may have delivered part of the text
+    // before aborting. Both the clipboard-fallback suppression and the
     // orchestrator's completion message key on this fact rather than on
     // LastFailureReason: a structural reason (e.g. ydotool socket unreachable) can be
     // recorded before the partial-delivery abort, so the reason value alone can't tell
@@ -390,6 +391,15 @@ public sealed class TextInsertionService
             autoPaste && targetIsTerminal && ContainsLineBreak(text);
         var pasteShortcut = targetIsTerminal ? "Ctrl+Shift+V" : "Ctrl+V";
 
+        // Decide for the entire insertion before typing even the first line. A forced
+        // typing preference must not turn a long dictation into a paste or an Enter.
+        var tooLongToType = text.Length > _platform.MaxDirectTypingLength;
+        if (tooLongToType && autoPaste && strategy is TextInsertionStrategy.DirectTyping)
+        {
+            LastFailureReason = InsertionFailureReason.TextTooLongToType;
+            return await CopyInsteadOfTypingAsync(text);
+        }
+
         if (autoPaste && !_platform.IsPasteAvailable)
         {
             LastFailureReason = InsertionFailureReason.NoWaylandTypingTool;
@@ -398,6 +408,7 @@ public sealed class TextInsertionService
 
         var shouldTypeDirectly =
             autoPaste
+            && !tooLongToType
             // Shift+Return is still Return in ordinary terminal protocols, so direct-typing
             // multiline text can submit each partial line as a shell command — overriding
             // even an explicit DirectTyping preference.
@@ -452,14 +463,7 @@ public sealed class TextInsertionService
                 }
 
                 LogInsertionFallback("Direct typing fell back to clipboard: no backend typed the non-ASCII text.");
-                if (!_platform.IsClipboardSetAvailable)
-                {
-                    return InsertionResult.MissingClipboardTool;
-                }
-
-                return await _platform.SetClipboardTextAsync(text)
-                    ? InsertionResult.CopiedToClipboard
-                    : InsertionResult.Failed;
+                return await CopyInsteadOfTypingAsync(text);
             }
 
             if (
@@ -706,7 +710,8 @@ public sealed class TextInsertionService
         string? targetProcessName = null
     )
     {
-        if (IsTerminalApp(targetProcessName) && ContainsLineBreak(text))
+        if (text.Length > _platform.MaxDirectTypingLength
+            || (IsTerminalApp(targetProcessName) && ContainsLineBreak(text)))
         {
             return (false, false);
         }
@@ -1190,6 +1195,16 @@ public sealed class TextInsertionService
         return false;
     }
 
+    private async Task<InsertionResult> CopyInsteadOfTypingAsync(string text)
+    {
+        if (!_platform.IsClipboardSetAvailable)
+            return InsertionResult.MissingClipboardTool;
+
+        return await _platform.SetClipboardTextAsync(text)
+            ? InsertionResult.CopiedToClipboard
+            : InsertionResult.Failed;
+    }
+
     private async Task<InsertionResult> TypeTextAsync(
         string text,
         string? targetWindowId,
@@ -1211,14 +1226,7 @@ public sealed class TextInsertionService
             LogInsertionFallback(
                 "Auto paste fell back to clipboard: the field focused at recording start could not be restored."
             );
-            if (!_platform.IsClipboardSetAvailable)
-            {
-                return InsertionResult.MissingClipboardTool;
-            }
-
-            return await _platform.SetClipboardTextAsync(text)
-                ? InsertionResult.CopiedToClipboard
-                : InsertionResult.Failed;
+            return await CopyInsteadOfTypingAsync(text);
         }
 
         if (!await _platform.TypeTextAsync(text, unicodeBackendsOnly))
@@ -1409,6 +1417,7 @@ internal interface ITextInsertionPlatform
     bool IsClipboardSetAvailable { get; }
     bool IsPasteAvailable { get; }
     bool IsKdePlasma { get; }
+    int MaxDirectTypingLength => int.MaxValue;
 
     /// <summary>
     ///     True when the platform should default to direct typing for any
@@ -1430,8 +1439,8 @@ internal interface ITextInsertionPlatform
     InsertionFailureReason LastFailureReason { get; }
 
     /// <summary>
-    ///     True when the most recent typing attempt aborted mid-sequence after at least
-    ///     one segment had already reached the target. The caller must then suppress the
+    ///     True when some text may have reached the target before typing failed,
+    ///     even if the first process timed out. The caller must then suppress the
     ///     clipboard fallback — a full re-paste would duplicate the delivered prefix —
     ///     regardless of which failure reason was recorded.
     /// </summary>
@@ -1671,6 +1680,10 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     public bool IsPasteAvailable => _chain.Count > 0;
 
     public bool IsKdePlasma => _snapshot.Compositor == "kde";
+
+    // At 8 ms per character, 2,048 characters budget about 16 s of the
+    // injector's 60 s limit. Leave headroom for a busy X server and scheduler.
+    public int MaxDirectTypingLength => _isWayland ? int.MaxValue : 2048;
 
     // On Wayland, unknown targets must be typed (not pasted): Ctrl+V is rejected by
     // terminals (readline quoted-insert), misread by vim normal mode, and treated as
@@ -2237,7 +2250,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         // in a terminal). Stop the chain instead of risking a silent duplicate.
         bool FailPartway(bool hasDelivered)
         {
-            if (!hasDelivered)
+            if (!hasDelivered && !LastTypingDeliveredPartialText)
             {
                 return false;
             }
@@ -2803,6 +2816,12 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
             ).ConfigureAwait(false);
             if (result.TimedOut)
             {
+                // Killing xdotool mid-run can leave an unknown prefix in the target,
+                // even on the first segment. Never retry that text via a paste.
+                if (result.Started && fileName == "xdotool"
+                    && args is ["type", ..] or ["key", "--clearmodifiers", "shift+Return"])
+                    LastTypingDeliveredPartialText = true;
+
                 Trace.WriteLine(
                     $"[TextInsertionService] {fileName} timed out after {s_injectorProcessTimeout.TotalSeconds:0} seconds and was killed."
                 );
