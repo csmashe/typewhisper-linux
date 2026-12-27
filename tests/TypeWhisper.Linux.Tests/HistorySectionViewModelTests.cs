@@ -1103,6 +1103,38 @@ public sealed class HistorySectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void RetryAddingTheFirstPrompt_UpdatesInspectOnTheExpandedFailedRow()
+    {
+        var history = CreateHistoryService();
+        var failed = CreateRecord("spoken text") with { Status = TranscriptionRecordStatus.ProcessingFailed };
+        history.AddRecord(failed);
+        var vm = CreateViewModel(history, CreateDictionaryService(), CreateSettingsService(captureProvenance: true));
+        var row = Assert.Single(Assert.Single(vm.Groups).Entries);
+        row.IsExpanded = true;
+        Assert.False(row.ShowInspectorToggle);
+        Assert.Empty(row.InspectorCalls);
+        var changed = new List<string?>();
+        row.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+
+        Assert.True(history.TryReplaceRecord(failed with { LlmCalls = [CreateCall()] }));
+        RefreshHistory(vm);
+
+        Assert.Same(row, Assert.Single(Assert.Single(vm.Groups).Entries));
+        Assert.Contains(nameof(row.ShowInspectorToggle), changed);
+        Assert.Contains(nameof(row.HasLlmCalls), changed);
+        Assert.True(row.ShowInspectorToggle);
+        row.ToggleInspectorCommand.Execute(null);
+        Assert.True(row.ShowInspector);
+        Assert.False(Assert.Single(row.InspectorCalls).HasResponse);
+
+        Assert.True(history.TryReplaceRecord(failed));
+        RefreshHistory(vm);
+        Assert.False(row.ShowInspectorToggle);
+        Assert.False(row.ShowInspector);
+        Assert.Empty(row.InspectorCalls);
+    }
+
+    [Fact]
     public void InspectorCalls_ProjectsProvenanceWithLabels()
     {
         var history = CreateHistoryService();

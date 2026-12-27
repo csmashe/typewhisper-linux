@@ -30,6 +30,8 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
     internal int StreamCalls => Volatile.Read(ref _streamCalls);
     internal int BatchCalls => Volatile.Read(ref _batchCalls);
     internal Exception? Failure { get; set; }
+    internal Exception? FailureAfterDeltas { get; set; }
+    internal ConcurrentQueue<(string System, string User)> Prompts { get; } = new();
 
     internal void EnqueueStream(params string[] deltas)
     {
@@ -44,6 +46,7 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
     )
     {
         ct.ThrowIfCancellationRequested();
+        Prompts.Enqueue((systemPrompt, userText));
         Interlocked.Increment(ref _batchCalls);
         BeforeBatchResponse?.Invoke();
         if (Failure is { } failure)
@@ -61,6 +64,7 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
         CancellationToken ct
     )
     {
+        Prompts.Enqueue((systemPrompt, userText));
         Interlocked.Increment(ref _streamCalls);
         if (Failure is { } failure)
             throw failure;
@@ -77,6 +81,8 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
             await Task.Yield();
             yield return delta;
         }
+        if (FailureAfterDeltas is { } interrupted)
+            throw interrupted;
     }
 }
 
