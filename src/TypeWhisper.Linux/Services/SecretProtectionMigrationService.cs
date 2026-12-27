@@ -803,7 +803,7 @@ internal sealed class SecretProtectionMigrationService
                 );
         }
         catch (Exception ex) when (
-            ex is IOException or JsonException or UnauthorizedAccessException
+            ex is IOException or JsonException or UnauthorizedAccessException or ArgumentException
         )
         {
             return 1;

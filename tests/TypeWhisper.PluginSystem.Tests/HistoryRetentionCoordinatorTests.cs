@@ -239,10 +239,8 @@ public class HistoryRetentionCoordinatorTests
             RecordsChanged?.Invoke();
         }
 
-        public IReadOnlyList<TranscriptionRecord> Search(string query)
-        {
-            return [];
-        }
+        public (IReadOnlyList<TranscriptionRecord> Records, HistoryFileProblem? Problem) SearchWithStatus(string query) =>
+            ([], null);
 
         public void PurgeOldRecords(TimeSpan? retention)
         {
