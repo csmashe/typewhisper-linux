@@ -269,18 +269,16 @@ public sealed class FileTranscriptionProcessor(
             var model = string.IsNullOrWhiteSpace(options.ModelId)
                 ? engine.SelectedModelId ?? (engine.TranscriptionModels.Count > 0 ? engine.TranscriptionModels[0] : null)?.Id
                 : options.ModelId;
-            // A retired ID resolves to its current model.
-            var current = string.IsNullOrWhiteSpace(model)
-                ? null
-                : ModelManagerService.FindTranscriptionModel(engine.TranscriptionModels, model);
-            if (current is null)
+            // A saved model the engine no longer lists is passed on: the engine falls back or refuses it.
+            if (string.IsNullOrWhiteSpace(model))
             {
                 throw new InvalidOperationException(
                     $"Unknown model for engine {options.EngineId}: {options.ModelId}"
                 );
             }
 
-            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), current.Id);
+            var current = ModelManagerService.FindTranscriptionModel(engine.TranscriptionModels, model)?.Id ?? model;
+            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), current);
         }
 
         if (string.IsNullOrWhiteSpace(options?.ModelId))
