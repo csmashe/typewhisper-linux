@@ -215,6 +215,12 @@ internal sealed class AtSpiFocusedFieldProbe(
         // The walk continues below a focused element: a container can report the focus along with its field.
         var startedFrom = queue.ToHashSet();
         var results = new List<FocusedField>();
+        if (queue.Count >= AtSpiAccessibleTree.MaxMatches)
+        {
+            // The search may have left out a focused password field.
+            results.Add(FocusedField.Unchecked);
+        }
+
         var seen = new HashSet<AtSpiElementRef>();
         long? editableSince = null;
         while (queue.TryDequeue(out var element))
@@ -263,7 +269,7 @@ internal sealed class AtSpiFocusedFieldProbe(
                 }
 
                 // A second element can report the focus too and be a password field, so an editable field doesn't end
-                // the check. A search has already returned every focused element.
+                // the check. A search has already returned every focused element, up to its limit.
                 if (searched && editableSince is not null)
                 {
                     continue;

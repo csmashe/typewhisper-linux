@@ -10,7 +10,7 @@ internal sealed class AtSpiAccessibleTree(DBusConnection connection) : IAccessib
     private const int MatchAll = 1;
     private const int MatchAny = 2;
     private const uint SortCanonical = 1;
-    private const int MaxMatches = 8;
+    internal const int MaxMatches = 8;
 
     private static readonly MessageValueReader<string> s_readStringVariant =
         static (message, _) => message.GetBodyReader().ReadVariantValue().GetString();

@@ -75,6 +75,26 @@ public sealed class AtSpiFocusedFieldProbeTests
     }
 
     [Theory]
+    [InlineData(6, nameof(FocusedField.Editable))]
+    [InlineData(7, nameof(FocusedField.Unchecked))]
+    public async Task EditableField_IsConfirmedOnlyByASearchBelowItsLimit(int otherFocused, string expected)
+    {
+        var tree = Chat(("field", RoleText, Focused | Editable));
+        tree.CanSearch = true;
+        for (var i = 0; i < otherFocused; i++)
+        {
+            tree.Add("window", $"panel{i}", RolePanel, Focused);
+        }
+
+        if (otherFocused == 7)
+        {
+            tree.Add("window", "secret", RolePassword, Focused | Editable);
+        }
+
+        Assert.Equal(expected, (await Probe(tree)).ToString());
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task UnreadableFieldThatReportsTheFocusBesideAnotherField_IsUnchecked(bool canSearch)
@@ -352,7 +372,8 @@ public sealed class AtSpiFocusedFieldProbeTests
         public Task<List<AtSpiElementRef>> FindFocusedAsync(AtSpiElementRef window, CancellationToken ct)
         {
             return CanSearch
-                ? Task.FromResult(_children[window.ObjectPath].Where(child => (States[child.ObjectPath] & Focused) != 0).ToList())
+                ? Task.FromResult(_children[window.ObjectPath].Where(child => (States[child.ObjectPath] & Focused) != 0)
+                    .Take(AtSpiAccessibleTree.MaxMatches).ToList())
                 : throw new NotSupportedException();
         }
 
