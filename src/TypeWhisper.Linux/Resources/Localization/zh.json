@@ -1090,6 +1090,7 @@
   "Profiles.Model": "模型",
   "Profiles.ModelHint": "为此配置方案覆盖全局转录模型。",
   "Profiles.Name": "名称",
+  "Profiles.NameRequired": "请先输入配置方案名称，再保存。",
   "Profiles.NewProfile": "+新建配置方案",
   "Profiles.NoActiveMatch": "无活动匹配",
   "Profiles.NoMatchersHint": "没有匹配条件，此配置方案将应用于其他配置方案均未匹配的任何应用。",

@@ -771,6 +771,12 @@
                         Padding="18,16">
                     <StackPanel Spacing="10">
                         <TextBlock Text="{loc:Str Profiles.SaveHint}"
+                                   IsVisible="{Binding SaveValidationMessage, Converter={x:Static StringConverters.IsNullOrEmpty}}"
+                                   Classes="page-subtitle" />
+                        <TextBlock Text="{Binding SaveValidationMessage}"
+                                   IsVisible="{Binding SaveValidationMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                   AutomationProperties.LiveSetting="Assertive"
+                                   Foreground="{DynamicResource TwWarningTextBrush}"
                                    Classes="page-subtitle" />
                         <WrapPanel HorizontalAlignment="Right"
                                    ItemsAlignment="End"
@@ -784,6 +790,7 @@
                                 Padding="12,8" />
                         <Button Content="{loc:Str Common.Save}"
                                 Command="{Binding SaveProfileCommand}"
+                                AutomationProperties.HelpText="{Binding SaveValidationMessage}"
                                 Padding="16,8"
                                 Background="{DynamicResource TwAccentBrush}"
                                 BorderBrush="{DynamicResource TwAccentBrush}"

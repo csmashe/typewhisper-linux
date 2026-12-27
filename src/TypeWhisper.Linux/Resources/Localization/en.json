@@ -1090,6 +1090,7 @@
   "Profiles.Model": "Model",
   "Profiles.ModelHint": "Override the global transcription model for this profile.",
   "Profiles.Name": "Name",
+  "Profiles.NameRequired": "Enter a profile name before saving.",
   "Profiles.NewProfile": "+ New Profile",
   "Profiles.NoActiveMatch": "No active match",
   "Profiles.NoMatchersHint": "No matchers — this profile will apply to any app that no other profile matches.",

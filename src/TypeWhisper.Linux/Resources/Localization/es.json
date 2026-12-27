@@ -1090,6 +1090,7 @@
   "Profiles.Model": "Modelo",
   "Profiles.ModelHint": "Anula el modelo de transcripción global para este perfil.",
   "Profiles.Name": "Nombre",
+  "Profiles.NameRequired": "Escribe un nombre para el perfil antes de guardar.",
   "Profiles.NewProfile": "+ Nuevo perfil",
   "Profiles.NoActiveMatch": "Sin coincidencia activa",
   "Profiles.NoMatchersHint": "Sin coincidencias: este perfil se aplicará a cualquier app que no coincida con otro perfil.",

@@ -1090,6 +1090,7 @@
   "Profiles.Model": "Modell",
   "Profiles.ModelHint": "Überschreibt das globale Transkriptionsmodell für dieses Profil.",
   "Profiles.Name": "Name",
+  "Profiles.NameRequired": "Geben Sie vor dem Speichern einen Profilnamen ein.",
   "Profiles.NewProfile": "+ Neues Profil",
   "Profiles.NoActiveMatch": "Kein aktiver Match",
   "Profiles.NoMatchersHint": "Keine Matcher — dieses Profil gilt für jede App, auf die kein anderes Profil zutrifft.",
