@@ -1745,22 +1745,49 @@ public sealed class WatchFolderServiceTests : IDisposable
     {
         var (watchPath, options) = CreateDeletingFolder("reopened");
         var path = Path.Join(watchPath, "copy.wav");
-        await using var service = new WatchFolderService(Path.Join(_tempDir, "reopened-data"));
-        var heard = new HeardFiles(service);
         File.WriteAllBytes(path, [1]);
-        service.Start(options, heard.HearAsync);
-
-        for (var i = 0; i < 4; i++)
+        // Well over the two passes the service needs to see a change and check the file again.
+        var quietTime = TimeSpan.FromSeconds(2);
+        var writes = 0;
+        var writtenAt = 0L;
+        var waits = new ConcurrentQueue<TimeSpan>();
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "reopened-data"))
         {
-            await Task.Delay(1000);
-            await using var stream = new FileStream(path, FileMode.Append);
-            stream.WriteByte(1);
-        }
+            QuietTime = quietTime,
+            CheckWriters = CheckWriters,
+        };
+        var heard = new HeardFiles(service);
+        service.Start(options, heard.HearAsync);
 
         await heard.WaitForProcessedAsync(1);
 
-        Assert.Equal([("copy.wav", 5L)], heard.Files);
+        Assert.Equal([("copy.wav", 3L)], heard.Files);
+        Assert.All(waits, wait => Assert.True(wait >= quietTime, $"{wait}"));
         Assert.Empty(Directory.EnumerateFiles(watchPath));
+        return;
+
+        // Writing from here, not on a timer, always lands before the service calls the file complete.
+        WatchFolderWriterCheck CheckWriters(string checkedPath)
+        {
+            if (writes > 0)
+            {
+                waits.Enqueue(Stopwatch.GetElapsedTime(writtenAt));
+            }
+
+            // ReSharper disable once InvertIf -- both paths end in the same check.
+            if (writes < 2)
+            {
+                using (var stream = new FileStream(path, FileMode.Append))
+                {
+                    stream.WriteByte(1);
+                }
+
+                writes++;
+                writtenAt = Stopwatch.GetTimestamp();
+            }
+
+            return WatchFolderSourceFile.CheckWriters(checkedPath);
+        }
     }
 
     [Theory]
@@ -1964,26 +1991,41 @@ public sealed class WatchFolderServiceTests : IDisposable
         var path = Path.Join(watchPath, "voice.wav");
         File.WriteAllBytes(path, [1]);
         var unknownWriterQuietTime = TimeSpan.FromSeconds(3);
+        var quietSince = 0L;
+        var waited = TimeSpan.Zero;
         await using var service = new WatchFolderService(Path.Join(_tempDir, "unknown-writer-data"))
         {
             QuietTime = TimeSpan.Zero,
             UnknownWriterQuietTime = unknownWriterQuietTime,
-            CheckWriters = CannotTell,
+            CheckWriters = CheckWriters,
         };
         var heard = new HeardFiles(service);
-        service.Start(options, heard.HearAsync);
+        service.Start(
+            options,
+            (request, ct) =>
+            {
+                waited = Stopwatch.GetElapsedTime(quietSince);
+                return heard.HearAsync(request, ct);
+            }
+        );
 
-        await Task.Delay(1500);
-        Assert.Empty(heard.Files);
         await heard.WaitForProcessedAsync(1);
 
+        Assert.True(waited >= unknownWriterQuietTime, $"Transcribed after {waited}.");
         Assert.True(Assert.Single(service.History).ShowsWarning);
         Assert.True(File.Exists(path));
         return;
 
-        static WatchFolderWriterCheck CannotTell(string _)
+        WatchFolderWriterCheck CheckWriters(string _)
         {
-            return new WatchFolderWriterCheck(WatchFolderWriterState.Unknown, null);
+            if (quietSince != 0)
+            {
+                return new WatchFolderWriterCheck(WatchFolderWriterState.Unknown, null);
+            }
+
+            // Restarts the quiet time, so a late worker start isn't counted as waiting.
+            quietSince = Stopwatch.GetTimestamp();
+            return new WatchFolderWriterCheck(WatchFolderWriterState.Writing, null);
         }
     }
 
