@@ -1040,6 +1040,473 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ChatField_EmptiedByEnterAfterEdit_LearnsFromLastText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernetes today";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        // Enter sends the message and the field empties; focus never leaves it.
+        client.TextToReturn = "";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        var correction = Assert.Single(_dictionary.GetCorrections());
+        Assert.Equal("kubernets", correction.Original);
+        Assert.Equal("Kubernetes", correction.Replacement);
+        // The learned correction ends tracking.
+        Assert.Equal(0, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task ChatField_NextDraftStartedBeforeCommit_StillLearnsFromSentText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernetes today";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        // The snapshot sees the sent, emptied field; any later read sees the next draft.
+        var reads = 0;
+        client.TextProvider = _ => reads++ == 0 ? "" : "ok thanks for checking";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task ChatField_SimilarNextDraft_DoesNotOverwriteSentCorrection()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            idleCommitDelay: Timeout.InfiniteTimeSpan,
+            textSnapshotDelay: TimeSpan.FromMilliseconds(10)
+        );
+
+        client.TextToReturn = "kubernets";
+        await service.ArmAsync("kubernets");
+
+        client.TextToReturn = "Kubernetes";
+        await RaiseTextAndAwaitSnapshot(client, service);
+        client.TextToReturn = "";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        // The next message starts with a similar, half-typed word. Tracking ended at the send,
+        // so this arms no idle commit that could overwrite the correction.
+        client.TextToReturn = "Kubernete";
+        client.RaiseText(s_field);
+
+        Assert.Equal(0, client.ActiveAcquisitions);
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task ChatField_IdleLearnedThenSent_SimilarNextDraftDoesNotOverwrite()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            idleCommitDelay: Timeout.InfiniteTimeSpan,
+            textSnapshotDelay: TimeSpan.FromMilliseconds(10)
+        );
+
+        client.TextToReturn = "kubernets";
+        await service.ArmAsync("kubernets");
+
+        // The user fixes the word and pauses, so the idle commit learns it before the send.
+        client.TextToReturn = "Kubernetes";
+        await RaiseTextAndAwaitSnapshot(client, service);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+
+        client.TextToReturn = "";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        client.TextToReturn = "Kubernete";
+        client.RaiseText(s_field);
+
+        Assert.Equal(0, client.ActiveAcquisitions);
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task ChatField_SentWhileIdleCommitReads_EndsTracking()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            idleCommitDelay: Timeout.InfiniteTimeSpan,
+            textSnapshotDelay: TimeSpan.FromMilliseconds(10)
+        );
+
+        client.TextToReturn = "kubernets";
+        await service.ArmAsync("kubernets");
+
+        client.TextToReturn = "Kubernetes";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        var idleRead = new ReadGate();
+        client.NextReadGate = idleRead;
+        service.RunIdleCommitForTest();
+        await idleRead.Reached.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Enter empties the field while the idle commit reads it; the next draft starts at once.
+        client.TextToReturn = "Kubernete";
+        client.RaiseText(s_field);
+        idleRead.Release("");
+        await AwaitCommit(service);
+
+        Assert.Equal(0, client.ActiveAcquisitions);
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task ChatField_EmptiedToWhitespace_CountsAsEmptied()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernetes today";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        client.TextToReturn = "\n";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task ChatField_EmptiedWithoutEdit_LearnsNothing()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        // The user sends the dictation as it was.
+        client.TextToReturn = "";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Fact]
+    public async Task ChatField_EditUndoneBeforeSending_LearnsNothing()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernetes today";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        // The user puts the original word back, then sends.
+        client.TextToReturn = "I deployed to kubernets today";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        client.TextToReturn = "";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Fact]
+    public async Task ChatField_EditFinishedAndSentBeforeNextSnapshot_LearnsNothing()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        // A snapshot catches the word half-typed.
+        client.TextToReturn = "I deployed to Kubernete today";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        // The user finishes it and sends before the next snapshot reads the field.
+        var read = new ReadGate();
+        client.NextReadGate = read;
+        client.RaiseText(s_field);
+        await read.Reached.WaitAsync(TimeSpan.FromSeconds(5));
+        var held = service.LastSnapshotTask;
+        client.TextToReturn = "";
+        client.RaiseText(s_field);
+        read.Release("");
+        await AwaitSnapshot(service, held);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Fact]
+    public async Task ChatField_SentWhileSnapshotReads_DoesNotLearnStaleText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernete today";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        // The user finishes the word; Enter empties the field while that snapshot is reading.
+        client.TextProvider = _ =>
+        {
+            client.TextProvider = null;
+            client.TextToReturn = "";
+            client.RaiseText(s_field);
+            return "";
+        };
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Fact]
+    public async Task ChatField_EmptiedThenAppSwitched_LearnsFromLastText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client, Timeout.InfiniteTimeSpan);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernetes today";
+        client.RaiseText(s_field);
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Enter sends the message and the user switches app before another snapshot runs.
+        client.TextToReturn = "";
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+        Assert.Equal(0, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task ChatField_EditedAndSentDuringFinalRead_LearnsNothing()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernete today";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        // Tracking ends, and the word is finished and sent while the final commit reads the field.
+        client.TextProvider = _ =>
+        {
+            client.RaiseText(s_field);
+            client.RaiseText(s_field);
+            return "";
+        };
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Fact]
+    public async Task ChatField_EditUndoneAndSentBeforeNextSnapshot_LearnsNothing()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client, Timeout.InfiniteTimeSpan);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernetes today";
+        client.RaiseText(s_field);
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+        client.TextToReturn = "I deployed to kubernets today";
+        client.RaiseText(s_field);
+        client.TextToReturn = "";
+        client.RaiseText(s_field);
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Fact]
+    public async Task FieldClearedToRetype_LearnsTheRetypedText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "kubernets";
+        await service.ArmAsync("kubernets");
+
+        // The user deletes the whole dictation, pauses, then retypes it.
+        client.TextToReturn = "";
+        await RaiseTextAndAwaitSnapshot(client, service);
+        client.TextToReturn = "Kubernetes";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        var correction = Assert.Single(_dictionary.GetCorrections());
+        Assert.Equal("kubernets", correction.Original);
+        Assert.Equal("Kubernetes", correction.Replacement);
+    }
+
+    [Fact]
+    public async Task IdlePartialUndoneThenClearedToRetype_LearnsTheRetypedText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            idleCommitDelay: TimeSpan.FromMilliseconds(50),
+            textSnapshotDelay: TimeSpan.FromMilliseconds(10)
+        );
+
+        client.TextToReturn = "kubernets";
+        await service.ArmAsync("kubernets");
+
+        // An idle commit learns a half-typed fix; the user undoes it, clears the field and retypes.
+        client.TextToReturn = "Kubernete";
+        await RaiseTextAndAwaitSnapshot(client, service);
+        await AwaitScheduledCommit(service);
+        client.TextToReturn = "kubernets";
+        await RaiseTextAndAwaitSnapshot(client, service);
+        client.TextToReturn = "";
+        await RaiseTextAndAwaitSnapshot(client, service);
+        client.TextToReturn = "Kubernetes";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task FieldStillHoldingText_UsesItsCurrentTextOverTheLastSnapshot()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernete today";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        // The field changes again with no snapshot after it; the commit read decides.
+        client.TextToReturn = "I deployed to Kubernetes today";
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task TextChangeBurst_TakesOneSnapshot()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateChatFieldService(client, Timeout.InfiniteTimeSpan);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+        Assert.Equal(1, client.TextReadCalls);
+
+        client.TextToReturn = "I deployed to Kubernetes today";
+        for (var i = 0; i < 5; i++)
+        {
+            client.RaiseText(s_field);
+        }
+
+        Assert.Null(service.LastSnapshotTask);
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(2, client.TextReadCalls);
+    }
+
+    [Fact]
+    public async Task Snapshot_AfterElementBecomesPassword_DoesNotRead()
+    {
+        var isPassword = false;
+        // ReSharper disable once AccessToModifiedClosure -- the flip mid-test is the point.
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            PasswordProvider = _ => isPassword ? true : (bool?)false,
+        };
+        using var service = CreateChatFieldService(client);
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        isPassword = true;
+        client.TextToReturn = "hunter2";
+        await RaiseTextAndAwaitSnapshot(client, service);
+
+        Assert.Equal(1, client.TextReadCalls);
+    }
+
+    [Fact]
+    public async Task Snapshot_AfterOptOut_DoesNotRead()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        var settings = new FakeSettingsService(
+            AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+        );
+        using var service = CreateService(
+            client,
+            settings,
+            textSnapshotDelay: Timeout.InfiniteTimeSpan
+        );
+
+        client.TextToReturn = "I deployed to kubernets today";
+        await service.ArmAsync("I deployed to kubernets today");
+
+        client.TextToReturn = "I deployed to Kubernetes today";
+        client.RaiseText(s_field);
+        settings.Save(AppSettings.Default with { TargetAppCorrectionLearningEnabled = false });
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, client.TextReadCalls);
+    }
+
+    [Fact]
     public async Task Disable_MidWindow_StopsClientAndLearnsNothing()
     {
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
@@ -1601,9 +2068,12 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         FakeSettingsService settings,
         TimeSpan? trackingWindow = null,
         TimeSpan? idleCommitDelay = null,
-        IWindowFrameLocator? windowFrames = null
+        IWindowFrameLocator? windowFrames = null,
+        TimeSpan? textSnapshotDelay = null
     )
     {
+        // Snapshots default to effectively off so tests that count reads stay deterministic;
+        // the chat-field tests opt in with a short delay.
         return new TargetAppCorrectionLearningService(
             client,
             _dictionary,
@@ -1612,13 +2082,65 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             trackingWindow ?? TimeSpan.FromSeconds(30),
             idleCommitDelay ?? TimeSpan.FromSeconds(3),
             TimeSpan.FromMilliseconds(1),
+            textSnapshotDelay ?? TimeSpan.FromSeconds(30),
             windowFrames
         );
+    }
+
+    private TargetAppCorrectionLearningService CreateChatFieldService(
+        FakeAtSpiEventClient client,
+        TimeSpan? textSnapshotDelay = null
+    )
+    {
+        return CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            textSnapshotDelay: textSnapshotDelay ?? TimeSpan.FromMilliseconds(10)
+        );
+    }
+
+    private static async Task RaiseTextAndAwaitSnapshot(
+        FakeAtSpiEventClient client,
+        TargetAppCorrectionLearningService service
+    )
+    {
+        var previous = service.LastSnapshotTask;
+        client.RaiseText(s_field);
+        await AwaitSnapshot(service, previous);
+    }
+
+    // Waits for a snapshot newer than previous to be scheduled, then awaits it.
+    private static async Task AwaitSnapshot(TargetAppCorrectionLearningService service, Task? previous)
+    {
+        await WaitUntilAsync(() => service.LastSnapshotTask is { } task && task != previous);
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     private static CompositorWindowFrame Frame(int x, int y, int width, int height)
     {
         return new CompositorWindowFrame(new AtSpiScreenRect(x, y, width, height), new AtSpiScreenRect(0, 0, 2560, 800));
+    }
+
+    private sealed class ReadGate
+    {
+        private readonly TaskCompletionSource _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<string?> _release =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task Reached => _reached.Task;
+
+        public Task<string?> HoldAsync()
+        {
+            _reached.SetResult();
+            return _release.Task;
+        }
+
+        public void Release(string? text)
+        {
+            _release.SetResult(text);
+        }
     }
 
     private sealed class FakeWindowFrameLocator : IWindowFrameLocator
@@ -1683,6 +2205,9 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         // Per-element text for candidate-fallback tests; when null, TextToReturn is used
         // for every element.
         public Func<AtSpiElementRef, string?>? TextProvider { get; set; }
+
+        // When set, the next read signals this gate and returns the text the test releases.
+        public ReadGate? NextReadGate { get; set; }
 
         // Per-element password verdict for candidate-fallback tests; when null, PasswordResult
         // is used for every element.
@@ -1781,7 +2306,13 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         public Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength)
         {
             TextReadCalls++;
-            return Task.FromResult(TextProvider is not null ? TextProvider(element) : TextToReturn);
+            if (NextReadGate is not { } gate)
+            {
+                return Task.FromResult(TextProvider is not null ? TextProvider(element) : TextToReturn);
+            }
+
+            NextReadGate = null;
+            return gate.HoldAsync();
         }
 
         public event Action? RunningChanged

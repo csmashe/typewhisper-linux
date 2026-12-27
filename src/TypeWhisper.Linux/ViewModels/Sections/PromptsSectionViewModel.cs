@@ -223,12 +223,14 @@ public partial class PromptsSectionViewModel : ObservableObject
             ?? AvailableProviders.FirstOrDefault();
         set
         {
-            if (_isRefreshingProviders)
+            // No selected item is a transient picker state; "Use default provider" is an option
+            // with a null Value.
+            if (_isRefreshingProviders || value is null)
             {
                 return;
             }
 
-            if (string.Equals(ResolveSelection(EditProviderOverride), value?.Value, StringComparison.Ordinal))
+            if (string.Equals(ResolveSelection(EditProviderOverride), value.Value, StringComparison.Ordinal))
             {
                 return;
             }
@@ -236,7 +238,7 @@ public partial class PromptsSectionViewModel : ObservableObject
             _isSelectingProvider = true;
             try
             {
-                EditProviderOverride = value?.Value;
+                EditProviderOverride = value.Value;
             }
             finally
             {
@@ -924,7 +926,7 @@ public partial class PromptsSectionViewModel : ObservableObject
 
     // Keeps a saved selection selectable after the provider behind it disappears, so a refresh
     // never silently rewrites the user's choice.
-    private static void ReplaceProviderOptions(
+    private void ReplaceProviderOptions(
         ObservableCollection<ProviderOption> options,
         IReadOnlyList<ProviderOption> resolvedOptions,
         string placeholderLabel,
@@ -950,15 +952,28 @@ public partial class PromptsSectionViewModel : ObservableObject
     private string? ResolveSelection(string? value) =>
         LlmSelectionMigration.Migrate(value, _pluginManager.LlmProviders);
 
-    private static ProviderOption MissingSelectionOption(string value)
+    private ProviderOption MissingSelectionOption(string value)
     {
+        if (value.Split(':', 3) is not ["plugin", var selectionId, var modelId]
+            || _pluginManager.LlmProviders.FirstOrDefault(p => p.GetLlmSelectionId() == selectionId)
+                is not { IsAvailable: true } provider
+            || provider.ModelForUnlistedSelection(modelId) is not { Length: > 0 } used)
+        {
+            return new ProviderOption(
+                value,
+                Loc.Instance.GetString(
+                    "Prompts.ProviderUnavailableFormat",
+                    PromptProcessingService.DescribeSelection(value)
+                ),
+                true
+            );
+        }
+
+        var label = $"{provider.ProviderName} / {modelId}";
+        var usedName = provider.SupportedModels.FirstOrDefault(m => m.Id == used)?.DisplayName ?? used;
         return new ProviderOption(
             value,
-            Loc.Instance.GetString(
-                "Prompts.ProviderUnavailableFormat",
-                PromptProcessingService.DescribeSelection(value)
-            ),
-            true
+            used == modelId ? label : Loc.Instance.GetString("Prompts.ModelNotListedFormat", label, usedName)
         );
     }
 

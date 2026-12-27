@@ -1021,8 +1021,6 @@ public partial class DictationSectionViewModel : ObservableObject
 
     private void RefreshModels()
     {
-        var previousSelectedId = SelectedModel?.ModelId ?? _settings.Current.SelectedModelId;
-
         ModelOptions.Clear();
         foreach (var engine in _pluginManager.TranscriptionEngines)
         {
@@ -1041,10 +1039,54 @@ public partial class DictationSectionViewModel : ObservableObject
             }
         }
 
-        SelectedModel = ModelOptions.FirstOrDefault(option => option.ModelId == previousSelectedId);
+        SelectSavedModel();
         RebuildLocalModelCards();
         RefreshModelState();
     }
+
+    /// <summary>
+    ///     Shows the saved default, in a marked row when its provider doesn't list it: dictation
+    ///     still tries it.
+    /// </summary>
+    private void SelectSavedModel()
+    {
+        var savedId = _settings.Current.SelectedModelId;
+        foreach (var stale in ModelOptions.Where(option => option.IsUnlisted && option.ModelId != savedId).ToList())
+        {
+            ModelOptions.Remove(stale);
+        }
+
+        var saved = ModelOptions.FirstOrDefault(option => option.ModelId == savedId);
+        // A local engine can't run a model it doesn't list.
+        if (saved is null && savedId is not null
+            && _pluginManager.TranscriptionEngines.FirstOrDefault(candidate => !candidate.SupportsModelDownload
+                && savedId.StartsWith(
+                    ModelManagerService.GetPluginModelId(candidate.GetTranscriptionSelectionId(), ""),
+                    StringComparison.Ordinal)) is { } engine)
+        {
+            saved = new DictationModelOption(
+                savedId,
+                Loc.Instance.GetString(
+                    "Dictation.ModelNotListedFormat", ModelManagerService.ParsePluginModelId(savedId).ModelId),
+                engine.ProviderDisplayName,
+                IsUnlisted: true
+            );
+            ModelOptions.Add(saved);
+        }
+
+        _isShowingSavedModel = true;
+        try
+        {
+            SelectedModel = saved;
+        }
+        finally
+        {
+            _isShowingSavedModel = false;
+        }
+    }
+
+    // Keeps a restored selection from being saved: the default may have changed since it was read.
+    private bool _isShowingSavedModel;
 
     private void RefreshFromSettings(AppSettings settings)
     {
@@ -1111,9 +1153,7 @@ public partial class DictationSectionViewModel : ObservableObject
             settings.SelectedMicrophoneDevice,
             settings.SelectedMicrophoneDeviceId
         );
-        SelectedModel = ModelOptions.FirstOrDefault(option =>
-            option.ModelId == settings.SelectedModelId
-        );
+        SelectSavedModel();
 
         OnPropertyChanged(nameof(SelectedLanguageOption));
         OnPropertyChanged(nameof(SelectedTranslationTargetOption));
@@ -1315,12 +1355,12 @@ public partial class DictationSectionViewModel : ObservableObject
     {
         var selectedModelIsActive =
             SelectedModel is { } selected
-            && ModelReady
             && string.Equals(
                 selected.ModelId,
                 _models.ActiveModelId,
                 StringComparison.Ordinal
-            );
+            )
+            && _models.GetStatus(selected.ModelId).Type == ModelStatusType.Ready;
         if (!selectedModelIsActive || _models.ActiveTranscriptionPlugin is not { } engine)
         {
             ReplaceCollection(LanguageChoices, CreateUnrestrictedLanguageChoices(s_defaultLanguageCodes));
@@ -1631,9 +1671,10 @@ public partial class DictationSectionViewModel : ObservableObject
 
         EngineName = selected.EngineName;
         var status = _models.GetStatus(selected.ModelId);
-        ModelReady = status.Type == ModelStatusType.Ready;
+        ModelReady = status.Type == ModelStatusType.Ready && !selected.IsUnlisted;
         ModelStatusText = status.Type switch
         {
+            ModelStatusType.Ready when selected.IsUnlisted => Loc.Instance["Dictation.StatusNotListed"],
             ModelStatusType.Ready => Loc.Instance["Dictation.StatusReady"],
             ModelStatusType.Loading => Loc.Instance["Dictation.StatusLoading"],
             ModelStatusType.Downloading => Loc.Instance.GetString(
@@ -1655,7 +1696,7 @@ public partial class DictationSectionViewModel : ObservableObject
 
     partial void OnSelectedModelChanged(DictationModelOption? value)
     {
-        if (value is null || _settings.Current.SelectedModelId == value.ModelId)
+        if (value is null || _isShowingSavedModel || _settings.Current.SelectedModelId == value.ModelId)
         {
             RefreshModelState();
             return;
@@ -2662,7 +2703,8 @@ public partial class DictationSectionViewModel : ObservableObject
     }
 }
 
-public sealed record DictationModelOption(string ModelId, string DisplayName, string EngineName)
+/// <param name="IsUnlisted">The saved default, missing from its provider's model list.</param>
+public sealed record DictationModelOption(string ModelId, string DisplayName, string EngineName, bool IsUnlisted = false)
 {
     // A collapsed ComboBox announces its selected item through ToString().
     public override string ToString() => DisplayLabel;
