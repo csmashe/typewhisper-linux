@@ -352,7 +352,7 @@ public sealed class OpenAiCompatiblePlugin
         try
         {
             if (_textApi == "responses")
-                return StripThinking(await CreateResponsesClient(baseUrl, _apiVersion, apiKey).ProcessAsync(
+                return StripThinking(await CreateResponsesClient(baseUrl, _apiVersion, apiKey, ProviderName).ProcessAsync(
                     systemPrompt, userText, modelId, NullIfWhiteSpace(_reasoningEffort), timeout.Token,
                     _temperatureMode == "custom" && _reasoningEffort.Length == 0 ? _temperature : null));
 
@@ -933,10 +933,10 @@ public sealed class OpenAiCompatiblePlugin
         return headers;
     }
 
-    private OpenAiResponsesClient CreateResponsesClient(string baseUrl, string apiVersion, string? apiKey)
+    private OpenAiResponsesClient CreateResponsesClient(string baseUrl, string apiVersion, string? apiKey, string providerName)
     {
         var endpoint = RequestUri(baseUrl, apiVersion, "/v1/responses");
-        return new OpenAiResponsesClient(ClientFor(baseUrl), endpoint, AuthenticationHeaders(endpoint, apiKey));
+        return new OpenAiResponsesClient(ClientFor(baseUrl), endpoint, AuthenticationHeaders(endpoint, apiKey), providerName);
     }
 
     private static string NormalizeBatchEndpoint(string? value) =>
@@ -1737,7 +1737,7 @@ public sealed class OpenAiCompatiblePlugin
         try
         {
             if (profile.TextApi == "responses")
-                return StripThinking(await CreateResponsesClient(profile.BaseUrl, profile.ApiVersion, apiKey).ProcessAsync(
+                return StripThinking(await CreateResponsesClient(profile.BaseUrl, profile.ApiVersion, apiKey, profile.DisplayName).ProcessAsync(
                     systemPrompt, userText, modelId, NullIfWhiteSpace(profile.ReasoningEffort), timeout.Token,
                     profile is { TemperatureMode: "custom", ReasoningEffort.Length: 0 } ? profile.Temperature : null));
 

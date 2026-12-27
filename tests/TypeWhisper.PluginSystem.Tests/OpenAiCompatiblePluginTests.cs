@@ -768,6 +768,41 @@ public sealed class OpenAiCompatiblePluginTests
     }
 
     [Theory]
+    [InlineData(false, """{"status":"failed","error":{"message":"Model failed: opaque\u002Dcredential"}}""", "Model failed")]
+    [InlineData(false, """{"error":{"message":"Model unavailable: opaque-credential"}}""", "Model unavailable")]
+    [InlineData(true, """{"output":[{"content":[{"type":"refusal","refusal":"Denied opaque-credential"}]}]}""", "Denied")]
+    public async Task ResponsesEndpoint_NamesTheProviderAndRedactsItsKey(bool useProfile, string json, string reason)
+    {
+        const string key = "opaque-credential";
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return ModelCatalogResponse("m1");
+            Assert.Equal("/v1/responses", request.RequestUri!.AbsolutePath);
+            Assert.Equal(key, request.Headers.Authorization?.Parameter);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
+        }));
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = key } };
+        host.SetSetting("baseUrl", "https://example.test");
+        host.SetSetting("textApi", "responses");
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+        ILlmProviderRole role = sut;
+        if (useProfile)
+        {
+            var item = ProfileItem("Work server", "https://work.test", apiKey: key, llmModel: "m1", textApi: "responses");
+            Assert.True((await sut.SetItemsAsync("profiles", [item])).IsSuccess);
+            role = Assert.Single(sut.AdditionalLlmProviders);
+        }
+
+        var failure = await Assert.ThrowsAsync<PluginRequestException>(() => ProcessTextOptionsAsync(role, streaming: true));
+        Assert.Contains(role.ProviderName, failure.Message);
+        Assert.Contains(reason, failure.Message);
+        Assert.DoesNotContain(key, failure.Message);
+        Assert.False(failure.IsTransient);
+    }
+
+    [Theory]
     [InlineData(false, "<think>plan</think> answer ", "answer")]
     [InlineData(true, "<think>plan</think> answer ", "answer")]
     [InlineData(false, "<think>plan</think>", null)]

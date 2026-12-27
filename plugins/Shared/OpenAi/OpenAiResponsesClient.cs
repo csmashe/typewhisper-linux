@@ -12,12 +12,18 @@ internal sealed class OpenAiResponsesClient
     private readonly HttpClient _httpClient;
     private readonly Uri _endpoint;
     private readonly IReadOnlyDictionary<string, string> _headers;
+    private readonly string _providerName;
 
-    public OpenAiResponsesClient(HttpClient httpClient, Uri endpoint, IReadOnlyDictionary<string, string> headers)
+    public OpenAiResponsesClient(
+        HttpClient httpClient,
+        Uri endpoint,
+        IReadOnlyDictionary<string, string> headers,
+        string providerName = "OpenAI")
     {
         _httpClient = httpClient;
         _endpoint = endpoint;
         _headers = headers;
+        _providerName = providerName;
     }
 
     // ReSharper disable once UnusedMember.Global -- used by the OpenAI plugin; this file is linked into both plugins.
@@ -43,7 +49,7 @@ internal sealed class OpenAiResponsesClient
 
         using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_httpClient, request, ct);
         var json = await response.Content.ReadAsStringAsync(ct);
-        return ParseResponse(json);
+        return ParseResponse(json, _providerName, request);
     }
 
     internal static Dictionary<string, JsonElement> CreateRequestBody(
@@ -88,62 +94,72 @@ internal sealed class OpenAiResponsesClient
         return body;
     }
 
-    internal static string ParseResponse(string json)
+    internal static string ParseResponse(string json, string providerName = "OpenAI", HttpRequestMessage? request = null)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
-        if (root.TryGetProperty("status", out var status)
-            && status.ValueKind == JsonValueKind.String
-            && status.GetString() is "failed" or "cancelled")
+
+        if (root.TryGetProperty("error", out var error) && error.ValueKind is JsonValueKind.Object or JsonValueKind.String)
         {
-            throw new PluginRequestException("OpenAI response did not complete.", PluginRequestFailureKind.OutputIncomplete);
+            var reason = error.ValueKind == JsonValueKind.String ? error.GetString() : ReadString(error, "message");
+            throw Failure("reported an error", reason);
         }
-        LlmResponseTruncationGuard.ThrowIfResponsesApiIncomplete(root, "OpenAI");
+        if (ReadString(root, "status") is "failed" or "cancelled")
+            throw Failure("response did not complete", null);
+        LlmResponseTruncationGuard.ThrowIfResponsesApiIncomplete(root, providerName);
 
-        if (root.TryGetProperty("output_text", out var outputText)
-            && outputText.ValueKind == JsonValueKind.String)
+        var directText = ReadString(root, "output_text")?.Trim();
+        var parts = new List<string>();
+        foreach (var part in ContentParts(root))
         {
-            var text = outputText.GetString()?.Trim();
-            if (!string.IsNullOrEmpty(text))
-                return text;
-        }
+            // A refusal must not be mistaken for empty output or hidden by partial text.
+            var type = ReadString(part, "type");
+            if (type == "refusal")
+                throw Failure("refused the request", ReadString(part, "refusal"));
+            if (!string.IsNullOrEmpty(directText) || type is not null and not "output_text" and not "text")
+                continue;
 
-        // ReSharper disable once InvertIf -- subjective nesting-style suggestion; kept as-is.
-        if (root.TryGetProperty("output", out var output)
-            && output.ValueKind == JsonValueKind.Array)
-        {
-            var parts = new List<string>();
-            foreach (var item in output.EnumerateArray())
-            {
-                if (!item.TryGetProperty("content", out var content)
-                    || content.ValueKind != JsonValueKind.Array)
-                {
-                    continue;
-                }
-
-                foreach (var contentItem in content.EnumerateArray())
-                {
-                    var type = contentItem.TryGetProperty("type", out var typeEl)
-                        ? typeEl.GetString()
-                        : null;
-                    if (type is not null and not "output_text" and not "text")
-                        continue;
-
-                    if (!contentItem.TryGetProperty("text", out var textEl))
-                        continue;
-                    if (textEl.ValueKind == JsonValueKind.Object
-                        && textEl.TryGetProperty("value", out var value))
-                        textEl = value;
-                    if (textEl.ValueKind == JsonValueKind.String && textEl.GetString() is { } text)
-                        parts.Add(text);
-                }
-            }
-
-            var joined = string.Concat(parts).Trim();
-            if (!string.IsNullOrEmpty(joined))
-                return joined;
+            if (!part.TryGetProperty("text", out var text))
+                continue;
+            if (text.ValueKind == JsonValueKind.Object && text.TryGetProperty("value", out var value))
+                text = value;
+            if (text.ValueKind == JsonValueKind.String && text.GetString() is { } content)
+                parts.Add(content);
         }
 
-        throw new PluginRequestException("Failed to parse OpenAI response text.", PluginRequestFailureKind.EmptyResponse);
+        var result = string.IsNullOrEmpty(directText) ? string.Concat(parts).Trim() : directText;
+        return result.Length > 0
+            ? result
+            : throw new PluginRequestException($"Failed to parse {providerName} response text.", PluginRequestFailureKind.EmptyResponse);
+
+        PluginRequestException Failure(string summary, string? reason)
+        {
+            var message = string.IsNullOrWhiteSpace(reason)
+                ? $"{providerName} {summary}."
+                : $"{providerName} {summary}: {reason}";
+            return new PluginRequestException(
+                OpenAiErrorMessage.Summarize(message, request), PluginRequestFailureKind.OutputIncomplete);
+        }
     }
+
+    private static IEnumerable<JsonElement> ContentParts(JsonElement root)
+    {
+        if (!root.TryGetProperty("output", out var output) || output.ValueKind != JsonValueKind.Array)
+            yield break;
+
+        foreach (var item in output.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("content", out var content)
+                || content.ValueKind != JsonValueKind.Array)
+                continue;
+
+            foreach (var part in content.EnumerateArray())
+                if (part.ValueKind == JsonValueKind.Object)
+                    yield return part;
+        }
+    }
+
+    private static string? ReadString(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value)
+        && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 }
