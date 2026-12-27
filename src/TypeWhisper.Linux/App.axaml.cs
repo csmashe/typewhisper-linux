@@ -1665,9 +1665,9 @@ public class App : Application
                 [],
                 async () =>
                 {
-                    _ = services.GetRequiredService<BundledPluginDeployer>();
+                    var deployer = services.GetRequiredService<BundledPluginDeployer>();
                     // Off the UI thread: a post-upgrade redeploy copies and fsyncs every bundled plugin.
-                    await Task.Run(BundledPluginDeployer.DeployIfMissing);
+                    await Task.Run(deployer.DeployIfMissing);
                     BootTrace.Stage("BundledPluginDeployer.DeployIfMissing");
                 },
                 Required: false
