@@ -3830,6 +3830,23 @@ public partial class OpenAiPluginTests
         Assert.True(doc.RootElement.GetProperty("stream").GetBoolean());
     }
 
+    [Theory]
+    [InlineData("gpt-4o", true, true)]
+    [InlineData("gpt-4o", false, false)]
+    [InlineData("gpt-5.5", true, false)]
+    [InlineData("", true, false)] // The default model uses the Responses API.
+    public async Task StreamsResponse_OnlyForChatCompletionsWithStreamingOn(
+        string model, bool streamResponses, bool expected)
+    {
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "sk-test" } };
+        host.SetSetting("streamResponses", streamResponses);
+        using var httpClient = new HttpClient(new CapturingHandler((_, _) => Task.FromResult(JsonResponse("{}"))));
+        var sut = new OpenAiPlugin(httpClient);
+        await sut.ActivateAsync(host);
+
+        Assert.Equal(expected, sut.StreamsResponse(model));
+    }
+
     [Fact]
     public async Task ProcessStreamingAsync_ToggleOff_YieldsSingleBulkChunk()
     {

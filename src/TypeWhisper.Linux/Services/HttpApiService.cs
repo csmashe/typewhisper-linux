@@ -214,6 +214,8 @@ public sealed partial class HttpApiService : IDisposable
         "Authorization, Content-Type, X-Language, X-Language-Hints, X-Task, X-Target-Language, "
         + "X-Response-Format, X-Prompt, X-Engine, X-Model, X-Apply-Corrections";
 
+    private const string UntranslatedSegmentsHeader = "X-Untranslated-Segments";
+
     private static readonly JsonSerializerOptions s_jsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -1603,6 +1605,7 @@ public sealed partial class HttpApiService : IDisposable
 
     private (int, string) HandleModels()
     {
+        var selectedModelId = _models.ResolveCurrentModelId(_settings.Current.SelectedModelId);
         var models = _models.PluginManager.TranscriptionEngines.SelectMany(engine =>
             engine.TranscriptionModels.Select(model =>
             {
@@ -1618,7 +1621,7 @@ public sealed partial class HttpApiService : IDisposable
                     // Null when the engine declares translation only engine-wide (see /v1/status).
                     supportsTranslation = model.SupportsTranslation,
                     downloaded = _models.IsDownloaded(id),
-                    selected = _settings.Current.SelectedModelId == id,
+                    selected = selectedModelId == id,
                     active = _models.ActiveModelId == id,
                     status = _models.IsDownloaded(id) ? "ready"
                         : engine.SupportsModelDownload ? "not_downloaded"
@@ -1772,7 +1775,7 @@ public sealed partial class HttpApiService : IDisposable
         }
 
         var id = ResolveRequestedModelId(engine, model)!;
-        if (_settings.Current.SelectedModelId == id)
+        if (_models.ResolveCurrentModelId(_settings.Current.SelectedModelId) == id)
         {
             return (409, Serialize(new { error = "The selected model cannot be deleted" }));
         }
@@ -2279,6 +2282,18 @@ public sealed partial class HttpApiService : IDisposable
         await using (lease)
         {
             var plugin = lease.Plugin;
+            // An engine may accept a model it doesn't list and run its default instead. Checked once
+            // selected, because other engines run an unlisted model as named.
+            if (!string.IsNullOrWhiteSpace(opts.Model)
+                && ModelManagerService.IsPluginModel(opts.Model)
+                && resolvedModelId is not null
+                && ModelManagerService.ParsePluginModelId(resolvedModelId).ModelId is var namedModel
+                && plugin.SelectedModelId != namedModel
+                && plugin.TranscriptionModels.All(candidate => candidate.Id != namedModel))
+            {
+                throw new HttpApiRequestException(404, $"Unknown model: {opts.Model}");
+            }
+
             // Not ignored like dictation's global setting: an explicit task gets refused. Checked
             // here because the engine flag reflects the requested model only once leased.
             if (opts.Task == TranscriptionTask.Translate && !CanTranslate(plugin))
@@ -2385,6 +2400,7 @@ public sealed partial class HttpApiService : IDisposable
         );
 
         var finalText = processed.Text;
+        string? untranslatedSegments = null;
         var sourceLanguage = result.DetectedLanguage ?? configuredLanguage ?? "en";
         var outputLanguage = !string.IsNullOrWhiteSpace(opts.TargetLanguage)
             && sourceLanguage != opts.TargetLanguage
@@ -2403,12 +2419,27 @@ public sealed partial class HttpApiService : IDisposable
         {
             try
             {
-                finalText = await _translation.TranslateAsync(
-                    finalText,
-                    sourceLanguage,
-                    opts.TargetLanguage,
-                    ct: ct
-                );
+                var fullTextTranslated = false;
+                // Subtitles are built from the segments alone.
+                if (opts.ResponseFormat is not ("srt" or "vtt"))
+                {
+                    try
+                    {
+                        finalText = await _translation.TranslateAsync(
+                            finalText,
+                            sourceLanguage,
+                            opts.TargetLanguage,
+                            ct: ct
+                        );
+                        fullTextTranslated = true;
+                    }
+                    catch (UnusableTranslationException)
+                        when (opts.ResponseFormat == "verbose_json" && responseSegments.Count > 0)
+                    {
+                        // The translated segments supply the text below.
+                    }
+                }
+
                 // The API translates after the pipeline, so respell the translated text here —
                 // but only when the translator actually ran: it returns the input untouched when
                 // source and target are equal, and that text already carries the dictionary's
@@ -2442,10 +2473,28 @@ public sealed partial class HttpApiService : IDisposable
                             opts.TargetLanguage,
                             ct: ct
                         );
+                        var untranslated = Enumerable.Range(0, translated.Count)
+                            .Where(index => translated[index] is null).ToList();
+                        if (untranslated.Count > 0)
+                        {
+                            // One short segment must not fail a whole file, but nothing translated is a failure.
+                            if (!fullTextTranslated && translated.All(string.IsNullOrWhiteSpace))
+                            {
+                                throw new UnusableTranslationException(sourceLanguage, opts.TargetLanguage);
+                            }
+
+                            untranslatedSegments = string.Join(',', untranslated);
+                        }
+
                         responseSegments = responseSegments.Select((segment, index) =>
                         {
+                            if (translated[index] is not { } translatedText)
+                            {
+                                return segment;
+                            }
+
                             var text = EnglishOutputNormalizationService.NormalizeText(
-                                translated[index],
+                                translatedText,
                                 settings.EnglishOutputVariant,
                                 effectiveTask,
                                 result.DetectedLanguage,
@@ -2464,6 +2513,10 @@ public sealed partial class HttpApiService : IDisposable
                             );
                             return segment with { Text = text };
                         }).ToList();
+                        if (!fullTextTranslated)
+                        {
+                            finalText = string.Join(' ', responseSegments.Select(segment => segment.Text.Trim()));
+                        }
                     }
                 }
             }
@@ -2513,12 +2566,14 @@ public sealed partial class HttpApiService : IDisposable
 
             return opts.ResponseFormat == "srt"
                 ? new HttpApiResponse(200, SubtitleExporter.ToSrt(subtitles), "application/x-subrip; charset=utf-8")
-                : new HttpApiResponse(200, SubtitleExporter.ToWebVtt(subtitles), "text/vtt; charset=utf-8");
+                    { UntranslatedSegments = untranslatedSegments }
+                : new HttpApiResponse(200, SubtitleExporter.ToWebVtt(subtitles), "text/vtt; charset=utf-8")
+                    { UntranslatedSegments = untranslatedSegments };
         }
 
         if (opts.ResponseFormat.Equals("verbose_json", StringComparison.OrdinalIgnoreCase))
         {
-            return (
+            return new HttpApiResponse(
                 200,
                 Serialize(
                     new
@@ -2538,7 +2593,7 @@ public sealed partial class HttpApiService : IDisposable
                         }),
                     }
                 )
-            );
+            ) { UntranslatedSegments = untranslatedSegments };
         }
 
         return (
@@ -2567,9 +2622,15 @@ public sealed partial class HttpApiService : IDisposable
             ? parsedOffset
             : 0;
 
+        var (matches, fileProblem) = _history.SearchWithStatus(query);
+        if (fileProblem is { IsUnreadable: true })
+        {
+            return (503, Serialize(new { error = "The History file could not be read" }));
+        }
+
         // Failed records exist so the History UI can offer a retry; they carry no usable text, so
         // the API sees only successes — the same rule the exports and TotalRecords follow.
-        var records = (string.IsNullOrWhiteSpace(query) ? _history.Records : _history.Search(query))
+        var records = matches
             .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
             .ToArray();
 
@@ -2590,6 +2651,14 @@ public sealed partial class HttpApiService : IDisposable
                 profile = record.ProfileName,
                 words = record.WordCount,
             });
+
+        // ReSharper disable once InvertIf -- the warning is the special case; the normal answer stays last.
+        if (fileProblem is not null)
+        {
+            const string warning =
+                "The History file was damaged and set aside, so earlier entries are missing. See the History page.";
+            return (200, Serialize(new { total = records.Length, offset, limit, records = paged, warning }));
+        }
 
         return (
             200,
@@ -3170,14 +3239,14 @@ public sealed partial class HttpApiService : IDisposable
         );
     }
 
-    private string? ResolveRequestedModelId(string? requestedEngine, string? requestedModel)
+    internal string? ResolveRequestedModelId(string? requestedEngine, string? requestedModel)
     {
         if (
             !string.IsNullOrWhiteSpace(requestedModel)
             && ModelManagerService.IsPluginModel(requestedModel)
         )
         {
-            return requestedModel;
+            return _models.ResolveCurrentModelId(requestedModel);
         }
 
         if (!string.IsNullOrWhiteSpace(requestedEngine))
@@ -3202,10 +3271,11 @@ public sealed partial class HttpApiService : IDisposable
             var model = string.IsNullOrWhiteSpace(requestedModel)
                 ? engine.SelectedModelId ?? (engine.TranscriptionModels.Count > 0 ? engine.TranscriptionModels[0] : null)?.Id
                 : requestedModel;
-            if (
-                string.IsNullOrWhiteSpace(model)
-                || engine.TranscriptionModels.All(candidate => candidate.Id != model)
-            )
+            // A retired ID resolves to its current model.
+            var current = string.IsNullOrWhiteSpace(model)
+                ? null
+                : ModelManagerService.FindTranscriptionModel(engine.TranscriptionModels, model);
+            if (current is null)
             {
                 throw new HttpApiRequestException(
                     404,
@@ -3213,22 +3283,19 @@ public sealed partial class HttpApiService : IDisposable
                 );
             }
 
-            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), model);
+            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), current.Id);
         }
 
         if (string.IsNullOrWhiteSpace(requestedModel))
         {
-            return _settings.Current.SelectedModelId;
+            return _models.ResolveCurrentModelId(_settings.Current.SelectedModelId);
         }
 
         // A bare model id is no longer globally unique: multiple engines/profiles
         // can advertise the same id. Don't silently route to the first match —
         // require the caller to disambiguate with an explicit engine.
-        var matches = _models
-            .PluginManager.TranscriptionEngines.Where(candidate =>
-                candidate.TranscriptionModels.Any(model => model.Id == requestedModel)
-            )
-            .ToList();
+        var matches = ModelManagerService.FindTranscriptionModels(_models.PluginManager.TranscriptionEngines, requestedModel);
+
         return matches.Count switch
         {
             0 => throw new HttpApiRequestException(404, $"Unknown model: {requestedModel}"),
@@ -3237,7 +3304,7 @@ public sealed partial class HttpApiService : IDisposable
                 $"Ambiguous model '{requestedModel}': provided by multiple engines. "
                     + "Specify the engine explicitly or use the full plugin-qualified model id."
             ),
-            _ => ModelManagerService.GetPluginModelId(matches[0].GetTranscriptionSelectionId(), requestedModel),
+            _ => ModelManagerService.GetPluginModelId(matches[0].Engine.GetTranscriptionSelectionId(), matches[0].Model.Id),
         };
     }
 
@@ -3265,6 +3332,12 @@ public sealed partial class HttpApiService : IDisposable
         {
             response.Headers["Access-Control-Allow-Origin"] = origin;
             response.Headers["Access-Control-Allow-Headers"] = AllowedCorsHeaders;
+            response.Headers["Access-Control-Expose-Headers"] = UntranslatedSegmentsHeader;
+        }
+
+        if (apiResponse.UntranslatedSegments is not null)
+        {
+            response.Headers[UntranslatedSegmentsHeader] = apiResponse.UntranslatedSegments;
         }
 
         var bytes = Encoding.UTF8.GetBytes(apiResponse.Body);
@@ -3301,7 +3374,9 @@ public sealed partial class HttpApiService : IDisposable
 
     // The model's declaration wins, so an unconfigured engine reports that, not a refusal.
     private static bool CanTranslate(ITranscriptionEngineRole plugin) =>
-        plugin.TranscriptionModels.FirstOrDefault(model => model.Id == plugin.SelectedModelId)?.SupportsTranslation
+        (plugin.SelectedModelId is { } selected
+            ? ModelManagerService.FindTranscriptionModel(plugin.TranscriptionModels, selected)
+            : null)?.SupportsTranslation
         ?? plugin.SupportsTranslation;
 
     private static string Serialize<T>(T value)

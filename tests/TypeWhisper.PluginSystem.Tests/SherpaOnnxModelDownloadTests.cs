@@ -48,6 +48,7 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
                 "canary-180m-flash",
                 "qwen3-asr-0.6b",
                 "qwen3-asr-1.7b",
+                "rumble-2-flash",
             ],
             models.Select(m => m.Id)
         );
