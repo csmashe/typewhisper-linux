@@ -617,7 +617,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
 
         if (!run.QueuedFiles.TryGetValue(filePath, out var pending) || pending.Version != current)
         {
-            run.QueuedFiles[filePath] = new PendingFile(current, now);
+            run.QueuedFiles[filePath] = new PendingFile(current, Stopwatch.GetTimestamp());
             return false;
         }
 
@@ -630,7 +630,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         var writers = CheckWriters(filePath);
         if (writers.State is WatchFolderWriterState.Writing)
         {
-            run.QueuedFiles[filePath] = pending with { QuietSince = now };
+            run.QueuedFiles[filePath] = pending with { QuietSince = Stopwatch.GetTimestamp() };
             return false;
         }
 

@@ -1917,6 +1917,47 @@ public sealed class WatchFolderServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ProcessQueue_WhenThePassIsDelayed_StartsTheQuietTimeWhenTheChangeIsSeen()
+    {
+        var (watchPath, options) = CreateDeletingFolder("delayed-pass");
+        var openPath = Path.Join(watchPath, "a-open.wav");
+        var changedPath = Path.Join(watchPath, "b-changed.wav");
+        File.WriteAllBytes(openPath, [1]);
+        File.WriteAllBytes(changedPath, [1]);
+        var quietTime = TimeSpan.FromSeconds(1);
+        var seenAt = 0L;
+        var waits = new ConcurrentDictionary<string, TimeSpan>();
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "delayed-pass-data"))
+        {
+            QuietTime = quietTime,
+            CheckWriters = CheckWriters,
+        };
+        var heard = new HeardFiles(service);
+        service.Start(options, heard.HearAsync);
+
+        await heard.WaitForProcessedAsync(2);
+
+        Assert.Equal([("a-open.wav", 1L), ("b-changed.wav", 2L)], heard.Files);
+        Assert.All(waits, wait => Assert.True(wait.Value >= quietTime, $"{wait}"));
+        return;
+
+        WatchFolderWriterCheck CheckWriters(string path)
+        {
+            if (seenAt == 0)
+            {
+                // Longer than the quiet time, so a reset to the start of the pass is already over.
+                Thread.Sleep(quietTime * 2);
+                File.WriteAllBytes(changedPath, [1, 2]);
+                seenAt = Stopwatch.GetTimestamp();
+                return new WatchFolderWriterCheck(WatchFolderWriterState.Writing, null);
+            }
+
+            waits.TryAdd(Path.GetFileName(path), Stopwatch.GetElapsedTime(seenAt));
+            return WatchFolderSourceFile.CheckWriters(path);
+        }
+    }
+
+    [Fact]
     public async Task ProcessFile_WhenWritersCannotBeSeen_WaitsLongerAndKeepsTheSource()
     {
         var (watchPath, options) = CreateDeletingFolder("unknown-writer");
