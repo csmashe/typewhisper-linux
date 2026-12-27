@@ -2418,11 +2418,15 @@ public sealed partial class DictationOrchestrator : IDisposable
             && _models.GetTranslationRejection(effectiveModelId) is { } translationRejection)
         {
             Trace.WriteLine($"[Dictation] Model '{effectiveModelId}' cannot translate; transcription refused.");
-            AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
+            var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
                 translationRejection, _models.GetTranscriptionPlugin(effectiveModelId)?.ProviderId ?? "unknown",
                 effectiveModelId);
             ReportStatus(context, translationRejection);
             ShowFeedback(context, translationRejection, true);
+            if (!savedToHistory)
+            {
+                ShowHistorySaveFailure(context);
+            }
             PublishSessionTerminal(context.SessionId, "failed", translationRejection);
             return;
         }
@@ -2452,7 +2456,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         catch (Exception ex)
         {
             CaptureDiagnostic(ex, "dictation.model-load", modelId: effectiveModelId);
-            AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
+            var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
                 ex.Message, _models.ActiveTranscriptionPlugin?.ProviderId ?? "unknown", effectiveModelId);
             var safeMessage = SanitizeForDisplay(ex.Message, rawText, finalText, failurePrompt,
                 context.StreamingFinalText, context.RecoveredPartialPreview);
@@ -2465,6 +2469,10 @@ public sealed partial class DictationOrchestrator : IDisposable
             );
             ReportStatus(context, Localization.Loc.Instance.GetString("Overlay.ModelLoadFailedWithReason", safeMessage));
             ShowFeedback(context, Localization.Loc.Instance["Overlay.ModelLoadFailed"], true);
+            if (!savedToHistory)
+            {
+                ShowHistorySaveFailure(context);
+            }
             PublishSessionTerminal(context.SessionId, "failed", safeMessage);
             return;
         }
@@ -2603,7 +2611,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             {
                 transcribeOperation?.Finish(DiagnosticsOutcome.Failed);
                 CaptureDiagnostic(ex, "dictation.transcribe", engineProviderId, engineModelId);
-                AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
+                var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
                     LanguageSelectionUiMessage.From(ex), engineProviderId, engineModelId);
                 var userMessage = SanitizeForDisplay(LanguageSelectionUiMessage.From(ex), rawText, finalText, failurePrompt, context.StreamingFinalText, context.RecoveredPartialPreview);
                 var diagnosticMessage = TraceTranscriptionFailure(ex, context, rawText, finalText, failurePrompt);
@@ -2624,6 +2632,10 @@ public sealed partial class DictationOrchestrator : IDisposable
                     () => _speechFeedback.BeginAnnounceError(userMessage)
                 );
                 ShowFeedback(context, failureMessage, true);
+                if (!savedToHistory)
+                {
+                    ShowHistorySaveFailure(context);
+                }
                 PublishSessionTerminal(context.SessionId, "failed", userMessage);
                 return;
             }
@@ -3260,7 +3272,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         {
             CaptureDiagnostic(ex, "dictation.post-process", engineProviderId, engineModelId);
             _telemetry.Finish(context.SessionId, "failed");
-            AddFailedHistoryRecord(context, wavPath, duration, rawText ?? "", TranscriptionRecordStatus.ProcessingFailed,
+            var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, rawText ?? "", TranscriptionRecordStatus.ProcessingFailed,
                 ex.Message, engineProviderId, engineModelId, failurePrompt);
             // Failures before TranscriptionCompletedEvent fires (post-processing,
             // voice-command parsing) surface as transcription failures.
@@ -3282,6 +3294,10 @@ public sealed partial class DictationOrchestrator : IDisposable
                 ? safeMessage
                 : Localization.Loc.Instance["Overlay.TranscriptionFailed"];
             ShowFeedback(context, feedbackText, true);
+            if (!savedToHistory)
+            {
+                ShowHistorySaveFailure(context);
+            }
             PublishSessionTerminal(context.SessionId, "failed", safeMessage);
         }
         catch (Exception ex)
@@ -3394,7 +3410,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                         }
                     );
                 },
-                token
+                token,
+                retryBudget
             );
             _models.PluginManager.EventBus.Publish(
                 new LlmResponseTokenEvent
@@ -3427,11 +3444,18 @@ public sealed partial class DictationOrchestrator : IDisposable
         IAsyncEnumerable<string> source,
         Func<Task<string>> runBatch,
         Action<string> onAccumulated,
-        CancellationToken token
+        CancellationToken token,
+        LlmRequestRetryBudget? retryBudget = null
     )
     {
         var pump = new LlmStreamPump(onAccumulated);
         var streamed = await pump.RunAsync(source, token);
+        if (retryBudget is { RequestStreamed: false })
+        {
+            pump.ThrowIfFaulted();
+            return new PromptActionStreamOutcome(streamed, false);
+        }
+
         pump.ThrowIfNonRetryableFault();
 
         // Once output has started, restarting as batch could duplicate work. Before the
@@ -3891,12 +3915,13 @@ public sealed partial class DictationOrchestrator : IDisposable
         var typingFailed = false;
         var typedAnything = false;
         var streamFaulted = false;
+        var retryBudget = new LlmRequestRetryBudget();
 
         try
         {
             await foreach (var delta in _promptProcessing
                                .ProcessStreamingAsync(action, input, capture, token, wrapInput,
-                                   memorySourceId: memorySourceId))
+                                   retryBudget, memorySourceId))
             {
                 if (string.IsNullOrEmpty(delta))
                 {
@@ -3927,6 +3952,11 @@ public sealed partial class DictationOrchestrator : IDisposable
             // onFirstType post-cancel (it hides the overlay and refocuses the target window).
             throw;
         }
+        catch (Exception) when (!retryBudget.RequestStreamed && !token.IsCancellationRequested)
+        {
+            // The batch retry would send the same request again.
+            throw;
+        }
         catch (Exception ex)
         {
             // Key recovery off whether anything was actually TYPED, not merely accumulated: a short
@@ -3945,7 +3975,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         // Streaming completed but yielded nothing (proxy EOF / empty 200) — the batch endpoint may
         // still return the result, mirroring the prompt-action path's !ReceivedAnyChunk fallback. An
         // empty batch here is a genuine NoResult, not a fault, so don't mark the stream faulted.
-        if (!typedAnything && !streamFaulted && accumulated.Length == 0)
+        if (!typedAnything && !streamFaulted && accumulated.Length == 0 && retryBudget.RequestStreamed)
         {
             await TryBatchFallbackAsync();
         }
@@ -4875,9 +4905,9 @@ public sealed partial class DictationOrchestrator : IDisposable
             {
                 Trace.WriteLine($"[Command] RecordTranscription failed: {ex.Message}");
             }
-            if (_settings.Current.SaveToHistoryEnabled)
+            if (_settings.Current.SaveToHistoryEnabled && !TrySaveHistoryRecord(record, wavPath))
             {
-                _history.AddRecord(record);
+                ShowHistorySaveFailure(context);
             }
         }
         catch (Exception ex)
@@ -4963,9 +4993,9 @@ public sealed partial class DictationOrchestrator : IDisposable
             {
                 Trace.WriteLine($"[Dictation] RecordTranscription failed: {ex.Message}");
             }
-            if (_settings.Current.SaveToHistoryEnabled)
+            if (_settings.Current.SaveToHistoryEnabled && !TrySaveHistoryRecord(record, wavPath))
             {
-                _history.AddRecord(record);
+                ShowHistorySaveFailure(context);
             }
         }
         catch (Exception ex)

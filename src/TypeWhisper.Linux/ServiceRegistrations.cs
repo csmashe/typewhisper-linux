@@ -76,7 +76,8 @@ internal static class ServiceRegistrations
         services.AddSingleton<IHistoryService>(
             new HistoryService(
                 Path.Join(dataPath, "history.json"),
-                TypeWhisperEnvironment.AudioPath
+                TypeWhisperEnvironment.AudioPath,
+                errorLog
             )
         );
         services.AddSingleton<RecentTranscriptionStore>();

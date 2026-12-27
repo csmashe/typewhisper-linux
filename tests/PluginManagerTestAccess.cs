@@ -35,6 +35,12 @@ internal static class PluginManagerTestAccess
         SetField(pluginManager, "_allPlugins", plugins.ToList());
         SetField(pluginManager, "_activatedPlugins", new HashSet<string>(activatedIds));
         // Tell listeners such as the Plugins page, without rebuilding the seeded capability lists.
+        RaisePluginStateChanged(pluginManager);
+    }
+
+    // ReSharper disable once MemberCanBePrivate.Global -- used from the UI tests.
+    public static void RaisePluginStateChanged(PluginManager pluginManager)
+    {
         var handler = (EventHandler?)typeof(PluginManager)
             .GetField(nameof(PluginManager.PluginStateChanged), BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(pluginManager);
