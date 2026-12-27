@@ -365,8 +365,10 @@ public sealed partial class DictationOrchestrator
                 var selection = LanguageSelectionResolver.ResolvePrimary(languageHints);
                 var translate = ResolveTranscriptionTask(context) == "translate";
                 var modelId = profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId;
-                if (translate && _models.GetTranslationRejection(modelId) is { } translationRejection)
-                    throw new InvalidOperationException(translationRejection);
+                var rejection = _models.GetDisabledSpeechPlugin(modelId)?.Message
+                    ?? (translate ? _models.GetTranslationRejection(modelId) : null);
+                if (rejection is not null)
+                    throw new InvalidOperationException(rejection);
                 PluginTranscriptionResult result;
                 bool supportsTranslation;
                 await using (var lease = await _models.AcquireTranscriptionAsync(modelId, cancellationToken: ct))

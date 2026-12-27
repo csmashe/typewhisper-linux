@@ -564,6 +564,7 @@
   "Dictation.StatusReady": "Bereit",
   "Dictation.StatusRecording": "Aufnahme… drücken Sie den Hotkey erneut zum Stoppen.",
   "Dictation.StatusStopped": "Gestoppt. Wird verarbeitet…",
+  "Dictation.SpeechPluginDisabled": "{0} ist deaktiviert. Unter „Plugins“ einschalten.",
   "Dictation.TranslationUnsupported": "{0} kann nicht ins Englische übersetzen. Wählen Sie ein Modell mit Übersetzungsunterstützung oder stellen Sie die Aufgabe auf Transkribieren.",
   "Translation.JapaneseNeedsLlm": "Für die Übersetzung ins Japanische ist ein LLM-Anbieter nötig. Richten Sie unter Plugins einen ein oder wählen Sie eine andere Zielsprache.",
   "Dictation.StrategyClipboardPaste": "Aus Zwischenablage einfügen",

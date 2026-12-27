@@ -247,6 +247,41 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             : modelId;
     }
 
+    internal sealed record DisabledSpeechPlugin(string Id, string Name, string Model)
+    {
+        public string Message => Localization.Loc.Instance.GetString("Dictation.SpeechPluginDisabled", Name);
+    }
+
+    // An inactive engine may still be starting or have failed activation. Only
+    // direct the user to the switch when the installed plugin is actually off.
+    internal DisabledSpeechPlugin? GetDisabledSpeechPlugin(string? modelId)
+    {
+        if (modelId is null || !IsPluginModel(modelId) || modelId.IndexOf(':', "plugin:".Length) < 0)
+            return null;
+
+        var (id, model) = ParsePluginModelId(modelId);
+        if (PluginManager.GetPlugin(id) is not { Instance: ITranscriptionEnginePlugin } plugin
+            || PluginManager.IsEnabledOrActivating(id)
+            || _settings.Current.PluginEnabledState.GetValueOrDefault(id, PluginManager.IsEnabledByDefault(plugin))
+            || GetTranscriptionPlugin(modelId) is not null)
+            return null;
+
+        // Match the Plugins page, including its fallback for third-party packages.
+        var name = plugin.Manifest.Name;
+        try
+        {
+            var localized = new PluginLocalization(plugin.PluginDirectory).GetString("Manifest.Name");
+            if (localized != "Manifest.Name" && !string.IsNullOrWhiteSpace(localized))
+                name = localized;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The package directory may disappear between discovery and dictation.
+        }
+
+        return new DisabledSpeechPlugin(id, name, model);
+    }
+
     /// <summary>
     ///     The localized refusal for a translate task on <paramref name="modelId" />, or null when
     ///     it may run. Only a model that declares it cannot translate is refused; undeclared

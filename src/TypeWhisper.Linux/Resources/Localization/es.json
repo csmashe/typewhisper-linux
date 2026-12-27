@@ -564,6 +564,7 @@
   "Dictation.StatusReady": "Listo",
   "Dictation.StatusRecording": "Grabando… pulsa el atajo de teclado de nuevo para detener.",
   "Dictation.StatusStopped": "Detenido. Procesando…",
+  "Dictation.SpeechPluginDisabled": "{0} está desactivado. Actívalo en Plugins.",
   "Dictation.TranslationUnsupported": "{0} no puede traducir al inglés. Elige un modelo que admita traducción o cambia la tarea a transcribir.",
   "Translation.JapaneseNeedsLlm": "Traducir al japonés requiere un proveedor de LLM. Configura uno en Plugins o elige otro idioma de destino.",
   "Dictation.StrategyClipboardPaste": "Pegar desde el portapapeles",

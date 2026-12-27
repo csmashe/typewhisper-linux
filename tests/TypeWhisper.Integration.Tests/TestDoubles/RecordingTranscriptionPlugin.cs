@@ -36,7 +36,7 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
 
     internal IReadOnlyList<string?> ReceivedLanguages => [.. _receivedLanguages];
 
-    public string PluginId => Id;
+    public string PluginId { get; init; } = Id;
     public string PluginName => "Integration scripted transcription";
     public string PluginVersion => "1.0.0";
     public string ProviderId { get; set; } = Id;
@@ -73,10 +73,9 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
         ));
     }
 
-    public Task ActivateAsync(IPluginHostServices host)
-    {
-        return Task.CompletedTask;
-    }
+    internal Func<Task>? OnActivate { get; set; }
+
+    public Task ActivateAsync(IPluginHostServices host) => OnActivate?.Invoke() ?? Task.CompletedTask;
 
     public Task DeactivateAsync()
     {

@@ -564,6 +564,7 @@
   "Dictation.StatusReady": "準備完了",
   "Dictation.StatusRecording": "録音中… もう一度ショートカットを押すと停止します。",
   "Dictation.StatusStopped": "停止しました。処理中…",
+  "Dictation.SpeechPluginDisabled": "{0} は無効です。「プラグイン」で有効にしてください。",
   "Dictation.TranslationUnsupported": "{0}は英語に翻訳できません。翻訳に対応したモデルを選択するか、タスクを文字起こしに設定してください。",
   "Translation.JapaneseNeedsLlm": "日本語への翻訳にはLLMプロバイダーが必要です。「プラグイン」で設定するか、別の翻訳先言語を選択してください。",
   "Dictation.StrategyClipboardPaste": "クリップボードから貼り付け",

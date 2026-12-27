@@ -564,6 +564,7 @@
   "Dictation.StatusReady": "Готово",
   "Dictation.StatusRecording": "Запись… нажмите горячую клавишу ещё раз, чтобы остановить.",
   "Dictation.StatusStopped": "Остановлено. Обработка…",
+  "Dictation.SpeechPluginDisabled": "{0} отключён. Включите его в разделе «Плагины».",
   "Dictation.TranslationUnsupported": "{0} не умеет переводить на английский. Выберите модель с поддержкой перевода или переключите задачу на транскрибирование.",
   "Translation.JapaneseNeedsLlm": "Для перевода на японский нужен LLM-провайдер. Настройте его в разделе «Плагины» или выберите другой язык перевода.",
   "Dictation.StrategyClipboardPaste": "Вставка из буфера обмена",
