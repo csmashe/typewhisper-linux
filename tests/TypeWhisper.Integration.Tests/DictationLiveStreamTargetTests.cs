@@ -74,6 +74,28 @@ public sealed class DictationLiveStreamTargetTests
             Assert.Equal(0, other.TranscriptionCount);
         });
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task ProfileWithRetiredModelId_StreamsToTheCurrentModel() =>
+        BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync(loaded: s_defaultModel);
+            var other = AddOtherEngine(fixture, streams: true);
+            other.TranscriptionModels =
+                [new PluginModelInfo(RecordingTranscriptionPlugin.ModelId, "Other") { FormerIds = ["retired"] }];
+            AddProfile(fixture, s_appProfile with
+            {
+                TranscriptionModelOverride = ModelManagerService.GetPluginModelId(OtherEngineId, "retired"),
+            });
+
+            var result = await DictateAsync(fixture, waitFor: other.StreamingSession!.FirstAudio.Task);
+
+            Assert.Equal("Other stream.", result.Text);
+            Assert.Empty(fixture.Plugin.StreamingSession!.ReceivedAudio);
+            Assert.Equal(32_000, other.StreamingSession.ReceivedAudio.Length);
+            Assert.Equal(0, other.TranscriptionCount);
+        });
+
     // The engine left behind by a profile, an API request or the File transcription page.
     [Fact]
     [Trait("Category", "Integration")]

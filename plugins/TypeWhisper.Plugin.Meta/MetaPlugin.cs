@@ -282,6 +282,8 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
                 .ToList()
             : s_fallbackLlmModels;
 
+    public bool StreamsResponse(string model) => false;
+
     public async Task<string> ProcessAsync(
         string systemPrompt,
         string userText,

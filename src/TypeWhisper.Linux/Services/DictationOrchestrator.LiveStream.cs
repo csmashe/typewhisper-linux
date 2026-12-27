@@ -24,7 +24,7 @@ public sealed partial class DictationOrchestrator
             return;
         }
 
-        if (target.ModelId is { } modelId)
+        if (_models.ResolveCurrentModelId(target.ModelId) is { } modelId)
         {
             if (_models.IsActiveAndSelected(modelId, out _))
             {
@@ -56,7 +56,7 @@ public sealed partial class DictationOrchestrator
         try
         {
             if (
-                await target.Decided.ConfigureAwait(false) is { } modelId
+                _models.ResolveCurrentModelId(await target.Decided.ConfigureAwait(false)) is { } modelId
                 && !DictationLiveTarget.Translates(target.Profile, settings)
                 && _audio.IsRecordingOwnedBy(captureSession)
                 && await EnsureSelectedForLiveStreamAsync(modelId).ConfigureAwait(false)
@@ -125,7 +125,7 @@ public sealed partial class DictationOrchestrator
 
         // The engine reads its selected model itself, so even a switch and back while it connects counts.
         bool MayStream() =>
-            target.ModelId == modelId
+            _models.ResolveCurrentModelId(target.ModelId) == modelId
             && !DictationLiveTarget.Translates(target.Profile, _settings.Current)
             && plugin.SelectedModelId == engineModelId
             && _models.EngineSelectionChanges == selectionChanges;

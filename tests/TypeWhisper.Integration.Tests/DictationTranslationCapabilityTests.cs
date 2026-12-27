@@ -56,6 +56,46 @@ public sealed class DictationTranslationCapabilityTests
             Assert.Equal([true], fixture.Plugin.ReceivedTranslations);
         });
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Integration")]
+    public Task RefusedDictation_IsRecordedUnderTheCurrentModelForASavedFormerId(bool fromProfile) =>
+        BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture();
+            fixture.Plugin.SupportsTranslation = false;
+            fixture.Plugin.TranscriptionModels =
+            [
+                new PluginModelInfo(RecordingTranscriptionPlugin.ModelId, "Scripted model")
+                {
+                    SupportsTranslation = false,
+                    FormerIds = ["retired-model"],
+                },
+            ];
+            var formerId = ModelManagerService.GetPluginModelId(RecordingTranscriptionPlugin.Id, "retired-model");
+            fixture.Settings.Update(current => current with
+            {
+                TranscriptionTask = "translate",
+                SelectedModelId = fromProfile ? current.SelectedModelId : formerId,
+            });
+            if (fromProfile)
+            {
+                fixture.Provider.GetRequiredService<IProfileService>().AddProfile(
+                    new Profile { Id = "p", Name = "P", IsEnabled = true, TranscriptionModelOverride = formerId });
+            }
+
+            var sessionId = await BoundedTest.WaitAsync(fixture.Orchestrator.StartAsync());
+            fixture.FeedNonSilentAudio();
+            var resultTask = fixture.WaitForResultAsync(sessionId);
+            await BoundedTest.WaitAsync(fixture.Orchestrator.StopAsync());
+            Assert.Equal("failed", (await BoundedTest.WaitAsync(resultTask)).Status);
+
+            Assert.Equal(
+                ModelManagerService.GetPluginModelId(RecordingTranscriptionPlugin.Id, RecordingTranscriptionPlugin.ModelId),
+                Assert.Single(fixture.History.Records).ModelUsed);
+        });
+
     [Fact]
     [Trait("Category", "Integration")]
     public Task ForcedProfileTranslateOnModelThatCannotTranslate_RefusesBeforeCapture() =>
