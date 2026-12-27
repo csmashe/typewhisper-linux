@@ -742,8 +742,8 @@ public partial class HistorySectionViewModel : ObservableObject
         }
     }
 
-    // Rebuilding the list takes the focus from an entry, so it only happens when entries came or went, and not during
-    // an edit, whose end runs this again.
+    // Rebuilding the list takes the focus from an entry, so it only happens when entries came, went or changed
+    // order, and not during an edit, whose end runs this again.
     private void RefreshSearchResults()
     {
         _refreshAfterEdit = false;
@@ -758,8 +758,7 @@ public partial class HistorySectionViewModel : ObservableObject
             return;
         }
 
-        if (GetVisibleRecords().Select(record => record.Id).ToHashSet(StringComparer.Ordinal)
-            .SetEquals(_filtered.Select(record => record.Id)))
+        if (GetVisibleRecords().Select(record => record.Id).SequenceEqual(_filtered.Select(record => record.Id)))
         {
             return;
         }

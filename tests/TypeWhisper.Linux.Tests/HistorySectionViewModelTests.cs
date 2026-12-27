@@ -860,6 +860,8 @@ public sealed class HistorySectionViewModelTests : IDisposable
 
             Assert.Equal(order, ShownIds(sut));
             await indexCatchesUp();
+            // The longer text ranks below the others.
+            order = [newer.Id, older.Id, edited.Id];
             Assert.Equal(order, ShownIds(sut));
 
             // Text that no longer matches leaves once the index has it.
@@ -921,15 +923,51 @@ public sealed class HistorySectionViewModelTests : IDisposable
     {
         var history = CreateHistoryService();
         history.AddRecord(CreateRecord("The walrus sang near the harbour"));
+        history.AddRecord(CreateRecord("The walrus sang near the harbour"));
         await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
         {
             sut.SearchQuery = "harbour walrus";
             var group = Assert.Single(sut.Groups);
+            Assert.Equal(2, group.Entries.Count);
 
             history.AddRecord(CreateRecord("Weather report"));
             await indexCatchesUp();
 
             Assert.Same(group, Assert.Single(sut.Groups));
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OpenSearch_RanksTheSameEntriesOnceTheIndexHasThemAndNoEditIsOpen(bool editing)
+    {
+        var history = CreateHistoryService();
+        var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var focused = CreateRecord("Budget, budget, budget.", timestamp: start);
+        var mention = CreateRecord(
+            "The report mentions the budget once among many other words about rain and wind.",
+            timestamp: start.AddMinutes(1)
+        );
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            history.AddRecord(focused);
+            history.AddRecord(mention);
+            sut.SearchQuery = "budget";
+            Assert.Equal([mention.Id, focused.Id], ShownIds(sut));
+
+            if (editing)
+            {
+                var row = sut.Groups[0].Entries[0];
+                row.StartEditCommand.Execute(null);
+                await indexCatchesUp();
+                Assert.Equal([mention.Id, focused.Id], ShownIds(sut));
+                row.CancelEditCommand.Execute(null);
+            }
+
+            await indexCatchesUp();
+
+            Assert.Equal([focused.Id, mention.Id], ShownIds(sut));
         });
     }
 
