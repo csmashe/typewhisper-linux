@@ -774,12 +774,14 @@ public sealed class TextInsertionServiceTests
         Assert.Equal(preserve ? "previous" : "new text", platform.Clipboard);
     }
 
-    [Fact]
-    public async Task InsertTextAsync_preserve_clipboard_off_skips_rich_restore_without_logging()
+    [Theory]
+    [InlineData("previous")]
+    [InlineData(null)]
+    public async Task InsertTextAsync_preserve_clipboard_off_skips_rich_restore_without_logging(string? previous)
     {
         var platform = new FakeTextInsertionPlatform
         {
-            Clipboard = "previous",
+            Clipboard = previous,
             ClipboardHasNonTextFormats = true,
             RichFormats = [new ClipboardFormatData("text/html", "<p>previous</p>"u8.ToArray())],
             PasteSucceeds = true,
@@ -1542,6 +1544,40 @@ public sealed class TextInsertionServiceTests
         Assert.Contains("now holds the dictated text", entry.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(TextInsertionStrategy.Auto, "image/png")]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, "text/html")]
+    public async Task InsertTextAsync_restores_rich_only_clipboard_after_delivery_without_adding_text(
+        TextInsertionStrategy strategy, string mimeType)
+    {
+        var bytes = mimeType == "image/png" ? [0x89, 0x50, 0x4e, 0x47, 0, 0xff] : "<p>previous</p>"u8.ToArray();
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = null,
+            ClipboardHasNonTextFormats = true,
+            RichFormats = [new ClipboardFormatData(mimeType, bytes)],
+        };
+        var confirmation = new FakePasteConfirmationSource
+        {
+            Result = true,
+            OnWait = () => Assert.Equal("dictated", platform.Clipboard),
+        };
+        var errorLog = new RecordingErrorLogService();
+        var sut = new TextInsertionService(platform, errorLog, confirmation);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("dictated", Strategy: strategy));
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.Null(platform.Clipboard);
+        Assert.NotNull(platform.RestoredRichFormats);
+        var restored = Assert.Single(platform.RestoredRichFormats);
+        Assert.Equal(mimeType, restored.MimeType);
+        Assert.Equal(bytes, restored.Data);
+        Assert.True(confirmation.LastWatch?.WaitCalled);
+        Assert.True(confirmation.LastWatch?.Disposed);
+        Assert.Empty(errorLog.AddedEntries);
+    }
+
     [Fact]
     public async Task InsertTextAsync_richer_previous_clipboard_restores_every_captured_format()
     {
@@ -1611,12 +1647,14 @@ public sealed class TextInsertionServiceTests
         Assert.Empty(errorLog.AddedEntries);
     }
 
-    [Fact]
-    public async Task InsertTextAsync_rich_restore_leaves_a_rich_copy_of_the_dictated_text_made_after_the_paste()
+    [Theory]
+    [InlineData("previous")]
+    [InlineData(null)]
+    public async Task InsertTextAsync_rich_restore_leaves_a_rich_copy_of_the_dictated_text_made_after_the_paste(string? previous)
     {
         var platform = new FakeTextInsertionPlatform
         {
-            Clipboard = "previous",
+            Clipboard = previous,
             ClipboardHasNonTextFormats = true,
             RichFormats = [new ClipboardFormatData("text/html", "<p>previous</p>"u8.ToArray())],
             PasteSucceeds = true,
@@ -5598,7 +5636,7 @@ public sealed class TextInsertionServiceTests
         public string? CopyAfterRichRestoreClaim { get; init; }
 
         public async Task<RichClipboardRestoreResult> TryRestoreRichClipboardAsync(
-            string text,
+            string? text,
             IReadOnlyList<ClipboardFormatData> formats,
             Func<Task<bool?>> stillOwnsClipboard
         )

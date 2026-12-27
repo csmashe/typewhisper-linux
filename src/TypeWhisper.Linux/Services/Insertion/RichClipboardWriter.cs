@@ -30,7 +30,7 @@ internal enum RichClipboardRestoreResult
 /// </summary>
 internal static class RichClipboardWriter
 {
-    public static async Task<bool> TrySetAsync(string text, IReadOnlyList<ClipboardFormatData> formats)
+    public static async Task<bool> TrySetAsync(string? text, IReadOnlyList<ClipboardFormatData> formats)
     {
         if (Application.Current is null)
         {
@@ -47,7 +47,11 @@ internal static class RichClipboardWriter
                 }
 
                 var item = new DataTransferItem();
-                item.SetText(text);
+                if (text is not null)
+                {
+                    item.SetText(text);
+                }
+
                 foreach (var format in formats)
                 {
                     item.Set(DataFormat.CreateBytesPlatformFormat(format.MimeType), format.Data);
