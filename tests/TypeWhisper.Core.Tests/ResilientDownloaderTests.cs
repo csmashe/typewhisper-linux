@@ -204,13 +204,15 @@ public sealed class ResilientDownloaderTests
             };
             using var client = new HttpClient(handler);
 
-            await Assert.ThrowsAsync<DownloadStalledException>(() =>
+            var ex = await Assert.ThrowsAsync<DownloadStalledException>(() =>
                 ResilientDownloader.DownloadToFileAsync(
                     client, Url, dest,
                     approxTotalBytes: null, idleTimeout: TimeSpan.FromMilliseconds(50),
                     allowResume: true, onBytesOnDisk: null,
                     verifyComplete: VerifyEquals(body), ct: CancellationToken.None));
 
+            // The host cannot see this internal type, so its base class tells the host what happened.
+            Assert.IsType<TimeoutException>(ex, exactMatch: false);
             Assert.True(File.Exists(dest + ".partial"));
             Assert.Equal(k, new FileInfo(dest + ".partial").Length);
         }
@@ -263,12 +265,13 @@ public sealed class ResilientDownloaderTests
             };
             using var client = new HttpClient(handler);
 
-            await Assert.ThrowsAsync<DownloadIncompleteException>(() =>
+            var ex = await Assert.ThrowsAsync<DownloadIncompleteException>(() =>
                 ResilientDownloader.DownloadToFileAsync(
                     client, Url, dest,
                     approxTotalBytes: null, idleTimeout: s_longIdle, allowResume: true,
                     onBytesOnDisk: null, verifyComplete: VerifyEquals(body), ct: CancellationToken.None));
 
+            Assert.IsType<EndOfStreamException>(ex, exactMatch: false);
             Assert.True(File.Exists(dest + ".partial"));
             Assert.Equal(k, new FileInfo(dest + ".partial").Length);
         }

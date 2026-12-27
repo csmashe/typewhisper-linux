@@ -179,6 +179,27 @@ public sealed class SessionAudioFileService
         }
     }
 
+    /// <summary>
+    ///     Marks a capture whose History entry could not be saved, so <see cref="ApplyRetention(AppSettings)" />
+    ///     does not take it for a discarded one. The mark is read-only permission, because a full disk can
+    ///     refuse a rename or a marker file. Returns whether the mark was set.
+    /// </summary>
+    public static bool KeepUnsavedCapture(string path)
+    {
+        try
+        {
+            File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.ReadOnly);
+            return IsUnsavedCapture(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsUnsavedCapture(string path) =>
+        (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0;
+
     public string? GetAudioPath(string? audioFileName)
     {
         if (string.IsNullOrWhiteSpace(audioFileName) || Path.GetFileName(audioFileName) != audioFileName)
@@ -202,15 +223,6 @@ public sealed class SessionAudioFileService
         return GetAudioPath(audioFileName) is not null;
     }
 
-    /// <summary>Prunes captures, and pending entries when the settings keep nothing for recovery.</summary>
-    public void ApplyRetention(AppSettings settings)
-    {
-        if (!RecoversInterrupted(settings))
-            DeletePendingEntries();
-
-        ApplyRetention(settings.DictationRecoveryRetentionDays);
-    }
-
     private void DeletePendingEntries()
     {
         try
@@ -228,12 +240,33 @@ public sealed class SessionAudioFileService
     }
 
     /// <summary>
-    ///     Deletes captures older than <paramref name="days" />, plus any capture no history record
-    ///     and no pending entry points at. <c>-1</c> is the "keep nothing" sentinel and deletes every capture; any
-    ///     other value is clamped to 1..365. Orphans are only pruned when the history could be read,
-    ///     so an unreadable history never looks like an empty one.
+    ///     Applies the recovery limit, and gives captures whose entries were not loaded or saved the
+    ///     same lifetime as History entries: they would have been deleted with those entries.
     /// </summary>
-    public void ApplyRetention(int days)
+    public void ApplyRetention(AppSettings settings)
+    {
+        if (!RecoversInterrupted(settings))
+            DeletePendingEntries();
+
+        ApplyRetention(
+            settings.DictationRecoveryRetentionDays,
+            settings.HistoryRetentionMode switch
+            {
+                HistoryRetentionMode.Duration => TimeSpan.FromMinutes(settings.HistoryRetentionMinutes),
+                HistoryRetentionMode.UntilAppCloses => TimeSpan.Zero,
+                _ => null,
+            }
+        );
+    }
+
+    /// <summary>
+    ///     Deletes captures older than <paramref name="days" />, plus any capture no history record
+    ///     still points at. <c>-1</c> is the "keep nothing" sentinel and deletes every capture; any
+    ///     other value is clamped to 1..365. An orphan whose entry is pending, may be in an unreadable
+    ///     or damaged history file, or could not be saved, stays until it is older than
+    ///     <paramref name="historyRetention" />, where <c>null</c> sets no further limit.
+    /// </summary>
+    public void ApplyRetention(int days, TimeSpan? historyRetention = null)
     {
         try
         {
@@ -243,16 +276,21 @@ public sealed class SessionAudioFileService
             }
 
             var cutoff = RetentionCutoff(days);
+            var entryCutoff = historyRetention is { } age ? DateTime.UtcNow - age : DateTime.MinValue;
             // Read before History: a dictation ending in between saves its entry before removing its
             // pending entry, so one of the two still protects the capture.
             var captures = Directory.GetFiles(_audioDirectory, DictationFilePattern)
                 .Select(file => (Path: file, IsPending: File.Exists(file + PendingEntrySuffix)))
                 .ToList();
             var canPruneOrphans = false;
+            DateTime? damagedFileSetAside = null;
             var referenced = new HashSet<string?>(StringComparer.Ordinal);
             if (_history is not null)
             {
                 canPruneOrphans = _history.TryGetRecords(out var records);
+                var problem = _history.FileProblem;
+                canPruneOrphans &= problem is not { IsUnreadable: true };
+                damagedFileSetAside = problem?.SetAsideUtc;
                 foreach (var record in records)
                     referenced.Add(record.AudioFileName);
             }
@@ -261,9 +299,11 @@ public sealed class SessionAudioFileService
             {
                 try
                 {
-                    if (days == -1 || File.GetLastWriteTimeUtc(file) < cutoff
-                        || (canPruneOrphans && !referenced.Contains(Path.GetFileName(file))
-                            && !isPending))
+                    var written = File.GetLastWriteTimeUtc(file);
+                    var entryMayBeMissing = isPending || !canPruneOrphans || written <= damagedFileSetAside
+                                            || IsUnsavedCapture(file);
+                    if (days == -1 || written < cutoff
+                        || (!referenced.Contains(Path.GetFileName(file)) && !(entryMayBeMissing && written > entryCutoff)))
                         File.Delete(file);
                 }
                 catch
