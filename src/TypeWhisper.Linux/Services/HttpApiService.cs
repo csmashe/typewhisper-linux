@@ -214,6 +214,8 @@ public sealed partial class HttpApiService : IDisposable
         "Authorization, Content-Type, X-Language, X-Language-Hints, X-Task, X-Target-Language, "
         + "X-Response-Format, X-Prompt, X-Engine, X-Model, X-Apply-Corrections";
 
+    private const string UntranslatedSegmentsHeader = "X-Untranslated-Segments";
+
     private static readonly JsonSerializerOptions s_jsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -2385,6 +2387,7 @@ public sealed partial class HttpApiService : IDisposable
         );
 
         var finalText = processed.Text;
+        string? untranslatedSegments = null;
         var sourceLanguage = result.DetectedLanguage ?? configuredLanguage ?? "en";
         var outputLanguage = !string.IsNullOrWhiteSpace(opts.TargetLanguage)
             && sourceLanguage != opts.TargetLanguage
@@ -2403,12 +2406,27 @@ public sealed partial class HttpApiService : IDisposable
         {
             try
             {
-                finalText = await _translation.TranslateAsync(
-                    finalText,
-                    sourceLanguage,
-                    opts.TargetLanguage,
-                    ct: ct
-                );
+                var fullTextTranslated = false;
+                // Subtitles are built from the segments alone.
+                if (opts.ResponseFormat is not ("srt" or "vtt"))
+                {
+                    try
+                    {
+                        finalText = await _translation.TranslateAsync(
+                            finalText,
+                            sourceLanguage,
+                            opts.TargetLanguage,
+                            ct: ct
+                        );
+                        fullTextTranslated = true;
+                    }
+                    catch (UnusableTranslationException)
+                        when (opts.ResponseFormat == "verbose_json" && responseSegments.Count > 0)
+                    {
+                        // The translated segments supply the text below.
+                    }
+                }
+
                 // The API translates after the pipeline, so respell the translated text here —
                 // but only when the translator actually ran: it returns the input untouched when
                 // source and target are equal, and that text already carries the dictionary's
@@ -2442,10 +2460,28 @@ public sealed partial class HttpApiService : IDisposable
                             opts.TargetLanguage,
                             ct: ct
                         );
+                        var untranslated = Enumerable.Range(0, translated.Count)
+                            .Where(index => translated[index] is null).ToList();
+                        if (untranslated.Count > 0)
+                        {
+                            // One short segment must not fail a whole file, but nothing translated is a failure.
+                            if (!fullTextTranslated && translated.All(string.IsNullOrWhiteSpace))
+                            {
+                                throw new UnusableTranslationException(sourceLanguage, opts.TargetLanguage);
+                            }
+
+                            untranslatedSegments = string.Join(',', untranslated);
+                        }
+
                         responseSegments = responseSegments.Select((segment, index) =>
                         {
+                            if (translated[index] is not { } translatedText)
+                            {
+                                return segment;
+                            }
+
                             var text = EnglishOutputNormalizationService.NormalizeText(
-                                translated[index],
+                                translatedText,
                                 settings.EnglishOutputVariant,
                                 effectiveTask,
                                 result.DetectedLanguage,
@@ -2464,6 +2500,10 @@ public sealed partial class HttpApiService : IDisposable
                             );
                             return segment with { Text = text };
                         }).ToList();
+                        if (!fullTextTranslated)
+                        {
+                            finalText = string.Join(' ', responseSegments.Select(segment => segment.Text.Trim()));
+                        }
                     }
                 }
             }
@@ -2513,12 +2553,14 @@ public sealed partial class HttpApiService : IDisposable
 
             return opts.ResponseFormat == "srt"
                 ? new HttpApiResponse(200, SubtitleExporter.ToSrt(subtitles), "application/x-subrip; charset=utf-8")
-                : new HttpApiResponse(200, SubtitleExporter.ToWebVtt(subtitles), "text/vtt; charset=utf-8");
+                    { UntranslatedSegments = untranslatedSegments }
+                : new HttpApiResponse(200, SubtitleExporter.ToWebVtt(subtitles), "text/vtt; charset=utf-8")
+                    { UntranslatedSegments = untranslatedSegments };
         }
 
         if (opts.ResponseFormat.Equals("verbose_json", StringComparison.OrdinalIgnoreCase))
         {
-            return (
+            return new HttpApiResponse(
                 200,
                 Serialize(
                     new
@@ -2538,7 +2580,7 @@ public sealed partial class HttpApiService : IDisposable
                         }),
                     }
                 )
-            );
+            ) { UntranslatedSegments = untranslatedSegments };
         }
 
         return (
@@ -3265,6 +3307,12 @@ public sealed partial class HttpApiService : IDisposable
         {
             response.Headers["Access-Control-Allow-Origin"] = origin;
             response.Headers["Access-Control-Allow-Headers"] = AllowedCorsHeaders;
+            response.Headers["Access-Control-Expose-Headers"] = UntranslatedSegmentsHeader;
+        }
+
+        if (apiResponse.UntranslatedSegments is not null)
+        {
+            response.Headers[UntranslatedSegmentsHeader] = apiResponse.UntranslatedSegments;
         }
 
         var bytes = Encoding.UTF8.GetBytes(apiResponse.Body);
