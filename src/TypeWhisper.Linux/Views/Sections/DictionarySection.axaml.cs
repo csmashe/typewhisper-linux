@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
@@ -14,6 +15,13 @@ public partial class DictionarySection : UserControl
     public DictionarySection()
     {
         InitializeComponent();
+    }
+
+    // The user can remove the damaged copy while another page is open.
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        (DataContext as DictionarySectionViewModel)?.CheckFileProblem();
     }
 
     // The panel sits above the entry list, so a row opened while scrolled down would leave it off-screen.
@@ -37,6 +45,21 @@ public partial class DictionarySection : UserControl
 
         try
         {
+            var problem = viewModel.CheckFileProblem();
+            if (problem is not null)
+            {
+                if (problem.IsUnreadable)
+                {
+                    await ShowErrorAsync(Loc.Instance["Dialog.ExportDictionary"], viewModel.FileProblemText);
+                    return;
+                }
+
+                if (!await ConfirmExportAsync(Loc.Instance["Dictionary.ExportAfterDamage"]))
+                {
+                    return;
+                }
+            }
+
             var path = await topLevel.StorageProvider.PickExportPathAsync(
                 new FilePickerSaveOptions
                 {
@@ -52,7 +75,15 @@ public partial class DictionarySection : UserControl
                 return;
             }
 
-            await File.WriteAllTextAsync(path, viewModel.ExportToCsv());
+            if (problem is null
+                && viewModel.WouldExportNothingOver(path)
+                && !await ConfirmExportAsync(Loc.Instance.GetString("Dictionary.ExportWithoutEntries", path)))
+            {
+                return;
+            }
+
+            var csv = viewModel.ExportToCsv();
+            await Task.Run(() => DictionarySectionViewModel.WriteExport(path, csv));
         }
         catch (Exception ex)
         {
@@ -195,6 +226,13 @@ public partial class DictionarySection : UserControl
             return null;
         }
     }
+
+    private static Task<bool> ConfirmExportAsync(string message) =>
+        new MessageDialogWindow().ShowConfirmationAsync(
+            Loc.Instance["Dialog.ExportDictionary"],
+            message,
+            Loc.Instance["Dictionary.ExportAnyway"]
+        );
 
     private static async Task ShowErrorAsync(string title, string message)
     {

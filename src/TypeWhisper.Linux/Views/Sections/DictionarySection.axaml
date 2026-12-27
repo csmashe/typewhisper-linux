@@ -116,6 +116,19 @@
                         Padding="12,7" />
             </Grid>
 
+            <Border Background="{DynamicResource TwWarningSubtleBrush}"
+                    BorderBrush="{DynamicResource TwWarningBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12,9"
+                    Margin="0,0,0,12"
+                    IsVisible="{Binding HasFileProblem}">
+                <SelectableTextBlock Text="{Binding FileProblemText}"
+                                     TextWrapping="Wrap"
+                                     FontSize="12"
+                                     Foreground="{DynamicResource TwWarningTextBrush}" />
+            </Border>
+
             <Panel DataContext="{Binding AliasSuggestions}">
                 <Border x:Name="AliasPanel"
                         Classes="panel"
