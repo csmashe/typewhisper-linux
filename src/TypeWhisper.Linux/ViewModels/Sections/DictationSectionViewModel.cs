@@ -2704,8 +2704,10 @@ public partial class DictationSectionViewModel : ObservableObject
 }
 
 /// <param name="IsUnlisted">The saved default, missing from its provider's model list.</param>
-public sealed record DictationModelOption(string ModelId, string DisplayName, string EngineName, bool IsUnlisted = false)
+public sealed record DictationModelOption(string ModelId, string DisplayName, string EngineName, bool IsUnlisted = false) : IKeyedChoice
 {
+    string IKeyedChoice.Value => ModelId;
+
     // A collapsed ComboBox announces its selected item through ToString().
     public override string ToString() => DisplayLabel;
 
