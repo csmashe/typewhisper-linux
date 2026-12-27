@@ -363,6 +363,18 @@ public sealed class HistorySearchIndexTests : IDisposable
     }
 
     [Fact]
+    public void CommonWordFilteringDoesNotPromoteWordsBeyondTheQueryLimit()
+    {
+        _index.Upsert([.. Enumerable.Range(0, 500).Select(number => Indexed("r" + number, "the meeting"))]);
+        _index.Upsert([Indexed("budget", "budget"), Indexed("dentist", "dentist")]);
+        var common = string.Join(' ', Enumerable.Repeat("the", HistoryFullTextQuery.MaximumWords - 1));
+
+        Assert.Equal(["budget"], Found($"{common} budget dentist"));
+        // If all 32 words are common, keep the usual fallback to those words.
+        Assert.Equal(100, Found($"{common} the dentist").Length);
+    }
+
+    [Fact]
     public void ReadingWithoutAnIndexCreatesNoFile()
     {
         Assert.Empty(Found("budget"));

@@ -251,7 +251,8 @@ public sealed class HistorySearchIndex : IDisposable
             return [];
         }
 
-        var words = HistoryFullTextQuery.Words(text);
+        // Common-word filtering queries SQLite for each word while holding the index lock.
+        var words = HistoryFullTextQuery.Words(text).Take(HistoryFullTextQuery.MaximumWords).ToArray();
         return Reading<IReadOnlyList<HistorySearchMatch>>([], connection =>
         {
             if (HistoryFullTextQuery.Expression(WithoutCommonWords(connection, words)) is not { } expression)
