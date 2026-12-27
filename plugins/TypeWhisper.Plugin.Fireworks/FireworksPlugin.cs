@@ -169,6 +169,8 @@ public sealed class FireworksPlugin
         );
     }
 
+    public bool StreamsResponse(string model) => _streamResponses;
+
     public async IAsyncEnumerable<string> ProcessStreamingAsync(
         string systemPrompt,
         string userText,
@@ -176,7 +178,7 @@ public sealed class FireworksPlugin
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct
     )
     {
-        if (!_streamResponses)
+        if (!StreamsResponse(model))
         {
             yield return await ProcessAsync(systemPrompt, userText, model, ct);
             yield break;

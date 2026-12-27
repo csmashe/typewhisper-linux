@@ -302,6 +302,8 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
             ? fetched.Select(model => new PluginModelInfo(model.Id, DisplayName(model.Id))).ToList()
             : fallback;
 
+    public bool StreamsResponse(string model) => false;
+
     public async Task<string> ProcessAsync(
         string systemPrompt,
         string userText,

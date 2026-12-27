@@ -13,7 +13,7 @@ namespace TypeWhisper.Linux.Services;
 ///     whisper.cpp / SherpaOnnx. Richer Windows features (VAD, device polling)
 ///     are deferred — this covers the voice→text→paste pipeline.
 /// </summary>
-public sealed class AudioRecordingService : IDisposable
+public sealed partial class AudioRecordingService : IDisposable
 {
     internal sealed class AudioCaptureSession
     {
@@ -87,6 +87,14 @@ public sealed class AudioRecordingService : IDisposable
     private const int SampleRate = 16000;
     private const int Channels = 1;
     private const uint FramesPerBuffer = 512;
+
+    // PipeWire delivers up to 8192 frames (171 ms at 48 kHz) at once; whatever doesn't fit is lost.
+    private const double CaptureBufferSeconds = 0.2;
+
+    // PortAudio splits the buffer into 4 periods by default, so audio would arrive in 50 ms bursts.
+    // This many keeps each period at FramesPerBuffer.
+    private const int CapturePeriods = 64;
+    private const int PortAudioDefaultPeriods = 4;
     private const float AgcTargetRms = 0.1f;
     private const float AgcMaxGain = 20f;
     private const float AgcMinGain = 1f;
@@ -1799,24 +1807,51 @@ public sealed class AudioRecordingService : IDisposable
         PaStream.Callback callback
     )
     {
-        var inputParams = new StreamParameters
+        // Process-wide and read while a stream opens, so restore it for playback.
+        SetAlsaPeriodCount(CapturePeriods);
+        try
+        {
+            return new PaStream(
+                BuildInputParameters(deviceIndex, inputInfo),
+                null,
+                sampleRate,
+                FramesPerBuffer,
+                StreamFlags.ClipOff,
+                callback,
+                IntPtr.Zero
+            );
+        }
+        finally
+        {
+            SetAlsaPeriodCount(PortAudioDefaultPeriods);
+        }
+    }
+
+    private static void SetAlsaPeriodCount(int periods)
+    {
+        try
+        {
+            _ = PaAlsa_SetNumPeriods(periods);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            // Only affects how often audio arrives; opening the stream reports a real problem.
+        }
+    }
+
+    [LibraryImport("portaudio")]
+    private static partial int PaAlsa_SetNumPeriods(int numPeriods);
+
+    internal static StreamParameters BuildInputParameters(int deviceIndex, DeviceInfo inputInfo)
+    {
+        return new StreamParameters
         {
             device = deviceIndex,
             channelCount = Channels,
             sampleFormat = SampleFormat.Float32,
-            suggestedLatency = inputInfo.defaultLowInputLatency,
+            suggestedLatency = Math.Max(CaptureBufferSeconds, inputInfo.defaultLowInputLatency),
             hostApiSpecificStreamInfo = IntPtr.Zero,
         };
-
-        return new PaStream(
-            inputParams,
-            null,
-            sampleRate,
-            FramesPerBuffer,
-            StreamFlags.ClipOff,
-            callback,
-            IntPtr.Zero
-        );
     }
 
     private static List<int> CandidateSampleRates(double defaultSampleRate)

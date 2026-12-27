@@ -242,6 +242,69 @@ public sealed class HistorySectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void EmptyStateText_DamagedHistory_DoesNotClaimThereWereNoRecordings()
+    {
+        File.WriteAllText(Path.Join(_tempDir, "history.json"), "[{\"Id\":\"cut");
+        var history = CreateHistoryService();
+        // Startup retention replaces the damaged file with an empty list.
+        history.PurgeOldRecords(TimeSpan.FromDays(90));
+        var sut = CreateViewModel(history, CreateDictionaryService());
+
+        Assert.NotEqual(Loc.Instance["History.EmptyState"], sut.EmptyStateText);
+        var copy = Assert.Single(Directory.GetFiles(_tempDir, "history.json.broken-*"));
+        Assert.Equal(Loc.Instance.GetString("History.FileDamaged", copy), sut.FileProblemText);
+
+        // New entries don't bring the old ones back.
+        history.AddRecord(CreateRecord("later entry"));
+        RefreshHistory(sut);
+        Assert.True(sut.HasFileProblem);
+
+        File.Delete(copy);
+        RefreshHistory(sut);
+        Assert.False(sut.HasFileProblem);
+    }
+
+    [Fact]
+    public void EmptyStateText_UnreadableHistory_DoesNotClaimThereWereNoRecordings()
+    {
+        var path = Path.Join(_tempDir, "history.json");
+        File.WriteAllText(path, "[]");
+        using var unreadable = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var history = CreateHistoryService();
+        Assert.Empty(history.Records);
+        var sut = CreateViewModel(history, CreateDictionaryService());
+        RefreshHistory(sut);
+
+        Assert.NotEqual(Loc.Instance["History.EmptyState"], sut.EmptyStateText);
+        Assert.Equal(Loc.Instance.GetString("History.FileUnreadable", path), sut.FileProblemText);
+    }
+
+    [Fact]
+    public void FileProblem_HistoryReadableAgainWhileThePageRefreshes_IsNotShownAsEmpty()
+    {
+        CreateHistoryService().AddRecord(CreateRecord("existing entry"));
+        var unreadable = new FileStream(
+            Path.Join(_tempDir, "history.json"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var sut = CreateViewModel(CreateHistoryService(), CreateDictionaryService());
+        Assert.True(SpinWait.SpinUntil(() => !sut.IsLoading, TimeSpan.FromSeconds(5)));
+        // Raised once the list is built, so the list's reads fail and the later ones succeed.
+        sut.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(sut.SelectedCount))
+                unreadable.Dispose();
+        };
+
+        RefreshHistory(sut);
+
+        Assert.Empty(sut.Groups);
+        Assert.True(sut.HasFileProblem);
+
+        RefreshHistory(sut);
+        Assert.Single(sut.Groups);
+        Assert.False(sut.HasFileProblem);
+    }
+
+    [Fact]
     public async Task EmptyStateText_DistinguishesNoMatchesFromNoHistory()
     {
         var history = CreateHistoryService();
