@@ -5,8 +5,9 @@ The models are downloaded on demand and are not included in this repository. Eac
 - **Parakeet Ultra 0.6B** — [moondream/parakeet-ultra](https://huggingface.co/moondream/parakeet-ultra) by Moondream, a retrained [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3). Licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The int8 sherpa-onnx export is upstream TypeWhisper's (GitHub `TypeWhisper/typewhisper-win`, release `model-parakeet-ultra-int8-v1`), mirrored unchanged in this repository's release of the same name.
 - **Parakeet TDT 0.6B** — [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA. Licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The int8 sherpa-onnx export is [csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8).
 - **Canary 180M Flash** — [nvidia/canary-180m-flash](https://huggingface.co/nvidia/canary-180m-flash) by NVIDIA. Licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The int8 sherpa-onnx export is [csukuangfj/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8](https://huggingface.co/csukuangfj/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8).
+- **Rumble-2-Flash** — [Reson8/Rumble-2-Flash](https://huggingface.co/Reson8/Rumble-2-Flash) by Reson8, a fine-tune of Alibaba Qwen's [Qwen3-ASR 0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) with a 14-layer decoder. Licensed under [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0). The int8 sherpa-onnx export is upstream TypeWhisper's [TypeWhisper/Rumble-2-Flash-sherpa-onnx-int8](https://huggingface.co/TypeWhisper/Rumble-2-Flash-sherpa-onnx-int8) (revision `a8128305e8e8c4aa5bf6fcd0a8454347ff80d6d1`), converted with [Wasser1462/Qwen3-ASR-onnx](https://github.com/Wasser1462/Qwen3-ASR-onnx).
 
-The exports are int8-quantized ONNX conversions of the original NeMo checkpoints.
+The Parakeet and Canary exports are int8-quantized ONNX conversions of the original NeMo checkpoints.
 
 ## Vulkan runtime and GGUF models
 
