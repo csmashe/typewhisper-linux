@@ -27,22 +27,47 @@
             <Setter Property="HorizontalContentAlignment" Value="Center" />
             <Setter Property="VerticalContentAlignment" Value="Center" />
         </Style>
+        <Style Selector="Grid.snippet-heading > WrapPanel">
+            <Setter Property="Grid.Column" Value="1" />
+        </Style>
+        <Style Selector="Grid.snippet-fields > TextBox.replacement">
+            <Setter Property="Grid.Column" Value="1" />
+        </Style>
+        <Style Selector="Grid.snippet-fields > ComboBox">
+            <Setter Property="Grid.Column" Value="2" />
+        </Style>
+        <ContainerQuery Name="SnippetsPage" Query="max-width:620">
+            <Style Selector="Grid.snippet-heading > WrapPanel">
+                <Setter Property="Grid.Column" Value="0" />
+                <Setter Property="Grid.Row" Value="1" />
+                <Setter Property="Margin" Value="0,10,0,0" />
+            </Style>
+            <Style Selector="Grid.snippet-fields > TextBox.replacement">
+                <Setter Property="Grid.Column" Value="0" />
+                <Setter Property="Grid.ColumnSpan" Value="3" />
+                <Setter Property="Grid.Row" Value="1" />
+                <Setter Property="Margin" Value="0,10,0,0" />
+            </Style>
+            <Style Selector="Grid.snippet-fields > ComboBox">
+                <Setter Property="Grid.Column" Value="1" />
+                <Setter Property="Grid.ColumnSpan" Value="2" />
+            </Style>
+        </ContainerQuery>
     </UserControl.Styles>
 
-    <Grid Margin="28"
+    <Grid Margin="28" Container.Name="SnippetsPage" Container.Sizing="Width"
           RowDefinitions="Auto,Auto,*">
         <Border Grid.Row="0"
                 Classes="panel"
                 Padding="18,14"
                 Margin="0,0,0,18">
-            <Grid ColumnDefinitions="*,Auto,Auto,Auto"
-                  ColumnSpacing="8">
+            <Grid Classes="snippet-heading" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto">
                 <StackPanel Margin="0,0,18,0">
                     <TextBlock Text="{loc:Str Snippets.Title}"
                                FontSize="16"
                                FontWeight="SemiBold"
                                Margin="0,0,0,4" />
-                    <TextBlock Text="{Binding SummaryText}"
+                    <TextBlock Text="{Binding SummaryText}" TextWrapping="Wrap"
                                FontSize="12"
                                Foreground="{DynamicResource TwTextSecondaryBrush}"
                                Margin="0,0,0,4" />
@@ -71,21 +96,20 @@
                     </Border>
                 </StackPanel>
 
-                <Button Grid.Column="1"
-                        Classes="toolbar-button"
-                        Content="{loc:Str Common.Import}"
-                        Click="OnImport" />
-                <Button Grid.Column="2"
-                        Classes="toolbar-button"
-                        Content="{loc:Str Common.Export}"
-                        Click="OnExport" />
-                <Button Grid.Column="3"
-                        Classes="toolbar-button"
-                        Content="{loc:Str Common.New}"
-                        Command="{Binding BeginCreateCommand}"
-                        Background="{DynamicResource TwAccentBrush}"
-                        BorderBrush="{DynamicResource TwAccentBrush}"
-                        Foreground="{DynamicResource TwOnAccentBrush}" />
+                <WrapPanel ItemSpacing="8" LineSpacing="8" VerticalAlignment="Center">
+                    <Button Classes="toolbar-button"
+                            Content="{loc:Str Common.Import}"
+                            Click="OnImport" />
+                    <Button Classes="toolbar-button"
+                            Content="{loc:Str Common.Export}"
+                            Click="OnExport" />
+                    <Button Classes="toolbar-button"
+                            Content="{loc:Str Common.New}"
+                            Command="{Binding BeginCreateCommand}"
+                            Background="{DynamicResource TwAccentBrush}"
+                            BorderBrush="{DynamicResource TwAccentBrush}"
+                            Foreground="{DynamicResource TwOnAccentBrush}" />
+                </WrapPanel>
             </Grid>
         </Border>
 
@@ -94,25 +118,25 @@
                 Padding="16,14"
                 Margin="0,0,0,18"
                 IsVisible="{Binding ShowEditor}">
-            <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto">
+            <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto">
                 <TextBlock Grid.Row="0"
                            Text="{Binding EditorTitle}"
                            FontSize="14"
                            FontWeight="SemiBold"
                            Margin="0,0,0,12" />
 
-                <Grid Grid.Row="1"
-                      ColumnDefinitions="160,*,150"
+                <Grid Grid.Row="1" Classes="snippet-fields"
+                      ColumnDefinitions="*,*,Auto" RowDefinitions="Auto,Auto"
                       ColumnSpacing="10">
                     <TextBox Grid.Column="0"
                              AutomationProperties.Name="{loc:Str Snippets.TriggerPlaceholder}"
                              Text="{Binding NewTrigger}"
                              PlaceholderText="{loc:Str Snippets.TriggerPlaceholder}" />
-                    <TextBox Grid.Column="1"
+                    <TextBox Classes="replacement"
                              AutomationProperties.Name="{loc:Str Snippets.ReplacementPlaceholder}"
                              Text="{Binding NewReplacement}"
                              PlaceholderText="{loc:Str Snippets.ReplacementPlaceholder}" />
-                    <ComboBox Grid.Column="2"
+                    <ComboBox MinWidth="160" HorizontalAlignment="Stretch"
                               AutomationProperties.Name="{loc:Str Snippets.TriggerModeLabel}"
                               ItemsSource="{Binding TriggerModeOptions}"
                               SelectedValue="{Binding SelectedTriggerMode}"
@@ -126,7 +150,7 @@
                 </Grid>
 
                 <Grid Grid.Row="2"
-                      ColumnDefinitions="*,*,Auto,Auto"
+                      ColumnDefinitions="*,*"
                       ColumnSpacing="10"
                       Margin="0,10,0,0">
                     <TextBox Grid.Column="0"
@@ -137,12 +161,14 @@
                              AutomationProperties.Name="{loc:Str Snippets.ProfileIdsPlaceholder}"
                              Text="{Binding NewProfileIds}"
                              PlaceholderText="{loc:Str Snippets.ProfileIdsPlaceholder}" />
-                    <CheckBox Grid.Column="2"
-                              Content="{loc:Str Snippets.CaseSensitive}"
+                </Grid>
+
+                <WrapPanel Grid.Row="3" Margin="0,10,0,0" ItemSpacing="16" LineSpacing="8"
+                           HorizontalAlignment="Right">
+                    <CheckBox Content="{loc:Str Snippets.CaseSensitive}"
                               IsChecked="{Binding CaseSensitive}"
                               VerticalAlignment="Center" />
-                    <StackPanel Grid.Column="3"
-                                Orientation="Horizontal"
+                    <StackPanel Orientation="Horizontal"
                                 Spacing="8"
                                 HorizontalAlignment="Right">
                         <Button Content="{Binding EditorSaveText}"
@@ -157,9 +183,9 @@
                                 MinWidth="82"
                                 Padding="14,8" />
                     </StackPanel>
-                </Grid>
+                </WrapPanel>
 
-                <Border Grid.Row="3"
+                <Border Grid.Row="4"
                         Background="{DynamicResource TwSurfaceSunkenBrush}"
                         BorderBrush="{DynamicResource TwBorderBrush}"
                         BorderThickness="1"
@@ -179,7 +205,7 @@
                     </StackPanel>
                 </Border>
 
-                <Border Grid.Row="4"
+                <Border Grid.Row="5"
                         Background="{DynamicResource TwWarningSubtleBrush}"
                         BorderBrush="{DynamicResource TwWarningBorderBrush}"
                         BorderThickness="1"
