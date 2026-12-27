@@ -200,7 +200,11 @@ public sealed partial class PromptProcessingService
 
         var started = Stopwatch.GetTimestamp();
         var source = LlmRequestRetryPolicy.ExecuteStreamingAsync(
-            token => provider.ProcessStreamingAsync(systemPrompt, userPrompt, modelId, token), ct, retryBudget);
+            token =>
+            {
+                retryBudget?.RequestStreamed = provider.StreamsResponse(modelId);
+                return provider.ProcessStreamingAsync(systemPrompt, userPrompt, modelId, token);
+            }, ct, retryBudget);
 
         // Accumulate the streamed reply so the Inspect panel can show the full
         // response. A mid-stream fault or cancel still records whatever arrived

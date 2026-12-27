@@ -3394,7 +3394,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                         }
                     );
                 },
-                token
+                token,
+                retryBudget
             );
             _models.PluginManager.EventBus.Publish(
                 new LlmResponseTokenEvent
@@ -3427,11 +3428,18 @@ public sealed partial class DictationOrchestrator : IDisposable
         IAsyncEnumerable<string> source,
         Func<Task<string>> runBatch,
         Action<string> onAccumulated,
-        CancellationToken token
+        CancellationToken token,
+        LlmRequestRetryBudget? retryBudget = null
     )
     {
         var pump = new LlmStreamPump(onAccumulated);
         var streamed = await pump.RunAsync(source, token);
+        if (retryBudget is { RequestStreamed: false })
+        {
+            pump.ThrowIfFaulted();
+            return new PromptActionStreamOutcome(streamed, false);
+        }
+
         pump.ThrowIfNonRetryableFault();
 
         // Once output has started, restarting as batch could duplicate work. Before the
@@ -3891,12 +3899,13 @@ public sealed partial class DictationOrchestrator : IDisposable
         var typingFailed = false;
         var typedAnything = false;
         var streamFaulted = false;
+        var retryBudget = new LlmRequestRetryBudget();
 
         try
         {
             await foreach (var delta in _promptProcessing
                                .ProcessStreamingAsync(action, input, capture, token, wrapInput,
-                                   memorySourceId: memorySourceId))
+                                   retryBudget, memorySourceId))
             {
                 if (string.IsNullOrEmpty(delta))
                 {
@@ -3927,6 +3936,11 @@ public sealed partial class DictationOrchestrator : IDisposable
             // onFirstType post-cancel (it hides the overlay and refocuses the target window).
             throw;
         }
+        catch (Exception) when (!retryBudget.RequestStreamed && !token.IsCancellationRequested)
+        {
+            // The batch retry would send the same request again.
+            throw;
+        }
         catch (Exception ex)
         {
             // Key recovery off whether anything was actually TYPED, not merely accumulated: a short
@@ -3945,7 +3959,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         // Streaming completed but yielded nothing (proxy EOF / empty 200) — the batch endpoint may
         // still return the result, mirroring the prompt-action path's !ReceivedAnyChunk fallback. An
         // empty batch here is a genuine NoResult, not a fault, so don't mark the stream faulted.
-        if (!typedAnything && !streamFaulted && accumulated.Length == 0)
+        if (!typedAnything && !streamFaulted && accumulated.Length == 0 && retryBudget.RequestStreamed)
         {
             await TryBatchFallbackAsync();
         }
