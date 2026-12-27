@@ -1078,14 +1078,91 @@ public sealed class SherpaOnnxChunkingTests
     }
 
     [Fact]
+    public void Transducer_StandaloneUnknownToken_KeepsTimingsAndReconcilesTheSeam()
+    {
+        var audio = Speech(20 * SampleRate);
+        var chunks = SherpaDecodeCoordinator.PlanChunks(audio, false);
+        var cut = chunks[0].OwnedEnd / (double)SampleRate;
+        var laterStart = chunks[1].Start / (double)SampleRate;
+        var index = 0;
+        // As sherpa-onnx reports them: the text has no space before a separate marker, the tokens do.
+        // The chunks read the shared audio differently, so joining the texts would repeat words.
+        var coordinator = new SherpaDecodeCoordinator(_ => index++ == 0
+            ? new SherpaDecodeChunk(
+                "Johnson<unk> Johnson said chapter 20",
+                [" Johnson", " ", "<unk>", " Johnson", " said", " chapter", " 20"],
+                [1f, 1.5f, 1.5f, 1.8f, 2.3f, (float)(cut - 0.4), (float)(cut + 0.1)],
+                [0.4f, 0.1f, 0.1f, 0.4f, 0.4f, 0.4f, 0.3f]
+            )
+            : new SherpaDecodeChunk(
+                "chapters 3 to 5.",
+                [" chapters", " 3", " to", " 5."],
+                [
+                    (float)(cut - 0.3 - laterStart),
+                    (float)(cut + 0.1 - laterStart),
+                    (float)(cut + 0.5 - laterStart),
+                    (float)(cut + 0.9 - laterStart),
+                ],
+                [0.35f, 0.3f, 0.3f, 0.3f]
+            )
+        );
+
+        var result = coordinator.Decode(audio, parseCanaryPayload: false, CancellationToken.None);
+
+        Assert.EndsWith(" Johnson said chapter 3 to 5.", result.Text);
+        Assert.NotEmpty(result.TokenTimings);
+        AssertTimingsValid(result, audio);
+    }
+
+    [Theory]
+    [InlineData("Johnson<unk> Johnson", "Johnson<unk> Johnson after", "before Johnson<unk> Johnson after")]
+    // Restates only part of the words after the cut.
+    [InlineData("Johnson<unk> Johnson", "Johnson<unk> Jensen", "before Johnson<unk> Jensen")]
+    // The text kept the space.
+    [InlineData("Johnson <unk> Johnson", "Johnson <unk> Johnson after", "before Johnson <unk> Johnson after")]
+    public void Transducer_FallbackAfterAnUnknownToken_KeepsTheSharedPhraseOnce(
+        string phrase,
+        string untimedText,
+        string expected
+    )
+    {
+        var audio = Speech(20 * SampleRate);
+        var cut = SherpaDecodeCoordinator.PlanChunks(audio, false)[0].OwnedEnd / (double)SampleRate;
+        var index = 0;
+        var coordinator = new SherpaDecodeCoordinator(_ =>
+            index++ == 0
+                ? new SherpaDecodeChunk(
+                    "before " + phrase,
+                    [" before", " Johnson", " ", "<unk>", " Johnson"],
+                    [
+                        (float)(cut - 1.0),
+                        (float)(cut - 0.4),
+                        (float)(cut + 0.05),
+                        (float)(cut + 0.05),
+                        (float)(cut + 0.15),
+                    ],
+                    [0.25f, 0.3f, 0.05f, 0.05f, 0.2f]
+                )
+                : new SherpaDecodeChunk(untimedText)
+        );
+
+        var result = coordinator.Decode(audio, parseCanaryPayload: false, CancellationToken.None);
+
+        // The marker itself may be kept or removed.
+        var withoutMarker = expected.Replace(" <unk>", "").Replace("<unk>", "");
+        Assert.Contains(result.Text, new[] { expected, withoutMarker });
+        Assert.Empty(result.TokenTimings);
+    }
+
+    [Fact]
     public void Transducer_TokensThatDoNotSpellTheText_FallBackToText()
     {
         var audio = Speech(20 * SampleRate);
         var index = 0;
         var coordinator = new SherpaDecodeCoordinator(_ =>
             index++ == 0
-                ? new SherpaDecodeChunk("hello there", ["▁hello", "▁world"], [0.1f, 0.5f])
-                : new SherpaDecodeChunk("general", ["▁general"], [1.0f])
+                ? new SherpaDecodeChunk("hello there", ["▁hello", "▁world"], [0.1f, 0.5f], [0.3f, 0.3f])
+                : new SherpaDecodeChunk("general", ["▁general"], [1.0f], [0.3f])
         );
 
         var result = coordinator.Decode(audio, parseCanaryPayload: false, CancellationToken.None);

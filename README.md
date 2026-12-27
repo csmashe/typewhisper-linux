@@ -10,9 +10,13 @@ If the TypeWhisper project releases an official Linux version, or if this port i
 
 Press a key, talk, and have clean, punctuated text land in whatever app you're in — tuned to feel as close to [Wispr Flow](https://wisprflow.ai/) as possible on Linux. TypeWhisper lets you dictate into other applications, transcribe audio files, record longer WAV sessions, apply dictionary, snippet, and spoken-number post-processing, and run prompt-based AI text actions through plugins.
 
-## New in 0.20.0
+## New in 0.21.0
 
-A **local Russian engine (GigaAM v3)**, **Parakeet on AMD, Intel and NVIDIA graphics cards through Vulkan**, and **dictionary terms for local Whisper** while you dictate. Cloud transcription now **retries brief provider outages** and **splits uploads a provider rejects as too large**. Dictations can **fit the text around the cursor**, a **Preserve clipboard content** switch can leave dictated text on the clipboard, Wayland **restores rich clipboards** after a paste, a profile can **press Enter after every dictation**, and **audio ducking** now lowers apps that start mid-recording and recovers after a crash. Providers: **Soniox moves to v6** (v5 retires on 2026-12-15, so update before then), **Voxtral moves to Transcribe 3**, and **AssemblyAI**, **Reson8**, **ElevenLabs** and **Groq** get updates. Also new: **update notices while the app keeps running**, **transcription and LLM times in History**, **searchable dropdowns**, **shell tab completion** for `typewhisper-cli` and a **browser extension integration** for website profiles. See the [0.20.0 release notes](docs/releases/v0.20.0.md) for the full changes and upgrade notes, and the [0.19.4 release notes](docs/releases/v0.19.4.md) for the previous release.
+**Zoom Scribe** and **Fish Audio** join the cloud transcription engines. **ElevenLabs Scribe v3 Live** can follow language changes mid-sentence, **Cohere Transcribe 2** can detect the language, and **AssemblyAI** moves to STT-3.7. **OpenAI readback** now uses the Realtime API. If you use Fable, Nova or Onyx, choose another voice before reading aloud.
+
+TypeWhisper can learn corrections from chat messages you send. It verifies new Whisper downloads, keeps watched recordings when the transcript is empty, and lets each webhook deliver at its own pace. If your OpenAI Compatible or Reson8 server is on another computer and needs a key, use **HTTPS**.
+
+See the [0.21.0 release notes](docs/releases/v0.21.0.md) for upgrade instructions and known limitations, or the [0.20.0 release notes](docs/releases/v0.20.0.md) for the previous release.
 
 ## Documentation
 

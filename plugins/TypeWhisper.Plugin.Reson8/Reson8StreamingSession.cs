@@ -23,6 +23,11 @@ internal sealed class Reson8StreamingSession : IStreamingSession, IStreamingSess
 
     private const int MaxRejectionReasonLength = 300;
 
+    // A followed redirect keeps a custom key header (only Authorization is dropped), so a local
+    // server could pass the key on to another computer over plain ws://.
+    private static readonly HttpMessageInvoker s_handshakeInvoker =
+        new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
+
     private readonly WebSocketSessionPump _pump;
 
     private Reson8StreamingSession(WebSocketSessionPump pump)
@@ -51,6 +56,7 @@ internal sealed class Reson8StreamingSession : IStreamingSession, IStreamingSess
     {
         var adapter = new Reson8WebSocketAdapter(apiKey, baseUrl, authHeader, modelId, language, phrases, options);
         var connection = await adapter.GetConnectionOptionsAsync(ct);
+        Reson8Plugin.EnsureSecureServer(connection.Uri);
 
         // Connected here, not by the pump: only the socket exposes a refused upgrade's X-Error-Message.
         var ws = new ClientWebSocket();
@@ -59,7 +65,7 @@ internal sealed class Reson8StreamingSession : IStreamingSession, IStreamingSess
             foreach (var (name, value) in connection.Headers ?? new Dictionary<string, string>())
                 ws.Options.SetRequestHeader(name, value);
             ws.Options.CollectHttpResponseDetails = true;
-            await ws.ConnectAsync(connection.Uri, ct);
+            await ws.ConnectAsync(connection.Uri, s_handshakeInvoker, ct);
         }
         catch (WebSocketException ex) when (RejectionOf((int)ws.HttpStatusCode, ws.HttpResponseHeaders, ex) is { } rejection)
         {

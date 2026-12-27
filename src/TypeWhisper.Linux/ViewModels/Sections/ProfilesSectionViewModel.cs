@@ -685,7 +685,11 @@ public partial class ProfilesSectionViewModel : ObservableObject
         EditTask = value.SelectedTask;
         EditTranslationTarget = value.TranslationTarget;
         EditWhisperModeOverride = value.WhisperModeOverride;
-        EditModelId = value.TranscriptionModelOverride;
+        // A model the provider renamed since shows, and saves, under its current ID.
+        EditModelId = ModelManagerService.ResolveCurrentModelId(
+            _pluginManager.TranscriptionEngines,
+            value.TranscriptionModelOverride
+        );
         EditPromptActionId = value.PromptActionId;
         // Lists this profile's unavailable choices and drops the previous profile's.
         RefreshModelOptions();
@@ -741,6 +745,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     partial void OnEditModelIdChanged(string? value)
     {
+        // A saved model its engine no longer lists stays selected, so saving the profile keeps it.
+        if (ModelOptions.All(option => option.Value != value) && FindEngine(value) is not null)
+        {
+            RefreshModelOptions();
+        }
+
         OnPropertyChanged(nameof(SelectedModelOption));
     }
 
@@ -1463,7 +1473,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     private void RefreshModelOptions()
     {
-        var selected = EditModelId;
+        // The catalog can arrive after the profile was selected.
+        var selected = ModelManagerService.ResolveCurrentModelId(_pluginManager.TranscriptionEngines, EditModelId);
         ModelOptions.Clear();
         ModelOptions.Add(new ProfileModelOption(null, Loc.Instance["Profiles.UseGlobalDefault"]));
 
@@ -1480,22 +1491,28 @@ public partial class ProfilesSectionViewModel : ObservableObject
             }
         }
 
-        if (ModelOptions.All(option => option.Value != selected))
+        if (selected is not null && ModelOptions.All(option => option.Value != selected))
         {
-            ModelOptions.Add(
-                new ProfileModelOption(
-                    selected,
-                    Loc.Instance.GetString(
-                        "Prompts.ProviderUnavailableFormat",
-                        PromptProcessingService.DescribeSelection(selected!)
-                    )
-                )
-            );
+            var label = FindEngine(selected) is { } owner
+                ? $"{owner.ProviderDisplayName} — {selected[ModelIdPrefix(owner).Length..]}"
+                : Loc.Instance.GetString(
+                    "Prompts.ProviderUnavailableFormat",
+                    PromptProcessingService.DescribeSelection(selected)
+                );
+            ModelOptions.Add(new ProfileModelOption(selected, label));
         }
 
         EditModelId = selected;
         OnPropertyChanged(nameof(SelectedModelOption));
     }
+
+    private ITranscriptionEngineRole? FindEngine(string? modelId) =>
+        _pluginManager.TranscriptionEngines.FirstOrDefault(engine =>
+            modelId?.StartsWith(ModelIdPrefix(engine), StringComparison.Ordinal) == true
+        );
+
+    private static string ModelIdPrefix(ITranscriptionEngineRole engine) =>
+        ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), "");
 
     private void RefreshPromptActionOptions()
     {
