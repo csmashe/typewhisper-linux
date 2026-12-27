@@ -38,8 +38,21 @@ public sealed record FileTranscriptionProcessProgress(
 public sealed record FileTranscriptionProcessResult(
     TranscriptionResult RawResult,
     string ProcessedText,
-    string? SpeakerLabelWarning = null
+    SpeakerLabelWarning? SpeakerLabelWarning = null
 );
+
+/// <summary>
+///     Holds localization keys, so a finished item follows a UI-language switch. A provider's
+///     own <paramref name="ErrorMessage" /> stands in for a <paramref name="ReasonKey" />.
+/// </summary>
+public sealed record SpeakerLabelWarning(string Key, string? ReasonKey = null, string? ErrorMessage = null)
+{
+    /// <summary>The warning in the current UI language.</summary>
+    public string Text => Loc.Instance.GetString(Key, ReasonKey is null ? ErrorMessage : Loc.Instance[ReasonKey]);
+
+    public static SpeakerLabelWarning Failed(string? reasonKey, string? errorMessage = null) =>
+        new("FileTranscription.SpeakerLabelsFailed", reasonKey, errorMessage);
+}
 
 public sealed class FileTranscriptionProcessor(
     ModelManagerService modelManager,
@@ -238,7 +251,7 @@ public sealed class FileTranscriptionProcessor(
             ShortUtterancePunctuationEnabled = currentSettings.ShortUtterancePunctuationEnabled,
         };
 
-        string? speakerLabelError = null;
+        SpeakerLabelWarning? speakerLabelWarning = null;
         // Silence has no words to label.
         if (diarizer is not null && !string.IsNullOrWhiteSpace(pluginResult.Text))
         {
@@ -250,12 +263,12 @@ public sealed class FileTranscriptionProcessor(
             if (timed.Count == 0)
             {
                 Trace.WriteLine("[FileTranscription] No speaker labels: the engine reported no segment or token timing.");
-                speakerLabelError = Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"];
+                speakerLabelWarning = SpeakerLabelWarning.Failed("FileTranscription.SpeakerLabelsNoTiming");
             }
             else if (!SpeakerAttribution.Covers(timed, result.Segments.Count > 0 ? result.Text : pluginResult.Text))
             {
                 Trace.WriteLine("[FileTranscription] No speaker labels: the engine's timing leaves part of the text untimed.");
-                speakerLabelError = Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"];
+                speakerLabelWarning = SpeakerLabelWarning.Failed("FileTranscription.SpeakerLabelsNoTiming");
             }
             else
             {
@@ -272,14 +285,14 @@ public sealed class FileTranscriptionProcessor(
                     if (labelled is null)
                     {
                         Trace.WriteLine("[FileTranscription] No speaker labels: every segment holds several voices and none has word timing.");
-                        speakerLabelError = Loc.Instance["FileTranscription.SpeakerLabelsMixedVoices"];
+                        speakerLabelWarning = SpeakerLabelWarning.Failed("FileTranscription.SpeakerLabelsMixedVoices");
                     }
                 }
                 // A failed diarization must not throw away the finished transcription.
                 catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
                 {
                     Trace.WriteLine($"[FileTranscription] No speaker labels: diarization failed: {ex.Message}");
-                    speakerLabelError = ex.Message;
+                    speakerLabelWarning = SpeakerLabelWarning.Failed(null, ex.Message);
                 }
 
                 // Without any speech turn there is nothing to label; the regular transcript stays.
@@ -294,7 +307,7 @@ public sealed class FileTranscriptionProcessor(
                             rescoreReplacements.Select(replacement => (replacement.Start, replacement.Length, replacement.Term)).ToArray()
                         )
                         : null;
-                    string? partialWarning = null;
+                    SpeakerLabelWarning? partialWarning = null;
                     if (result.Segments.Count > 0)
                     {
                         // The mark keeps an unlabelled cue from reading as the previous speaker's.
@@ -309,7 +322,7 @@ public sealed class FileTranscriptionProcessor(
                         if (unlabelled > 0)
                         {
                             Trace.WriteLine($"[FileTranscription] {unlabelled} of {labelled.Count} segments hold several voices and have no speaker label.");
-                            partialWarning = Loc.Instance["FileTranscription.SpeakerLabelsPartial"];
+                            partialWarning = new SpeakerLabelWarning("FileTranscription.SpeakerLabelsPartial");
                         }
                     }
 
@@ -326,7 +339,7 @@ public sealed class FileTranscriptionProcessor(
                     );
                 }
 
-                speakerLabelError ??= Loc.Instance["FileTranscription.SpeakerLabelsNoVoices"];
+                speakerLabelWarning ??= SpeakerLabelWarning.Failed("FileTranscription.SpeakerLabelsNoVoices");
             }
         }
 
@@ -339,7 +352,7 @@ public sealed class FileTranscriptionProcessor(
         return new FileTranscriptionProcessResult(
             result,
             pipelineResult.Text,
-            speakerLabelError is null ? null : Loc.Instance.GetString("FileTranscription.SpeakerLabelsFailed", speakerLabelError)
+            speakerLabelWarning
         );
     }
 

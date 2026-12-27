@@ -155,7 +155,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
             p => p.ProcessAsync(It.IsAny<string>(), It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()),
             Times.Once
         );
-        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsNoVoices"]), result.SpeakerLabelWarning);
+        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsNoVoices"]), result.SpeakerLabelWarning?.Text);
     }
 
     [Fact]
@@ -168,7 +168,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal(text, result.ProcessedText);
         Assert.All(result.RawResult.Segments, segment => Assert.Null(segment.Speaker));
-        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsMixedVoices"]), result.SpeakerLabelWarning);
+        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsMixedVoices"]), result.SpeakerLabelWarning?.Text);
     }
 
     [Fact]
@@ -195,7 +195,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
             p => p.ProcessAsync("Hello there. Hi, how are you?", It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()),
             Times.Once
         );
-        Assert.Equal(Loc.Instance["FileTranscription.SpeakerLabelsPartial"], result.SpeakerLabelWarning);
+        Assert.Equal(Loc.Instance["FileTranscription.SpeakerLabelsPartial"], result.SpeakerLabelWarning?.Text);
         Assert.Contains("[Several speakers] Hi, how are you?", SubtitleExporter.ToSrt(result.RawResult.Segments));
         var vtt = SubtitleExporter.ToWebVtt(result.RawResult.Segments);
         Assert.Contains("[Several speakers] Hi, how are you?", vtt);
@@ -215,7 +215,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal(text, result.ProcessedText);
         Assert.All(result.RawResult.Segments, segment => Assert.Null(segment.Speaker));
-        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsMixedVoices"]), result.SpeakerLabelWarning);
+        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsMixedVoices"]), result.SpeakerLabelWarning?.Text);
     }
 
     [Fact]
@@ -256,7 +256,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.Equal(0, diarizer.Samples);
-        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"]), result.SpeakerLabelWarning);
+        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"]), result.SpeakerLabelWarning?.Text);
     }
 
     [Fact]
@@ -268,7 +268,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.All(result.RawResult.Segments, segment => Assert.Null(segment.Speaker));
-        Assert.Equal(NoLabels("boom"), result.SpeakerLabelWarning);
+        Assert.Equal(NoLabels("boom"), result.SpeakerLabelWarning?.Text);
     }
 
     [Fact]
@@ -280,7 +280,7 @@ public sealed class FileTranscriptionSpeakerLabelTests
 
         Assert.Equal("Hello there. Hi, how are you? I am fine. Good to hear.", result.ProcessedText);
         Assert.Equal(0, diarizer.Samples);
-        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"]), result.SpeakerLabelWarning);
+        Assert.Equal(NoLabels(Loc.Instance["FileTranscription.SpeakerLabelsNoTiming"]), result.SpeakerLabelWarning?.Text);
     }
 
     [Fact]

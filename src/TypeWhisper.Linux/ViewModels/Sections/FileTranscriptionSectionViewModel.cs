@@ -610,7 +610,7 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
                 result.RawResult.Segments,
                 CleanSettingValue(_settings.Current.WatchFolderEngineOverride),
                 CleanSettingValue(_settings.Current.WatchFolderModelOverride),
-                result.SpeakerLabelWarning
+                result.SpeakerLabelWarning?.Text
             );
         }
         finally

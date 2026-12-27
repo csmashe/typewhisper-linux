@@ -56,6 +56,17 @@ public sealed class SpeakerAttributionTests
     }
 
     [Fact]
+    public void Label_BlankSegmentsTakeNoNumber()
+    {
+        TranscriptionSegment[] segments = [new(" ", 0, 1), new("a", 1, 2), new("b", 2, 3), new("", 3, 4)];
+        SpeakerTurn[] turns = [new("S1", 0, 1), new("S2", 1, 2), new("S3", 2, 4)];
+
+        var labelled = SpeakerAttribution.Label(segments, turns, Label);
+
+        Assert.Equal([null, "Speaker 1", "Speaker 2", "Speaker 2"], labelled.Select(segment => segment.Speaker));
+    }
+
+    [Fact]
     public void Label_WithoutTurnsReturnsTheSegmentsUnchanged()
     {
         TranscriptionSegment[] segments = [new("a", 0, 1)];
@@ -132,6 +143,16 @@ public sealed class SpeakerAttributionTests
         var words = SpeakerAttribution.Words(tokens);
 
         Assert.Equal(["你", "好。", "はい"], words.Select(word => word.Text));
+    }
+
+    [Fact]
+    public void Words_StartAWordAtAChineseTokenAfterLatinText()
+    {
+        TranscriptionSegment[] tokens = [new("\u2581O", 0, 0.2), new("K", 0.2, 0.5), new("你", 0.5, 1), new("好", 1, 1.5), new("。", 1.5, 1.6)];
+
+        var words = SpeakerAttribution.Words(tokens);
+
+        Assert.Equal(["OK", "你", "好。"], words.Select(word => word.Text));
     }
 
     [Fact]

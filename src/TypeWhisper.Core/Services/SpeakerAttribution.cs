@@ -18,7 +18,8 @@ public static class SpeakerAttribution
     /// <summary>
     ///     Labels each segment with the voice whose turns overlap it longest, or with the nearest
     ///     turn's voice when none overlaps. Voices are numbered 1, 2, … in the order they first
-    ///     speak in the transcript, so a voice the transcript never reaches takes no number.
+    ///     speak in the transcript, so a voice the transcript never reaches takes no number. A
+    ///     blank segment does not count and stays unlabelled when its voice has no number.
     ///     Without turns the segments come back unchanged.
     /// </summary>
     /// <param name="segments">The transcript's segments, in any order.</param>
@@ -44,14 +45,16 @@ public static class SpeakerAttribution
         var numbers = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var index in Enumerable.Range(0, segments.Count).OrderBy(index => segments[index].Start))
         {
-            if (voices[index] is { } voice)
+            if (voices[index] is { } voice && !string.IsNullOrWhiteSpace(segments[index].Text))
             {
                 numbers.TryAdd(voice, numbers.Count + 1);
             }
         }
 
         return segments
-            .Select((segment, index) => voices[index] is { } voice ? segment with { Speaker = label(numbers[voice]) } : segment)
+            .Select((segment, index) =>
+                voices[index] is { } voice && numbers.TryGetValue(voice, out var number) ? segment with { Speaker = label(number) } : segment
+            )
             .ToArray();
     }
 
@@ -203,7 +206,7 @@ public static class SpeakerAttribution
             if (
                 boundary
                 || char.IsWhiteSpace(text[0])
-                || (char.IsLetter(text[0]) && IsUnspaced(text[0]) && IsUnspaced(words[^1].Text[^1]))
+                || (char.IsLetter(text[0]) && IsUnspaced(text[0]))
             )
             {
                 words.Add(new TranscriptionSegment(text.Trim(), token.Start, token.End));

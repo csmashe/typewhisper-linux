@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 
 namespace TypeWhisper.Linux.ViewModels.Sections;
@@ -110,12 +111,12 @@ public sealed partial class FileTranscriptionQueueItemViewModel : ObservableObje
     }
 
     /// <summary>Says that the finished transcript lacks requested speaker labels, in part or entirely, or null.</summary>
-    public string? SpeakerLabelWarning { get; set; }
+    public SpeakerLabelWarning? SpeakerLabelWarning { get; set; }
 
     internal string CompletedStatusText()
     {
         var done = Loc.Instance.GetString("FileTranscription.DoneIn", ProcessingTime, AudioDuration);
-        return SpeakerLabelWarning is null ? done : done + " " + SpeakerLabelWarning;
+        return SpeakerLabelWarning is null ? done : done + " " + SpeakerLabelWarning.Text;
     }
 
     partial void OnStatusChanged(FileTranscriptionQueueItemStatus value)

@@ -177,8 +177,9 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
     [Theory]
     [InlineData("boom", true)]
     [InlineData(null, false)]
-    public async Task WatchFolder_WithDeleteSource_KeepsTheRecordingWhenSpeakerLabelsAreMissing(string? labelWarning, bool kept)
+    public async Task WatchFolder_WithDeleteSource_KeepsTheRecordingWhenSpeakerLabelsAreMissing(string? labelError, bool kept)
     {
+        var labelWarning = labelError is null ? null : SpeakerLabelWarning.Failed(null, labelError);
         var watchPath = Path.Join(_tempDir, "speaker-labels-watch");
         Directory.CreateDirectory(watchPath);
         var sourcePath = Path.Join(watchPath, "meeting.wav");
@@ -216,7 +217,7 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
             Assert.True(item.Success);
             Assert.True(File.Exists(item.OutputPath));
             Assert.Equal(kept, item.ShowsWarning);
-            Assert.Equal(labelWarning, item.ErrorMessage);
+            Assert.Equal(labelWarning?.Text, item.ErrorMessage);
             Assert.Equal(kept, File.Exists(sourcePath));
         }
         finally
@@ -229,7 +230,7 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
     [Fact]
     public async Task QueueItem_WithoutRequestedSpeakerLabels_SaysWhy()
     {
-        var vm = CreateViewModel(processor: new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult("boom"))));
+        var vm = CreateViewModel(processor: new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(SpeakerLabelWarning.Failed(null, "boom")))));
 
         var item = await StartAndWaitForTerminalAsync(vm, "meeting.wav");
 
@@ -240,7 +241,49 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
         Assert.EndsWith(" boom", item.StatusText);
     }
 
-    private static FileTranscriptionProcessResult UnlabelledResult(string? labelWarning) =>
+    [Fact]
+    public async Task QueueItem_LanguageChange_TranslatesTheSpeakerLabelWarning()
+    {
+        var original = Loc.Instance.CurrentLanguage;
+        try
+        {
+            Loc.Instance.CurrentLanguage = "en";
+            SpeakerLabelWarning[] warnings =
+            [
+                SpeakerLabelWarning.Failed("FileTranscription.SpeakerLabelsNoTiming"),
+                new("FileTranscription.SpeakerLabelsPartial"),
+                SpeakerLabelWarning.Failed(null, "boom {0}"),
+            ];
+            var items = new List<FileTranscriptionQueueItemViewModel>();
+            foreach (var warning in warnings)
+            {
+                var vm = CreateViewModel(processor: new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(warning))));
+                items.Add(await StartAndWaitForTerminalAsync(vm, "meeting.wav"));
+            }
+
+            Assert.EndsWith(" No speaker labels: The engine didn't provide timestamps that match the full transcript.", items[0].StatusText);
+
+            Loc.Instance.CurrentLanguage = "de";
+            items.ForEach(item => item.RefreshLocalizedText());
+
+            Assert.EndsWith(
+                " Keine Sprecherkennzeichnung: Die Engine hat keine Zeitangaben geliefert, die zum vollständigen Transkript passen.",
+                items[0].StatusText
+            );
+            Assert.EndsWith(
+                " Einige Abschnitte haben keine Sprecherkennzeichnung, weil darin mehrere Personen sprechen.",
+                items[1].StatusText
+            );
+            // The provider's own error text has no translation.
+            Assert.EndsWith(" Keine Sprecherkennzeichnung: boom {0}", items[2].StatusText);
+        }
+        finally
+        {
+            Loc.Instance.CurrentLanguage = original;
+        }
+    }
+
+    private static FileTranscriptionProcessResult UnlabelledResult(SpeakerLabelWarning? labelWarning) =>
         new(new TranscriptionResult { Text = "transcribed" }, "transcribed", labelWarning);
 
     [Fact]
