@@ -2,6 +2,7 @@ using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using System.Collections.ObjectModel;
+using System.Text;
 using System.Text.RegularExpressions;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
@@ -283,9 +284,44 @@ public partial class DictionarySectionViewModel : ObservableObject
         }
     }
 
-    public int ImportFromCsv(string csv)
+    internal async Task<string> ImportCsvAsync(Stream stream)
     {
-        return _dict.ImportFromCsv(csv);
+        // A storage-provider stream need not be seekable. Decode the complete
+        // file strictly before touching the store, including when a BOM is present.
+        using var bytes = new MemoryStream();
+        await stream.CopyToAsync(bytes);
+        string csv;
+        try
+        {
+            csv = DecodeCsv(bytes.GetBuffer().AsSpan(0, (int)bytes.Length));
+        }
+        catch (DecoderFallbackException)
+        {
+            return Loc.Instance["Dictionary.CsvEncoding"];
+        }
+
+        var result = _dict.ImportCsv(csv);
+        switch (result.Error)
+        {
+            case DictionaryCsvError.InvalidHeader:
+                return Loc.Instance.GetString("Dictionary.CsvInvalidHeader", result.ColumnNumber, result.ExpectedColumn);
+            case { } error:
+                return Loc.Instance[$"Dictionary.Csv{error}"];
+        }
+
+        var summary = Loc.Instance.GetString("Dictionary.CsvSummary", result.Imported, result.Skipped);
+        var reasons = result.SkippedByReason.Select(pair =>
+            Loc.Instance.GetString($"Dictionary.CsvSkip{pair.Key}", pair.Value));
+        return string.Join(Environment.NewLine, reasons.Prepend(summary));
+    }
+
+    private static string DecodeCsv(ReadOnlySpan<byte> data)
+    {
+        if (data.StartsWith(Encoding.Unicode.Preamble))
+            return new UnicodeEncoding(false, true, true).GetString(data[2..]);
+        return data.StartsWith(Encoding.BigEndianUnicode.Preamble)
+            ? new UnicodeEncoding(true, true, true).GetString(data[2..])
+            : new UTF8Encoding(false, true).GetString(data);
     }
 
     public AppImportViewModel CreateAppImport(AppImportSource source, string path)

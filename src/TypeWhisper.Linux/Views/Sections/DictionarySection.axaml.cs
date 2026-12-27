@@ -89,7 +89,8 @@ public partial class DictionarySection : UserControl
         catch (Exception ex)
         {
             Trace.WriteLine($"[DictionarySection] Export failed: {ex}");
-            await ShowErrorAsync("Export dictionary", $"Could not export dictionary: {ex.Message}");
+            await ShowErrorAsync(Loc.Instance["Dialog.ExportDictionary"],
+                Loc.Instance[ex is UnauthorizedAccessException ? "Dictionary.CsvDenied" : "Dictionary.CsvExportFailed"]);
         }
     }
 
@@ -125,18 +126,14 @@ public partial class DictionarySection : UserControl
             }
 
             await using var stream = await file.OpenReadAsync();
-            using var reader = new StreamReader(stream);
-            var imported = viewModel.ImportFromCsv(await reader.ReadToEndAsync());
-            var dialog = new MessageDialogWindow();
-            await dialog.ShowMessageAsync(
-                "Import dictionary",
-                $"Imported {imported} dictionary entr{(imported == 1 ? "y" : "ies")}."
-            );
+            var message = await viewModel.ImportCsvAsync(stream);
+            await new MessageDialogWindow().ShowMessageAsync(Loc.Instance["Dialog.ImportDictionary"], message);
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"[DictionarySection] Import failed: {ex}");
-            await ShowErrorAsync("Import dictionary", $"Could not import dictionary: {ex.Message}");
+            await ShowErrorAsync(Loc.Instance["Dialog.ImportDictionary"],
+                Loc.Instance[ex is UnauthorizedAccessException ? "Dictionary.CsvDenied" : "Dictionary.CsvImportFailed"]);
         }
     }
 

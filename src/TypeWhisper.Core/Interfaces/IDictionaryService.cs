@@ -136,7 +136,10 @@ public interface IDictionaryService
     /// <summary>Serializes all entries to CSV.</summary>
     string ExportToCsv();
 
-    /// <summary>Imports entries from CSV, returning the number of entries added.</summary>
+    /// <summary>Imports a dictionary CSV and reports skipped rows and file errors.</summary>
+    DictionaryCsvImportResult ImportCsv(string csv);
+
+    /// <summary>Imports entries from CSV, returning the number of rows added or updated.</summary>
     int ImportFromCsv(string csv);
 
     event Action? EntriesChanged;

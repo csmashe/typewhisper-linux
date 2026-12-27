@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.Versioning;
+using System.Text;
 using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
@@ -95,6 +96,158 @@ public sealed class FileDialogFailureTests(UiSession ui)
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             File.Delete(path);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvalidUtf8DoesNotImportReplacementCharactersEvenWithABom(bool bom)
+    {
+        var path = Path.Join(CreateDirectory(), "input.csv");
+        byte[] prefix = bom ? [0xef, 0xbb, 0xbf] : [];
+        await File.WriteAllBytesAsync(path, [.. prefix, .. "Term,first\nTerm,Stra"u8, 0xdf, (byte)'e']);
+        var message = await ui.Session.Dispatch(() =>
+        {
+            var dictionary = CreateDictionary(path + ".json");
+            var result = RunFlow("dictionary-import", path, null, dictionary: dictionary);
+            Assert.DoesNotContain("Stra", dictionary.ExportToCsv());
+            Assert.DoesNotContain("first", dictionary.ExportToCsv());
+            return result;
+        }, CancellationToken.None);
+        Assert.Contains("UTF-8", message);
+    }
+
+    [Theory]
+    [InlineData("utf-8")]
+    [InlineData("utf-16")]
+    [InlineData("utf-16BE")]
+    public async Task DictionaryImportReadsBomAndReportsSkippedRows(string encodingName)
+    {
+        var path = Path.Join(CreateDirectory(), "terms.csv");
+        var encoding = Encoding.GetEncoding(encodingName);
+        await File.WriteAllTextAsync(path, "Term,Straße\nTerm,Straße\nCorrection,語,言葉\n1,Alice,Berlin", encoding);
+        await ui.Session.Dispatch(() =>
+        {
+            var dictionary = CreateDictionary(path + ".json");
+            var message = RunFlow("dictionary-import", path, null, dictionary: dictionary);
+            Assert.Contains(Loc.Instance.GetString("Dictionary.CsvSummary", 2, 2), message);
+            Assert.Contains(Loc.Instance.GetString("Dictionary.CsvSkipDuplicate", 1), message);
+            Assert.Contains(Loc.Instance.GetString("Dictionary.CsvSkipEntryType", 1), message);
+            Assert.Contains("Straße", dictionary.ExportToCsv());
+            Assert.Contains("語,言葉", dictionary.ExportToCsv());
+            Assert.DoesNotContain("Alice", dictionary.ExportToCsv());
+        }, CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TruncatedUtf16DoesNotCommitEvenItsValidRows(bool bigEndian)
+    {
+        var path = Path.Join(CreateDirectory(), "terms.csv");
+        var encoding = new UnicodeEncoding(bigEndian, true);
+        await File.WriteAllBytesAsync(path, [.. encoding.GetPreamble(), .. encoding.GetBytes("Term,first\n"), 1]);
+        await ui.Session.Dispatch(() =>
+        {
+            var dictionary = CreateDictionary(path + ".json");
+            var message = RunFlow("dictionary-import", path, null, dictionary: dictionary);
+            Assert.Equal(Loc.Instance["Dictionary.CsvEncoding"], message);
+            Assert.DoesNotContain("first", dictionary.ExportToCsv());
+        }, CancellationToken.None);
+    }
+
+    [Theory]
+    [MemberData(nameof(MainWindowRenderTests.Languages), MemberType = typeof(MainWindowRenderTests))]
+    public async Task DictionaryImportDialogExplainsBrokenQuotesInTheInterfaceLanguage(string language)
+    {
+        var path = Path.Join(CreateDirectory(), "terms.csv");
+        await File.WriteAllTextAsync(path, "Term,first\nTerm,\"missing quote\nTerm,last");
+        await ui.Session.Dispatch(() =>
+        {
+            var previous = Loc.Instance.CurrentLanguage;
+            try
+            {
+                Loc.Instance.CurrentLanguage = language;
+                var dictionary = CreateDictionary(path + ".json");
+                var message = RunFlow("dictionary-import", path, null, dictionary: dictionary);
+                Assert.Equal(Loc.Instance["Dictionary.CsvInvalidQuotes"], message);
+                Assert.DoesNotContain("first", dictionary.ExportToCsv());
+            }
+            finally
+            {
+                Loc.Instance.CurrentLanguage = previous;
+            }
+        }, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task DictionaryImportIdentifiesTheFirstMissingHeaderColumn()
+    {
+        var path = Path.Join(CreateDirectory(), "terms.csv");
+        await File.WriteAllTextAsync(path, "EntryType,Original,Replacement,IsEnabled\nCorrection,one,two,no");
+        await ui.Session.Dispatch(() =>
+        {
+            var dictionary = CreateDictionary(path + ".json");
+            var before = dictionary.ExportToCsv();
+            var message = RunFlow("dictionary-import", path, null, dictionary: dictionary);
+            Assert.Contains("CaseSensitive", message);
+            Assert.Contains("4", message);
+            Assert.Equal(before, dictionary.ExportToCsv());
+        }, CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData("EntryType;Original\nTerm;Name")]
+    [InlineData("1,Alice Smith,Berlin\n10,other,Paris")]
+    [InlineData("Term,first\n\0binary")]
+    public async Task DictionaryImportExplainsInvalidFileFormat(string text)
+    {
+        var path = Path.Join(CreateDirectory(), "terms.csv");
+        await File.WriteAllTextAsync(path, text);
+        await ui.Session.Dispatch(() =>
+        {
+            var dictionary = CreateDictionary(path + ".json");
+            var before = dictionary.ExportToCsv();
+            var message = RunFlow("dictionary-import", path, null, dictionary: dictionary);
+            Assert.Equal(Loc.Instance["Dictionary.CsvNotDictionary"], message);
+            Assert.Equal(before, dictionary.ExportToCsv());
+        }, CancellationToken.None);
+    }
+
+    [PermissionsEnforcedTheory]
+    [InlineData("dictionary-import", UnixFileMode.None)]
+    [InlineData("dictionary-export", UnixFileMode.UserRead)]
+    public async Task DictionaryAccessErrorsUseTheInterfaceLanguage(string operation, UnixFileMode mode)
+    {
+        var path = Path.Join(CreateDirectory(), "terms.csv");
+        await File.WriteAllTextAsync(path, "Term,old");
+        File.SetUnixFileMode(path, mode);
+        try
+        {
+            await ui.Session.Dispatch(() =>
+            {
+                var previous = Loc.Instance.CurrentLanguage;
+                try
+                {
+                    Loc.Instance.CurrentLanguage = "de";
+                    var service = new DictionaryService(path + ".json");
+                    service.ImportFromCsv("Term,existing");
+                    var dictionary = ActivatorUtilities.CreateInstance<DictionarySectionViewModel>(ui.Services, service);
+                    var message = RunFlow(operation, path, null, dictionary: dictionary);
+                    Assert.Equal(Loc.Instance["Dictionary.CsvDenied"], message);
+                    Assert.Equal("existing", Assert.Single(service.Entries).Original);
+                }
+                finally
+                {
+                    Loc.Instance.CurrentLanguage = previous;
+                }
+            }, CancellationToken.None);
+        }
+        finally
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        Assert.Equal("Term,old", await File.ReadAllTextAsync(path));
     }
 
     [Fact]
@@ -335,7 +488,7 @@ public sealed class FileDialogFailureTests(UiSession ui)
     {
         Control section = operation switch
         {
-            "dictionary-export" => new DictionarySection
+            "dictionary-export" or "dictionary-import" => new DictionarySection
             {
                 DataContext = dictionary ?? ui.Services.GetRequiredService<DictionarySectionViewModel>(),
             },
@@ -369,6 +522,8 @@ public sealed class FileDialogFailureTests(UiSession ui)
 
             PumpUntil(() => opened.OfType<MessageDialogWindow>().Any() || (expectedExport is not null && FileHolds(path, expectedExport)));
             var dialog = opened.OfType<MessageDialogWindow>().SingleOrDefault();
+            if (dialog is not null && operation is "dictionary-import" or "dictionary-export")
+                Assert.Equal(Loc.Instance[operation == "dictionary-import" ? "Dialog.ImportDictionary" : "Dialog.ExportDictionary"], dialog.Title);
             var text = dialog?.FindControl<TextBlock>("MessageTextBlock")!.Text;
             dialog?.Close();
             return text;
