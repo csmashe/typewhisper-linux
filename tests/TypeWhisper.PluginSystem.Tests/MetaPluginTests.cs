@@ -247,7 +247,7 @@ public sealed class MetaPluginTests
         Assert.Equal("Meta", sut.PluginName);
         Assert.Equal("Meta", sut.ProviderDisplayName);
         Assert.Equal("Meta", sut.ProviderName);
-        Assert.Equal("1.1.3", sut.PluginVersion);
+        Assert.Equal("1.1.4", sut.PluginVersion);
         Assert.True(sut.SupportsStreaming);
     }
 
@@ -436,7 +436,7 @@ public sealed class MetaPluginTests
 
         Assert.Equal("com.typewhisper.meta", root.GetProperty("id").GetString());
         Assert.Equal("Meta", root.GetProperty("name").GetString());
-        Assert.Equal("1.1.3", root.GetProperty("version").GetString());
+        Assert.Equal("1.1.4", root.GetProperty("version").GetString());
         Assert.Equal("TypeWhisper.Plugin.Meta.MetaPlugin", root.GetProperty("pluginClass").GetString());
         Assert.Contains(
             "transcription",
@@ -643,7 +643,7 @@ public sealed class MetaPluginTests
         await sut.ActivateAsync(new FakePluginHostServices());
         await sut.SetApiKeyAsync("key");
         await sut.RefreshModelCatalogAsync();
-        await sut.RefreshModelCatalogAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
         Assert.Equal("muse-spark-new", sut.SelectedLlmModelId);
         Assert.Equal("muse-voice-transcribe-new", sut.SelectedModelId);
         Assert.Equal(1, sut.FetchedLlmModelCount);

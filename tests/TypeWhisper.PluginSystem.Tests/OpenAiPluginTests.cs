@@ -298,8 +298,8 @@ public partial class OpenAiPluginTests
         }));
         using var sut = new OpenAiPlugin(client);
         await sut.ActivateAsync(host);
-        await sut.RefreshModelCatalogAsync();
-        // The refresh succeeded and the catalog request was made with it, but failed.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
+        // The token refresh succeeded and the catalog request was made with it, but failed.
         Assert.Equal([ChatGptTokenEndpoint, ChatGptModelsEndpoint], requestedUris);
         Assert.Equal("fresh", host.Secrets["oauth-access-token"]);
         Assert.Equal("gpt-future", sut.SelectedLlmModelId);
@@ -529,7 +529,7 @@ public partial class OpenAiPluginTests
         using var sut = new OpenAiPlugin(client, clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(host);
         Assert.Equal("gpt-future", sut.SelectedLlmModelId);
-        await sut.RefreshModelCatalogAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
         Assert.Equal("gpt-future", sut.SelectedLlmModelId);
         Assert.Equal("gpt-future", host.GetSetting<string>(selectionKey));
         Assert.Equal("whisper-1", sut.SelectedModelId);

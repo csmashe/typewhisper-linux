@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "Could not load the model list. Check the connection and try again.",
   "Settings.ChatGptPlanNotAuthorized": "ChatGPT plan use was not authorized. Reconnect ChatGPT and enable plan usage.",
   "Settings.ChatGptUsageLimit": "ChatGPT plan usage limit reached. Pause plan requests and check ChatGPT Settings > Usage at https://chatgpt.com/settings/usage.",
   "Settings.ChatGptNotEligible": "ChatGPT plan usage is unavailable for this user, workspace, or policy. Check your account and workspace settings.",

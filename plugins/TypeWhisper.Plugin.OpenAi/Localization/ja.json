@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "モデル一覧を読み込めませんでした。接続を確認して再試行してください。",
   "Settings.ChatGptPlanNotAuthorized": "ChatGPTプランの使用が承認されていません。ChatGPTに再接続して、プランの使用を有効にしてください。",
   "Settings.ChatGptUsageLimit": "ChatGPTプランの使用上限に達しました。プランへのリクエストを一時停止し、https://chatgpt.com/settings/usage のChatGPT設定 > 使用状況を確認してください。",
   "Settings.ChatGptNotEligible": "このユーザー、ワークスペース、またはポリシーではChatGPTプランを使用できません。アカウントとワークスペースの設定を確認してください。",

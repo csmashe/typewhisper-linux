@@ -632,7 +632,7 @@ public sealed class GeminiPluginTests
     public async Task RefreshModelCatalogAsync_PersistsAndRestoresCatalog()
     {
         using var client = new HttpClient(new CapturingHandler((_, _) => JsonResponse(
-            """{"data":[{"id":"models/gemma-3-27b-it","display_name":"Gemma 3"},{"id":"gemini-3.7-flash"}]}""")));
+            """{"models":[],"data":[{"id":"models/gemma-3-27b-it","display_name":"Gemma 3"},{"id":"gemini-3.7-flash"}]}""")));
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "gemini-key" } };
         using var sut = new GeminiPlugin(client);
         await sut.ActivateAsync(host);
@@ -659,7 +659,7 @@ public sealed class GeminiPluginTests
         using var client = new HttpClient(new CapturingHandler((request, body) =>
         {
             if (request.Method == HttpMethod.Get)
-                return JsonResponse("""{"data":[{"id":"gemma-3-27b-it"},{"id":"gemini-3.7-flash"}]}""");
+                return JsonResponse("""{"models":[],"data":[{"id":"gemma-3-27b-it"},{"id":"gemini-3.7-flash"}]}""");
             capturedBody = body;
             return JsonResponse("""{"choices":[{"message":{"content":"ok"}}]}""");
         }));
@@ -692,7 +692,7 @@ public sealed class GeminiPluginTests
         using var client = new HttpClient(new CapturingHandler((request, body) =>
         {
             if (request.Method == HttpMethod.Get)
-                return JsonResponse("""{"data":[{"id":"gemini-2.5-pro"},{"id":"gemini-3.7-flash-lite"}]}""");
+                return JsonResponse("""{"models":[],"data":[{"id":"gemini-2.5-pro"},{"id":"gemini-3.7-flash-lite"}]}""");
             using var json = JsonDocument.Parse(body!);
             requestedModels.Add(json.RootElement.GetProperty("model").GetString()!);
             return JsonResponse("""{"choices":[{"message":{"content":"Hallo"}}]}""");
@@ -764,7 +764,7 @@ public sealed class GeminiPluginTests
             [new GeminiFetchedModel("gemma-3-27b-it", "Gemma 3"), new GeminiFetchedModel("gemini-2.5-pro", "Gemini 2.5 Pro")]);
         await sut.SetSettingValueAsync("selectedLLMModel", "gemma-3-27b-it");
         host.ResetTracking();
-        await sut.RefreshModelCatalogAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
         Assert.Equal(["gemma-3-27b-it", "gemini-2.5-pro"], sut.SupportedModels.Select(model => model.Id));
         Assert.Equal("gemma-3-27b-it", await sut.GetSettingValueAsync("selectedLLMModel"));
         Assert.Equal("gemma-3-27b-it", host.GetSetting<string>("selectedLLMModel"));

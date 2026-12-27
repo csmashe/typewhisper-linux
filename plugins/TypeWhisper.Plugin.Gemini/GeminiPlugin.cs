@@ -1488,11 +1488,11 @@ public sealed class GeminiPlugin
     {
         // The button loads the same lists; a background refresh would only repeat the requests.
         _modelRefresh.Cancel();
-        await RefreshCatalogAsync(ct);
+        await RefreshCatalogAsync(ct, reportFailure: true);
     }
 
     private async Task<(int? LlmCount, int? TranscriptionCount)> RefreshCatalogAsync(
-        CancellationToken ct, long? expectedRevision = null, bool automatic = false)
+        CancellationToken ct, long? expectedRevision = null, bool automatic = false, bool reportFailure = false)
     {
         var revision = expectedRevision ?? Interlocked.Read(ref _connectionRevision);
         var llmModels = await FetchLlmModelsAsync(ct);
@@ -1508,8 +1508,11 @@ public sealed class GeminiPlugin
 
         // Both requests answered, so the lists are current even when one came back empty and the
         // saved list stayed. A failed request leaves the date alone, and the hourly check retries.
+        ct.ThrowIfCancellationRequested();
         if (llmModels is not null && transcriptionModels is not null)
             await RecordCatalogFetchedAsync(revision, automatic, ct);
+        else if (reportFailure && revision == Interlocked.Read(ref _connectionRevision))
+            throw new InvalidOperationException(Loc.L("Settings.CatalogRefreshFailed"));
 
         return (llmCount, transcriptionCount);
     }

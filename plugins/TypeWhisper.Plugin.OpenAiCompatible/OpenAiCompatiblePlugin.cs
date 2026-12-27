@@ -73,6 +73,10 @@ public sealed class OpenAiCompatiblePlugin
     private List<FetchedModel> _fetchedModels = [];
     private bool _streamResponses = true;
     private readonly List<OpenAiCompatibleProfile> _additionalProfiles = [];
+    // Snapshot profile endpoints and their keys together, outside a save's
+    // multi-step secret/metadata commit. Never hold this gate across HTTP.
+    private readonly SemaphoreSlim _profileCommit = new(1, 1);
+    private long _profileRevision;
     private readonly Dictionary<string, string?> _additionalApiKeys = new(StringComparer.Ordinal);
     private readonly Dictionary<string, OpenAiCompatibleProfileRole> _profileRoles =
         new(StringComparer.Ordinal);
@@ -1097,82 +1101,158 @@ public sealed class OpenAiCompatiblePlugin
 
     public async Task<PluginSettingsValidationResult?> ValidateAsync(CancellationToken ct = default)
     {
-        var connection = CaptureDefaultConnection();
-        if (string.IsNullOrWhiteSpace(connection.BaseUrl))
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterBaseUrl"));
+        var report = await RefreshCatalogsAsync(validate: true, ct);
+        if (report.Failures.Count > 0)
+            return new PluginSettingsValidationResult(false, report.Message);
 
-        if (connection.BatchEndpoint == "deployment-scoped" && !IsDatedApiVersion(connection.ApiVersion))
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiVersionRequired"));
-
-        HttpStatusCode? failureStatus = null;
-        var models = await FetchModelsForAsync(
-            connection.BaseUrl, connection.ApiKey, connection.ApiVersion, ct, status => failureStatus = status);
-        var keyWithheld = EndpointUri(connection.BaseUrl) is { } endpoint
-            && WithholdsApiKey(endpoint, connection.ApiKey);
-        var isCurrent = TryApplyDefaultCatalog(
-            connection,
-            models,
-            onlyIfChanged: false,
-            out var applied
-        );
-        if (!isCurrent || models is null)
-            return new PluginSettingsValidationResult(
-                false,
-                keyWithheld && failureStatus is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
-                    ? Loc.L("Settings.ApiKeyWithheldRejected")
-                    : Loc.L("Settings.CouldNotConnect"));
-
-        if (applied)
-            _host?.NotifyCapabilitiesChanged();
-
-        return new PluginSettingsValidationResult(
-            true,
-            Loc.L(keyWithheld ? "Settings.ConnectionOkWithoutKey" : "Settings.ConnectionOk", models.Count)
-        );
+        var message = (report.KeyWithheld, report.KeySent) switch
+        {
+            (true, true) => "Settings.ConnectionOkMixed",
+            (true, false) => "Settings.ConnectionOkWithoutKey",
+            _ => "Settings.ConnectionOk",
+        };
+        return new PluginSettingsValidationResult(true, Loc.L(message, report.Count));
     }
 
-    // IModelCatalogProvider: model-list refresh for dropdown-open. A successful
-    // response is authoritative for both the catalog and selections; a transient
-    // failure leaves all three untouched.
+    // The host reports "Models refreshed" on normal completion. Report errors only
+    // after giving the other servers a chance to update their own lists.
     public async Task RefreshModelCatalogAsync(CancellationToken ct = default)
     {
-        var changed = false;
+        var report = await RefreshCatalogsAsync(validate: false, ct);
+        if (report.TimedOut)
+            throw new TimeoutException(report.Message);
+        if (report.Failures.Count > 0)
+            throw new InvalidOperationException(report.Message);
+    }
+
+    private sealed class CatalogReport
+    {
+        public int Count { get; set; }
+        public bool KeyWithheld { get; set; }
+        public bool KeySent { get; set; }
+        public bool TimedOut { get; set; }
+        public List<string> Failures { get; } = [];
+        public string Message => string.Join(Environment.NewLine, Failures);
+    }
+
+    private async Task<CatalogReport> RefreshCatalogsAsync(bool validate, CancellationToken ct)
+    {
+        var report = new CatalogReport();
         var connection = CaptureDefaultConnection();
-        if (!string.IsNullOrEmpty(connection.BaseUrl))
+        (OpenAiCompatibleProfile Profile, string? Key)[] profiles;
+        long profileRevision;
+        await _profileCommit.WaitAsync(ct);
+        try
         {
-            var models = await FetchModelsBestEffortAsync(connection.BaseUrl, connection.ApiKey, connection.ApiVersion, ct);
-            TryApplyDefaultCatalog(connection, models, onlyIfChanged: true, out var applied);
-            changed = applied;
+            profileRevision = _profileRevision;
+            profiles = _additionalProfiles.Where(p => !string.IsNullOrWhiteSpace(p.BaseUrl))
+                .Select(p => (p, GetProfileApiKey(p.Id))).ToArray();
+        }
+        finally
+        {
+            _profileCommit.Release();
         }
 
-        // Refresh additional profiles on the same dropdown-open path so their
-        // catalogs don't go stale when a server adds or removes models after the
-        // profile was first saved.
-        var changedProfileIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var profile in _additionalProfiles.Where(p => !string.IsNullOrEmpty(p.BaseUrl)))
+        var changed = false;
+        if (string.IsNullOrWhiteSpace(connection.BaseUrl))
         {
-            var models = await FetchModelsBestEffortAsync(profile.BaseUrl, GetProfileApiKey(profile.Id), profile.ApiVersion, ct);
-            if (models is null || !ProfileCatalogStateChanged(profile, models))
-                continue;
-
-            ApplyProfileCatalog(profile, models);
-            changedProfileIds.Add(profile.Id);
+            if (profiles.Length == 0)
+                report.Failures.Add(Loc.L("Settings.EnterBaseUrl"));
+        }
+        else if (connection.BatchEndpoint == "deployment-scoped" && !IsDatedApiVersion(connection.ApiVersion))
+        {
+            report.Failures.Add(Loc.L("Settings.ApiVersionRequired"));
+        }
+        else
+        {
+            var models = await CheckCatalogAsync(connection.BaseUrl, connection.ApiKey, connection.ApiVersion,
+                null, report, ct);
+            changed = TryApplyDefaultCatalog(connection, models, onlyIfChanged: !validate);
         }
 
-        if (changedProfileIds.Count > 0)
+        var profileReport = await CheckProfileCatalogsAsync(profiles, profileRevision, changed, ct);
+        var defaultCurrent = CaptureDefaultConnection().Revision == connection.Revision;
+        var profilesCurrent = Interlocked.Read(ref _profileRevision) == profileRevision;
+        if (validate && (!defaultCurrent || !profilesCurrent))
         {
-            PersistAdditionalProfiles(notify: false);
-            lock (_profileRolesLock)
+            // A rejection for old credentials says nothing about the newly saved key.
+            return new CatalogReport { Failures = { Loc.L("Settings.ConnectionChanged") } };
+        }
+
+        // Preserve a current default failure even if a profile save raced the refresh.
+        if (!defaultCurrent)
+            report = new CatalogReport();
+        if (!profilesCurrent)
+            return report;
+
+        report.Count += profileReport.Count;
+        report.KeyWithheld |= profileReport.KeyWithheld;
+        report.KeySent |= profileReport.KeySent;
+        report.TimedOut |= profileReport.TimedOut;
+        report.Failures.AddRange(profileReport.Failures);
+        return report;
+    }
+
+    private async Task<CatalogReport> CheckProfileCatalogsAsync(
+        (OpenAiCompatibleProfile Profile, string? Key)[] profiles,
+        long revision,
+        bool notify,
+        CancellationToken ct
+    )
+    {
+        var report = new CatalogReport();
+        var fetched = new List<(OpenAiCompatibleProfile Profile, List<FetchedModel> Models)>();
+        try
+        {
+            foreach (var (profile, key) in profiles)
             {
-                foreach (var id in changedProfileIds)
-                    _profileRoles.Remove(id);
+                if (Interlocked.Read(ref _profileRevision) != revision)
+                    break;
+                var models = await CheckCatalogAsync(profile.BaseUrl, key, profile.ApiVersion,
+                    profile.DisplayName, report, ct);
+                if (models is not null)
+                    fetched.Add((profile, models));
+            }
+        }
+        finally
+        {
+            // No HTTP under the gate. Keep earlier successes if a later server
+            // was interrupted, but never apply them over a newer profile save.
+            if (!await _profileCommit.WaitAsync(0, CancellationToken.None))
+                await _profileCommit.WaitAsync(ct);
+            try
+            {
+                if (_profileRevision == revision)
+                {
+                    var changed = false;
+                    foreach (var (profile, models) in fetched)
+                    {
+                        if (!ProfileCatalogStateChanged(profile, models))
+                            continue;
+                        ApplyProfileCatalog(profile, models);
+                        lock (_profileRolesLock)
+                            _profileRoles.Remove(profile.Id);
+                        changed = true;
+                    }
+
+                    if (changed)
+                    {
+                        PersistAdditionalProfiles(notify: false);
+                        notify = true;
+                    }
+                }
+            }
+            finally
+            {
+                _profileCommit.Release();
             }
 
-            changed = true;
+            if (notify)
+                _host?.NotifyCapabilitiesChanged();
         }
 
-        if (changed)
-            _host?.NotifyCapabilitiesChanged();
+        ct.ThrowIfCancellationRequested();
+        return report;
     }
 
     private static bool CatalogChanged(List<FetchedModel> fetched, List<FetchedModel> current) =>
@@ -1186,26 +1266,20 @@ public sealed class OpenAiCompatiblePlugin
         }
     }
 
-    // A null catalog is a fetch failure. It still passes through the revision
-    // check so validation can distinguish a current failure from a stale result.
+    // Only a current, successful catalog can change the default endpoint.
     private bool TryApplyDefaultCatalog(
         DefaultConnectionSnapshot connection,
         List<FetchedModel>? models,
-        bool onlyIfChanged,
-        out bool applied
+        bool onlyIfChanged
     )
     {
         lock (_defaultConnectionLock)
         {
-            applied = false;
-            if (connection.Revision != _defaultConnectionRevision)
+            if (connection.Revision != _defaultConnectionRevision || models is null
+                || (onlyIfChanged && !DefaultCatalogStateChanged(models)))
                 return false;
 
-            if (models is null || (onlyIfChanged && !DefaultCatalogStateChanged(models)))
-                return true;
-
             SetFetchedModels(models, notifyCapabilitiesChanged: false);
-            applied = true;
             return true;
         }
     }
@@ -1386,11 +1460,103 @@ public sealed class OpenAiCompatiblePlugin
         if (collectionKey != ProfilesCollectionKey)
             return new PluginSettingsValidationResult(false, Loc.L("Settings.UnknownCollection"));
 
-        var previousById = _additionalProfiles.ToDictionary(p => p.Id, StringComparer.Ordinal);
-        var newProfiles = new List<OpenAiCompatibleProfile>(items.Count);
-        var keyUpdates = new Dictionary<string, string?>(StringComparer.Ordinal);
-        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        // Secrets and profile metadata are separate writes and the host store has no multi-key
+        // transaction. Persisting a rotated key but not the endpoint it belongs to would, after a
+        // restart, send the new credential to the profile's previous URL — so every committed step
+        // records its inverse and any failure replays them in reverse. Compensation goes through
+        // the same store, so a persistent failure (read-only mount, disk full) can still leave the
+        // two out of step; that is logged, and closing it needs an atomic multi-key host API.
+        var undo = new List<Func<Task>>();
+        (OpenAiCompatibleProfile Profile, string? Key)[] pending;
+        long revision;
+        await _profileCommit.WaitAsync(ct);
+        try
+        {
+            // Decide which secrets to retain, replace or delete against the
+            // same committed state we will roll back to if a write fails.
+            var previousProfiles = _additionalProfiles.ToList();
+            var previousById = previousProfiles.ToDictionary(p => p.Id, StringComparer.Ordinal);
+            var newProfiles = new List<OpenAiCompatibleProfile>(items.Count);
+            var keyUpdates = new Dictionary<string, string?>(StringComparer.Ordinal);
+            var seenIds = new HashSet<string>(StringComparer.Ordinal);
+            var error = PrepareProfiles(items, previousById, newProfiles, keyUpdates, seenIds);
+            if (error is not null)
+                return error;
 
+            if (_host is not null)
+            {
+                foreach (var removedId in previousById.Keys.Where(k => !seenIds.Contains(k)))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await ApplyProfileSecretAsync(removedId, null, undo);
+                }
+
+                foreach (var (id, key) in keyUpdates)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await ApplyProfileSecretAsync(id, key, undo);
+                }
+            }
+
+            ct.ThrowIfCancellationRequested();
+            _additionalProfiles.Clear();
+            _additionalProfiles.AddRange(newProfiles);
+            undo.Add(() =>
+            {
+                _additionalProfiles.Clear();
+                _additionalProfiles.AddRange(previousProfiles);
+                PersistAdditionalProfiles(notify: false);
+                return Task.CompletedTask;
+            });
+
+            // State is now persisted; the best-effort model fetch below may fail or be
+            // cancelled, but that must not revert the saved profiles.
+            PersistAdditionalProfiles(notify: false);
+            pending = newProfiles.Where(p => p.FetchedModels.Count == 0)
+                .Select(p => (p, GetProfileApiKey(p.Id))).ToArray();
+            InvalidateChangedProfileRoles(previousById, keyUpdates.Keys);
+            revision = Interlocked.Increment(ref _profileRevision);
+        }
+        catch
+        {
+            for (var i = undo.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    await undo[i]();
+                }
+                catch (Exception rollbackFailure)
+                {
+                    // Nothing better to try: report the original failure, not this one.
+                    _host?.Log(
+                        PluginLogLevel.Error,
+                        $"Could not roll back a profile save: {rollbackFailure.Message}"
+                    );
+                }
+            }
+
+            throw;
+        }
+        finally
+        {
+            _profileCommit.Release();
+        }
+
+        // The metadata is saved even if a new endpoint cannot provide a list.
+        var report = await CheckProfileCatalogsAsync(pending, revision, notify: true, ct);
+        return new PluginSettingsValidationResult(true,
+            revision != Interlocked.Read(ref _profileRevision) || report.Failures.Count == 0
+                ? string.Empty : Loc.L("Settings.ProfilesSavedWithWarnings", report.Message));
+    }
+
+    private PluginSettingsValidationResult? PrepareProfiles(
+        IReadOnlyList<PluginCollectionItem> items,
+        Dictionary<string, OpenAiCompatibleProfile> previousById,
+        List<OpenAiCompatibleProfile> newProfiles,
+        Dictionary<string, string?> keyUpdates,
+        HashSet<string> seenIds
+    )
+    {
         foreach (var item in items)
         {
             var name = (Get(item, "name") ?? "").Trim();
@@ -1440,6 +1606,12 @@ public sealed class OpenAiCompatiblePlugin
             // server, so drop the stale catalog and this save's submitted selections
             // rather than pair the new endpoint with the previous server's model IDs.
             var hadProfile = previousById.TryGetValue(id, out var prev);
+            // An untouched password field means "keep this server's key". A
+            // queued draft can describe a different server after another save.
+            if (submittedKey is null && storedKey is not null
+                && !string.Equals(prev?.BaseUrl, baseUrl, StringComparison.Ordinal))
+                return new PluginSettingsValidationResult(false, Loc.L("Settings.ProfileKeyForNewServer", label));
+
             var endpointChanged = hadProfile
                 && (keyChanged
                     || !string.Equals(prev!.BaseUrl, baseUrl, StringComparison.Ordinal)
@@ -1484,78 +1656,7 @@ public sealed class OpenAiCompatiblePlugin
             });
         }
 
-        // Secrets and profile metadata are separate writes and the host store has no multi-key
-        // transaction. Persisting a rotated key but not the endpoint it belongs to would, after a
-        // restart, send the new credential to the profile's previous URL — so every committed step
-        // records its inverse and any failure replays them in reverse. Compensation goes through
-        // the same store, so a persistent failure (read-only mount, disk full) can still leave the
-        // two out of step; that is logged, and closing it needs an atomic multi-key host API.
-        var previousProfiles = _additionalProfiles.ToList();
-        var undo = new List<Func<Task>>();
-        try
-        {
-            if (_host is not null)
-            {
-                foreach (var removedId in previousById.Keys.Where(k => !seenIds.Contains(k)))
-                    await ApplyProfileSecretAsync(removedId, null, undo);
-
-                foreach (var (id, key) in keyUpdates)
-                    await ApplyProfileSecretAsync(id, key, undo);
-            }
-
-            _additionalProfiles.Clear();
-            _additionalProfiles.AddRange(newProfiles);
-            undo.Add(() =>
-            {
-                _additionalProfiles.Clear();
-                _additionalProfiles.AddRange(previousProfiles);
-                PersistAdditionalProfiles(notify: false);
-                return Task.CompletedTask;
-            });
-
-            // State is now persisted; the best-effort model fetch below may fail or be
-            // cancelled, but that must not revert the saved profiles.
-            PersistAdditionalProfiles(notify: false);
-        }
-        catch
-        {
-            for (var i = undo.Count - 1; i >= 0; i--)
-            {
-                try
-                {
-                    await undo[i]();
-                }
-                catch (Exception rollbackFailure)
-                {
-                    // Nothing better to try: report the original failure, not this one.
-                    _host?.Log(
-                        PluginLogLevel.Error,
-                        $"Could not roll back a profile save: {rollbackFailure.Message}"
-                    );
-                }
-            }
-
-            throw;
-        }
-
-        InvalidateChangedProfileRoles(previousById, keyUpdates.Keys);
-
-        // Best-effort: populate model catalogs so prompts/dictation can list each
-        // profile's models. New profiles and profiles whose endpoint changed have an
-        // empty catalog here and get (re)fetched; an unchanged endpoint keeps its
-        // existing catalog and is skipped.
-        foreach (var profile in _additionalProfiles.Where(p => p.FetchedModels.Count == 0))
-        {
-            var models = await FetchModelsBestEffortAsync(profile.BaseUrl, GetProfileApiKey(profile.Id), profile.ApiVersion, ct);
-            if (models is not null)
-                ApplyProfileCatalog(profile, models);
-        }
-
-        PersistAdditionalProfiles(notify: false);
-        InvalidateChangedProfileRoles(previousById, keyUpdates.Keys);
-        _host?.NotifyCapabilitiesChanged();
-
-        return new PluginSettingsValidationResult(true, $"Saved {_additionalProfiles.Count} profile(s).");
+        return null;
     }
 
     /// <summary>
@@ -1666,11 +1767,27 @@ public sealed class OpenAiCompatiblePlugin
         && UsesRealtime(profile.TranscriptionMode, profile.SelectedModelId)
         && OpenAiRealtimeStreamingSession.IsLiveModel(profile.SelectedModelId ?? "", profile.RealtimeProtocol);
 
-    internal Task<IStreamingSession> StartStreamingForProfileAsync(
+    // A save can rotate multiple secrets before replacing the profiles.
+    // Requests must see either the old pair or the fully committed new pair.
+    private async Task<(OpenAiCompatibleProfile Profile, string? Key)> CaptureProfileConnectionAsync(
+        string id, CancellationToken ct)
+    {
+        await _profileCommit.WaitAsync(ct);
+        try
+        {
+            return (RequireAdditional(id), GetProfileApiKey(id));
+        }
+        finally
+        {
+            _profileCommit.Release();
+        }
+    }
+
+    internal async Task<IStreamingSession> StartStreamingForProfileAsync(
         string id, IReadOnlyList<string> languageHints, string? prompt, CancellationToken ct)
     {
-        var profile = RequireAdditional(id);
-        return StartStreamingForEndpointAsync(profile.BaseUrl, profile.ApiVersion, GetProfileApiKey(id),
+        var (profile, apiKey) = await CaptureProfileConnectionAsync(id, ct);
+        return await StartStreamingForEndpointAsync(profile.BaseUrl, profile.ApiVersion, apiKey,
             profile.SelectedModelId, profile.TranscriptionMode, profile.RealtimeProtocol, languageHints, prompt, ct);
     }
 
@@ -1683,13 +1800,12 @@ public sealed class OpenAiCompatiblePlugin
         CancellationToken ct
     )
     {
-        var profile = RequireAdditional(id);
+        var (profile, apiKey) = await CaptureProfileConnectionAsync(id, ct);
         if (string.IsNullOrEmpty(profile.BaseUrl))
             throw new PluginRequestException(Loc.L("Settings.ServerUrlNotConfigured"), PluginRequestFailureKind.Configuration);
         if (string.IsNullOrEmpty(profile.SelectedModelId))
             throw new PluginRequestException(Loc.L("Settings.NoTranscriptionModelSelected"), PluginRequestFailureKind.Configuration);
 
-        var apiKey = GetProfileApiKey(id);
         var hints = NormalizeLanguageHints(languageHints);
         if (UsesRealtime(profile.TranscriptionMode, profile.SelectedModelId))
         {
@@ -1724,7 +1840,7 @@ public sealed class OpenAiCompatiblePlugin
         CancellationToken ct
     )
     {
-        var profile = RequireAdditional(id);
+        var (profile, apiKey) = await CaptureProfileConnectionAsync(id, ct);
         if (string.IsNullOrEmpty(profile.BaseUrl))
             throw new PluginRequestException(Loc.L("Settings.ServerUrlNotConfigured"), PluginRequestFailureKind.Configuration);
 
@@ -1732,7 +1848,6 @@ public sealed class OpenAiCompatiblePlugin
         if (string.IsNullOrEmpty(modelId))
             throw new PluginRequestException(Loc.L("Settings.NoLlmModelSelected"), PluginRequestFailureKind.Configuration);
 
-        var apiKey = GetProfileApiKey(id);
         using var timeout = CreateLlmTimeout(profile.LlmRequestTimeoutSeconds, ct);
         try
         {
@@ -1777,7 +1892,7 @@ public sealed class OpenAiCompatiblePlugin
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct
     )
     {
-        var profile = RequireAdditional(id);
+        var (profile, apiKey) = await CaptureProfileConnectionAsync(id, ct);
         if (!_streamResponses || profile.TextApi == "responses")
         {
             yield return await ProcessForProfileAsync(id, systemPrompt, userText, model, ct);
@@ -1791,7 +1906,6 @@ public sealed class OpenAiCompatiblePlugin
         if (string.IsNullOrEmpty(modelId))
             throw new PluginRequestException(Loc.L("Settings.NoLlmModelSelected"), PluginRequestFailureKind.Configuration);
 
-        var apiKey = GetProfileApiKey(id);
         using var timeout = CreateLlmTimeout(profile.LlmRequestTimeoutSeconds, ct);
         var source = OpenAiChatHelper.SendChatCompletionStreamingAsync(
             ClientFor(profile.BaseUrl),
@@ -2012,19 +2126,46 @@ public sealed class OpenAiCompatiblePlugin
             _host?.NotifyCapabilitiesChanged();
     }
 
-    private async Task<List<FetchedModel>?> FetchModelsBestEffortAsync(
-        string? baseUrl, string? apiKey, string apiVersion, CancellationToken ct)
+    private async Task<List<FetchedModel>?> CheckCatalogAsync(
+        string baseUrl, string? apiKey, string apiVersion, string? profileName, CatalogReport report, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        HttpStatusCode? status = null;
+        var withheld = EndpointUri(baseUrl) is { } endpoint && WithholdsApiKey(endpoint, apiKey);
+        string reason;
         try
         {
-            return await FetchModelsForAsync(baseUrl, apiKey, apiVersion, ct);
+            var models = await FetchModelsForAsync(baseUrl, apiKey, apiVersion, ct, code => status = code);
+            ct.ThrowIfCancellationRequested();
+            if (models is not null)
+            {
+                report.KeyWithheld |= withheld;
+                report.KeySent |= !withheld && !string.IsNullOrWhiteSpace(apiKey);
+                report.Count += models.Count;
+                return models;
+            }
+
+            reason = status switch
+            {
+                HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden when withheld =>
+                    Loc.L("Settings.ApiKeyWithheldRejected"),
+                HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden when !string.IsNullOrWhiteSpace(apiKey) =>
+                    Loc.L("Settings.ApiKeyRejected"),
+                HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => Loc.L("Settings.ApiKeyRequired"),
+                not null => Loc.L("Settings.CatalogHttpError", (int)status.Value),
+                _ => Loc.L("Settings.CouldNotConnect"),
+            };
         }
-        catch (TimeoutException ex)
+        catch (TimeoutException)
         {
             ct.ThrowIfCancellationRequested();
-            _host?.Log(PluginLogLevel.Warning, $"Model catalog refresh timed out: {ex.Message}");
-            return null;
+            report.TimedOut = true;
+            reason = Loc.L("Settings.RequestTimedOut");
         }
+
+        // Neither the URL, a provider response nor the bearer token belongs in the UI or logs.
+        report.Failures.Add(profileName is null ? reason : Loc.L("Settings.ProfileCatalogFailed", profileName, reason));
+        return null;
     }
 
     private async Task<List<FetchedModel>?> FetchModelsForAsync(
@@ -2060,14 +2201,17 @@ public sealed class OpenAiCompatiblePlugin
             if (!doc.RootElement.TryGetProperty("data", out var data))
                 return null;
 
-            return data.EnumerateArray()
-                .Select(e => new FetchedModel(
-                    e.GetProperty("id").GetString() ?? "",
-                    e.TryGetProperty("owned_by", out var ob) ? ob.GetString() : null
-                ))
-                .Where(m => !string.IsNullOrEmpty(m.Id))
-                .OrderBy(m => m.Id, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var models = new List<FetchedModel>();
+            foreach (var entry in data.EnumerateArray())
+            {
+                // An explicit empty list is authoritative. A malformed entry
+                // must not turn a partial response into an empty replacement.
+                var id = entry.GetProperty("id").GetString();
+                if (string.IsNullOrWhiteSpace(id))
+                    return null;
+                models.Add(new FetchedModel(id, entry.TryGetProperty("owned_by", out var owner) ? owner.GetString() : null));
+            }
+            return models.OrderBy(m => m.Id, StringComparer.OrdinalIgnoreCase).ToList();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

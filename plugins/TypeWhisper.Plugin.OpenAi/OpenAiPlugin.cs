@@ -780,8 +780,16 @@ public sealed class OpenAiPlugin
         return Math.Clamp(value.Value, 0.0, 2.0);
     }
 
-    public async Task RefreshModelCatalogAsync(CancellationToken ct = default) =>
-        await RefreshAvailableLlmModelsAsync(ct);
+    public async Task RefreshModelCatalogAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var revision = Interlocked.Read(ref _credentialRevision);
+        var result = await RefreshAvailableLlmModelsAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        // A newer credential owns the catalog and supersedes this request.
+        if (!result.Fetched && revision == Interlocked.Read(ref _credentialRevision))
+            throw new InvalidOperationException(Loc.L("Settings.CatalogRefreshFailed"));
+    }
 
     internal readonly record struct CatalogRefreshResult(bool Fetched, int LlmCount, int TranscriptionCount);
 
