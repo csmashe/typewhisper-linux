@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services.Hotkey.DeSetup;
@@ -17,7 +16,7 @@ internal interface IRecordingNotificationStateSource
 ///     No-op on full DEs (GNOME/KDE/Cinnamon), which use the overlay — see
 ///     <see cref="DesktopDetector.UsesNotificationRecordingIndicator" />.
 /// </summary>
-public sealed partial class RecordingNotificationService : IDisposable
+public sealed class RecordingNotificationService : IDisposable
 {
     private static readonly TimeSpan s_callTimeout = TimeSpan.FromSeconds(3);
 
@@ -265,7 +264,7 @@ public sealed partial class RecordingNotificationService : IDisposable
             {
                 if (replaceId != 0)
                 {
-                    await CloseByIdAsync(replaceId).ConfigureAwait(false);
+                    await DesktopNotification.CloseAsync(_runner, replaceId).ConfigureAwait(false);
                 }
             }
             else
@@ -327,45 +326,12 @@ public sealed partial class RecordingNotificationService : IDisposable
                 )
                 .ConfigureAwait(false);
 
-            if (!result.Succeeded)
-            {
-                return null;
-            }
-
-            // gdbus prints "(uint32 N,)" — anchor on "uint32 " to avoid matching the "32" in the type name.
-            var match = NotificationIdRegex().Match(result.StandardOutput);
-            return match.Success
-                   && uint.TryParse(match.Groups[1].Value, out var id)
-                   && id != 0
-                ? id
-                : null;
+            return result.Succeeded ? DesktopNotification.ParseId(result.StandardOutput) : null;
         }
         catch
         {
             // Notifications are purely advisory — never let one disrupt dictation.
             return null;
-        }
-    }
-
-    private async Task CloseByIdAsync(uint id)
-    {
-        try
-        {
-            await _runner
-                .RunAsync(
-                    "gdbus",
-                    [
-                        "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path",
-                        "/org/freedesktop/Notifications", "--method",
-                        "org.freedesktop.Notifications.CloseNotification", id.ToString(),
-                    ],
-                    timeout: s_callTimeout
-                )
-                .ConfigureAwait(false);
-        }
-        catch
-        {
-            // best effort
         }
     }
 
@@ -389,9 +355,6 @@ public sealed partial class RecordingNotificationService : IDisposable
         var bundled = Path.Join(AppContext.BaseDirectory, "Resources", "typewhisper-128.png");
         return File.Exists(bundled) ? bundled : "typewhisper";
     }
-
-    [GeneratedRegex(@"uint32 (\d+)")]
-    private static partial Regex NotificationIdRegex();
 
     private sealed class CoordinatorPresentationSource(OverlayCoordinator overlayCoordinator)
         : IRecordingNotificationStateSource
