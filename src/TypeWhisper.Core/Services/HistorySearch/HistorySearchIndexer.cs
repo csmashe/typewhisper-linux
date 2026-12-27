@@ -74,6 +74,7 @@ public sealed class HistorySearchIndexer
     // Set by the worker when it gives up until the next change; cleared by that change or a waiter.
     private volatile bool _stalled;
 
+    /// <summary>Creates a History indexer. Call <see cref="Start" /> to begin background indexing.</summary>
     /// <param name="history">The History whose records the index holds.</param>
     /// <param name="index">The index.</param>
     /// <param name="report">Reports a failure with a stage name; never the record text.</param>
