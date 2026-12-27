@@ -675,6 +675,7 @@
   "Dictionary.VocabularyBoostingHint": "Mejora el reconocimiento de los términos activos del diccionario y de los paquetes en las transcripciones locales",
   "Feedback.CorrectionLearningUndone": "Aprendizaje de corrección deshecho.",
   "Feedback.CorrectionUndoFailed": "No se pudo deshacer. Inténtalo de nuevo.",
+  "Feedback.CorrectionUndoHint": "Elige «{0}» en las acciones de la notificación o elimina correcciones en el {1}.",
   "Feedback.LearnedCorrectionFormat": "Se aprendió «{0}» → «{1}»",
   "Feedback.LearnedCorrectionsFormat": "Se aprendieron {0} correcciones",
   "Feedback.Undo": "Deshacer",

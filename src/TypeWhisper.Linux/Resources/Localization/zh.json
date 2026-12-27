@@ -675,6 +675,7 @@
   "Dictionary.VocabularyBoostingHint": "提升本地转录对活动词典词条和词库包的识别效果",
   "Feedback.CorrectionLearningUndone": "已撤销纠正学习。",
   "Feedback.CorrectionUndoFailed": "无法撤销，请重试。",
+  "Feedback.CorrectionUndoHint": "在通知操作中选择“{0}”，或在“{1}”中删除纠正条目。",
   "Feedback.LearnedCorrectionFormat": "已学习“{0}”→“{1}”",
   "Feedback.LearnedCorrectionsFormat": "已学习{0}条纠正",
   "Feedback.Undo": "撤销",

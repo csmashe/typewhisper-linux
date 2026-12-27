@@ -675,6 +675,7 @@
   "Dictionary.VocabularyBoostingHint": "Improves recognition of active dictionary terms and packs for local transcriptions",
   "Feedback.CorrectionLearningUndone": "Correction learning undone.",
   "Feedback.CorrectionUndoFailed": "Couldn't undo — try again.",
+  "Feedback.CorrectionUndoHint": "Choose “{0}” in the notification actions or remove corrections in {1}.",
   "Feedback.LearnedCorrectionFormat": "Learned \"{0}\" → \"{1}\"",
   "Feedback.LearnedCorrectionsFormat": "Learned {0} corrections",
   "Feedback.Undo": "Undo",
