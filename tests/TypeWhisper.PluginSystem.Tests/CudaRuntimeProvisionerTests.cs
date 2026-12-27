@@ -71,6 +71,42 @@ public class CudaRuntimeProvisionerTests
     }
 
     [Fact]
+    public async Task LibraryDirectories_ToolkitWithPartialCublas_ListsCompletedCacheFirst()
+    {
+        using var temp = new TempDir();
+        using var toolkit = new TempDir();
+        Directory.CreateDirectory(toolkit.Path);
+        await File.WriteAllTextAsync(Path.Join(toolkit.Path, "libcudart.so.12"), "");
+        await File.WriteAllTextAsync(Path.Join(toolkit.Path, "libcublas.so.12"), "");
+        var (handler, http) = WhisperCublasFixture();
+        using var _ = http;
+        var provisioner = CreateProvisioner(
+            temp.Path,
+            http,
+            systemLibraryProbe: soname => soname != "libcublasLt.so.12"
+        );
+
+        await provisioner.DownloadAndExtractAsync(
+            CudaRuntimeProfile.WhisperCublas, null, CancellationToken.None);
+        Assert.Equal(1, handler.WheelRequests);
+
+        // Searched before the host's own toolkit folders.
+        var previous = Environment.GetEnvironmentVariable("LD_LIBRARY_PATH");
+        Environment.SetEnvironmentVariable("LD_LIBRARY_PATH", toolkit.Path);
+        try
+        {
+            Assert.Equal(
+                [provisioner.CacheDirectory, toolkit.Path],
+                provisioner.LibraryDirectories(CudaRuntimeProfile.WhisperCublas)
+            );
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("LD_LIBRARY_PATH", previous);
+        }
+    }
+
+    [Fact]
     public async Task DownloadAndExtract_BatchDoesNotFit_FailsBeforeAnyWheelDownload()
     {
         using var temp = new TempDir();

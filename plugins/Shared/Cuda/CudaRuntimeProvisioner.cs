@@ -299,7 +299,9 @@ public class CudaRuntimeProvisioner
                 directories.Add(directory);
         }
 
-        return directories;
+        // The child loads each soname from the first folder that has it, and a toolkit can hold an older copy of a
+        // library resolved from the cache.
+        return directories.OrderByDescending(directory => directory == CacheDirectory).ToList();
     }
 
     /// <summary>
