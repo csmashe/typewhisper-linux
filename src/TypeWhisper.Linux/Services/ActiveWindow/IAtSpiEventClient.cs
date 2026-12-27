@@ -99,6 +99,17 @@ public interface IAtSpiEventClient
     Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength);
 
     /// <summary>
+    ///     Guard a baseline read immediately before requesting text. A client that
+    ///     first queries the character count must run the guard after that query.
+    /// </summary>
+    async Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength, Func<Task<bool>>? beforeGetText)
+    {
+        if (beforeGetText is not null && !await beforeGetText().ConfigureAwait(false))
+            return null;
+        return await TryReadTextAsync(element, maxLength).ConfigureAwait(false);
+    }
+
+    /// <summary>
     ///     Reads up to <paramref name="contextLength" /> characters either side of the element's
     ///     selection, or of its caret when nothing is selected, via org.a11y.atspi.Text. Returns
     ///     <c>null</c> when the element is a password field or has no known role, exposes no
@@ -151,6 +162,12 @@ public interface IAtSpiEventClient
     ///     that needs the unlock NOW — the cold-start focus bootstrap — can await it.
     /// </summary>
     Task PokeAccessibilityTreesAsync();
+
+    /// <summary>
+    ///     Forget a cached element that failed a live focus check, unless a newer focus
+    ///     has replaced it. Clients without a focus cache have nothing to discard.
+    /// </summary>
+    void DiscardStaleFocus(AtSpiElementRef element) { }
 
     /// <summary>
     ///     Actively locates the element currently holding keyboard focus. The client only

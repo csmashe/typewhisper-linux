@@ -102,6 +102,47 @@ public sealed class AtSpiEventClientFocusTests
         Assert.Equal([element], notifications);
     }
 
+    [Theory]
+    [InlineData(0u, null)]
+    [InlineData(67u, null)]
+    [InlineData(40u, true)]
+    [InlineData(61u, false)]
+    public void PasswordStatus_OnlyNamedRolesCanProveSafety(uint role, bool? expected)
+    {
+        Assert.Equal(expected, AtSpiEventClient.PasswordStatus(role));
+    }
+
+    [Fact]
+    public void DiscardStaleFocus_AllowsAFreshSeedAndRejectsAnOlderScan()
+    {
+        using var client = CreateClient();
+        var stale = new AtSpiElementRef("previous", "/field");
+        var current = new AtSpiElementRef("current", "/field");
+        RaiseFocus(client, stale, detail1: 1);
+        var oldGeneration = client.CaptureFocusGenerationForTest();
+
+        client.DiscardStaleFocus(stale);
+
+        Assert.Null(client.CurrentFocusedElement);
+        Assert.DoesNotContain(stale, client.GetRecentFocusedElements());
+        Assert.Null(client.SeedFocusForTest([stale], oldGeneration));
+        Assert.Equal(current, client.SeedFocusForTest([current], client.CaptureFocusGenerationForTest()));
+    }
+
+    [Fact]
+    public void DiscardStaleFocus_DoesNotEraseANewerFocusEvent()
+    {
+        using var client = CreateClient();
+        var stale = new AtSpiElementRef("previous", "/field");
+        var current = new AtSpiElementRef("current", "/field");
+        RaiseFocus(client, stale, detail1: 1);
+        RaiseFocus(client, current, detail1: 1);
+
+        client.DiscardStaleFocus(stale);
+
+        Assert.Equal(current, client.CurrentFocusedElement);
+    }
+
     [Fact]
     public void BootstrapSeed_FocusLossAfterObservation_DoesNotRestoreLostElement()
     {
