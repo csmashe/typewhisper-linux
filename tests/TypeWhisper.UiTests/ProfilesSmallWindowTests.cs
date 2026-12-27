@@ -3,10 +3,12 @@ using Avalonia.Automation;
 using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Media.Imaging;
 using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Models;
 using TypeWhisper.Linux;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels;
@@ -18,6 +20,99 @@ namespace TypeWhisper.UiTests;
 [Collection("ui")]
 public sealed class ProfilesSmallWindowTests(UiSession ui)
 {
+    [Fact]
+    public async Task InvalidSavedWebsiteRuleCanBeRemovedWithoutShowingItsCredentials()
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            var main = ui.Services.GetRequiredService<MainWindowViewModel>();
+            var nav = main.NavItems.Single(item => item.Content is ProfilesSectionViewModel);
+            var profiles = (ProfilesSectionViewModel)nav.Content!;
+            var service = ui.Services.GetRequiredService<IProfileService>();
+            var profile = new Profile { Id = "bad-url", Name = "Test",
+                UrlPatterns = ["https://user:private-key@example.test/" + new string('a', 500)] };
+            service.AddProfile(profile);
+            var window = new MainWindow(main) { Width = 800, Height = 600 };
+            window.Show();
+            try
+            {
+                main.SelectedItem = nav;
+                MainWindowRenderTests.Settle();
+                profiles.SelectedProfile = profile;
+                MainWindowRenderTests.Settle();
+                var remove = window.GetVisualDescendants().OfType<Button>()
+                    .Single(button => button.Command == profiles.RemoveUrlPatternChipCommand);
+                remove.BringIntoView();
+                MainWindowRenderTests.Settle();
+                var bounds = remove.GetTransformedBounds()!.Value;
+                Assert.True(bounds.Bounds.TransformToAABB(bounds.Transform).Intersect(bounds.Clip).Width >= remove.Bounds.Width - 0.5);
+                Assert.DoesNotContain("private-key", ControlAutomationPeer.CreatePeerForElement(remove).GetName());
+                Assert.DoesNotContain(window.GetVisualDescendants().OfType<TextBlock>(),
+                    text => text.Text?.Contains("private-key", StringComparison.Ordinal) == true);
+                Assert.False(profiles.IsGlobalFallbackProfile);
+                remove.Command!.Execute(remove.CommandParameter);
+                Assert.Empty(profiles.UrlPatternChips);
+            }
+            finally
+            {
+                window.Close();
+                service.DeleteProfile(profile.Id);
+            }
+        }, CancellationToken.None);
+    }
+
+    [Theory]
+    [MemberData(nameof(MainWindowRenderTests.Languages), MemberType = typeof(MainWindowRenderTests))]
+    public async Task WebsiteRules_ShowInvalidInputAndCaptureOnlyTheDomain(string language)
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            var originalLanguage = Loc.Instance.CurrentLanguage;
+            Loc.Instance.CurrentLanguage = language;
+            var main = ui.Services.GetRequiredService<MainWindowViewModel>();
+            var nav = main.NavItems.Single(item => item.Content is ProfilesSectionViewModel);
+            var profiles = (ProfilesSectionViewModel)nav.Content!;
+            var window = new MainWindow(main) { Width = 800, Height = 600 };
+            window.Show();
+            try
+            {
+                main.SelectedItem = nav;
+                profiles.AddProfileCommand.Execute(null);
+                MainWindowRenderTests.Settle();
+                var field = window.GetVisualDescendants().OfType<TextBox>()
+                    .Single(box => AutomationProperties.GetName(box) == Loc.Instance["Profiles.UrlPatterns"]);
+                field.BringIntoView();
+                field.Focus();
+                window.KeyTextInput("*example.test");
+                window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, null);
+                MainWindowRenderTests.Settle();
+
+                var error = Assert.Single(window.GetVisualDescendants().OfType<TextBlock>(),
+                    text => text.IsEffectivelyVisible && text.Text == Loc.Instance["Profiles.InvalidUrlPattern"]);
+                var bounds = error.GetTransformedBounds()!.Value;
+                Assert.True(bounds.Bounds.TransformToAABB(bounds.Transform).Intersect(bounds.Clip).Height >= error.Bounds.Height - 0.5);
+                Assert.Equal("*example.test", field.Text);
+                Assert.Empty(profiles.UrlPatternChips);
+
+                field.Text = "";
+                profiles.CurrentUrl = "https://www.example.test:8443/path?token=private";
+                var capture = window.GetVisualDescendants().OfType<Button>()
+                    .Last(button => Label(button) == Loc.Instance["Profiles.CaptureCurrent"]);
+                capture.Command!.Execute(null);
+                profiles.SaveProfileCommand.Execute(null);
+                MainWindowRenderTests.Settle();
+                Assert.False(error.IsEffectivelyVisible);
+                Assert.Equal(["www.example.test"], profiles.SelectedProfile!.UrlPatterns);
+            }
+            finally
+            {
+                window.Close();
+                profiles.DeleteSelectedProfileCommand.Execute(null);
+                Loc.Instance.CurrentLanguage = originalLanguage;
+            }
+        }, CancellationToken.None);
+    }
+
     [Theory]
     [MemberData(nameof(MainWindowRenderTests.Languages), MemberType = typeof(MainWindowRenderTests))]
     public async Task SetupButtonsFitTheProfileEditorInASmallWindow(string language)

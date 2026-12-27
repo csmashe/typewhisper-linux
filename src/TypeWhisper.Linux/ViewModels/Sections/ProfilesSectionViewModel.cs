@@ -10,6 +10,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
@@ -147,6 +148,15 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private string _urlPatternInput = "";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasInvalidUrlPattern))]
+    private bool _invalidUrlPatternInput;
+
+    public bool HasInvalidUrlPattern =>
+        InvalidUrlPatternInput || UrlPatternChips.Any(pattern => ProfileService.NormalizeUrlPattern(pattern) is null);
+
+    partial void OnUrlPatternInputChanged(string value) => InvalidUrlPatternInput = false;
+
+    [ObservableProperty]
     private string? _waylandDetectionWarning;
 
     public ProfilesSectionViewModel(
@@ -182,6 +192,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
         _promptActions.ActionsChanged += () => Dispatcher.UIThread.Post(RefreshPromptActionOptions);
         UrlPatternChips.CollectionChanged += (_, _) =>
         {
+            OnPropertyChanged(nameof(WebsiteRules));
+            OnPropertyChanged(nameof(HasInvalidUrlPattern));
             OnPropertyChanged(nameof(IsContextMatchModeVisible));
             OnPropertyChanged(nameof(IsGlobalFallbackProfile));
         };
@@ -248,6 +260,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     public ObservableCollection<string> ProcessNameChips { get; } = [];
     public ObservableCollection<string> UrlPatternChips { get; } = [];
+    public IEnumerable<WebsiteRuleChip> WebsiteRules => UrlPatternChips.Select(pattern =>
+        new WebsiteRuleChip(pattern, ProfileService.NormalizeUrlPattern(pattern) ?? Loc.Instance["Profiles.InvalidUrlChip"]));
 
     /// <summary>
     ///     True when the edited profile has no app matchers and no URL patterns.
@@ -329,7 +343,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
     public bool HasCurrentProcess =>
         !string.IsNullOrWhiteSpace(CurrentProcessName) && CurrentProcessName != "-";
 
-    public bool HasCurrentUrl => !string.IsNullOrWhiteSpace(CurrentUrl) && CurrentUrl != "-";
+    public bool HasCurrentUrl => CurrentUrlPattern.Length > 0;
     public bool ShowNoBrowserUrlHint => !HasCurrentUrl;
 
     public bool HasCurrentWindowTitle =>
@@ -702,7 +716,11 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
         foreach (var urlPattern in value.UrlPatterns)
         {
-            UrlPatternChips.Add(urlPattern);
+            // Keep an invalid saved rule visible and removable. Silently dropping the
+            // last website rule could turn a site-specific profile into a global one.
+            var pattern = ProfileService.NormalizeUrlPattern(urlPattern) ?? urlPattern;
+            if (!UrlPatternChips.Contains(pattern, StringComparer.OrdinalIgnoreCase))
+                UrlPatternChips.Add(pattern);
         }
 
         NotifyStateChanged();
@@ -878,6 +896,10 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
             hotkeyData = hotkeyValidation.NormalizedHotkey;
         }
+
+        AddUrlPatternChip();
+        if (HasInvalidUrlPattern)
+            return;
 
         EditHotkeyData = hotkeyData;
         HotkeyValidationMessage = null;
@@ -1061,9 +1083,13 @@ public partial class ProfilesSectionViewModel : ObservableObject
     [RelayCommand]
     private void AddUrlPatternChip()
     {
-        var value = UrlPatternInput.Trim();
-        if (string.IsNullOrEmpty(value))
+        if (string.IsNullOrWhiteSpace(UrlPatternInput))
+            return;
+
+        var value = ProfileService.NormalizeUrlPattern(UrlPatternInput);
+        if (value is null)
         {
+            InvalidUrlPatternInput = true;
             return;
         }
 
@@ -1272,6 +1298,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     private void OnInterfaceLanguageChanged(object? sender, EventArgs e)
     {
+        OnPropertyChanged(nameof(WebsiteRules));
         var modelId = EditModelId;
         var promptActionId = EditPromptActionId;
         var stylePreset = EditStylePreset;
@@ -1904,23 +1931,13 @@ public partial class ProfilesSectionViewModel : ObservableObject
         OnPropertyChanged(nameof(CurrentUrlPattern));
     }
 
-    private static string TryExtractUrlPattern(string? rawUrl)
-    {
-        if (string.IsNullOrWhiteSpace(rawUrl) || rawUrl == "-")
-        {
-            return string.Empty;
-        }
+    private static string TryExtractUrlPattern(string? rawUrl) =>
+        ProfileService.NormalizeUrlPattern(rawUrl) ?? "";
+}
 
-        if (
-            Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri)
-            && !string.IsNullOrWhiteSpace(uri.Host)
-        )
-        {
-            return uri.Host;
-        }
-
-        return rawUrl;
-    }
+public sealed record WebsiteRuleChip(string Value, string Label)
+{
+    public override string ToString() => Label;
 }
 
 public sealed record ProfileModelOption(string? Value, string Label)
