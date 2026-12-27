@@ -7,6 +7,7 @@ using TypeWhisper.Core.Audio;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services.Plugins;
+using TypeWhisper.Linux.Services.Plugins.TranscriptionWorkers;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 using Timer = System.Timers.Timer;
@@ -28,7 +29,25 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     private readonly ConcurrentDictionary<string, ModelStatus> _modelStatuses = new();
     private readonly ISettingsService _settings;
     private TranscriptionAccelerationPreference? _activeModelAccelerationPreference;
-    private string? _activeModelId;
+    private LoadedModel? _activeModel;
+    // One resident model per engine selection, protected by _modelLock. The weak
+    // reference distinguishes plugin activations without pinning a disabled assembly.
+    private readonly Dictionary<string, LoadedModel> _loadedModels = [];
+
+    private sealed class LoadedModel(string id, ITranscriptionEngineRole engine)
+    {
+        private readonly WeakReference<ITranscriptionEngineRole> _owner = new(engine);
+
+        public string Id { get; } = id;
+        // Isolated engines can also start a worker on first transcription.
+        public bool Local { get; } = engine.SupportsModelDownload || engine is IsolatedTranscriptionEngine;
+        public long? IdleSince { get; set; } = Stopwatch.GetTimestamp();
+
+        public bool OwnedBy(ITranscriptionEngineRole plugin) =>
+            _owner.TryGetTarget(out var owner) && ReferenceEquals(owner, plugin);
+    }
+
+    private int _autoUnloadSeconds;
     // The active engine's own selection right after the load. Plugin settings can change it
     // behind the active model, so a reuse checks it is unchanged.
     private string? _activeModelEngineSelection;
@@ -96,6 +115,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         _settings = settings;
         _commands = commands;
         CudaRuntimePreflight = DefaultCudaRuntimePreflight;
+        // ReSharper disable once ConditionalAccessQualifierIsNonNullableAccordingToAPIContract -- test hosts can omit the initial settings snapshot.
+        _autoUnloadSeconds = settings.Current?.ModelAutoUnloadSeconds ?? 0;
+        settings.SettingsChanged += OnSettingsChanged;
     }
 
     /// <summary>
@@ -118,48 +140,27 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         }
     }
 
-    public string? ActiveModelId
-    {
-        get => _activeModelId;
-        private set
-        {
-            _activeModelId = value;
-            OnPropertyChanged();
-        }
-    }
+    public string? ActiveModelId => _activeModel?.Id;
 
     public PluginManager PluginManager { get; }
 
-    public ITranscriptionEngine Engine
-    {
-        get
-        {
-            if (_activeModelId is null || !IsPluginModel(_activeModelId))
-            {
-                return NoOpTranscriptionEngine.Instance;
-            }
+    public ITranscriptionEngine Engine => ActiveTranscriptionPlugin is { } plugin
+        ? new PluginTranscriptionEngineAdapter(plugin)
+        : NoOpTranscriptionEngine.Instance;
 
-            var (pluginId, _) = ParsePluginModelId(_activeModelId);
-            var plugin = PluginManager.TranscriptionEngines.FirstOrDefault(e =>
-                e.GetTranscriptionSelectionId() == pluginId
-            );
-            if (plugin is not null)
-            {
-                return new PluginTranscriptionEngineAdapter(plugin);
-            }
-
-            return NoOpTranscriptionEngine.Instance;
-        }
-    }
-
-    public ITranscriptionEngineRole? ActiveTranscriptionPlugin => GetTranscriptionPlugin(_activeModelId);
+    // A reactivated plugin can have exactly the same selection and still need a
+    // fresh load. Both lease paths must use the instance that owns this model.
+    public ITranscriptionEngineRole? ActiveTranscriptionPlugin =>
+        _activeModel is { } model && GetTranscriptionPlugin(model.Id) is { } plugin && model.OwnedBy(plugin)
+            ? plugin
+            : null;
 
     /// <summary>
-    ///     False once plugin settings changed the active engine's selection since the load; the
-    ///     next acquire restores it.
+    ///     False when the active engine was replaced or changed selection since the load.
+    ///     The next acquire restores it.
     /// </summary>
     public bool ActiveEngineSelectionIsCurrent =>
-        ActiveTranscriptionPlugin?.SelectedModelId == _activeModelEngineSelection;
+        ActiveTranscriptionPlugin is { } plugin && plugin.SelectedModelId == _activeModelEngineSelection;
 
     /// <summary>
     ///     Resolves the transcription plugin that owns <paramref name="modelId" /> (a
@@ -278,6 +279,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             CancelAutoUnloadLocked();
         }
 
+        _settings.SettingsChanged -= OnSettingsChanged;
+
         // _modelLock is intentionally NOT disposed: an outstanding TranscriptionLease or
         // fire-and-forget UnloadModelAsync may Release() after Dispose returns. SemaphoreSlim
         // only requires disposal when AvailableWaitHandle has been accessed (it has not).
@@ -326,7 +329,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             return ModelStatus.NotDownloaded;
         }
 
-        if (_activeModelId == modelId && cloudPlugin is null)
+        if (ActiveModelId == modelId && cloudPlugin is null)
         {
             return ModelStatus.Ready;
         }
@@ -794,7 +797,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
-    ///     Unloads the active model without waiting, or only <paramref name="engine" />'s model when
+    ///     Unloads all resident models without waiting, or only <paramref name="engine" />'s model when
     ///     given. The engine check runs under the lock so a concurrent load cannot swap the target.
     /// </summary>
     public async Task<(ModelUnloadOutcome Outcome, string? ModelId)> TryUnloadModelAsync(
@@ -807,20 +810,25 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         try
         {
-            var modelId = ActiveModelId;
-            if (modelId is null)
+            if (_loadedModels.Count == 0)
             {
                 return (ModelUnloadOutcome.NothingLoaded, null);
             }
 
-            if (engine is not null && !ReferenceEquals(engine, ActiveTranscriptionPlugin))
+            var modelId = ActiveModelId ?? _loadedModels.Values.First().Id;
+            if (engine is not null)
             {
-                return (ModelUnloadOutcome.OtherEngine, modelId);
+                if (!_loadedModels.TryGetValue(engine.GetTranscriptionSelectionId(), out var target)
+                    || !target.OwnedBy(engine) || !ReferenceEquals(engine, GetTranscriptionPlugin(target.Id)))
+                {
+                    return (ModelUnloadOutcome.OtherEngine, modelId);
+                }
+
+                modelId = target.Id;
             }
 
-            await UnloadModelCoreAsync();
-            // UnloadModelCoreAsync keeps ActiveModelId when the plugin's teardown fails.
-            return (ActiveModelId is null ? ModelUnloadOutcome.Unloaded : ModelUnloadOutcome.Failed, modelId);
+            var success = await UnloadModelCoreAsync(onlyModelId: engine is null ? null : modelId);
+            return (success ? ModelUnloadOutcome.Unloaded : ModelUnloadOutcome.Failed, modelId);
         }
         finally
         {
@@ -828,10 +836,43 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private void ScheduleAutoUnload()
+    private void OnSettingsChanged(AppSettings settings)
+    {
+        var seconds = settings.ModelAutoUnloadSeconds;
+        if (Interlocked.Exchange(ref _autoUnloadSeconds, seconds) != seconds)
+        {
+            _ = RescheduleAutoUnloadAsync();
+        }
+    }
+
+    private async Task RescheduleAutoUnloadAsync()
+    {
+        await _modelLock.WaitAsync();
+        try
+        {
+            ScheduleNextUnload();
+        }
+        finally
+        {
+            _modelLock.Release();
+        }
+    }
+
+    private void ScheduleAutoUnload(bool keepModelWarm = false)
+    {
+        // Activity on the current engine must never extend another engine's deadline.
+        if (_activeModel is { } active)
+        {
+            active.IdleSince = keepModelWarm ? null : Stopwatch.GetTimestamp();
+        }
+
+        ScheduleNextUnload();
+    }
+
+    private void ScheduleNextUnload()
     {
         var seconds = _settings.Current.ModelAutoUnloadSeconds;
-        var armable = seconds > 0 && ActiveModelId is not null;
+        var earliest = _loadedModels.Values.Min(model => model.IdleSince);
 
         lock (_timerGate)
         {
@@ -840,7 +881,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             // Never arm after disposal: a lease outstanding when Dispose() runs re-arms here on
             // its DisposeAsync, which would otherwise leave a zombie timer that fires plugin
             // unloading during or after app teardown.
-            if (_disposed || !armable)
+            if (_disposed || seconds <= 0 || earliest is null)
             {
                 return;
             }
@@ -854,7 +895,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             // System.Timers.Timer throws for intervals above int.MaxValue ms, and
             // ModelAutoUnloadSeconds is a raw setting a corrupt or hand-edited config could push
             // past that. Every load/lease path runs through here, so a throw must never be possible.
-            var intervalMs = Math.Min(seconds * 1000.0, int.MaxValue);
+            var remaining = seconds * 1000.0 - Stopwatch.GetElapsedTime(earliest.Value).TotalMilliseconds;
+            var intervalMs = Math.Clamp(remaining, 1, int.MaxValue);
             _autoUnloadTimer = new Timer(intervalMs) { AutoReset = false };
             _autoUnloadTimer.Elapsed += (_, _) =>
                 _ = UnloadIfGenerationCurrentAsync(generation, seconds);
@@ -903,7 +945,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         try
         {
-            if (ActiveModelId == modelId)
+            if (GetTranscriptionPlugin(modelId) is { } plugin
+                && _loadedModels.Values.Any(model => model.Id == modelId && model.OwnedBy(plugin)))
             {
                 return ModelDeleteOutcome.Loaded;
             }
@@ -937,8 +980,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     /// <summary>
     ///     Deletes every on-demand-provisioning engine's cached CUDA runtime (the shared
     ///     CUDA math libraries plus each engine's own GPU build) so a corrupt cache can
-    ///     be recovered: the next process start re-provisions from scratch. The active
-    ///     model is unloaded first so no <c>.so</c> is in use. Every engine is attempted
+    ///     be recovered: the next process start re-provisions from scratch. All models
+    ///     must unload first so no <c>.so</c> is in use. Every engine is attempted
     ///     (one failing doesn't stop the others), but if any clear fails the collected
     ///     failures are thrown as an aggregate — so a corrupt runtime is never reported to
     ///     the user as repaired when it is still on disk. Note: libraries already loaded
@@ -950,7 +993,10 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         await _modelLock.WaitAsync(cancellationToken);
         try
         {
-            await UnloadModelCoreAsync();
+            if (!await UnloadModelCoreAsync())
+            {
+                throw new InvalidOperationException("Could not unload all models. The CUDA runtime cache was left intact.");
+            }
 
             var failures = new List<string>();
             foreach (
@@ -1389,6 +1435,15 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         }
 
         CancelAutoUnload();
+        // The old activation has already been torn down. A canceled load on the
+        // replacement must release its own provisional worker, even for the same id.
+        if (_loadedModels.TryGetValue(pluginId, out var previous) && !previous.OwnedBy(plugin))
+        {
+            ForgetModel(pluginId, previous);
+        }
+
+        var loading = new LoadedModel(modelId, plugin);
+        var provisional = false;
         // The generation gates this load's progress callbacks; see _statusGate.
         var generation = SetStatus(modelId, ModelStatus.LoadingModel);
         try
@@ -1471,6 +1526,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                         p >= 1.0 ? ModelStatus.LoadingModel : ModelStatus.DownloadingModel(p)
                     )
                 );
+                // A cold load can start a worker even if it fails or cancellation wins
+                // after native initialization. Never tear down an existing model on failure.
+                provisional = _loadedModels.TryAdd(pluginId, loading);
                 await plugin.LoadModelAsync(pluginModelId, loadProgress, cancellationToken);
 
                 cancellationToken.ThrowIfCancellationRequested();
@@ -1486,9 +1544,26 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 engineSelection = plugin.SelectedModelId;
             }
 
+            // Only commit a switch after the new load and selection succeeded. A warm
+            // lease pins the previous engine only until the user switches away.
+            if (_activeModel is { } old)
+            {
+                if (!old.Local)
+                {
+                    _loadedModels.Remove(ParsePluginModelId(old.Id).PluginId);
+                }
+                else
+                {
+                    old.IdleSince ??= Stopwatch.GetTimestamp();
+                }
+            }
+
+            _loadedModels[pluginId] = loading;
+            provisional = false;
             _activeModelEngineSelection = engineSelection;
             SetStatus(modelId, ModelStatus.Ready);
-            ActiveModelId = modelId;
+            _activeModel = loading;
+            OnPropertyChanged(nameof(ActiveModelId));
             _activeModelAccelerationPreference = requestedPreference;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1503,41 +1578,84 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             SetStatus(modelId, ModelStatus.Failed(ex.Message));
             throw;
         }
+        finally
+        {
+            if (provisional)
+            {
+                await UnloadModelCoreAsync(onlyModelId: modelId);
+            }
+        }
     }
 
-    private async Task UnloadModelCoreAsync()
+    private async Task<bool> UnloadModelCoreAsync(string? onlyModelId = null, int? idleSeconds = null)
     {
         CancelAutoUnload();
-        if (ActiveModelId is not { } modelId)
+        var success = true;
+        foreach (var (engineId, model) in _loadedModels.ToArray())
         {
-            return;
+            if (onlyModelId is not null && onlyModelId != model.Id)
+            {
+                continue;
+            }
+
+            if (idleSeconds is { } seconds)
+            {
+                // Dispose and settings updates can run while the preceding native
+                // teardown is awaiting completion, even though we hold _modelLock.
+                lock (_timerGate)
+                {
+                    if (_disposed)
+                    {
+                        return success;
+                    }
+                }
+
+                if (_settings.Current.ModelAutoUnloadSeconds != seconds)
+                {
+                    break;
+                }
+
+                if (model.IdleSince is not { } since || Stopwatch.GetElapsedTime(since).TotalSeconds < seconds)
+                {
+                    continue;
+                }
+            }
+
+            // Keep _modelLock until native teardown completes. Failure retains the
+            // entry for retry but must not strand any other idle worker.
+            if (model.Local && GetTranscriptionPlugin(model.Id) is { } plugin && model.OwnedBy(plugin))
+            {
+                try
+                {
+                    await plugin.UnloadModelAsync();
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"UnloadModelAsync failed: {ex.Message}");
+                    model.IdleSince = Stopwatch.GetTimestamp();
+                    success = false;
+                    continue;
+                }
+            }
+
+            ForgetModel(engineId, model);
         }
 
-        // Await native teardown before releasing _modelLock so no queued
-        // load/acquire/delete can enter while the plugin's model is still disposing.
-        var plugin = ActiveTranscriptionPlugin;
-        if (plugin is not null)
+        ScheduleNextUnload();
+        return success;
+    }
+
+    private void ForgetModel(string engineId, LoadedModel model)
+    {
+        _loadedModels.Remove(engineId);
+        if (ReferenceEquals(model, _activeModel))
         {
-            try
-            {
-                await plugin.UnloadModelAsync();
-            }
-            catch (Exception ex)
-            {
-                // Teardown failed: the native model may still be loaded. Leave
-                // ActiveModelId and the tracked status untouched so we neither
-                // misreport availability nor lose the active model a retry
-                // would target.
-                Debug.WriteLine($"UnloadModelAsync failed: {ex.Message}");
-                return;
-            }
+            _activeModel = null;
+            _activeModelAccelerationPreference = null;
+            OnPropertyChanged(nameof(ActiveModelId));
         }
 
-        // Unload succeeded: model is gone from memory but still on disk for download-capable
-        // plugins, so drop the tracked status and let GetStatus recompute real availability.
-        ClearStatus(modelId);
-        ActiveModelId = null;
-        _activeModelAccelerationPreference = null;
+        ClearStatus(model.Id, onlyReady: true);
     }
 
     /// <summary>
@@ -1559,8 +1677,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 }
             }
 
-            Debug.WriteLine($"Auto-unloading model after {idleSeconds}s idle");
-            await UnloadModelCoreAsync();
+            await UnloadModelCoreAsync(idleSeconds: idleSeconds);
         }
         finally
         {
@@ -1617,16 +1734,10 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
     private async Task DeleteModelFilesAsync(string modelId, CancellationToken cancellationToken)
     {
-        if (ActiveModelId == modelId)
+        if (_loadedModels.Values.Any(model => model.Id == modelId)
+            && !await UnloadModelCoreAsync(onlyModelId: modelId))
         {
-            var plugin = ActiveTranscriptionPlugin;
-            if (plugin is not null)
-            {
-                await plugin.UnloadModelAsync();
-            }
-
-            ActiveModelId = null;
-            _activeModelAccelerationPreference = null;
+            throw new InvalidOperationException("The model could not be unloaded before deleting its files.");
         }
 
         if (IsPluginModel(modelId))
@@ -1702,11 +1813,17 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         return generation;
     }
 
-    private void ClearStatus(string modelId)
+    private void ClearStatus(string modelId, bool onlyReady = false)
     {
         bool removed;
         lock (_statusGate)
         {
+            // An idle engine can have a newer download or failed load on record.
+            if (onlyReady && GetTrackedStatus(modelId)?.Type != ModelStatusType.Ready)
+            {
+                return;
+            }
+
             // Advance even when there is no entry to remove: a straggling progress
             // callback must not re-insert a status after this terminal transition.
             _statusGenerations[modelId] = ++_statusGeneration;
@@ -1799,10 +1916,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             // strand the lock and deadlock every subsequent load/unload/acquire.
             try
             {
-                if (!_keepModelWarm)
-                {
-                    _owner.ScheduleAutoUnload();
-                }
+                _owner.ScheduleAutoUnload(_keepModelWarm);
             }
             finally
             {

@@ -12,6 +12,7 @@ using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.PluginSDK.Processes;
 using TypeWhisper.ProcessTestChild;
+using TypeWhisper.Tests;
 using TypeWhisper.TranscriptionWorkerProbe;
 using Xunit;
 
@@ -406,6 +407,62 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
         Assert.Equal(processId, engine.WorkerProcessId);
         var result = await engine.TranscribeAsync(s_audio, null, false, null, CancellationToken.None);
         Assert.Equal(processId?.ToString(CultureInfo.InvariantCulture), Fields(result)["pid"]);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    public async Task SwitchingLocalEnginesReleasesBothWorkersOnManualOrIdleUnload(int seconds, bool downloadable)
+    {
+        var first = LocalEngine("first", downloadable);
+        var second = LocalEngine("second", downloadable);
+        using var manager = PluginManager(new TranscriptionIsolation(null, new HashSet<string>(), () => SocketDirectory));
+        PluginManagerTestAccess.SetTranscriptionEngines(manager, [first, second]);
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { ModelAutoUnloadSeconds = seconds });
+        using var models = new ModelManagerService(manager, settings.Object);
+
+        var firstPid = await UseEngineAsync(models, first);
+        var secondPid = await UseEngineAsync(models, second);
+        Assert.NotEqual(firstPid, secondPid);
+        if (seconds == 0)
+        {
+            Assert.True(IsRunning(firstPid));
+            Assert.Equal(ModelUnloadOutcome.Unloaded, (await models.TryUnloadModelAsync()).Outcome);
+        }
+
+        await WaitUntilGoneAsync(secondPid);
+        await WaitUntilGoneAsync(firstPid);
+    }
+
+    // Two host-side identities launch separate processes running the same probe package.
+    private IsolatedTranscriptionEngine LocalEngine(string id, bool downloadable)
+    {
+        var metadata = new Moq.Mock<ITranscriptionEngineRole>();
+        metadata.SetupGet(e => e.PluginId).Returns(id);
+        metadata.SetupGet(e => e.IsConfigured).Returns(true);
+        metadata.SetupGet(e => e.TranscriptionModels).Returns(_inner.TranscriptionModels);
+        metadata.SetupGet(e => e.SupportsModelDownload).Returns(downloadable);
+        metadata.SetupGet(e => e.SupportedAccelerationBackends).Returns([TranscriptionAccelerationBackend.Cpu]);
+        metadata.SetupGet(e => e.SelectedModelId).Returns("small");
+        var engine = IsolatedTranscriptionEngine.Create(metadata.Object, _runner, Launch(), Log);
+        _engines.Add(engine);
+        return engine;
+    }
+
+    private static async Task<int> UseEngineAsync(ModelManagerService models, IsolatedTranscriptionEngine engine)
+    {
+        await models.LoadModelAsync($"plugin:{engine.PluginId}:small");
+        if (engine.SupportsModelDownload)
+            return engine.WorkerProcessId!.Value;
+
+        // Without a managed download or explicit load, first use starts the worker.
+        Assert.Null(engine.WorkerProcessId);
+        await using var lease = await models.TryAcquireTranscriptionAsync($"plugin:{engine.PluginId}:small");
+        Assert.NotNull(lease);
+        await lease.Plugin.TranscribeAsync(s_audio, null, false, null, CancellationToken.None);
+        return engine.WorkerProcessId!.Value;
     }
 
     [Fact]

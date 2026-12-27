@@ -5,12 +5,13 @@ using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.Services.Vocabulary;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.Tests;
 using Xunit;
 
 namespace TypeWhisper.Linux.Tests.Vocabulary;
 
-public sealed class VocabularyRescoringServiceTests : IDisposable
+public sealed class VocabularyRescoringServiceTests : IAsyncLifetime
 {
     private readonly PluginManager _plugins = TestPluginManagerFactory.Create();
     private readonly Mock<ISettingsService> _settings = TestPluginManagerFactory.CreateSettings(
@@ -31,12 +32,8 @@ public sealed class VocabularyRescoringServiceTests : IDisposable
         _engine.SetupGet(e => e.SelectedModelId).Returns("parakeet-tdt-0.6b");
         PluginManagerTestAccess.SetTranscriptionEngines(_plugins, [_engine.Object]);
         _models = new ModelManagerService(_plugins, _settings.Object);
-        typeof(ModelManagerService)
-            .GetProperty(nameof(ModelManagerService.ActiveModelId))!
-            .SetValue(
-                _models,
-                ModelManagerService.GetPluginModelId("test-sherpa", "parakeet-tdt-0.6b")
-            );
+        _engine.SetupGet(e => e.IsConfigured).Returns(true);
+        _engine.SetupGet(e => e.SupportedAccelerationBackends).Returns([TranscriptionAccelerationBackend.Cpu]);
         _dictionary.SetupGet(d => d.Entries).Returns([Term("TypeWhisper")]);
         PluginManagerTestAccess.SetVocabularyRescorers(_plugins, [_plugin]);
         _service = new VocabularyRescoringService(
@@ -47,6 +44,9 @@ public sealed class VocabularyRescoringServiceTests : IDisposable
             TimeSpan.FromMilliseconds(100)
         );
     }
+
+    public Task InitializeAsync() =>
+        _models.LoadModelAsync(ModelManagerService.GetPluginModelId("test-sherpa", "parakeet-tdt-0.6b"));
 
     private static DictionaryEntry Term(
         string text,
@@ -151,9 +151,7 @@ public sealed class VocabularyRescoringServiceTests : IDisposable
                 _engine.SetupGet(e => e.SelectedModelId).Returns("canary-180m-flash");
                 break;
             case "inactive":
-                typeof(ModelManagerService)
-                    .GetProperty(nameof(ModelManagerService.ActiveModelId))!
-                    .SetValue(_models, null);
+                await _models.UnloadModelAsync();
                 break;
         }
         // An HTTP request may load another model after dictation released its lease.
@@ -484,9 +482,10 @@ public sealed class VocabularyRescoringServiceTests : IDisposable
         );
     }
 
-    public void Dispose()
+    public Task DisposeAsync()
     {
         _models.Dispose();
         _plugins.Dispose();
+        return Task.CompletedTask;
     }
 }

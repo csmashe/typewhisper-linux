@@ -400,7 +400,7 @@ public sealed class DictionarySectionViewModelTests : IDisposable
     }
 
     [Fact]
-    public void AcousticStatus_ReportsPluginEngineTermsAndReady()
+    public async Task AcousticStatus_ReportsPluginEngineTermsAndReady()
     {
         var dictionary = CreateDictionaryService();
         var sut = CreateViewModel(dictionary);
@@ -424,12 +424,9 @@ public sealed class DictionarySectionViewModelTests : IDisposable
         engine.SetupGet(e => e.ProviderId).Returns("sherpa-onnx");
         engine.SetupGet(e => e.SelectedModelId).Returns("parakeet-tdt-0.6b");
         PluginManagerTestAccess.SetTranscriptionEngines(_plugins, [engine.Object]);
-        typeof(ModelManagerService)
-            .GetProperty(nameof(ModelManagerService.ActiveModelId))!
-            .SetValue(
-                _models.Single(),
-                ModelManagerService.GetPluginModelId("sherpa", "parakeet-tdt-0.6b")
-            );
+        engine.SetupGet(e => e.IsConfigured).Returns(true);
+        engine.SetupGet(e => e.SupportedAccelerationBackends).Returns([TranscriptionAccelerationBackend.Cpu]);
+        await _models.Single().LoadModelAsync(ModelManagerService.GetPluginModelId("sherpa", "parakeet-tdt-0.6b"));
         Assert.Equal(
             Loc.Instance["Dictionary.AcousticBoostingStatusNoTerms"],
             sut.AcousticBoostingStatusText
