@@ -106,7 +106,8 @@
                 Background="{DynamicResource ControlFillColorSecondaryBrush}"
                 IsVisible="False">
             <TextBlock x:Name="StatusText"
-                       HorizontalAlignment="Center"
+                       TextWrapping="Wrap"
+                       TextAlignment="Center"
                        Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
         </Border>
     </Grid>

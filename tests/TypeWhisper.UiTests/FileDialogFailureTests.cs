@@ -73,7 +73,7 @@ public sealed class FileDialogFailureTests(UiSession ui)
 
             if (importing)
             {
-                Assert.Equal("Imported 1 snippet(s).", retry);
+                Assert.Equal(Loc.Instance["Snippets.ImportedOne"], retry);
                 Assert.Contains(snippets.Snippets, s => s.Trigger == "twqa-imported");
             }
             else
@@ -93,6 +93,33 @@ public sealed class FileDialogFailureTests(UiSession ui)
                 }
             }, CancellationToken.None);
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task SnippetImportResult_UsesInterfaceLanguage()
+    {
+        var path = Path.Join(UiEnvironment.Root, $"snippets-{Guid.NewGuid():N}.json");
+        await File.WriteAllTextAsync(path, "[]");
+        try
+        {
+            await ui.Session.Dispatch(() =>
+            {
+                var previous = Loc.Instance.CurrentLanguage;
+                try
+                {
+                    Loc.Instance.CurrentLanguage = "de";
+                    Assert.Equal("0 Textbausteine importiert.", RunFlow("snippet-import", path, null));
+                }
+                finally
+                {
+                    Loc.Instance.CurrentLanguage = previous;
+                }
+            }, CancellationToken.None);
+        }
+        finally
+        {
             File.Delete(path);
         }
     }
