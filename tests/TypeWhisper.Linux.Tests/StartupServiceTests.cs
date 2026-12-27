@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
+using TypeWhisper.Linux.Services.ManagedArtifacts;
 using TypeWhisper.Tests;
 using Xunit;
 
@@ -9,6 +10,7 @@ namespace TypeWhisper.Linux.Tests;
 
 public sealed class StartupServiceTests : IDisposable
 {
+    private readonly string? _originalAppImage = Environment.GetEnvironmentVariable("APPIMAGE");
     private const string ManagedLine = "X-TypeWhisper-Managed=true";
     private readonly string? _originalXdgConfigHome = Environment.GetEnvironmentVariable(
         "XDG_CONFIG_HOME"
@@ -17,6 +19,7 @@ public sealed class StartupServiceTests : IDisposable
 
     public StartupServiceTests()
     {
+        Environment.SetEnvironmentVariable("APPIMAGE", null);
         Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", _tempDir);
         StartupService.ManagedArtifactStateRootOverride = Path.Join(_tempDir, "managed-state");
     }
@@ -24,6 +27,7 @@ public sealed class StartupServiceTests : IDisposable
     public void Dispose()
     {
         Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", _originalXdgConfigHome);
+        Environment.SetEnvironmentVariable("APPIMAGE", _originalAppImage);
         StartupService.ManagedArtifactStateRootOverride = null;
         try
         {
@@ -288,6 +292,83 @@ public sealed class StartupServiceTests : IDisposable
         WriteTarget(CurrentDesktopContent(includeManagedMarker: true));
         Assert.True(StartupService.IsEnabled);
     }
+
+    private string UseAppImage()
+    {
+        var path = Path.Join(_tempDir, "TypeWhisper 100%=2.AppImage");
+        File.WriteAllText(path, "");
+        Environment.SetEnvironmentVariable("APPIMAGE", path);
+        return path;
+    }
+
+    [Fact]
+    public void Enable_UsesThePersistentAppImageAndAThemeIcon()
+    {
+        var path = UseAppImage();
+        Assert.True(StartupService.Enable().Success);
+        var content = File.ReadAllText(TargetPath);
+        Assert.Contains("Exec=/bin/sh -c ", content);
+        Assert.Contains($" typewhisper \"{path.Replace("%", "%%")}\" --minimized\nIcon=typewhisper\n", content);
+        Assert.True(StartupService.Disable().Success);
+        File.Delete(path);
+        Assert.True(StartupService.Enable().Success);
+        Assert.Equal(CurrentDesktopContent(true), File.ReadAllText(TargetPath));
+    }
+
+    [Theory]
+    [InlineData("/tmp/.mount_TypeWhAIMokA/usr/bin/typewhisper", true)]
+    [InlineData("/tmp/appimage_extracted_1234/usr/bin/typewhisper", true)]
+    [InlineData("/opt/typewhisper/typewhisper", false)]
+    public async Task AppImageStartup_RepairsOnlyUnchangedManagedMountEntries(string oldPath, bool repair)
+    {
+        var path = UseAppImage();
+        var old = StartupService.BuildDesktopFile(oldPath, "typewhisper", true);
+        var transaction = new ManagedFileTransaction(StartupService.ManagedArtifactStateRootOverride!);
+        var result = await transaction.InstallAsync(new ManagedFileSpec
+        {
+            ArtifactId = "xdg-autostart",
+            DestinationPath = TargetPath,
+            DesiredBytes = ManagedFileSpec.Utf8(old),
+            CreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead,
+            OwnershipProbe = _ => false,
+        });
+        Assert.True(result.Changed);
+
+        await RepairAtStartup();
+        Assert.Equal(repair ? StartupService.BuildDesktopFile(path, "typewhisper", true) : old, File.ReadAllText(TargetPath));
+
+        var edited = old + "\nHidden=true";
+        WriteTarget(edited);
+        await RepairAtStartup();
+        Assert.Equal(edited, File.ReadAllText(TargetPath));
+        File.Delete(TargetPath);
+        await RepairAtStartup();
+        Assert.False(File.Exists(TargetPath));
+    }
+
+    [Fact]
+    public async Task AppImageStartup_DoesNotAdoptAnUnrecordedMarkerOrFollowALink()
+    {
+        UseAppImage();
+        var old = StartupService.BuildDesktopFile("/tmp/.mount_TypeWhAIMokA/usr/bin/typewhisper", "typewhisper", true);
+        WriteTarget(old);
+        await RepairAtStartup();
+        Assert.Equal(old, File.ReadAllText(TargetPath));
+
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var other = Path.Join(_tempDir, "other.desktop");
+        File.Move(TargetPath, other);
+        File.CreateSymbolicLink(TargetPath, other);
+        await RepairAtStartup();
+        Assert.Equal(other, new FileInfo(TargetPath).LinkTarget);
+        Assert.Equal(old, File.ReadAllText(other));
+    }
+
+    private static Task RepairAtStartup() =>
+        App.CreateBootstrapStages(Moq.Mock.Of<IServiceProvider>())
+            .Single(stage => stage.Name == App.BootstrapStageNames.AppImageAutostartRepair).Action();
 
     private string TargetPath => Path.Join(_tempDir, "autostart", "typewhisper.desktop");
 

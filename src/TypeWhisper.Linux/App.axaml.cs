@@ -1625,6 +1625,12 @@ public class App : Application
         return
         [
             new(
+                BootstrapStageNames.AppImageAutostartRepair,
+                [],
+                StartupService.RepairAppImageEntryAsync,
+                Required: false
+            ),
+            new(
                 BootstrapStageNames.HistoryLoad,
                 [],
                 async () =>
@@ -1849,6 +1855,7 @@ public class App : Application
 
     internal static class BootstrapStageNames
     {
+        public const string AppImageAutostartRepair = "AppImage autostart repair";
         public const string HistoryLoad = "History load";
         public const string SessionCleanup = "Session cleanup";
         public const string AudioConfiguration = "Audio configuration";
