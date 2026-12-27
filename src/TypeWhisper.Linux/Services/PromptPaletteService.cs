@@ -25,6 +25,9 @@ public sealed class PromptPaletteService
     internal static string NoProviderMessage =>
         Loc.Instance["Prompts.NoProviderConfigure"];
 
+    /// <summary>Limit for one request; settable for tests.</summary>
+    internal TimeSpan RequestDeadline { get; set; } = TimeSpan.FromSeconds(60);
+
     private bool _opening;
     private int _activeRuns;
 
@@ -400,9 +403,10 @@ public sealed class PromptPaletteService
     ///     Runs the prompt action, streaming into the palette when present. A user
     ///     abort propagates as <see cref="OperationCanceledException" /> with no
     ///     fallback; a streaming fault, empty stream, or unforced timeout falls back
-    ///     to a fresh batch request so a broken streaming path still degrades gracefully.
+    ///     to a fresh batch request so a broken streaming path still degrades gracefully,
+    ///     unless the provider did not stream and the batch request would be the same one.
     /// </summary>
-    private async Task<string> RunActionAsync(
+    internal async Task<string> RunActionAsync(
         PromptAction action,
         string capturedText,
         PromptPaletteWindow? window,
@@ -416,14 +420,15 @@ public sealed class PromptPaletteService
         );
 
         using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(userToken);
-        streamCts.CancelAfter(TimeSpan.FromSeconds(60));
+        streamCts.CancelAfter(RequestDeadline);
+        var retryBudget = new LlmRequestRetryBudget();
 
         string streamed;
         try
         {
             streamed = await pump.RunAsync(
                 _processing.ProcessStreamingAsync(action, capturedText, ct: streamCts.Token,
-                    memorySourceId: memorySourceId),
+                    retryBudget: retryBudget, memorySourceId: memorySourceId),
                 streamCts.Token
             );
         }
@@ -439,8 +444,19 @@ public sealed class PromptPaletteService
             == PromptPaletteCancellationOrigin.PrivateDeadline
         )
         {
+            if (!retryBudget.RequestStreamed)
+            {
+                throw new PromptPaletteDeadlineException("Prompt processing timed out.", ex);
+            }
+
             // Streaming timed out (no user cancel) — fall back to batch.
             return await BatchAsync(action, capturedText, memorySourceId, userToken);
+        }
+
+        if (!retryBudget.RequestStreamed)
+        {
+            pump.ThrowIfFaulted();
+            return streamed;
         }
 
         pump.ThrowIfNonRetryableFault();
@@ -461,7 +477,7 @@ public sealed class PromptPaletteService
     {
         // Fresh timeout so a streaming attempt that burned its budget doesn't starve the batch.
         using var batchCts = CancellationTokenSource.CreateLinkedTokenSource(userToken);
-        batchCts.CancelAfter(TimeSpan.FromSeconds(60));
+        batchCts.CancelAfter(RequestDeadline);
         try
         {
             return await _processing.ProcessAsync(action, capturedText, ct: batchCts.Token,

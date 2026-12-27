@@ -190,7 +190,61 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         }
 
         var (_, pluginModelId) = ParsePluginModelId(modelId!);
-        return plugin.TranscriptionModels.FirstOrDefault(model => model.Id == pluginModelId);
+        return FindTranscriptionModel(plugin.TranscriptionModels, pluginModelId);
+    }
+
+    /// <summary>
+    ///     The model named <paramref name="modelId" /> now, else the one that lists it among its
+    ///     <see cref="PluginModelInfo.FormerIds" />, or null.
+    /// </summary>
+    public static PluginModelInfo? FindTranscriptionModel(IEnumerable<PluginModelInfo> models, string modelId)
+    {
+        var candidates = models as IReadOnlyCollection<PluginModelInfo> ?? [.. models];
+        return candidates.FirstOrDefault(model => model.Id == modelId)
+               ?? candidates.FirstOrDefault(model => model.FormerIds.Contains(modelId, StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    ///     The engines that offer a bare <paramref name="modelId" /> now, each with that model;
+    ///     only when none does, the engines that list it among a model's former IDs.
+    /// </summary>
+    public static List<(ITranscriptionEngineRole Engine, PluginModelInfo Model)> FindTranscriptionModels(
+        IEnumerable<ITranscriptionEngineRole> engines,
+        string modelId
+    )
+    {
+        // One catalog read per engine, so the match and its engine stay together.
+        var catalogs = engines.Select(engine => (Engine: engine, Models: engine.TranscriptionModels)).ToList();
+        var current = Matching(model => model.Id == modelId);
+        return current.Count > 0 ? current : Matching(model => model.FormerIds.Contains(modelId, StringComparer.Ordinal));
+
+        List<(ITranscriptionEngineRole Engine, PluginModelInfo Model)> Matching(Func<PluginModelInfo, bool> names) =>
+            [.. catalogs.SelectMany(catalog => catalog.Models.Where(names).Take(1).Select(model => (catalog.Engine, model)))];
+    }
+
+    /// <summary>
+    ///     <paramref name="modelId" /> under its model's current ID when it names one the provider
+    ///     has retired (<see cref="PluginModelInfo.FormerIds" />), so a saved profile or setting keeps
+    ///     working after a rename. Any other ID comes back unchanged.
+    /// </summary>
+    public string? ResolveCurrentModelId(string? modelId) =>
+        ResolveCurrentModelId(PluginManager.TranscriptionEngines, modelId);
+
+    /// <inheritdoc cref="ResolveCurrentModelId(string?)" />
+    public static string? ResolveCurrentModelId(IEnumerable<ITranscriptionEngineRole> engines, string? modelId)
+    {
+        // A malformed ID is left for the caller's own validation to report.
+        if (modelId is null || !IsPluginModel(modelId) || modelId.IndexOf(':', "plugin:".Length) < 0)
+        {
+            return modelId;
+        }
+
+        var (pluginId, pluginModelId) = ParsePluginModelId(modelId);
+        return engines.FirstOrDefault(engine => engine.GetTranscriptionSelectionId() == pluginId) is { } plugin
+               && FindTranscriptionModel(plugin.TranscriptionModels, pluginModelId) is { } model
+               && model.Id != pluginModelId
+            ? GetPluginModelId(pluginId, model.Id)
+            : modelId;
     }
 
     /// <summary>
@@ -257,7 +311,12 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
     public ModelStatus GetStatus(string modelId)
     {
-        if (_modelStatuses.TryGetValue(modelId, out var tracked))
+        var plugin = GetTranscriptionPlugin(modelId);
+        var cloudPlugin = plugin is { SupportsModelDownload: false } ? plugin : null;
+        // A cloud plugin can lose or gain its key or address after the load that recorded the status.
+        if (_modelStatuses.TryGetValue(modelId, out var tracked)
+            && !(tracked.Type == ModelStatusType.Ready && cloudPlugin is { IsConfigured: false })
+            && !(cloudPlugin is { IsConfigured: true } && tracked.ErrorMessage == NotConfiguredMessage(cloudPlugin)))
         {
             return tracked;
         }
@@ -267,15 +326,10 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             return ModelStatus.NotDownloaded;
         }
 
-        if (_activeModelId == modelId)
+        if (_activeModelId == modelId && cloudPlugin is null)
         {
             return ModelStatus.Ready;
         }
-
-        var (pluginId, pluginModelId) = ParsePluginModelId(modelId);
-        var plugin = PluginManager.TranscriptionEngines.FirstOrDefault(e =>
-            e.GetTranscriptionSelectionId() == pluginId
-        );
 
         if (plugin is null)
         {
@@ -284,13 +338,16 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         if (plugin.SupportsModelDownload)
         {
-            return plugin.IsModelDownloaded(pluginModelId)
+            return plugin.IsModelDownloaded(ParsePluginModelId(modelId).ModelId)
                 ? ModelStatus.Ready
                 : ModelStatus.NotDownloaded;
         }
 
         return plugin.IsConfigured ? ModelStatus.Ready : ModelStatus.NotDownloaded;
     }
+
+    private static string NotConfiguredMessage(ITranscriptionEngineRole plugin) =>
+        $"{plugin.ProviderDisplayName}: not configured (missing API key or model).";
 
     /// <summary>The status an operation recorded, without <see cref="GetStatus" />'s disk check.</summary>
     public ModelStatus? GetTrackedStatus(string modelId) => _modelStatuses.GetValueOrDefault(modelId);
@@ -943,7 +1000,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        await PrepareModelFilesAsync(modelId ?? _settings.Current.SelectedModelId, cancellationToken);
+        modelId = ResolveCurrentModelId(modelId ?? _settings.Current.SelectedModelId);
+        await PrepareModelFilesAsync(modelId, cancellationToken);
         await _modelLock.WaitAsync(cancellationToken);
         try
         {
@@ -973,7 +1031,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        await PrepareModelFilesAsync(modelId ?? _settings.Current.SelectedModelId, cancellationToken);
+        modelId = ResolveCurrentModelId(modelId ?? _settings.Current.SelectedModelId);
+        await PrepareModelFilesAsync(modelId, cancellationToken);
         await _modelLock.WaitAsync(cancellationToken);
         try
         {
@@ -1022,7 +1081,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         try
         {
-            var targetModelId = modelId ?? _settings.Current.SelectedModelId;
+            var targetModelId = ResolveCurrentModelId(modelId ?? _settings.Current.SelectedModelId);
             if (
                 !string.IsNullOrWhiteSpace(targetModelId)
                 && ActiveModelId == targetModelId
@@ -1326,9 +1385,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         if (plugin is { IsConfigured: false, SupportsModelDownload: false })
         {
-            throw new InvalidOperationException(
-                $"{plugin.ProviderDisplayName}: not configured (missing API key or model)."
-            );
+            throw new InvalidOperationException(NotConfiguredMessage(plugin));
         }
 
         CancelAutoUnload();
