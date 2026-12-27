@@ -735,6 +735,8 @@
   "General.CliStatusBinaryMissing": "CLI binary not found in this build",
   "General.CliStatusInstalled": "Installed at {0}",
   "General.CliStatusInstalledNotInPath": "Installed at {0}; add {1} to PATH or restart your shell",
+  "General.CliUpdate": "Update",
+  "General.CliUpdateAvailable": "CLI update available. {0}",
   "General.CliStatusForeignEntry": "Left {0} untouched — it is not managed by TypeWhisper and will not be overwritten.",
   "General.CloseToTray": "Close button hides to tray",
   "General.CloseToTrayHint": "On: the close (X) button hides the window to the tray icon — it leaves the dock and the app keeps running, reachable from the tray menu. Off: the close button quits TypeWhisper.",

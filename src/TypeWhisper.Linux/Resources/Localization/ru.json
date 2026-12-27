@@ -735,6 +735,8 @@
   "General.CliStatusBinaryMissing": "Исполняемый файл CLI отсутствует в этой сборке",
   "General.CliStatusInstalled": "Установлен в {0}",
   "General.CliStatusInstalledNotInPath": "Установлен в {0}; добавьте {1} в PATH или перезапустите оболочку",
+  "General.CliUpdate": "Обновить",
+  "General.CliUpdateAvailable": "Доступно обновление CLI. {0}",
   "General.CliStatusForeignEntry": "{0} оставлен без изменений: он не управляется TypeWhisper и не будет перезаписан.",
   "General.CloseToTray": "Кнопка закрытия сворачивает в трей",
   "General.CloseToTrayHint": "Вкл: кнопка закрытия (X) сворачивает окно в значок в трее — окно покидает панель, а приложение продолжает работать и доступно из меню трея. Выкл: кнопка закрытия завершает работу TypeWhisper.",

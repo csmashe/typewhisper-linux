@@ -735,6 +735,8 @@
   "General.CliStatusBinaryMissing": "このビルドにはCLIの実行ファイルがありません",
   "General.CliStatusInstalled": "{0}にインストール済み",
   "General.CliStatusInstalledNotInPath": "{0}にインストール済みです。{1}をPATHに追加するか、シェルを再起動してください",
+  "General.CliUpdate": "更新",
+  "General.CliUpdateAvailable": "CLIの更新があります。{0}",
   "General.CliStatusForeignEntry": "{0}は変更していません。TypeWhisperの管理対象ではないため、上書きされません。",
   "General.CloseToTray": "閉じるボタンでトレイに格納",
   "General.CloseToTrayHint": "オン: 閉じる（X）ボタンでウィンドウをトレイアイコンに格納します。ドックからは消えますがアプリは動作し続け、トレイメニューから開けます。オフ: 閉じるボタンでTypeWhisperを終了します。",

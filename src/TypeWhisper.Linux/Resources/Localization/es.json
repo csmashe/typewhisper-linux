@@ -735,6 +735,8 @@
   "General.CliStatusBinaryMissing": "No se encontró el binario de la CLI en esta compilación",
   "General.CliStatusInstalled": "Instalada en {0}",
   "General.CliStatusInstalledNotInPath": "Instalada en {0}; añade {1} a PATH o reinicia tu shell",
+  "General.CliUpdate": "Actualizar",
+  "General.CliUpdateAvailable": "Hay una actualización disponible para la CLI. {0}",
   "General.CliStatusForeignEntry": "No se modificó {0}: no lo gestiona TypeWhisper y no se sobrescribirá.",
   "General.CloseToTray": "El botón de cerrar oculta en la bandeja del sistema",
   "General.CloseToTrayHint": "Activado: el botón de cerrar (X) oculta la ventana en el icono de la bandeja del sistema — desaparece del dock y la app sigue ejecutándose, accesible desde el menú de la bandeja. Desactivado: el botón de cerrar sale de TypeWhisper.",
