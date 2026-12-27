@@ -15,9 +15,15 @@ namespace TypeWhisper.Linux.Services;
 public sealed class TrayIconService : IDisposable
 {
     private readonly IProcessRunner _runner;
+    private readonly Func<CancellationToken, Task<bool>> _managedProbe;
     private NativeMenuItem? _copyLastMenuItem;
     private NativeMenuItem? _dictationMenuItem;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private readonly Lock _availabilityLock = new();
+    private CancellationTokenSource? _monitor;
+    private long _nextProbe;
+    private long _publishedProbe;
+    private volatile bool _available;
     private NativeMenuItem? _exitMenuItem;
     private NativeMenuItem? _pasteLastMenuItem;
     private NativeMenuItem? _settingsMenuItem;
@@ -28,8 +34,12 @@ public sealed class TrayIconService : IDisposable
     private TrayIcons? _trayIcons;
 
     public TrayIconService(IProcessRunner runner)
+        : this(runner, TrayHostMonitor.ProbeOnceAsync) { }
+
+    internal TrayIconService(IProcessRunner runner, Func<CancellationToken, Task<bool>> managedProbe)
     {
         _runner = runner;
+        _managedProbe = managedProbe;
         Loc.Instance.LanguageChanged += OnLanguageChanged;
     }
 
@@ -37,7 +47,7 @@ public sealed class TrayIconService : IDisposable
     ///     Whether the last probe confirmed a usable system tray. Hiding the window
     ///     without a tray strands the user (#18).
     /// </summary>
-    public bool IsTrayAvailable { get; private set; }
+    public bool IsTrayAvailable => _available;
 
     /// <summary>
     ///     Re-probes for a tray host that registered after <see cref="Initialize" />.
@@ -59,15 +69,50 @@ public sealed class TrayIconService : IDisposable
             return IsTrayAvailable;
         }
 
-        var available = ProbeTrayAvailable();
-        if (available == IsTrayAvailable)
+        var probe = Interlocked.Increment(ref _nextProbe);
+        return PublishAvailability(probe, ProbeTrayAvailable());
+    }
+
+    private bool PublishAvailability(long probe, bool available)
+    {
+        lock (_availabilityLock)
         {
-            return available;
+            // A slow background reply must not overwrite a newer close-time check.
+            if (_disposed || probe < _publishedProbe)
+                return IsTrayAvailable;
+
+            _publishedProbe = probe;
+            if (available == IsTrayAvailable)
+                return available;
+            _available = available;
         }
 
-        IsTrayAvailable = available;
         AvailabilityChanged?.Invoke(this, EventArgs.Empty);
         return available;
+    }
+
+    internal void StartMonitoring()
+    {
+        if (!_iconsRegistered || _disposed || _monitor is not null)
+            return;
+
+        _monitor = new CancellationTokenSource();
+        var stop = _monitor.Token;
+        _ = Task.Run(() => TrayHostMonitor.RunAsync(this, stop), stop);
+    }
+
+    internal async Task MonitorHostAsync(Func<CancellationToken, Task<bool>> probe,
+        Func<CancellationToken, Task> wait, CancellationToken stop)
+    {
+        while (!stop.IsCancellationRequested && !_disposed)
+        {
+            var sequence = Interlocked.Increment(ref _nextProbe);
+            var available = await probe(stop).ConfigureAwait(false);
+            if (stop.IsCancellationRequested || _disposed)
+                return;
+            PublishAvailability(sequence, available);
+            await wait(stop).ConfigureAwait(false);
+        }
     }
 
     public void Dispose()
@@ -78,6 +123,8 @@ public sealed class TrayIconService : IDisposable
         }
 
         _disposed = true;
+        _monitor?.Cancel();
+        _monitor?.Dispose();
         Loc.Instance.LanguageChanged -= OnLanguageChanged;
         if (Application.Current is { } app)
         {
@@ -116,12 +163,12 @@ public sealed class TrayIconService : IDisposable
                 _trayIcons = [_trayIcon];
                 TrayIcon.SetIcons(app, _trayIcons);
                 _iconsRegistered = true;
-                IsTrayAvailable = hostPresent;
+                _available = hostPresent;
             }
         }
         catch (Exception ex)
         {
-            IsTrayAvailable = false;
+            _available = false;
             Debug.WriteLine($"[TrayIconService] Tray init failed: {ex.Message}");
         }
     }
@@ -162,8 +209,8 @@ public sealed class TrayIconService : IDisposable
     /// </summary>
     internal bool ProbeTrayAvailable()
     {
-        // gdbus (glib2, always present) prints "(<true>,)" / "(<false>,)";
-        // non-zero exit (no watcher, gdbus missing) is treated as no tray.
+        // gdbus prints "(<true>,)" / "(<false>,)". Minimal desktops may
+        // have a working StatusNotifier host without the glib2 command.
         var result = _runner
             .RunAsync(
                 "gdbus",
@@ -184,7 +231,20 @@ public sealed class TrayIconService : IDisposable
             .GetAwaiter()
             .GetResult();
 
-        return result.Succeeded && result.StandardOutput.Contains("true", StringComparison.Ordinal);
+        if (result.Started)
+            return result.Succeeded && result.StandardOutput.Contains("true", StringComparison.Ordinal);
+
+        // Never trust a cached positive result at close. Share one deadline
+        // across connecting and reading the property, including at UI startup.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try
+        {
+            return _managedProbe(deadline.Token).WaitOrAbandonAsync(deadline.Token).GetAwaiter().GetResult();
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     /// <summary>Raised on a background thread when a re-probe changes <see cref="IsTrayAvailable" />.</summary>
