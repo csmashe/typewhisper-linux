@@ -227,7 +227,7 @@ public partial class LiveTextWindow : Window
             {
                 if (TryGetPlatformHandle() is { Handle: var xid } && xid != IntPtr.Zero)
                 {
-                    X11StickyWindow.MakeSticky((nuint)xid);
+                    X11StickyWindow.MakeSticky((nuint)xid, Title);
                 }
             },
             DispatcherPriority.Loaded);
