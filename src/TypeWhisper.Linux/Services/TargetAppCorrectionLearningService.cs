@@ -71,6 +71,11 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // correction; this read keeps it.
     private static readonly TimeSpan s_defaultTextSnapshotDelay = TimeSpan.FromMilliseconds(200);
 
+    // An insertion this soon after the whole field was deleted replaced the text (typing over a
+    // selection, an app rewriting its field) or was cleared by hand (rich text fields then add a
+    // line break); after a send, the next keystroke comes later.
+    private static readonly TimeSpan s_replacementGap = TimeSpan.FromMilliseconds(5);
+
     // How long a cold-start arm waits for the first-contact poke sweep before bootstrapping
     // focus. The sweep normally finishes in milliseconds; this only caps the wait when some
     // app on the bus is hung (its calls each time out) — proceeding without its unlock is
@@ -88,6 +93,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // ReSharper disable once InconsistentNaming
     private readonly SemaphoreSlim _listenGate = new(1, 1);
     private readonly ISettingsService _settings;
+    private readonly TimeProvider _timeProvider;
     private readonly IWindowFrameLocator? _windowFrames;
 
     private readonly TimeSpan _trackingWindow;
@@ -173,10 +179,12 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         TimeSpan idleCommitDelay,
         TimeSpan baselineRetryDelay,
         TimeSpan textSnapshotDelay,
-        IWindowFrameLocator? windowFrames = null
+        IWindowFrameLocator? windowFrames = null,
+        TimeProvider? timeProvider = null
     )
     {
         _client = client;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _windowFrames = windowFrames;
         _dictionary = dictionary;
         _settings = settings;
@@ -807,13 +815,14 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         }
     }
 
-    private void OnTextChanged(AtSpiElementRef element)
+    private void OnTextChanged(AtSpiElementRef element, AtSpiTextEdit? edit)
     {
         lock (_gate)
         {
             if (_finalizing is { } finalizing && finalizing.Element.Equals(element))
             {
                 finalizing.TextChanges++;
+                TrackClearedText(finalizing, edit);
             }
 
             if (_armed is null || !_armed.Element.Equals(element))
@@ -823,6 +832,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
             _armed.Edited = true;
             _armed.TextChanges++;
+            TrackClearedText(_armed, edit);
             _idleTimer ??= new Timer(
                 static state =>
                 {
@@ -852,6 +862,92 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 Timeout.InfiniteTimeSpan
             );
             _snapshotTimer.Change(_textSnapshotDelay, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    // Remembers the text a deletion from the field's start removed: when Enter sends a message, that
+    // is exactly what was sent, however soon Enter or the next message follows. Later edits are
+    // replayed from an empty field, so TakeSentText can check that nothing else was left in it.
+    // Caller must hold _gate.
+    private void TrackClearedText(ArmedState state, AtSpiTextEdit? edit)
+    {
+        var erasedBefore = state.ErasedInARow;
+        state.ErasedInARow = edit is { IsInsertion: false } deletion ? erasedBefore + deletion.Text.Length : 0;
+        if (edit is not { } change)
+        {
+            state.Cleared = null;
+            return;
+        }
+
+        if (state.Cleared is { } cleared)
+        {
+            var replaced =
+                change.IsInsertion
+                && cleared.TextSince.Length == 0
+                && _timeProvider.GetElapsedTime(cleared.Timestamp) < s_replacementGap;
+            state.Cleared = !replaced && ApplyEdit(cleared.TextSince, change) is { } textSince
+                ? cleared with { TextSince = textSince }
+                : null;
+            if (state.Cleared is not null)
+            {
+                return;
+            }
+        }
+
+        // After a longer run of deletions the user is erasing the text; a single Backspace can still
+        // be the end of the fix.
+        if (change is { IsInsertion: false, Offset: 0, Text.Length: > 1 } && erasedBefore <= 1)
+        {
+            state.Cleared = new ClearedText(change.Text, "", _timeProvider.GetTimestamp());
+        }
+    }
+
+    // The text after the edit, or null when the edit doesn't fit it.
+    private static string? ApplyEdit(string text, AtSpiTextEdit edit)
+    {
+        // AT-SPI offsets count code points, so an emoji is one there but two chars here.
+        var index = 0;
+        for (var i = 0; i < edit.Offset; i++)
+        {
+            if (index >= text.Length)
+            {
+                return null;
+            }
+
+            index += char.IsSurrogatePair(text, index) ? 2 : 1;
+        }
+
+        if (edit.IsInsertion)
+        {
+            return text.Insert(index, edit.Text);
+        }
+
+        return text.AsSpan(index).StartsWith(edit.Text, StringComparison.Ordinal)
+            ? text.Remove(index, edit.Text.Length)
+            : null;
+    }
+
+    // The text the field held when it was sent, if the text it holds now is exactly what was entered
+    // since. Taken once: a sent text without a correction must not hide what the user types next.
+    private string? TakeSentText(ArmedState state, string currentText)
+    {
+        lock (_gate)
+        {
+            if (
+                state.Cleared is not { } cleared
+                || !string.Equals(cleared.TextSince, currentText, StringComparison.Ordinal)
+            )
+            {
+                return null;
+            }
+
+            state.Cleared = null;
+
+            // Text that starts like the removed one is the dictation retyped, not a next message.
+            return currentText.Length > 0
+                && char.ToUpperInvariant(currentText[0]) == char.ToUpperInvariant(cleared.Text[0])
+                    ? null
+                    : cleared.Text;
         }
     }
 
@@ -917,6 +1013,12 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 return;
             }
 
+            // Already inside the serialized chain, so commit inline.
+            if (TakeSentText(state, text) is { } clearedText)
+            {
+                await CommitAndFinishAsync(state, clearedText).ConfigureAwait(false);
+            }
+
             if (!IsEmptied(text))
             {
                 state.LastText = text;
@@ -929,7 +1031,6 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 return;
             }
 
-            // Already inside the serialized chain, so commit inline.
             await CommitAndFinishAsync(state, sentText).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -1301,6 +1402,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         var finalText = await _client.TryReadTextAsync(state.Element, MaxTrackedTextLength)
             .ConfigureAwait(false);
 
+        if (finalText is not null
+            && TakeSentText(state, finalText) is { } clearedText
+            && !string.Equals(clearedText, state.Baseline, StringComparison.Ordinal))
+        {
+            return (clearedText, true);
+        }
+
         // Enter sent and emptied a chat field, so only the last text read before that can hold
         // the user's correction. Without one, there is nothing to learn.
         return finalText is not null && IsEmptied(finalText)
@@ -1523,6 +1631,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         // Text-changed events seen while armed. Guarded by _gate.
         public int TextChanges { get; set; }
 
+        // The text last deleted from the field's start, while it may still prove to have been the
+        // whole field. Guarded by _gate.
+        public ClearedText? Cleared { get; set; }
+
+        // Characters deleted since the last insertion. Guarded by _gate.
+        public int ErasedInARow { get; set; }
+
         // The field's latest non-empty text, from the snapshots taken after text changes, and the
         // TextChanges count when that read started. Touched only inside the serialized read chain,
         // so they need no synchronization.
@@ -1552,6 +1667,9 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             _textEventsLease.Dispose();
         }
     }
+
+    // TextSince is what the edits after the deletion put into an empty field.
+    private sealed record ClearedText(string Text, string TextSince, long Timestamp);
 
     private readonly record struct LearnedEntry(string Id, string Replacement);
 }
