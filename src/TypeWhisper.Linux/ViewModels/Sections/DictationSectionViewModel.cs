@@ -1064,12 +1064,17 @@ public partial class DictationSectionViewModel : ObservableObject
                     ModelManagerService.GetPluginModelId(candidate.GetTranscriptionSelectionId(), ""),
                     StringComparison.Ordinal)) is { } engine)
         {
+            var modelId = ModelManagerService.ParsePluginModelId(savedId).ModelId;
+            var usedId = engine.TranscriptionModelForUnlistedSelection(modelId);
+            var usedName = engine.TranscriptionModels.FirstOrDefault(model => model.Id == usedId)?.DisplayName;
             saved = new DictationModelOption(
                 savedId,
-                Loc.Instance.GetString(
-                    "Dictation.ModelNotListedFormat", ModelManagerService.ParsePluginModelId(savedId).ModelId),
+                usedName is null
+                    ? Loc.Instance.GetString("Dictation.ModelNotListedFormat", modelId)
+                    : Loc.Instance.GetString("Dictation.ModelReplacedFormat", modelId, usedName),
                 engine.ProviderDisplayName,
-                IsUnlisted: true
+                IsUnlisted: true,
+                usedName
             );
             ModelOptions.Add(saved);
         }
@@ -1082,6 +1087,18 @@ public partial class DictationSectionViewModel : ObservableObject
         finally
         {
             _isShowingSavedModel = false;
+        }
+    }
+
+    /// <summary>
+    ///     Reloads the list when the selected model left it without a plugin notification, as on a
+    ///     shutdown date.
+    /// </summary>
+    public void RefreshDroppedModel()
+    {
+        if (SelectedModel is { IsUnlisted: false } selected && !_models.IsListed(selected.ModelId))
+        {
+            RefreshModels();
         }
     }
 
@@ -1601,10 +1618,17 @@ public partial class DictationSectionViewModel : ObservableObject
 
         // Another card's download ticks leave the selected model unchanged.
         var snapshot = CaptureModelStateSnapshot();
-        if (!IsModelDownloading && snapshot != _lastModelStateSnapshot)
+        if (IsModelDownloading)
+        {
+            return;
+        }
+
+        if (snapshot != _lastModelStateSnapshot)
         {
             RefreshModelState();
         }
+
+        RefreshDroppedModel();
     }
 
     private ModelStateSnapshot? _lastModelStateSnapshot;
@@ -1674,6 +1698,8 @@ public partial class DictationSectionViewModel : ObservableObject
         ModelReady = status.Type == ModelStatusType.Ready && !selected.IsUnlisted;
         ModelStatusText = status.Type switch
         {
+            ModelStatusType.Ready when selected.UsedInstead is { } used =>
+                Loc.Instance.GetString("Dictation.StatusReplacedFormat", used),
             ModelStatusType.Ready when selected.IsUnlisted => Loc.Instance["Dictation.StatusNotListed"],
             ModelStatusType.Ready => Loc.Instance["Dictation.StatusReady"],
             ModelStatusType.Loading => Loc.Instance["Dictation.StatusLoading"],
@@ -2705,7 +2731,9 @@ public partial class DictationSectionViewModel : ObservableObject
 }
 
 /// <param name="IsUnlisted">The saved default, missing from its provider's model list.</param>
-public sealed record DictationModelOption(string ModelId, string DisplayName, string EngineName, bool IsUnlisted = false)
+/// <param name="UsedInstead">The model an unlisted one is replaced with, when the provider names it.</param>
+public sealed record DictationModelOption(
+    string ModelId, string DisplayName, string EngineName, bool IsUnlisted = false, string? UsedInstead = null)
 {
     // A collapsed ComboBox announces its selected item through ToString().
     public override string ToString() => DisplayLabel;
