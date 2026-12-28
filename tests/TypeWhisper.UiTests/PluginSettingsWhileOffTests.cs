@@ -233,6 +233,7 @@ public sealed class PluginSettingsWhileOffTests(UiSession ui)
 
             plugin.FailureRelease.SetResult();
             Page.Pump(save);
+            Assert.False(page.Row.ObservedSettingsLoad.IsCompleted);
             read.SetException(new InvalidOperationException("Sample failure."));
             Page.Pump(page.Row.ObservedSettingsLoad);
 
