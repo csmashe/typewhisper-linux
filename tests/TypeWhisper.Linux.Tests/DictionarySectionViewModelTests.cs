@@ -388,9 +388,13 @@ public sealed class DictionarySectionViewModelTests : IDisposable
         var rescorer = new FakeVocabularyRescorerPlugin { IsReady = false };
         PluginManagerTestAccess.SetVocabularyRescorers(_plugins, [rescorer]);
         Assert.Equal(
-            Loc.Instance["Dictionary.AcousticBoostingStatusNotReady"],
+            Loc.Instance.GetString(
+                "Dictionary.AcousticBoostingStatusNotReady",
+                rescorer.PluginName
+            ),
             sut.AcousticBoostingStatusText
         );
+        Assert.Contains(rescorer.PluginName, sut.AcousticBoostingStatusText);
         rescorer.IsReady = true;
         Assert.Equal(
             Loc.Instance.GetString(
