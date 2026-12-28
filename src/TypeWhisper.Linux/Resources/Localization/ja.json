@@ -1106,7 +1106,7 @@
   "Profiles.OpenLiveContext": "ライブコンテキストを開く",
   "Profiles.Overrides": "上書き",
   "Profiles.Priority": "優先度",
-  "Profiles.PriorityHint": "複数のルールが一致した場合は、優先度の高いプロファイルが使用されます。",
+  "Profiles.PriorityHint": "アプリとWebサイトの両方に一致するプロファイルが最優先で、次にWebサイト、アプリ、ルールのないプロファイルの順に選ばれます。同じグループ内では、優先度の高いものが使用されます。",
   "Profiles.ProcessNameWatermark": "プロセス名を入力してEnterを押す",
   "Profiles.ProcessNamesHint": "プロセス名を入力してEnterを押すか、ライブコンテキストで現在のアプリを取得してください。",
   "Profiles.ProfileHotkey": "プロファイルのショートカット",

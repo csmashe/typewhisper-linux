@@ -1106,7 +1106,7 @@
   "Profiles.OpenLiveContext": "Live-Kontext oeffnen",
   "Profiles.Overrides": "Überschreibungen",
   "Profiles.Priority": "Priorität",
-  "Profiles.PriorityHint": "Profile mit höherer Priorität gewinnen, wenn mehrere Regeln zutreffen.",
+  "Profiles.PriorityHint": "Zuerst kommen Profile, bei denen App und Website zutreffen, dann Website, dann App, dann Profile ohne Regeln. Innerhalb derselben Gruppe gewinnt die höhere Priorität.",
   "Profiles.ProcessNameWatermark": "Prozessnamen hinzufügen und Enter drücken",
   "Profiles.ProcessNamesHint": "Prozessnamen eingeben und Enter drücken oder fuer die aktuelle App Live-Kontext verwenden.",
   "Profiles.ProfileHotkey": "Profil-Hotkey",
