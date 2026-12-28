@@ -39,9 +39,33 @@ public sealed class DictationToggleGateTests
     {
         using var gate = new DictationToggleGate();
 
-        Assert.False(gate.TryAcquire(() => false));
+        Assert.False(gate.TryAcquireForStopOf(() => false));
         Assert.Equal(1, gate.CurrentCount);
-        Assert.True(gate.TryAcquire(() => true));
+        Assert.True(gate.TryAcquireForStopOf(() => true));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StopOfARecordingDuringAnotherStartup_IsLeftToItOnlyWhileCurrent(bool isCurrent)
+    {
+        using var gate = new DictationToggleGate();
+        Assert.True(gate.TryBeginStartup(() => { }));
+
+        Assert.False(gate.TryAcquireForStopOf(() => isCurrent));
+
+        Assert.Equal(isCurrent, gate.CompleteStartupAndRelease());
+    }
+
+    [Fact]
+    public void StopOfARecordingWhileAStopOwnsTheGate_IsNotRemembered()
+    {
+        using var gate = new DictationToggleGate();
+        Assert.True(gate.TryAcquire());
+
+        Assert.False(gate.TryAcquireForStopOf(() => true));
+
+        Assert.False(gate.HasPendingStop);
     }
 
     [Fact]

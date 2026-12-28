@@ -1,6 +1,7 @@
 // ReSharper disable AccessToDisposedClosure -- every hook runs while its dictation is awaited, before the fixture is disposed.
 // ReSharper disable AccessToModifiedClosure -- the counters are only changed with Interlocked and read after the dictation ended.
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
@@ -353,6 +354,33 @@ public sealed class DictationCancelWhileProcessingTests
 
     [Fact]
     [Trait("Category", "Integration")]
+    public Task DeferredStopThatMeetsAnotherStart_StillStopsTheRecording() => BoundedTest.RunAsync(async () =>
+    {
+        await using var fixture = new OrchestratorCompositionFixture();
+        var session = await fixture.Orchestrator.StartAsync();
+        fixture.FeedNonSilentAudio();
+        var recording = fixture.Orchestrator.RecordingDictation!;
+        var gate = Field<DictationToggleGate>(fixture.Orchestrator, "_toggleGate");
+        var inFlight = Field<DictationInFlightSessionTracker>(fixture.Orchestrator, "_inFlightTracker");
+        Task<int> secondStart;
+        Task deferredStop;
+        // Holds the second start right after it has taken the gate.
+        lock (Field<Lock>(inFlight, "_lock"))
+        {
+            secondStart = Task.Run(() => fixture.Orchestrator.StartAsync());
+            Assert.True(SpinWait.SpinUntil(() => gate.CurrentCount == 0, TimeSpan.FromSeconds(5)));
+            deferredStop = fixture.Orchestrator.StopIfCurrentAsync(recording);
+        }
+
+        await BoundedTest.WaitAsync(deferredStop);
+        Assert.Equal(0, await BoundedTest.WaitAsync(secondStart));
+
+        Assert.False(fixture.Orchestrator.IsRecording);
+        Assert.False(fixture.Orchestrator.IsSessionInFlight(session));
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public Task CancellingTwoOfThree_LeavesTheOldestToShowItsResult() => BoundedTest.RunAsync(async () =>
     {
         await using var fixture = new OrchestratorCompositionFixture();
@@ -635,7 +663,40 @@ public sealed class DictationCancelWhileProcessingTests
 
     [Fact]
     [Trait("Category", "Integration")]
-    public Task CancelJustBeforeStreamingIsFinalized_ClosesTheProviderSession() => BoundedTest.RunAsync(async () =>
+    public Task CancelJustBeforeStreamingIsFinalized_ClosesTheProviderSession() =>
+        AssertCancelAfterTheStopClosesTheStreamAsync(fixture => fixture.FeedNonSilentAudio());
+
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData(320)] // Too short
+    [InlineData(16_000)] // No speech
+    public Task CancelJustBeforeAClipIsDiscarded_ClosesTheProviderSession(int silentSamples) =>
+        AssertCancelAfterTheStopClosesTheStreamAsync(fixture =>
+            fixture.Audio.ProcessAudioBufferForTest(new float[silentSamples]));
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task CancelWhileACaptureSubscriberThrows_LeavesNoCapture() => BoundedTest.RunAsync(async () =>
+    {
+        await using var fixture = new OrchestratorCompositionFixture();
+        string? capture = null;
+        fixture.Orchestrator.RecordingCaptured += (_, path) =>
+        {
+            capture = path;
+            fixture.Orchestrator.RequestCancel(out var _);
+            throw new InvalidOperationException("subscriber");
+        };
+
+        var (session, stop) = await DictateAsync(fixture);
+        await BoundedTest.WaitAsync(stop);
+
+        Assert.Equal("canceled", (await fixture.WaitForResultAsync(session)).Status);
+        Assert.NotNull(capture);
+        Assert.False(File.Exists(capture));
+    });
+
+    private static Task AssertCancelAfterTheStopClosesTheStreamAsync(
+        Action<OrchestratorCompositionFixture> feedAudio) => BoundedTest.RunAsync(async () =>
     {
         await using var fixture = new OrchestratorCompositionFixture();
         var streaming = new ScriptedStreamingSession("too late");
@@ -649,7 +710,7 @@ public sealed class DictationCancelWhileProcessingTests
         await fixture.Provider.GetRequiredService<ModelManagerService>()
             .LoadModelAsync(fixture.Settings.Current.SelectedModelId!);
         var session = await fixture.Orchestrator.StartAsync();
-        fixture.FeedNonSilentAudio();
+        feedAudio(fixture);
         await BoundedTest.WaitAsync(streaming.FirstAudio.Task);
         var target = DictationCancelTarget.None;
         // The "Processing" overlay comes after the stop has checked for a cancel, right before the finalize.
@@ -665,6 +726,9 @@ public sealed class DictationCancelWhileProcessingTests
         Assert.Equal(DictationCancelTarget.Processing, target);
         Assert.True(SpinWait.SpinUntil(() => streaming.Disposed, TimeSpan.FromSeconds(5)));
     });
+
+    private static T Field<T>(object owner, string name) =>
+        (T)owner.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(owner)!;
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 

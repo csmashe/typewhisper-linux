@@ -181,12 +181,30 @@ internal sealed class DictationToggleGate : IDisposable
         }
     }
 
-    /// <summary>Acquires a free gate, provided <paramref name="condition" /> holds at that moment.</summary>
-    internal bool TryAcquire(Func<bool>? condition = null)
+    internal bool TryAcquire()
     {
         lock (_coordinationLock)
         {
-            return condition?.Invoke() != false && TryAcquireLocked();
+            return TryAcquireLocked();
+        }
+    }
+
+    /// <summary>
+    ///     Acquires the gate to stop one recording, provided <paramref name="isCurrent" /> holds at that
+    ///     moment. If a startup owns the gate, the stop is left to it.
+    /// </summary>
+    internal bool TryAcquireForStopOf(Func<bool> isCurrent)
+    {
+        lock (_coordinationLock)
+        {
+            if (!isCurrent())
+                return false;
+
+            if (TryAcquireLocked())
+                return true;
+
+            _pendingStop |= _startupInProgress;
+            return false;
         }
     }
 

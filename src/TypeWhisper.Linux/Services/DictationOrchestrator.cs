@@ -1533,7 +1533,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     /// <summary>Stops <paramref name="dictation" />, but never a recording started after it.</summary>
     internal async Task StopIfCurrentAsync(CancellableDictation dictation)
     {
-        if (_toggleGate.TryAcquire(() => ReferenceEquals(dictation, _recordingDictation)))
+        if (_toggleGate.TryAcquireForStopOf(() => ReferenceEquals(dictation, _recordingDictation)))
         {
             await StopWhileHoldingGateAsync().ConfigureAwait(false);
         }
@@ -1914,12 +1914,24 @@ public sealed partial class DictationOrchestrator : IDisposable
                         _settings.Current.TranscribeShortQuietClipsAggressively
                     );
 
+                    if (shortSpeechDecision != LinuxShortSpeechDecision.Transcribe
+                        && !TryCommitOutcome(recordingContext))
+                    {
+                        // Not awaited, so a slow provider can't hold up the cancel.
+                        _ = TeardownStreamingSessionAsync(
+                            stoppedStreamingCoordinator,
+                            stoppedStreamingStartupCts,
+                            false,
+                            CancellationToken.None
+                        );
+                        throw new OperationCanceledException(recordingContext.CancelToken);
+                    }
+
                     // Transcribe intentionally falls through to the normal transcription path below.
                     // ReSharper disable once SwitchStatementMissingSomeEnumCasesNoDefault
                     switch (shortSpeechDecision)
                     {
                         case LinuxShortSpeechDecision.DiscardTooShort:
-                            CommitOutcome(recordingContext);
                             ReportShortSpeechDiscardOutcome(
                                 LinuxShortSpeechDecision.DiscardTooShort,
                                 recordingContext,
@@ -1935,7 +1947,6 @@ public sealed partial class DictationOrchestrator : IDisposable
                             FinalizeSession(recordingContext.SessionId, "discarded", "Too short");
                             return;
                         case LinuxShortSpeechDecision.DiscardNoSpeech:
-                            CommitOutcome(recordingContext);
                             ReportShortSpeechDiscardOutcome(
                                 LinuxShortSpeechDecision.DiscardNoSpeech,
                                 recordingContext,
@@ -2014,14 +2025,15 @@ public sealed partial class DictationOrchestrator : IDisposable
                             ErrorCategory.Recording
                         );
                     }
-                    else
-                    {
-                        RecordingCaptured?.Invoke(this, path);
-                        Trace.WriteLine($"[Dictation] Captured → {path} ({wav.Length} bytes)");
-                    }
 
                     try
                     {
+                        if (path is not null)
+                        {
+                            RecordingCaptured?.Invoke(this, path);
+                            Trace.WriteLine($"[Dictation] Captured → {path} ({wav.Length} bytes)");
+                        }
+
                         await TranscribeAndInsertAsync(
                             wav,
                             path,
