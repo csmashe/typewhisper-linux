@@ -30,6 +30,25 @@ public sealed class DictationOrchestratorTargetAppTests
         Assert.Equal("gg ", platform.Clipboard);
     }
 
+    [Theory]
+    [InlineData(false)]
+    // A window tool killed at the deadline reports that it found nothing.
+    [InlineData(true)]
+    public async Task LookupThatRunsOutOfTime_CopiesWithoutPastingAnywhereAndSaysWhy(bool reportsAMiss)
+    {
+        var windows = new Windows { Active = "game", LookupHangs = true, HungLookupReportsAMiss = reportsAMiss };
+        var (sut, platform) = Create(windows);
+
+        var (insertion, notice, _) = await DeliverAsync(sut, Profile(), "gg ", pressEnter: true);
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, insertion);
+        Assert.Equal(Loc.Instance.GetString("Overlay.TargetAppActivationFailed", "discord"), notice);
+        Assert.Empty(windows.Activations);
+        Assert.Equal(0, platform.Pastes);
+        Assert.Equal(0, platform.Enters);
+        Assert.Equal("gg ", platform.Clipboard);
+    }
+
     [Fact]
     public async Task UnconfirmedField_PastesThereWithoutEnterAndReturns()
     {
@@ -219,6 +238,8 @@ public sealed class DictationOrchestratorTargetAppTests
     {
         public string? Active { get; set; }
         public string? AppWindow { get; init; }
+        public bool LookupHangs { get; init; }
+        public bool HungLookupReportsAMiss { get; init; }
         public List<string> Activations { get; } = [];
         public (string Window, int Reads)? SwitchToAfterReads { get; init; }
         private int _reads;
@@ -239,9 +260,11 @@ public sealed class DictationOrchestratorTargetAppTests
             return Task.FromResult<ActiveWindowSnapshot?>(new ActiveWindowSnapshot(Active, Active, Active, null, Name));
         }
 
-        public Task<string?> TryFindAppWindowAsync(TargetAppMatcher app, CancellationToken ct)
+        public async Task<string?> TryFindAppWindowAsync(TargetAppMatcher app, CancellationToken ct)
         {
-            return Task.FromResult(AppWindow);
+            var lookup = LookupHangs ? Task.Delay(Timeout.Infinite, ct) : Task.CompletedTask;
+            await (HungLookupReportsAMiss ? Task.WhenAny(lookup) : lookup);
+            return AppWindow;
         }
 
         public Task<bool> TryActivateAppWindowAsync(string windowId, CancellationToken ct)

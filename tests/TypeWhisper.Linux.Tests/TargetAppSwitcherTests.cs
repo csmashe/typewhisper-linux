@@ -265,6 +265,16 @@ public sealed class TargetAppSwitcherTests
     }
 
     [Fact]
+    public async Task CancelDuringTheLookup_IsNotTakenForAFailedLookup()
+    {
+        using var cts = new CancellationTokenSource();
+        var windows = new FakeWindows { Active = "game", AppWindow = "chat", OnLookup = cts.Cancel };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Create(windows).ActivateAsync("discord", cts.Token));
+        Assert.Empty(windows.Activations);
+    }
+
+    [Fact]
     public async Task CancelAfterActivation_ReturnsToTheStartingWindow()
     {
         var windows = new FakeWindows { Active = "game", AppWindow = "chat" };
@@ -340,6 +350,7 @@ public sealed class TargetAppSwitcherTests
         public string? Active { get; set; }
         public string? AppWindow { get; init; }
         public bool ActivationMovesFocus { get; init; } = true;
+        public Action? OnLookup { get; init; }
         public List<string> Activations { get; } = [];
 
         public string Name => "fake";
@@ -357,6 +368,8 @@ public sealed class TargetAppSwitcherTests
 
         public Task<string?> TryFindAppWindowAsync(TargetAppMatcher app, CancellationToken ct)
         {
+            OnLookup?.Invoke();
+            ct.ThrowIfCancellationRequested();
             return Task.FromResult(AppWindow);
         }
 

@@ -18,7 +18,7 @@ internal enum TargetAppOutcome
     NotOpen,
     /// <summary>This desktop offers no way to bring another app's window forward.</summary>
     Unsupported,
-    /// <summary>The window was found but didn't take the focus, or a new dictation was recording.</summary>
+    /// <summary>The window didn't take the focus, looking for it took too long, or a new dictation was recording.</summary>
     ActivationFailed,
     /// <summary>The app's focused field is a password field, which never receives dictation.</summary>
     PasswordField,
@@ -89,17 +89,27 @@ internal sealed class TargetAppSwitcher(
 
         var front = await ActiveWindowIdAsync(windows, ct).ConfigureAwait(false);
         string? windowId;
+        bool timedOut;
         using (var lookup = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
             lookup.CancelAfter(s_lookupBudget);
-            windowId = await windows.Locator.TryFindAppWindowAsync(_matcherFactory(app), lookup.Token).ConfigureAwait(false);
+            try
+            {
+                windowId = await windows.Locator.TryFindAppWindowAsync(_matcherFactory(app), lookup.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                windowId = null;
+            }
+
+            timedOut = lookup.IsCancellationRequested;
         }
 
         ct.ThrowIfCancellationRequested();
         if (windowId is null)
         {
-            Trace.WriteLine($"[TargetApp] '{app}' has no window ({windows.Provider.Name}).");
-            return new TargetAppActivation(TargetAppOutcome.NotOpen, app, windows);
+            Trace.WriteLine($"[TargetApp] '{app}' {(timedOut ? "took too long to find" : "has no window")} ({windows.Provider.Name}).");
+            return new TargetAppActivation(timedOut ? TargetAppOutcome.ActivationFailed : TargetAppOutcome.NotOpen, app, windows);
         }
 
         var atSpi = atSpiClient() is { IsRunning: true } client ? client : null;
