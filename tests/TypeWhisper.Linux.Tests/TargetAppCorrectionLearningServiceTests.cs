@@ -600,6 +600,28 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         Assert.Empty(_dictionary.GetCorrections());
     }
 
+    [Theory]
+    [InlineData("15", "16")]
+    [InlineData("2025", "2026")]
+    [InlineData("Monday", "Sunday")]
+    [InlineData("Tuesday", "Thursday")]
+    [InlineData("now", "not")]
+    public async Task Commit_ChangedNumberDateOrSmallWord_LearnsNothing(string dictated, string edited)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateService(client, enabled: true);
+
+        client.TextToReturn = $"the plan was {dictated} for us";
+        await service.ArmAsync($"the plan was {dictated} for us");
+
+        client.TextToReturn = $"the plan was {edited} for us";
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
     [Fact]
     public async Task Arm_IdleCommit_ThenMoreWordsTyped_DoesNotWidenReplacement()
     {

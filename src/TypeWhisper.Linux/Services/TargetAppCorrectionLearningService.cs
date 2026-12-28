@@ -1175,6 +1175,14 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                         continue;
                     }
 
+                    if (ChangeOfIntentWords.IsChangeOfIntent(original, replacement))
+                    {
+                        Trace.WriteLine(
+                            "[TargetAppLearning] Rejected an edit of a number, date or everyday word."
+                        );
+                        continue;
+                    }
+
                     if (state.LearnedByOriginal.TryGetValue(original, out var previous))
                     {
                         // Identical to what we already learned this session — skip so a non-final
