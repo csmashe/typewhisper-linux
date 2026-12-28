@@ -68,6 +68,102 @@ public sealed class CorrectionSuggestionService
         ];
     }
 
+    /// <summary>
+    ///     Like <see cref="GenerateSuggestions" />, but returns one suggestion per run of changed words
+    ///     instead of one block from the first to the last, so words fixed apart from each other stay
+    ///     separate. Words that changed next to each other stay together.
+    /// </summary>
+    public static IReadOnlyList<CorrectionSuggestion> GenerateSeparateSuggestions(
+        string insertedText,
+        string correctedText
+    )
+    {
+        var original = Tokenize(insertedText);
+        var corrected = Tokenize(correctedText);
+        var runs = FindChangedRuns(original, corrected);
+
+        // More than half the words changed: a rewrite, not a set of corrections.
+        var total = Math.Max(original.Count, corrected.Count);
+        if (total > 3 && runs.Sum(run => Math.Max(run.Original.Count, run.Corrected.Count)) > total / 2)
+        {
+            return [];
+        }
+
+        return runs
+            .Where(run => IsSuggestionSafe(original.Count, corrected.Count, run.Original, run.Corrected))
+            .Select(run => new CorrectionSuggestion(
+                string.Join(' ', run.Original.Select(token => token.Trimmed)),
+                string.Join(' ', run.Corrected.Select(token => token.Trimmed))
+            ))
+            .ToList();
+    }
+
+    // The word runs left between the words that stay unchanged when one text is turned into the other
+    // with the fewest edits.
+    private static List<(List<Token> Original, List<Token> Corrected)> FindChangedRuns(
+        List<Token> original,
+        List<Token> corrected
+    )
+    {
+        var prefix = CountCommonPrefix(original, corrected);
+        var suffix = CountCommonSuffix(original, corrected, prefix);
+        var originalEnd = original.Count - suffix;
+        var correctedEnd = corrected.Count - suffix;
+
+        // edits[i, j]: the fewest changed, added or removed words from words i and j on, up to the suffix.
+        var edits = new int[originalEnd + 1, correctedEnd + 1];
+        for (var i = originalEnd; i >= prefix; i--)
+        {
+            for (var j = correctedEnd; j >= prefix; j--)
+            {
+                if (i == originalEnd || j == correctedEnd)
+                {
+                    edits[i, j] = originalEnd - i + correctedEnd - j;
+                }
+                else if (TokensEqual(original[i], corrected[j]))
+                {
+                    edits[i, j] = edits[i + 1, j + 1];
+                }
+                else
+                {
+                    edits[i, j] = 1 + Math.Min(
+                        edits[i + 1, j + 1],
+                        Math.Min(edits[i + 1, j], edits[i, j + 1])
+                    );
+                }
+            }
+        }
+
+        // Either side of a run can be empty: words added, removed, or nothing between two shared words.
+        var runs = new List<(List<Token>, List<Token>)>();
+        var (runO, runC) = (prefix, prefix);
+        var (o, c) = (prefix, prefix);
+        while (o < originalEnd && c < correctedEnd)
+        {
+            if (TokensEqual(original[o], corrected[c]))
+            {
+                runs.Add((original[runO..o], corrected[runC..c]));
+                (runO, runC) = (++o, ++c);
+            }
+            else if (edits[o, c] == 1 + edits[o + 1, c + 1])
+            {
+                o++;
+                c++;
+            }
+            else if (edits[o, c] == 1 + edits[o + 1, c])
+            {
+                o++;
+            }
+            else
+            {
+                c++;
+            }
+        }
+
+        runs.Add((original[runO..originalEnd], corrected[runC..correctedEnd]));
+        return runs;
+    }
+
     private static bool IsSuggestionSafe(
         int originalTokenCount,
         int correctedTokenCount,
