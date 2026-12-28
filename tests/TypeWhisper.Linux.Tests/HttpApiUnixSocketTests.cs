@@ -2496,10 +2496,13 @@ public sealed class HttpApiUnixSocketTests
         using var tcp = fixture.CreateTcpClient(withBearer: true);
         using var unix = fixture.CreateUnixClient(withBearer: true);
         using var anonymous = fixture.CreateTcpClient(withBearer: false);
+        // No timeout: a timed-out request would free its place mid-test.
+        using var parkedTcp = fixture.CreateTcpClient(withBearer: true, Timeout.InfiniteTimeSpan);
+        using var parkedUnix = fixture.CreateUnixClient(withBearer: true, Timeout.InfiniteTimeSpan);
         using var disconnect = new CancellationTokenSource();
         // ReSharper disable MethodSupportsCancellation -- the token stands for the two parked clients going away; nothing else may be cancelled by it.
         // One runs in the engine; the other waits for the transcription lease and holds its place too.
-        var running = new[] { Transcribe(tcp, disconnect.Token), Transcribe(unix, disconnect.Token) };
+        var running = new[] { Transcribe(parkedTcp, disconnect.Token), Transcribe(parkedUnix, disconnect.Token) };
         await engine.Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
         await WaitUntilAsync(async () => await StatusOfAsync(tcp, "PUT", "/v1/dictionary/terms") == 429);
 
@@ -3591,18 +3594,18 @@ public sealed class HttpApiUnixSocketTests
             return Service.ApplySettingsInBackground();
         }
 
-        internal HttpClient CreateTcpClient(bool withBearer)
+        internal HttpClient CreateTcpClient(bool withBearer, TimeSpan? timeout = null)
         {
             var client = new HttpClient
             {
                 BaseAddress = new Uri($"http://localhost:{Port}"),
-                Timeout = TimeSpan.FromSeconds(3),
+                Timeout = timeout ?? TimeSpan.FromSeconds(3),
             };
             AddBearer(client, withBearer);
             return client;
         }
 
-        internal HttpClient CreateUnixClient(bool withBearer)
+        internal HttpClient CreateUnixClient(bool withBearer, TimeSpan? timeout = null)
         {
             var handler = new SocketsHttpHandler
             {
@@ -3632,7 +3635,7 @@ public sealed class HttpApiUnixSocketTests
             var client = new HttpClient(handler)
             {
                 BaseAddress = new Uri("http://localhost"),
-                Timeout = TimeSpan.FromSeconds(3),
+                Timeout = timeout ?? TimeSpan.FromSeconds(3),
             };
             AddBearer(client, withBearer);
             return client;
