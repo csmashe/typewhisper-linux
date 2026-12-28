@@ -218,6 +218,7 @@ public sealed class OpenAiModelRefreshTests
         var handler = new ProviderListHandler(_ => Models("gpt-5.5"));
         using var sut = CreatePlugin(handler, new SteppingClock(s_start));
         var host = HostWithList(s_start);
+        host.SetSetting("selectedLLMModel", "gpt-old");
         await sut.ActivateAsync(host);
 
         await sut.SetApiKeyAsync("");
@@ -226,6 +227,39 @@ public sealed class OpenAiModelRefreshTests
         Assert.Empty(handler.Requests);
         Assert.Null(host.GetSetting<DateTimeOffset?>(DateSetting));
         Assert.DoesNotContain("gpt-old", sut.SupportedModels.Select(m => m.Id));
+        Assert.Equal("gpt-old", sut.SelectedLlmModelId);
+    }
+
+    [Fact]
+    public async Task SelectionDuringRefresh_StaysSavedWhenTheNewCatalogDropsIt()
+    {
+        var entered = NewSignal();
+        var release = NewSignal();
+        var host = HostWithList(null);
+        host.SetSetting(LlmSetting, new List<OpenAiFetchedModel> { new("gpt-old", null), new("gpt-choice", null) });
+        host.SetSetting("selectedLLMModel", "gpt-old");
+        using var sut = CreatePlugin(new ProviderListHandler(async _ =>
+        {
+            entered.SetResult();
+            await release.Task;
+            return Models("gpt-replacement");
+        }), new SteppingClock(s_start));
+
+        await sut.ActivateAsync(host);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            await sut.SetSettingValueAsync("selectedLLMModel", "gpt-choice");
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        await sut.ModelRefreshTask;
+
+        Assert.Equal("gpt-replacement", sut.SelectedLlmModelId);
+        await sut.SetSettingValueAsync("selectedLLMModel", "gpt-replacement");
+        Assert.Equal("gpt-choice", host.GetSetting<string>("selectedLLMModel"));
     }
 
     [Theory]

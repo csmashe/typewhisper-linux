@@ -1685,18 +1685,22 @@ public sealed class OpenAiPlugin
     // The saved model while the list offers it. Without a fetched list nothing says it is gone, so it stays.
     private string ResolveLlmModel(OpenAiAuthMode mode)
     {
-        var isChatGpt = mode == OpenAiAuthMode.ChatGpt;
-        var saved = SavedLlmModelId(mode);
-        var hasFetchedCatalog = isChatGpt ? _fetchedChatGptModels.Count > 0 : _fetchedLlmModels.Count > 0;
-        var available = GetSupportedModels(mode);
-        if (saved is not null && (!hasFetchedCatalog || IsListed(available, saved)))
-            return saved;
+        // A key change can clear the list between checking its count and reading its models.
+        lock (_catalogCredentialLock)
+        {
+            var isChatGpt = mode == OpenAiAuthMode.ChatGpt;
+            var saved = SavedLlmModelId(mode);
+            var hasFetchedCatalog = isChatGpt ? _fetchedChatGptModels.Count > 0 : _fetchedLlmModels.Count > 0;
+            var available = GetSupportedModels(mode);
+            if (saved is not null && (!hasFetchedCatalog || IsListed(available, saved)))
+                return saved;
 
-        // The API-key list is sorted by id, so its first entry is only the last resort.
-        var preferred = isChatGpt
-            ? null
-            : s_fallbackLlmModels.FirstOrDefault(model => IsListed(available, model.Id));
-        return (preferred ?? available[0]).Id;
+            // The API-key list is sorted by id, so its first entry is only the last resort.
+            var preferred = isChatGpt
+                ? null
+                : s_fallbackLlmModels.FirstOrDefault(model => IsListed(available, model.Id));
+            return (preferred ?? available[0]).Id;
+        }
     }
 
     private static bool IsListed(IReadOnlyList<PluginModelInfo> models, string? id) =>
@@ -1927,8 +1931,12 @@ public sealed class OpenAiPlugin
                     SelectModel(value!.Trim());
                 break;
             case SelectedLlmModelSettingName:
-                if (IsNewChoice(value, SavedLlmModelId(AuthMode), SelectedLlmModelId, SupportedModels))
-                    SelectLlmModel(value!);
+                // Keep validation and persistence on the same catalog even during a daily refresh.
+                lock (_catalogCredentialLock)
+                {
+                    if (IsNewChoice(value, SavedLlmModelId(AuthMode), SelectedLlmModelId, SupportedModels))
+                        SelectLlmModel(value!);
+                }
                 break;
             case ReasoningEffortSettingName:
                 if (!string.IsNullOrWhiteSpace(value))
