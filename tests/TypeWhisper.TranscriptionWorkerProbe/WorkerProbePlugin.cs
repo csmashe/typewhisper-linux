@@ -88,6 +88,47 @@ public sealed partial class WorkerProbePlugin : ITranscriptionEnginePlugin
         return Task.CompletedTask;
     }
 
+    public bool NeedsAccelerationDownload(string modelId, TranscriptionAccelerationPreference preference)
+    {
+        return preference == TranscriptionAccelerationPreference.NvidiaCuda;
+    }
+
+    public async Task DownloadAccelerationFilesAsync(
+        string modelId,
+        TranscriptionAccelerationPreference preference,
+        IProgress<double>? progress,
+        CancellationToken ct
+    )
+    {
+        _host?.Log(PluginLogLevel.Info, $"downloading for {modelId} with {preference} in {Environment.ProcessId}");
+        progress?.Report(0.5);
+        switch (modelId)
+        {
+            case "broken":
+                throw new IOException("The probe download failed.");
+            case "stuck":
+                // Like a hung driver check: cancellation is ignored and the heartbeat runs.
+                Thread.Sleep(Timeout.Infinite);
+                break;
+            case "steady":
+                for (var step = 0; step < 12; step++)
+                {
+                    await Task.Delay(250, ct);
+                    progress?.Report(0.5 + step / 100.0);
+                }
+
+                break;
+            case "large":
+                await Task.Delay(Timeout.Infinite, ct);
+                break;
+        }
+    }
+
+    public void SetAccelerationDownloadFailure(string? reason)
+    {
+        _host?.Log(PluginLogLevel.Info, $"download failure: {reason ?? "none"}");
+    }
+
     public Task LoadModelAsync(string modelId, CancellationToken ct)
     {
         if (modelId == "broken")

@@ -275,7 +275,8 @@ public sealed class IsolatedTranscriptionEngineRecoveryTests
         public Task<TranscriptionWorkerMessage> SendAsync(
             TranscriptionWorkerMessage request,
             ReadOnlyMemory<byte> payload,
-            CancellationToken ct
+            CancellationToken ct,
+            IProgress<double>? progress = null
         )
         {
             try

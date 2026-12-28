@@ -177,6 +177,48 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
     }
 
     [Fact]
+    public async Task VulkanFiles_DownloadBeforeTheLoadUsesThem()
+    {
+        var server = new FakeRepository();
+        using var plugin = CreatePlugin(server);
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) => new FakeGpuSession());
+        WriteOnnxFiles();
+        var progress = new System.Collections.Concurrent.ConcurrentQueue<double>();
+
+        Assert.True(plugin.NeedsAccelerationDownload(ModelId, TranscriptionAccelerationPreference.Vulkan));
+        Assert.False(plugin.NeedsAccelerationDownload(ModelId, TranscriptionAccelerationPreference.Cpu));
+        await plugin.DownloadAccelerationFilesAsync(
+            ModelId, TranscriptionAccelerationPreference.Vulkan, new SynchronousProgress(progress.Enqueue), CancellationToken.None);
+
+        Assert.Equal(["/repo/model.gguf"], server.RequestedPaths);
+        Assert.Equal(1.0, progress.Last());
+    }
+
+    [Fact]
+    public async Task VulkanLoad_UsesTheCpuWithoutRetryingADownloadTheHostSawFail()
+    {
+        var server = new FakeRepository();
+        using var plugin = CreatePlugin(server);
+        var installer = new FakeVulkanInstaller(_root);
+        plugin.SetVulkanDependenciesForTests(installer, (_, _) => throw new InvalidOperationException("must not open"));
+        string? provider = null;
+        plugin.SetParakeetRecognizerFactoryForTests((_, requested) =>
+        {
+            provider = requested;
+            throw new InvalidOperationException("stop before the native runtime");
+        });
+        WriteOnnxFiles();
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+        plugin.SetAccelerationDownloadFailure("offline");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => plugin.LoadModelAsync(ModelId, CancellationToken.None));
+
+        Assert.Equal("cpu", provider);
+        Assert.Equal(0, installer.Calls);
+        Assert.Empty(server.RequestedPaths);
+    }
+
+    [Fact]
     public async Task VulkanLoad_FallsBackToTheCpuWhenTheGraphicsCardCannotStart()
     {
         using var plugin = CreatePlugin(new FakeRepository());
