@@ -150,7 +150,7 @@ public sealed class TargetAppWindowLocatorTests : IDisposable
         runner.RespondWith((_, args) => args[0] == "search" && args[1] == "--class", "{root}\n{mine}\n");
         runner.RespondWith((_, args) => args is ["getwindowpid", "{root}"], RootDiscordPid.ToString());
         runner.RespondWith((_, args) => args is ["getwindowpid", "{mine}"], DiscordPid.ToString());
-        IAppWindowLocator kwin = new KWinActiveWindowProvider(runner);
+        IAppWindowLocator kwin = new KWinActiveWindowProvider(runner, NoWindowList);
 
         Assert.Equal("{mine}", await kwin.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
         Assert.Equal(["search", "--all", "--pid", DiscordPid.ToString(), "--class", ".*"], runner.Invocations.First(call => call.Args[0] == "search").Args);
@@ -167,7 +167,7 @@ public sealed class TargetAppWindowLocatorTests : IDisposable
         runner.RespondWith((_, args) => args is ["getwindowpid", "{front}"], SecondDiscordPid.ToString());
         runner.RespondWith((_, args) => args[0] == "search", "{back}");
         runner.RespondWith((_, args) => args is ["getwindowpid", "{back}"], DiscordPid.ToString());
-        IAppWindowLocator kwin = new KWinActiveWindowProvider(runner);
+        IAppWindowLocator kwin = new KWinActiveWindowProvider(runner, NoWindowList);
 
         Assert.Equal("{front}", await kwin.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
         Assert.DoesNotContain(runner.Invocations, call => call.Args[0] == "search");
@@ -182,9 +182,51 @@ public sealed class TargetAppWindowLocatorTests : IDisposable
         runner.RespondWith((_, args) => args is ["getwindowpid", "{game}"], ElectronPid.ToString());
         runner.RespondWith((_, args) => args[0] == "search" && args[1] == "--all", "{chat}");
         runner.RespondWith((_, args) => args is ["getwindowpid", "{chat}"], DiscordPid.ToString());
-        IAppWindowLocator kwin = new KWinActiveWindowProvider(runner);
+        IAppWindowLocator kwin = new KWinActiveWindowProvider(runner, NoWindowList);
 
         Assert.Equal("{chat}", await kwin.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(true, true, "{last}")]
+    [InlineData(false, true, "{earlier}")]
+    [InlineData(false, false, "{last}")]
+    public async Task KWin_TakesTheAppsWindowUsedLastAndPrefersAVisibleOne(bool lastVisible, bool earlierVisible, string expected)
+    {
+        AddProcess(SecondDiscordPid.ToString(), 1000, "discord");
+        var runner = new FakeProcessRunner();
+        IReadOnlyList<KWinWindow> windows =
+        [
+            new("{game}", ElectronPid, "game", "game", true),
+            new("{root}", RootDiscordPid, "discord", "discord", true),
+            new("{last}", SecondDiscordPid, "discord", "discord", lastVisible),
+            new("{earlier}", DiscordPid, "discord", "discord", earlierVisible),
+        ];
+        IAppWindowLocator kwin = new KWinActiveWindowProvider(runner, _ => Task.FromResult<IReadOnlyList<KWinWindow>?>(windows));
+
+        Assert.Equal(expected, await kwin.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
+        Assert.DoesNotContain(runner.Invocations, call => call.Args[0] == "search");
+    }
+
+    [Fact]
+    public async Task KWin_SearchesWhenTheReportHasNoWindowOfTheApp()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((_, args) => args[0] == "search", "{chat}");
+        runner.RespondWith((_, args) => args is ["getwindowpid", "{chat}"], DiscordPid.ToString());
+        IAppWindowLocator kwin = new KWinActiveWindowProvider(runner, _ => Task.FromResult<IReadOnlyList<KWinWindow>?>([]));
+
+        Assert.Equal("{chat}", await kwin.TryFindAppWindowAsync(Matcher("discord"), CancellationToken.None));
+    }
+
+    [Fact]
+    public void KWin_ReadsTheReportedWindows()
+    {
+        var window = Assert.Single(KWinWindowList.Parse(
+            """[{"Id":"{a}","Pid":100,"WindowClass":"discord","Name":"Discord","Visible":true}]""")!);
+
+        Assert.Equal(new KWinWindow("{a}", 100, "discord", "Discord", true), window);
+        Assert.Null(KWinWindowList.Parse("undefined"));
     }
 
     [Fact]
@@ -252,6 +294,11 @@ public sealed class TargetAppWindowLocatorTests : IDisposable
             new AtSpiUrlExtractor(runner), runner, isWaylandSession: () => true);
 
         Assert.Same(compositor, service.GetTargetAppBackend()?.Provider);
+    }
+
+    private static Task<IReadOnlyList<KWinWindow>?> NoWindowList(CancellationToken ct)
+    {
+        return Task.FromResult<IReadOnlyList<KWinWindow>?>(null);
     }
 
     private static IActiveWindowProvider Applicable(string name)

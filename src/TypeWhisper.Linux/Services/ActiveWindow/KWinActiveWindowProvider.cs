@@ -10,18 +10,27 @@ namespace TypeWhisper.Linux.Services.ActiveWindow;
 ///     containing "KDE" or "Plasma". Uses <c>kdotool</c> (drop-in xdotool clone for
 ///     KWin); returns null when kdotool is absent. No KWin scripting fallback — it
 ///     requires a writable scripts directory plus a DBus round-trip per query, making
-///     "install kdotool" the better remediation story.
+///     "install kdotool" the better remediation story. Only the target app lookup runs a
+///     script, since kdotool can't tell which window was used last.
 /// </summary>
 public sealed class KWinActiveWindowProvider : IActiveWindowProvider, IActiveWindowActivator, IAppWindowLocator
 {
     private readonly ProviderProcessRunner _processRunner;
+    private readonly Func<CancellationToken, Task<IReadOnlyList<KWinWindow>?>> _windowsFrontToBack;
 
     public KWinActiveWindowProvider()
         : this(new ProcessRunner()) { }
 
     public KWinActiveWindowProvider(IProcessRunner processRunner)
+        : this(processRunner, KWinWindowList.TryGetFrontToBackAsync) { }
+
+    internal KWinActiveWindowProvider(
+        IProcessRunner processRunner,
+        Func<CancellationToken, Task<IReadOnlyList<KWinWindow>?>> windowsFrontToBack
+    )
     {
         _processRunner = new ProviderProcessRunner(processRunner);
+        _windowsFrontToBack = windowsFrontToBack;
     }
 
     public string Name => "kwin";
@@ -112,14 +121,24 @@ public sealed class KWinActiveWindowProvider : IActiveWindowProvider, IActiveWin
         return TryActivateWindowAsync(windowId, ct);
     }
 
-    // The active window when it is the app's, since kdotool's searches don't say which window is in front; then the
-    // app's processes, then its window class, which is also the process name profiles match on KDE.
+    // The active window when it is the app's, then the app's front-most window, a visible one first. When KWin
+    // reports none, kdotool searches the app's processes, then its window class, which is also the process name
+    // profiles match on KDE; it can't say which of several windows was used last.
     async Task<string?> IAppWindowLocator.TryFindAppWindowAsync(TargetAppMatcher app, CancellationToken ct)
     {
         if (await TryGetActiveWindowAsync(ct).ConfigureAwait(false) is { WindowId: { } activeId } active
             && app.Matches(active.ProcessId, active.AppId))
         {
             return activeId;
+        }
+
+        if (await _windowsFrontToBack(ct).ConfigureAwait(false) is { } windows)
+        {
+            var own = windows.Where(window => app.Matches(window.Pid, window.WindowClass, window.Name)).ToList();
+            if ((own.Find(window => window.Visible) ?? own.FirstOrDefault()) is { } last)
+            {
+                return last.Id;
+            }
         }
 
         var pattern = app.ExactNamePattern();
