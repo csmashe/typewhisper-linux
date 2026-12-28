@@ -98,7 +98,7 @@ internal static partial class X11StickyWindow
         }
     }
 
-    private static void SendRootMessage(
+    internal static void SendRootMessage(
         IntPtr display,
         nuint root,
         nuint window,
@@ -145,20 +145,20 @@ internal static partial class X11StickyWindow
     }
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial IntPtr XOpenDisplay(string? name);
+    internal static partial IntPtr XOpenDisplay(string? name);
 
     [LibraryImport(Lib)]
-    private static partial int XCloseDisplay(IntPtr display);
+    internal static partial int XCloseDisplay(IntPtr display);
 
     [LibraryImport(Lib)]
-    private static partial int XDefaultScreen(IntPtr display);
+    internal static partial int XDefaultScreen(IntPtr display);
 
     [LibraryImport(Lib)]
-    private static partial nuint XRootWindow(IntPtr display, int screen);
+    internal static partial nuint XRootWindow(IntPtr display, int screen);
 
     // Linux marshals "ANSI" strings as UTF-8, so StringMarshalling.Utf8 matches the prior CharSet.Ansi behavior for ASCII atom names.
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial nuint XInternAtom(
+    internal static partial nuint XInternAtom(
         IntPtr display,
         string name,
         [MarshalAs(UnmanagedType.Bool)]

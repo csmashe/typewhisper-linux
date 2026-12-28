@@ -321,7 +321,7 @@ public class App : Application
 
             tray.ShowSettingsRequested += (_, _) =>
             {
-                ShowMainWindow(main);
+                BringMainWindowToFront(main);
                 (
                     main.DataContext as MainWindowViewModel
                 )?.Navigate<GeneralSectionViewModel>();
@@ -385,7 +385,7 @@ public class App : Application
                         return;
                     }
 
-                    ShowMainWindow(main);
+                    BringMainWindowToFront(main);
                     FireAndForget(
                         OpenSettingsPageAsync(main, page, pluginsReady, bootstrapFinished.Task)
                     );
@@ -1106,6 +1106,20 @@ public class App : Application
         // GNOME Wayland may ignore an Activate() issued in the same UI turn
         // as the state change; re-issue it once the change has been applied.
         Dispatcher.UIThread.Post(window.Activate);
+    }
+
+    /// <summary>For direct user actions only: may take the focus from another app.</summary>
+    private static void BringMainWindowToFront(MainWindow window)
+    {
+        ShowMainWindow(window);
+        // Posted after ShowMainWindow's own Activate(), whose stale time GNOME can refuse.
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (window.TryGetPlatformHandle() is { Handle: var xid } && xid != IntPtr.Zero)
+            {
+                X11WindowActivation.BringToFront((nuint)xid);
+            }
+        });
     }
 
     private static async Task OpenSettingsPageAsync(
