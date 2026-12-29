@@ -105,7 +105,7 @@ internal sealed class SherpaDecodeCoordinator
         // Do not publish a completed aggregate after cancellation raced the final
         // chunk's parsing/stitching work.
         ct.ThrowIfCancellationRequested();
-        // After stitching: the seams match words by the tokens, markers included.
+        // After stitching: of two copies of a word, the seams keep the one with a marker.
         return result with
         {
             Text = UnknownTokens.Remove(result.Text),
@@ -548,17 +548,19 @@ internal sealed class SherpaDecodeCoordinator
             region.AddRange(a.Take(anchor.A));
             region.AddRange(b.Skip(anchor.B));
 
-            // Either copy of a pair is the same word; a copy cut off at its chunk's edge
-            // gives way to the complete one for its timings.
+            // Both copies of a pair are the same word. Keep the one with an unknown marker, as the
+            // other is missing a character; otherwise the one not cut off at its chunk's edge.
             foreach (var (i, j) in pairs)
             {
                 var clippedA = !a[i].EndKnown || a[i].AcousticEnd >= earlierEnd - EdgeFrameSeconds;
                 var clippedB = b[j].Start < sharedStart + EdgeFrameSeconds;
-                if (clippedA == clippedB)
+                var markedA = HasMarker(a[i].Text);
+                var markedB = HasMarker(b[j].Text);
+                if (markedA == markedB && clippedA == clippedB)
                     continue;
                 var kept = i < anchor.A ? a[i] : b[j];
-                var complete = clippedA ? b[j] : a[i];
-                region[region.IndexOf(kept)] = complete;
+                var preferB = markedA == markedB ? clippedA : markedB;
+                region[region.IndexOf(kept)] = preferB ? b[j] : a[i];
             }
         }
 
@@ -717,14 +719,23 @@ internal sealed class SherpaDecodeCoordinator
         if (string.IsNullOrWhiteSpace(next))
             return accumulated.Trim();
 
-        return string.Join(
-            ' ',
-            SplitTokens(accumulated).Concat(SplitTokens(next).Skip(CountTokenOverlap(accumulated, next)))
-        );
+        var kept = SplitTokens(accumulated);
+        var nextTokens = SplitTokens(next);
+        var overlap = CountTokenOverlap(accumulated, next, ignoreMarkers: true);
+        for (var i = 0; i < overlap; i++)
+        {
+            if (!HasMarker(kept[^(overlap - i)]) && HasMarker(nextTokens[i]))
+                kept[^(overlap - i)] = nextTokens[i];
+        }
+
+        return string.Join(' ', kept.Concat(nextTokens.Skip(overlap)));
     }
 
-    private static int CountTokenOverlap(string accumulated, string next)
+    // Choosing which tail to keep needs exact matches: "Johnson" must not match a restated
+    // "Johnson<unk>" that comes before it.
+    private static int CountTokenOverlap(string accumulated, string next, bool ignoreMarkers = false)
     {
+        Func<string, string> key = ignoreMarkers ? WordKey : MarkedWordKey;
         var accumulatedTokens = SplitTokens(accumulated);
         var nextTokens = SplitTokens(next);
         var maximumOverlap = Math.Min(
@@ -739,8 +750,8 @@ internal sealed class SherpaDecodeCoordinator
                 // ReSharper disable once InvertIf -- already the inverted mismatch guard; inverting again would re-nest the loop body.
                 if (
                     !string.Equals(
-                        WordKey(accumulatedTokens[accumulatedTokens.Length - length + i]),
-                        WordKey(nextTokens[i]),
+                        key(accumulatedTokens[accumulatedTokens.Length - length + i]),
+                        key(nextTokens[i]),
                         StringComparison.Ordinal
                     )
                 )
@@ -761,8 +772,18 @@ internal sealed class SherpaDecodeCoordinator
     private static string[] SplitTokens(string text) =>
         text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
 
-    private static string WordKey(string word) =>
+    // One chunk may miss a character the other wrote as an unknown marker. A word that is
+    // only a marker keeps it, so its key is not empty.
+    private static string WordKey(string word)
+    {
+        var unmarked = MarkedWordKey(word.Replace(UnknownTokens.Marker, string.Empty, StringComparison.Ordinal));
+        return unmarked.Length > 0 ? unmarked : MarkedWordKey(word);
+    }
+
+    private static string MarkedWordKey(string word) =>
         word.Trim().Trim(s_punctuationToTrim).Replace('’', '\'').ToUpperInvariant();
+
+    private static bool HasMarker(string word) => word.Contains(UnknownTokens.Marker, StringComparison.Ordinal);
 
     private static readonly char[] s_punctuationToTrim =
         ['.', ',', '!', '?', ';', ':', '"', '\'', '“', '”', '‘', '’', '¿', '¡', '…', '(', ')'];
