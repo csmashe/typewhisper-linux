@@ -3,11 +3,15 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Tests;
+using Moq;
+using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
 using Xunit;
 
 namespace TypeWhisper.Linux.Tests;
@@ -1344,6 +1348,91 @@ public sealed class WatchFolderServiceTests : IDisposable
 
             await service.DisposeAsync();
         }
+    }
+
+    [Fact]
+    public async Task ShutdownDoesNotUnloadModelsUnderAnUnresponsiveWatcher()
+    {
+        var watch = Directory.CreateDirectory(Path.Join(_tempDir, "watch")).FullName;
+        File.WriteAllBytes(Path.Join(watch, "blocked.wav"), [1, 2, 3]);
+        var plugin = new Mock<ITranscriptionEngineRole>();
+        plugin.SetupGet(p => p.PluginId).Returns("test");
+        plugin.SetupGet(p => p.ProviderId).Returns("test");
+        plugin.SetupGet(p => p.IsConfigured).Returns(true);
+        plugin.SetupGet(p => p.SelectedModelId).Returns("small");
+        plugin.SetupGet(p => p.SupportedAccelerationBackends).Returns([]);
+        plugin.SetupGet(p => p.TranscriptionModels).Returns([new PluginModelInfo("small", "Small")]);
+        using var plugins = TestPluginManagerFactory.Create(transcriptionEngines: [plugin.Object]);
+        var settings = TestPluginManagerFactory.CreateSettings(AppSettings.Default);
+        using var models = new ModelManagerService(plugins, settings.Object);
+        await using var watcher = new WatchFolderService(Path.Join(_tempDir, "data"),
+            waitForWorkers: (workers, _) => workers.WaitAsync(TimeSpan.FromMilliseconds(50)));
+        await using var services = new ServiceCollection().AddSingleton(watcher).AddSingleton(models).BuildServiceProvider();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.Start(CreateOptions(watch, Path.Join(_tempDir, "output")), async (request, ct) =>
+        {
+            // ReSharper disable once AccessToDisposedClosure -- finally releases the gate and awaits the worker before disposing models.
+            await using var lease = await models.AcquireTranscriptionAsync("plugin:test:small", cancellationToken: ct);
+            entered.TrySetResult();
+            await release.Task;
+            return CreateResult(request);
+        });
+        var worker = watcher.CurrentRun!.WorkerCompletion;
+        Task? shutdown = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            shutdown = App.TearDownAsync(services);
+            await shutdown.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.True(App.SkipProviderDisposal);
+            Assert.False(worker.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await watcher.StopAsync();
+            await worker.WaitAsync(TimeSpan.FromSeconds(5));
+            if (shutdown is not null)
+                await shutdown.WaitAsync(TimeSpan.FromSeconds(5));
+            App.ResetShutdownDisposalDecisionForTests();
+        }
+    }
+
+    [Fact]
+    public async Task ShutdownCancelsWatchTranscriptionAndLeavesTheFileForRestart()
+    {
+        var watchPath = Directory.CreateDirectory(Path.Join(_tempDir, "watch")).FullName;
+        var outputPath = Directory.CreateDirectory(Path.Join(_tempDir, "output")).FullName;
+        var dataPath = Path.Join(_tempDir, "data");
+        var source = Path.Join(watchPath, "interrupted.wav");
+        File.WriteAllBytes(source, [1, 2, 3]);
+        var options = CreateOptions(watchPath, outputPath, deleteSource: true);
+        var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (var watcher = new WatchFolderService(dataPath))
+        {
+            await using var services = new ServiceCollection().AddSingleton(watcher).BuildServiceProvider();
+            watcher.Start(options, async (request, ct) =>
+            {
+                entered.TrySetResult(ct);
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return CreateResult(request);
+            });
+
+            var token = await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await App.TearDownAsync(services).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(token.IsCancellationRequested);
+            Assert.False(watcher.IsRunning);
+            Assert.Empty(watcher.History);
+            Assert.True(File.Exists(source));
+            Assert.Empty(Directory.GetFiles(outputPath));
+        }
+
+        await using var restarted = new WatchFolderService(dataPath);
+        var completed = Assert.Single(await StartAndWaitForProcessedItemsAsync(restarted, 1, options));
+        Assert.True(completed.Success, completed.ErrorMessage);
+        Assert.True(File.Exists(Path.Join(outputPath, "interrupted.txt")));
     }
 
     [Fact]
