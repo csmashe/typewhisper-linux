@@ -23,7 +23,7 @@ internal static partial class DictionaryPromptEcho
     private const double SpeechTokensPerSecond = 2.5;
 
     /// <summary>
-    /// Whether the transcript is only non-speech markers, or every word of it matches a prompt word
+    /// Whether the transcript is only non-speech markers or sounds, or every word of it matches a prompt word
     /// or starts with the same two letters.
     /// </summary>
     internal static bool IsSuspected(string? text, string prompt)
@@ -33,7 +33,7 @@ internal static partial class DictionaryPromptEcho
 
         var words = SpokenWords(text);
         if (words.Count == 0)
-            return NonSpeechMarkerRegex().IsMatch(text);
+            return NonSpeechMarkerRegex().IsMatch(text) || SoundRegex().IsMatch(text);
 
         // Unstripped: a dictionary term such as "(OpenAI)" is not a non-speech marker.
         var promptWords = Words(prompt);

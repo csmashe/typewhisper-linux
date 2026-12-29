@@ -162,6 +162,21 @@ public partial class WhisperCppPluginTests
         Assert.Empty(logs);
     }
 
+    [Theory]
+    [InlineData("Send it now.")]
+    [InlineData("")]
+    [InlineData("*Wind*")]
+    public async Task AConfidentSoundAloneGivesWayToThePlainPass(string plain)
+    {
+        var (decode, prompts) = FakeDecoder(withPrompt: "*Rain*", withoutPrompt: plain);
+
+        var result = await WhisperCppPlugin.TranscribeWithPromptAsync(
+            decode, PluginTranscriptionPrompt.Encode(null, ["Rain"]), _ => { });
+
+        Assert.Equal(plain, result.Text);
+        Assert.Equal(["Rain", null], prompts);
+    }
+
     [Fact]
     public async Task ADictatedTermAloneKeepsThePromptedSpelling()
     {
