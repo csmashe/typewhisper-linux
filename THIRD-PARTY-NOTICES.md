@@ -70,3 +70,18 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## Linux packages
+
+The Linux packages include the following texts in the application's `Licenses`
+directory. The package build copies the SkiaSharp, ONNX Runtime and Whisper.net
+texts from the restored NuGet packages.
+
+| Component | Included files and sources |
+| --- | --- |
+| [Avalonia](https://github.com/AvaloniaUI/Avalonia/blob/2d79ba55fae1b1e71c69f93a668080c9029e6a31/licence.md) | `Avalonia.txt` |
+| [SkiaSharp](https://github.com/mono/SkiaSharp) | `SkiaSharp.txt`, `SkiaSharp-ThirdPartyNotices.txt` |
+| [SharpHook](https://github.com/TolikPylypchuk/SharpHook/blob/b5757df39441e0f102236c8adcd545016d91b190/LICENSE) and [libuiohook](https://github.com/TolikPylypchuk/libuiohook/tree/961ed5aca62229d6fe38fd33f731dac75b3d6639) | `SharpHook.txt`, `libuiohook-LGPL.md` and the GPL version 3 in the application directory |
+| [PortAudio](https://github.com/PortAudio/portaudio/blob/v19.7.0/LICENSE.txt) and [PortAudioSharp2](https://github.com/csukuangfj/PortAudioSharp2/blob/v1.0.1/LICENSE.txt) | `PortAudio.txt`, `PortAudioSharp2.txt` |
+| [Whisper.net](https://github.com/sandrohanea/whisper.net/tree/b36b61db21ed682c19ae96102318f6c815b00d2d) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/blob/6e7629b14680e6c958fef96cdea602306c0f7433/LICENSE) | `Whisper.net.txt`, `whisper.cpp.txt` |
+| [ONNX Runtime](https://github.com/microsoft/onnxruntime) | `ONNXRuntime-ThirdPartyNotices.txt` and `Plugins/com.typewhisper.gigaam/Licenses/ONNXRuntime-LICENSE.txt` in the application directory |
