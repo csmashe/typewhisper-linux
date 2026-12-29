@@ -8,6 +8,7 @@ public class ParakeetModelsTests
     [InlineData("parakeet-tdt-0.6b", true)]
     [InlineData("parakeet-ultra-0.6b", true)]
     [InlineData("PARAKEET-ULTRA-0.6B", true)]
+    [InlineData("fluid-speech-pro", true)]
     [InlineData("canary-180m-flash", false)]
     [InlineData("parakeet-tdt-0.6b-v2", false)]
     [InlineData("", false)]

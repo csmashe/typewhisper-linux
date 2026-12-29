@@ -105,7 +105,12 @@ internal sealed class SherpaDecodeCoordinator
         // Do not publish a completed aggregate after cancellation raced the final
         // chunk's parsing/stitching work.
         ct.ThrowIfCancellationRequested();
-        return result;
+        // After stitching: the seams match words by the tokens, markers included.
+        return result with
+        {
+            Text = UnknownTokens.Remove(result.Text),
+            TokenTimings = UnknownTokens.Remove(result.TokenTimings),
+        };
     }
 
     internal static IReadOnlyList<SherpaChunkWindow> PlanChunks(

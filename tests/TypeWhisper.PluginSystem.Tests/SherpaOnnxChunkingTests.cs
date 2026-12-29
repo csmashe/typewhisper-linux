@@ -154,6 +154,26 @@ public sealed class SherpaOnnxChunkingTests
     }
 
     [Fact]
+    public void Transducer_UnknownTokenOnTheCut_LeavesNeitherTheTextNorTheTimings()
+    {
+        var audio = Speech(20 * SampleRate);
+        var cut = SherpaDecodeCoordinator.PlanChunks(audio, false)[0].OwnedEnd / (double)SampleRate;
+        var words = new[]
+        {
+            new Word("the", cut - 1.0),
+            new Word("<unk>", cut - 0.1, Duration: 0.1),
+            new Word("deal", cut + 0.3),
+            new Word("closed.", cut + 2.0),
+        };
+
+        var result = DecodeTransducer(audio, words, _ => 0);
+
+        Assert.Equal("the deal closed.", result.Text);
+        Assert.Equal(["▁the", "▁deal", "▁closed."], result.TokenTimings.Select(timing => timing.Text));
+        AssertTimingsValid(result, audio);
+    }
+
+    [Fact]
     public void Transducer_KeepsAWordGenuinelyRepeatedAcrossACut()
     {
         var audio = Speech(20 * SampleRate);
