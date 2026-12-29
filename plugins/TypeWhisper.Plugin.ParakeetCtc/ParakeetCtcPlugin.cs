@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
@@ -12,6 +13,7 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
     private const int ContextSamples = 2 * 16000;
     private readonly TimeSpan _idleUnload;
     private readonly Func<string, NemoCtcModel> _modelFactory;
+    private readonly Action _trimMemory;
     private readonly Func<HttpClient, CtcModelAssets> _assetsFactory;
     private CancellationTokenSource? _idleTimer;
     private string? _modelPath;
@@ -35,11 +37,13 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         HttpClient downloads,
         TimeSpan? idleUnload = null,
         Func<string, NemoCtcModel>? modelFactory = null,
-        Func<HttpClient, CtcModelAssets>? assetsFactory = null
+        Func<HttpClient, CtcModelAssets>? assetsFactory = null,
+        Action? trimMemory = null
     )
     {
         _downloads = downloads;
         _idleUnload = idleUnload ?? s_idleUnload;
+        _trimMemory = trimMemory ?? TrimMemory;
         _modelFactory = modelFactory ?? (path => new NemoCtcModel(path));
         _assetsFactory = assetsFactory ?? (http => new CtcModelAssets(http));
     }
@@ -225,6 +229,37 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         _host?.Log(PluginLogLevel.Info, $"CTC model loaded in {timer.ElapsedMilliseconds} ms");
     }
 
+    // LibraryImport requires unsafe blocks for this plugin even for a single integer argument.
+#pragma warning disable SYSLIB1054
+    [DllImport("libc", EntryPoint = "malloc_trim")]
+    private static extern int MallocTrim(nuint pad);
+#pragma warning restore SYSLIB1054
+
+    private static void TrimMemory()
+    {
+        if (OperatingSystem.IsLinux())
+            _ = MallocTrim(0);
+    }
+
+    // Both callers hold _gate. glibc can retain the ONNX session's freed pages in
+    // several thread arenas. Only pay for a process-wide trim on actual unload.
+    private void UnloadModel()
+    {
+        if (_model is null)
+            return;
+
+        _model.Dispose();
+        _model = null;
+        try
+        {
+            _trimMemory();
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)
+        {
+            // Other C libraries may not provide the glibc extension.
+        }
+    }
+
     private void CancelIdleTimer()
     {
         _idleTimer?.Cancel();
@@ -249,8 +284,7 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
             {
                 // A request may have reset the timer while this callback waited for the gate.
                 cancellation.ThrowIfCancellationRequested();
-                _model?.Dispose();
-                _model = null;
+                UnloadModel();
                 CancelIdleTimer();
                 _host?.Log(PluginLogLevel.Info, "CTC model unloaded after idle");
             }
@@ -656,8 +690,7 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         try
         {
             CancelIdleTimer();
-            _model?.Dispose();
-            _model = null;
+            UnloadModel();
             _modelPath = null;
             _tokenizer = null;
             _host = null;
