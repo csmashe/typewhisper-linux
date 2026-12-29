@@ -24,6 +24,10 @@ public static class Program
     internal static string? MisplacedProfileWarning { get; private set; }
 
     public static ServiceProvider Services { get; private set; } = null!;
+    // Root the advisory lock through all teardown, including service disposal.
+    // Linux releases it on process exit (also on a crash). It is close-on-exec.
+    internal static GuiInstance? Instance { get; private set; }
+
     public static bool StartMinimized { get; private set; }
 
     /// <summary>The <c>--page</c> destination for this launch, when it starts the GUI itself.</summary>
@@ -42,7 +46,7 @@ public static class Program
             return TranscriptionWorkerServer.Run(args);
         }
 
-        AppRelauncher.WaitForPreviousInstance();
+        var relaunched = AppRelauncher.WaitForPreviousInstance();
 
         if (!Path.IsPathRooted(TypeWhisperEnvironment.BasePath))
         {
@@ -62,7 +66,7 @@ public static class Program
             return 1;
         }
 
-        var action = CommandLineParser.Parse(args);
+        var action = CommandLineParser.Parse(args, relaunched);
         StartMinimized = action.StartMinimized;
         StartPage = action.Page;
 
@@ -89,21 +93,22 @@ public static class Program
                 break; // fall through to single-instance handling + GUI startup
         }
 
+        // CLI commands never wait for a GUI startup or shutdown.
         // A launcher that hands off to an existing process must leave its boot log intact.
         Trace.Listeners.Add(new ConsoleTraceListener(useErrorStream: true));
 
-        // Single-instance handling. Bare `typewhisper` sends `toggle` to a running instance
-        // and exits. `--page` hands its page to a running instance. Other argument-bearing GUI
-        // launches (--minimized etc.) use a side-effect-free probe and bail if an instance is
-        // found — they must NOT trigger a toggle just to check.
-        // The bind in App startup is the authoritative guard for the probe-then-bind race window.
         BootTrace.Stage($"CommandLineParser.Parse (kind={action.Kind})");
         try
         {
+            // The lock file moves with the profile, so launches from before and after the move share it.
             var socketPath = SocketPathResolver.ResolveControlSocketPath();
-            BootTrace.Stage("SocketPathResolver.ResolveControlSocketPath");
-            if (HandOff(socketPath, action) is { } exitCode)
+            Instance = new GuiInstance(
+                socketPath,
+                canMoveProfile ? misplacedProfile!.Folder : TypeWhisperEnvironment.BasePath
+            );
+            if (Instance.ForwardOrStart(action) is { } exitCode)
             {
+                LinuxStartupNotification.NotifyComplete();
                 return exitCode;
             }
 
@@ -111,8 +116,9 @@ public static class Program
             {
                 // An older instance may have started without our XDG_RUNTIME_DIR.
                 var olderSocket = Path.Join(misplacedProfile!.Folder, "Runtime", "control.sock");
-                if (olderSocket != socketPath && HandOff(olderSocket, action) is { } olderExitCode)
+                if (olderSocket != socketPath && GuiInstance.TryForward(olderSocket, action) is { } olderExitCode)
                 {
+                    LinuxStartupNotification.NotifyComplete();
                     return olderExitCode;
                 }
 
@@ -139,6 +145,31 @@ public static class Program
             if (canMoveProfile && !TryCreateDataFolder())
             {
                 return 1;
+            }
+
+            if (canMoveProfile && MisplacedProfileWarning is not null)
+            {
+                // The profile and its lock stayed behind; later launches lock the new data folder.
+                try
+                {
+                    var unmoved = Instance;
+                    Instance = new GuiInstance(
+                        SocketPathResolver.ResolveControlSocketPath(),
+                        TypeWhisperEnvironment.BasePath
+                    );
+                    unmoved.Dispose();
+                    if (Instance.ForwardOrStart(action) is { } exitCode)
+                    {
+                        LinuxStartupNotification.NotifyComplete();
+                        return exitCode;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine($"[Program] Could not lock the data folder: {ex.Message}");
+                    StartupCancellation.NotifyUnverifiedInstance();
+                    return 1;
+                }
             }
         }
 
@@ -353,59 +384,6 @@ public static class Program
         BootTrace.Initialize();
         BootTrace.Stage($"local data reset ({result.Status}, {result.RemainingCount} left)");
         return true;
-    }
-
-    // A null result means there is no running instance and GUI startup should proceed.
-    private static int? HandOff(string socketPath, CliAction action)
-    {
-        if (action.Kind == CliActionKind.BareToggle)
-        {
-            if (ControlSocketClient.TrySendToggle(socketPath, out var probeError))
-            {
-                // No window will map; clear the launcher's busy cursor.
-                LinuxStartupNotification.NotifyComplete();
-                return 0;
-            }
-
-            if (!string.IsNullOrEmpty(probeError))
-            {
-                Trace.WriteLine($"[Program] Control socket probe: {probeError}");
-                StartupCancellation.NotifyUnverifiedInstance();
-                return 1;
-            }
-
-            BootTrace.Stage("ControlSocketClient.TrySendToggle (no live peer)");
-        }
-        else if (action.Page is { } page)
-        {
-            if (SettingsPageCommand.TryHandOff(socketPath, page, out var handOffExitCode))
-            {
-                // The running instance raises its own window; clear the launcher's busy cursor.
-                LinuxStartupNotification.NotifyComplete();
-                return handOffExitCode;
-            }
-
-            // No peer answered. One that binds from here on is handed the page by App when
-            // this launch loses the bind, so skip the probe below that would exit without it.
-            BootTrace.Stage("SettingsPageCommand.TryHandOff (no live peer)");
-        }
-        else if (ControlSocketClient.IsLivePeer(socketPath))
-        {
-            Console.Error.WriteLine("TypeWhisper is already running.");
-            LinuxStartupNotification.NotifyComplete(); // clear launcher's busy cursor
-            return 0;
-        }
-        else if (File.Exists(socketPath))
-        {
-            StartupCancellation.NotifyUnverifiedInstance();
-            return 1;
-        }
-        else
-        {
-            BootTrace.Stage("ControlSocketClient.IsLivePeer (none)");
-        }
-
-        return null;
     }
 
     private static int ReportUnusableDataFolder(string reason)
