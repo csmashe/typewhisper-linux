@@ -66,6 +66,66 @@ public sealed class TranslationServiceTests
         provider.VerifyNoOtherCalls();
     }
 
+    [Theory]
+    [InlineData("en_us", "en")]
+    [InlineData("en", "en-US")]
+    [InlineData("en", "EN")]
+    [InlineData("cmn-Hans-CN", "zh")]
+    public async Task SameLanguageWithAnotherRegionOrCaseReturnsInputWithoutProvider(string source, string target)
+    {
+        var provider = new Mock<ILlmProviderRole>(MockBehavior.Strict);
+        using var manager = TestPluginManagerFactory.Create(llmProviders: [provider.Object]);
+        using var service = new TranslationService(manager);
+        IReadOnlyList<string> texts = ["Hello", "World"];
+
+        Assert.Equal("Hello", await service.TranslateAsync("Hello", source, target));
+        Assert.Same(texts, await service.TranslateSegmentsAsync(texts, source, target));
+        provider.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData("de_DE", "en-US")]
+    [InlineData("fr-FR", "DE")]
+    public async Task RegionalTagsUseTheLocalModelsOfTheirBaseLanguages(string source, string target)
+    {
+        using var manager = TestPluginManagerFactory.Create();
+        using var service = new TranslationService(manager);
+        // Loading a model observes the canceled token; without a model NotSupportedException is thrown instead.
+        var canceled = new CancellationToken(canceled: true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            service.TranslateAsync("Hello", source, target, ct: canceled));
+    }
+
+    // "qaa" is reserved for private use, so no model will ever cover it.
+    [Fact]
+    public async Task LanguageWithoutLocalModelIsStillAnErrorNamingTheOriginalTag()
+    {
+        using var manager = TestPluginManagerFactory.Create();
+        using var service = new TranslationService(manager);
+
+        var error = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            service.TranslateAsync("Hello", "qaa_us", "en"));
+
+        Assert.Contains("qaa_us -> en", error.Message);
+    }
+
+    [Fact]
+    public async Task LlmPromptKeepsTheOriginalTags()
+    {
+        var provider = CreateProvider();
+        provider.Setup(p => p.ProcessAsync(It.IsAny<string>(), It.IsAny<string>(), "test", It.IsAny<CancellationToken>()))
+            .ReturnsAsync("Hello");
+        using var manager = TestPluginManagerFactory.Create(llmProviders: [provider.Object]);
+        using var service = new TranslationService(manager);
+
+        await service.TranslateAsync("Hallo", "de_AT", "en-GB");
+
+        provider.Verify(p => p.ProcessAsync(
+            It.IsAny<string>(), It.Is<string>(text => text.StartsWith("Translate from de_AT to en-GB:")),
+            "test", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task MismatchingReplySurfacesSegmentMismatch()
     {
@@ -80,9 +140,10 @@ public sealed class TranslationServiceTests
     }
 
     [Theory]
-    [InlineData("en")]
-    [InlineData("de")]
-    public async Task JapaneseWithoutLlmProviderAsksForOneAndLoadsNoModel(string source)
+    [InlineData("en", "ja")]
+    [InlineData("de", "ja")]
+    [InlineData("en-US", "ja-JP")]
+    public async Task JapaneseWithoutLlmProviderAsksForOneAndLoadsNoModel(string source, string target)
     {
         using var manager = TestPluginManagerFactory.Create();
         using var service = new TranslationService(manager);
@@ -90,9 +151,9 @@ public sealed class TranslationServiceTests
         var canceled = new CancellationToken(canceled: true);
 
         var text = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            service.TranslateAsync("Thank you.", source, "ja", ct: canceled));
+            service.TranslateAsync("Thank you.", source, target, ct: canceled));
         var segments = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            service.TranslateSegmentsAsync(["Thank you."], source, "ja", ct: canceled));
+            service.TranslateSegmentsAsync(["Thank you."], source, target, ct: canceled));
 
         Assert.Equal(Loc.Instance["Translation.JapaneseNeedsLlm"], text.Message);
         Assert.Equal(text.Message, segments.Message);

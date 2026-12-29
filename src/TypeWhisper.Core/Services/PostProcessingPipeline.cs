@@ -340,7 +340,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                     async (text, ct) =>
                     {
                         var sourceLang = detectedLang ?? effectiveLang ?? "auto";
-                        if (string.Equals(sourceLang, targetLang, StringComparison.OrdinalIgnoreCase))
+                        if (TranslationLanguageCode.IsSame(sourceLang, targetLang))
                         {
                             return text;
                         }

@@ -127,14 +127,16 @@ public sealed record TranslationModelInfo
 
     public static TranslationModelInfo? FindModel(string sourceLang, string targetLang)
     {
+        var source = TranslationLanguageCode.ToBase(sourceLang);
+        var target = TranslationLanguageCode.ToBase(targetLang);
         return AvailableModels.FirstOrDefault(m =>
-            m.SourceLanguage == sourceLang && m.TargetLanguage == targetLang
+            m.SourceLanguage == source && m.TargetLanguage == target
         );
     }
 
     public static bool NeedsLlmProvider(string? targetLang)
     {
-        return targetLang is not null && s_llmOnlyTargets.Contains(targetLang);
+        return s_llmOnlyTargets.Contains(TranslationLanguageCode.ToBase(targetLang));
     }
 
     private static List<TranslationTargetOption> BuildOptions(bool includeGlobal)
