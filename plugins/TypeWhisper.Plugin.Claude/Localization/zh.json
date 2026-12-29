@@ -11,6 +11,7 @@
   "Settings.ModelRefreshFailed": "无法加载Claude模型：{0}已保存的模型列表未更改。",
   "Settings.ModelRefreshStale": "加载模型期间API密钥已更改。请重新验证。",
   "Errors.ModelNotFound": "Claude找不到模型{0}。请在“扩展”中验证API密钥以刷新模型列表，然后选择可用的模型。",
+  "Errors.UnscopedApiKey": "此API密钥未分配给任何工作区。请在Claude Console中，在Default等工作区内创建密钥。",
   "Manifest.Name": "Claude",
   "Manifest.Description": "用于提示词处理的Anthropic Claude LLM"
 }

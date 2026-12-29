@@ -64,11 +64,12 @@ public sealed class OpenAiPlugin
     private readonly IWebSocketTransportFactory? _transportFactory;
     private readonly Lock _catalogCredentialLock = new();
     private long _credentialRevision;
+    private readonly TimeProvider _clock;
     private IPluginHostServices? _host;
-    private string? _selectedApiModelName;
+    private string? _preferredTranscriptionModelId;
     private List<OpenAiFetchedModel> _fetchedTranscriptionModels = [];
     private List<OpenAiChatGptModel> _fetchedChatGptModels = [];
-    private IReadOnlyList<TranscriptionModelEntry> _availableTranscriptionModelEntries = [];
+    private List<TranscriptionModelEntry> _availableTranscriptionModelEntries = [];
     private string? _selectedVoiceId;
     private List<OpenAiFetchedModel> _fetchedLlmModels = [];
     private readonly SemaphoreSlim _oauthCredentialGate = new(1, 1);
@@ -77,6 +78,16 @@ public sealed class OpenAiPlugin
     // The saved registration was last granted without plan usage; a plain re-auth would skip consent.
     private bool _planConsentDeclined;
     private bool _streamResponses = true;
+
+    // OpenAI's announced shutdown dates; GPT Transcribe and GPT Live Transcribe replace these models.
+    private static readonly Dictionary<string, DateOnly> s_transcriptionShutdowns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["gpt-4o-mini-transcribe-2025-03-20"] = new DateOnly(2027, 1, 20),
+        ["whisper-1"] = new DateOnly(2027, 2, 26),
+        ["gpt-4o-transcribe"] = new DateOnly(2027, 2, 26),
+        ["gpt-4o-mini-transcribe"] = new DateOnly(2027, 2, 26),
+        ["gpt-4o-mini-transcribe-2025-12-15"] = new DateOnly(2027, 2, 26),
+    };
 
     private static readonly IReadOnlyList<TranscriptionModelEntry> s_fallbackTranscriptionModelEntries =
     [
@@ -107,15 +118,14 @@ public sealed class OpenAiPlugin
             Transport: TranscriptionTransport.Realtime),
     ];
 
+    // GPT-4.1 Nano and o4-mini are left out: OpenAI shut both down on 23 October 2026.
     private static readonly IReadOnlyList<PluginModelInfo> s_fallbackLlmModels =
     [
         new("gpt-5.5", "GPT-5.5"),
-        new("gpt-4.1-nano", "GPT-4.1 Nano"),
         new("gpt-4.1-mini", "GPT-4.1 Mini"),
         new("gpt-4.1", "GPT-4.1"),
         new("gpt-4o", "GPT-4o"),
         new("gpt-4o-mini", "GPT-4o Mini"),
-        new("o4-mini", "o4-mini"),
     ];
 
     private static readonly IReadOnlyList<PluginModelInfo> s_fallbackChatGptModels =
@@ -133,10 +143,11 @@ public sealed class OpenAiPlugin
     }
 
     internal OpenAiPlugin(HttpClient httpClient, IWebSocketTransportFactory? transportFactory = null,
-        Func<string, IOpenAiOAuthCallbackServer>? oauthServerFactory = null)
+        Func<string, IOpenAiOAuthCallbackServer>? oauthServerFactory = null, TimeProvider? clock = null)
     {
         _httpClient = httpClient;
         _transportFactory = transportFactory;
+        _clock = clock ?? TimeProvider.System;
         _oauthServerFactory = oauthServerFactory ?? (state => new OpenAiLoopbackOAuthServer(state));
     }
 
@@ -184,7 +195,9 @@ public sealed class OpenAiPlugin
             _selectedChatGptModelId = _selectedApiKeyModelId;
             migratedChatGptSelection = true;
         }
-        _selectedVoiceId = NormalizeVoiceId(host.GetSetting<string>(SelectedVoiceSettingName));
+        // A saved retired voice stays, so speech asks for a new voice instead of switching silently.
+        var savedVoice = host.GetSetting<string>(SelectedVoiceSettingName);
+        _selectedVoiceId = IsRetiredVoice(savedVoice) ? savedVoice : NormalizeVoiceId(savedVoice);
         TtsInstructions = host.GetSetting<string>(TtsInstructionsSettingName) ?? "";
         ReasoningEffort = NormalizeReasoningEffort(host.GetSetting<string>(ReasoningEffortSettingName));
         // Element-nullable: a hand-edited settings file can deserialize null list entries.
@@ -215,9 +228,9 @@ public sealed class OpenAiPlugin
         if (_selectedChatGptModelId is not null && removedChatGptModelIds.Contains(_selectedChatGptModelId))
             _selectedChatGptModelId = null;
         ApplyTranscriptionCatalog(_fetchedTranscriptionModels, persist: false);
-        SelectModelCore(
-            host.GetSetting<string>(SelectedModelSettingName) ?? s_fallbackTranscriptionModelEntries[0].Id,
-            persist: false);
+        // Kept as saved; SelectedModelEntry resolves it against the current list.
+        _preferredTranscriptionModelId =
+            host.GetSetting<string>(SelectedModelSettingName) ?? s_fallbackTranscriptionModelEntries[0].Id;
         NormalizeSelectedLlmModel(persist: false, preserveUnknownWhenCatalogUnavailable: true, mode: OpenAiAuthMode.ApiKey);
         NormalizeSelectedLlmModel(persist: false, preserveUnknownWhenCatalogUnavailable: true, mode: OpenAiAuthMode.ChatGpt);
         if (migratedChatGptSelection)
@@ -246,7 +259,7 @@ public sealed class OpenAiPlugin
 
     public bool SupportsStructuredDictionaryTerms => true;
 
-    public string? SelectedModelId { get; private set; }
+    public string? SelectedModelId => SelectedModelEntry?.Id;
 
     public bool SupportsTranslation =>
         IsConfigured && SelectedModelEntry is { SupportsTranslation: true };
@@ -286,7 +299,7 @@ public sealed class OpenAiPlugin
         string? prompt,
         CancellationToken ct)
     {
-        if (!IsConfigured || _selectedApiModelName is null || SelectedModelEntry is not { } entry)
+        if (!IsConfigured || SelectedModelEntry is not { } entry)
             throw new PluginRequestException("Plugin not configured. API key and model required.", PluginRequestFailureKind.Configuration);
 
         if (translate && !entry.SupportsTranslation)
@@ -478,6 +491,18 @@ public sealed class OpenAiPlugin
         );
     }
 
+    // Self-gated per the C7 per-provider toggle. Also bulk-yield the
+    // ChatGPT-OAuth and Responses-API sub-paths: only /v1/chat/completions has
+    // a streaming reader so far (the shared helper). The other two stay
+    // byte-identical to ProcessAsync — see the C7 Phase 3 doc's scope note.
+    public bool StreamsResponse(string model) =>
+        _streamResponses
+        && AuthMode != OpenAiAuthMode.ChatGpt
+        && !UsesResponsesApi(ResolveLlmModelId(model));
+
+    private string ResolveLlmModelId(string model) =>
+        string.IsNullOrWhiteSpace(model) ? SelectedLlmModelId ?? SupportedModels[0].Id : model;
+
     public async IAsyncEnumerable<string> ProcessStreamingAsync(
         string systemPrompt,
         string userText,
@@ -485,17 +510,9 @@ public sealed class OpenAiPlugin
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct
     )
     {
-        var modelId = string.IsNullOrWhiteSpace(model)
-            ? SelectedLlmModelId ?? SupportedModels[0].Id
-            : model;
+        var modelId = ResolveLlmModelId(model);
 
-        // Self-gated per the C7 per-provider toggle. Also bulk-yield the
-        // ChatGPT-OAuth and Responses-API sub-paths: only /v1/chat/completions has
-        // a streaming reader so far (the shared helper). The other two stay
-        // byte-identical to ProcessAsync — see the C7 Phase 3 doc's scope note.
-        if (!_streamResponses
-            || AuthMode == OpenAiAuthMode.ChatGpt
-            || UsesResponsesApi(modelId))
+        if (!StreamsResponse(modelId))
         {
             yield return await ProcessAsync(systemPrompt, userText, modelId, ct);
             yield break;
@@ -528,7 +545,11 @@ public sealed class OpenAiPlugin
 
     // ITtsProviderPlugin
 
-    public IReadOnlyList<PluginVoiceInfo> AvailableVoices => OpenAiTtsConfiguration.AvailableVoices;
+    // A saved retired voice stays listed, marked unavailable, until another voice is chosen.
+    public IReadOnlyList<PluginVoiceInfo> AvailableVoices =>
+        RetiredVoiceName(_selectedVoiceId) is { } retired
+            ? [.. OpenAiTtsConfiguration.AvailableVoices, new PluginVoiceInfo(_selectedVoiceId!, Loc.L("Settings.VoiceNoLongerAvailable", retired))]
+            : OpenAiTtsConfiguration.AvailableVoices;
 
     // ReSharper disable once ReturnTypeCanBeNotNullable -- matches the interface contract, which declares this member nullable.
     public string? SelectedVoiceId => _selectedVoiceId ?? OpenAiTtsConfiguration.DefaultVoiceId;
@@ -546,6 +567,9 @@ public sealed class OpenAiPlugin
 
     public void SelectVoice(string? voiceId)
     {
+        // Keeping the saved retired voice is not a choice of Marin.
+        if (IsRetiredVoice(voiceId) && voiceId == _selectedVoiceId)
+            return;
         _selectedVoiceId = NormalizeVoiceId(voiceId);
         _host?.SetSetting(SelectedVoiceSettingName, _selectedVoiceId);
     }
@@ -573,13 +597,19 @@ public sealed class OpenAiPlugin
             return OpenAiInactiveTtsPlaybackSession.Instance;
         }
 
-        using var httpRequest = CreateTtsRequest(text);
-        using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-            _httpClient,
-            httpRequest,
-            ct
-        );
-        var pcm = await response.Content.ReadAsByteArrayAsync(ct);
+        var voice = SelectedVoiceId ?? OpenAiTtsConfiguration.DefaultVoiceId;
+        if (RetiredVoiceName(voice) is { } retired)
+            throw new PluginRequestException(Loc.L("Settings.VoiceRetired", retired), PluginRequestFailureKind.Configuration);
+
+        var apiKey = ApiKey!;
+        var pcm = await OpenAiRealtimeSpeech.SynthesizeAsync(
+            token => ConnectSpeechAsync(apiKey, token),
+            text,
+            voice,
+            TtsInstructions,
+            ct);
+        if (pcm.Length == 0 || pcm.Length % 2 != 0)
+            throw new InvalidDataException("Speech audio is empty or malformed.");
         return await host.PcmPlayback.PlayAsync(
             new PcmPlaybackRequest(
                 pcm,
@@ -662,11 +692,19 @@ public sealed class OpenAiPlugin
         // o-series fallbacks like o4-mini silently failed at runtime.
         var lowered = BaseModelId(modelId.ToLowerInvariant());
         return lowered.StartsWith("gpt-5", StringComparison.Ordinal)
-            || MatchesModelFamily(lowered, "gpt-6-astra")
+            || IsGpt6Model(lowered)
             || MatchesModelFamily(lowered, "o1")
             || MatchesModelFamily(lowered, "o3")
             || MatchesModelFamily(lowered, "o4");
     }
+
+    /// <summary>
+    ///     Every GPT-6 model and snapshot. Like GPT-5 they are reasoning models, and they
+    ///     accept every reasoning effort the settings offer.
+    /// </summary>
+    private static bool IsGpt6Model(string lowered) =>
+        MatchesModelFamily(lowered, "gpt-6")
+        || lowered.StartsWith("gpt-6.", StringComparison.Ordinal);
 
     internal static string? MapApiReasoningEffort(string? effort) =>
         // OpenAI's /v1/responses accepts low/medium/high (and newer "minimal").
@@ -679,7 +717,7 @@ public sealed class OpenAiPlugin
     {
         var lowered = BaseModelId(modelId.ToLowerInvariant());
         return lowered.StartsWith("gpt-5", StringComparison.Ordinal)
-            || MatchesModelFamily(lowered, "gpt-6-astra")
+            || IsGpt6Model(lowered)
             || MatchesModelFamily(lowered, "o1")
             || MatchesModelFamily(lowered, "o3")
             || MatchesModelFamily(lowered, "o4")
@@ -688,42 +726,38 @@ public sealed class OpenAiPlugin
 
     /// <summary>
     ///     Returns the chat-completion body field used to cap output tokens.
-    ///     Newer GPT-5 / o-series models reject the legacy <c>max_tokens</c>
-    ///     and require <c>max_completion_tokens</c>; everything else keeps
-    ///     <c>max_tokens</c>.
+    ///     Chat Completions deprecated <c>max_tokens</c> and reasoning models reject it,
+    ///     so only GPT-3.5, GPT-4, ChatGPT-4o and their fine-tunes keep it; a model
+    ///     family this list doesn't know yet gets <c>max_completion_tokens</c>.
     /// </summary>
     internal static string OutputTokenParameter(string modelId)
     {
         var lowered = BaseModelId(modelId.ToLowerInvariant());
-        if (lowered.StartsWith("gpt-5", StringComparison.Ordinal)
-            || MatchesModelFamily(lowered, "gpt-6-astra")
-            || MatchesModelFamily(lowered, "o1")
-            || MatchesModelFamily(lowered, "o3")
-            || MatchesModelFamily(lowered, "o4"))
-        {
-            return "max_completion_tokens";
-        }
-
-        return "max_tokens";
+        return lowered.StartsWith("gpt-3.5", StringComparison.Ordinal)
+            || lowered.StartsWith("gpt-4", StringComparison.Ordinal)
+            || MatchesModelFamily(lowered, "chatgpt-4o")
+            || lowered.StartsWith("ft:", StringComparison.Ordinal)
+            ? "max_tokens"
+            : "max_completion_tokens";
     }
 
     /// <summary>
     ///     Whether the model accepts a user-supplied <c>temperature</c> parameter
-    ///     in chat-completion mode. Astra and GPT-5 with reasoning_effort set do not.
+    ///     in chat-completion mode. GPT-6 and GPT-5 with reasoning_effort set do not.
     /// </summary>
     internal static bool SupportsCustomTemperature(string modelId, string? reasoningEffort) =>
         ChatCompletionTemperature(modelId, reasoningEffort) is not null;
 
     /// <summary>
     ///     Provider-default chat-completion temperature for the given model.
-    ///     Returns <c>null</c> for Astra or GPT-5 with reasoning_effort set (the model
+    ///     Returns <c>null</c> for GPT-6 or GPT-5 with reasoning_effort set (the model
     ///     rejects the field outright in that mode); otherwise 0.3 — the value
     ///     upstream picked when surfacing the setting to users.
     /// </summary>
     internal static double? ChatCompletionTemperature(string modelId, string? reasoningEffort)
     {
         var lowered = BaseModelId(modelId.ToLowerInvariant());
-        if (MatchesModelFamily(lowered, "gpt-6-astra")
+        if (IsGpt6Model(lowered)
             || (lowered.StartsWith("gpt-5", StringComparison.Ordinal)
                 && !string.IsNullOrWhiteSpace(reasoningEffort)))
         {
@@ -1241,10 +1275,24 @@ public sealed class OpenAiPlugin
         _httpClient.Dispose();
     }
 
-    private IReadOnlyList<TranscriptionModelEntry> AvailableTranscriptionModelEntries =>
-        _availableTranscriptionModelEntries.Count > 0
-            ? _availableTranscriptionModelEntries
-            : s_fallbackTranscriptionModelEntries;
+    // Models past their shutdown date are left out, including from a cached catalog: it only reloads when
+    // the key is checked or the user refreshes, so one saved before the date would keep offering them.
+    private IReadOnlyList<TranscriptionModelEntry> AvailableTranscriptionModelEntries
+    {
+        get
+        {
+            var fetched = WithoutShutDownModels(_availableTranscriptionModelEntries);
+            return fetched.Count > 0 ? fetched : WithoutShutDownModels(s_fallbackTranscriptionModelEntries);
+        }
+    }
+
+    private List<TranscriptionModelEntry> WithoutShutDownModels(IEnumerable<TranscriptionModelEntry> entries)
+    {
+        var today = DateOnly.FromDateTime(_clock.GetUtcNow().UtcDateTime);
+        return entries
+            .Where(entry => !s_transcriptionShutdowns.TryGetValue(entry.Id, out var shutdown) || today < shutdown)
+            .ToList();
+    }
 
     private IReadOnlyList<PluginModelInfo> AvailableChatGptModels =>
         _fetchedChatGptModels.Count > 0
@@ -1257,22 +1305,27 @@ public sealed class OpenAiPlugin
                 .ToList()
             : s_fallbackChatGptModels;
 
+    // Resolved on every use, so a model reaching its shutdown date falls back while the app runs.
     private TranscriptionModelEntry? SelectedModelEntry =>
-        AvailableTranscriptionModelEntries.FirstOrDefault(model =>
-            string.Equals(model.Id, SelectedModelId, StringComparison.OrdinalIgnoreCase));
+        _preferredTranscriptionModelId is null ? null : ResolveTranscriptionModel(_preferredTranscriptionModelId);
 
-    private void SelectModelCore(string modelId, bool persist)
+    private TranscriptionModelEntry ResolveTranscriptionModel(string modelId)
     {
-        var entry = AvailableTranscriptionModelEntries.FirstOrDefault(model =>
+        var models = AvailableTranscriptionModelEntries;
+        return models.FirstOrDefault(model =>
                 string.Equals(model.Id, modelId, StringComparison.OrdinalIgnoreCase))
-            ?? AvailableTranscriptionModelEntries.FirstOrDefault(model =>
+            ?? models.FirstOrDefault(model =>
                 string.Equals(
                     model.Id,
                     s_fallbackTranscriptionModelEntries[0].Id,
                     StringComparison.OrdinalIgnoreCase))
-            ?? AvailableTranscriptionModelEntries[0];
-        SelectedModelId = entry.Id;
-        _selectedApiModelName = entry.ApiModelName;
+            ?? models[0];
+    }
+
+    private void SelectModelCore(string modelId, bool persist)
+    {
+        var entry = ResolveTranscriptionModel(modelId);
+        _preferredTranscriptionModelId = entry.Id;
 
         if (persist)
             _host?.SetSetting(SelectedModelSettingName, entry.Id);
@@ -1291,12 +1344,11 @@ public sealed class OpenAiPlugin
             .ThenBy(model => IsBaseTranscriptionModel(model.Id) ? 0 : 1)
             .ThenBy(model => model.Id, StringComparer.Ordinal)
             .ToList();
-        _availableTranscriptionModelEntries = discoveredModels.Count > 0
-            ? discoveredModels
-            : s_fallbackTranscriptionModelEntries;
+        // An empty list falls back to the built-in models in AvailableTranscriptionModelEntries.
+        _availableTranscriptionModelEntries = discoveredModels;
 
-        if (SelectedModelId is not null)
-            SelectModelCore(SelectedModelId, persist);
+        if (_preferredTranscriptionModelId is not null)
+            SelectModelCore(_preferredTranscriptionModelId, persist);
     }
 
     private static TranscriptionModelEntry? CreateDiscoveredTranscriptionModelEntry(string modelId)
@@ -1352,13 +1404,26 @@ public sealed class OpenAiPlugin
         s_fallbackTranscriptionModelEntries.Any(model =>
             string.Equals(model.Id, modelId, StringComparison.OrdinalIgnoreCase));
 
-    private HttpRequestMessage CreateTtsRequest(string text)
+    private async Task<IWebSocketTransport> ConnectSpeechAsync(string apiKey, CancellationToken ct)
     {
-        var request = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/v1/audio/speech");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ApiKey);
-        request.Content = OpenAiJson.CreateJsonContent(
-            OpenAiTtsConfiguration.CreateRequestBody(text, SelectedVoiceId, TtsInstructions));
-        return request;
+        if (_transportFactory is null)
+            return await OpenAiRealtimeSpeech.ConnectAsync(OpenAiTtsConfiguration.RealtimeUri, apiKey, ct);
+
+        var transport = _transportFactory.Create();
+        try
+        {
+            await transport.ConnectAsync(
+                new WebSocketConnectionOptions(
+                    OpenAiTtsConfiguration.RealtimeUri,
+                    OpenAiRealtimeStreamingSession.CreateRealtimeHeaders(apiKey)),
+                ct);
+            return transport;
+        }
+        catch
+        {
+            await transport.DisposeAsync();
+            throw;
+        }
     }
 
     private async Task<OAuthCredentialSnapshot> ValidOAuthCredentialsAsync(CancellationToken ct)
@@ -1603,6 +1668,11 @@ public sealed class OpenAiPlugin
 
     private static string NormalizeReasoningEffort(string? effort) =>
         effort is "low" or "medium" or "high" or "xhigh" ? effort : "medium";
+
+    private static bool IsRetiredVoice(string? voiceId) => RetiredVoiceName(voiceId) is not null;
+
+    private static string? RetiredVoiceName(string? voiceId) =>
+        voiceId is not null && OpenAiTtsConfiguration.RetiredVoices.TryGetValue(voiceId, out var name) ? name : null;
 
     private static string NormalizeVoiceId(string? voiceId) =>
         !string.IsNullOrWhiteSpace(voiceId)
