@@ -182,6 +182,62 @@ public sealed class RecorderPartialFileTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoveryNotice_WhenATranscriptionEndsDuringAnApiRecording_IsShownAfterItStops(bool limitStop)
+    {
+        var clock = new ManualTimeProvider();
+        using var audio = Audio();
+        using var recorder = Recorder(audio, clock);
+        using var playback = new AudioPlaybackService(() => { }, () => { }, _ => { });
+        var transcription = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pageStop = Task.CompletedTask;
+        var limitStopping = false;
+        var pageStopEndedFirst = !limitStop;
+        // Subscribed before the view model, so the transcription ends before it sees the limit stop.
+        // ReSharper disable AccessToModifiedClosure, AccessToDisposedClosure -- the handler must see the later values, and QuiesceAsync ends the last stop before the using disposes the recorder.
+        recorder.Changed += () =>
+        {
+            if (!limitStopping || recorder.State != RecorderState.Ready)
+            {
+                return;
+            }
+
+            transcription.TrySetResult("text");
+            pageStopEndedFirst = pageStop.Wait(s_testGuard);
+        };
+        // ReSharper restore AccessToModifiedClosure, AccessToDisposedClosure
+        var sut = new RecorderSectionViewModel(
+            recorder, playback, _directory, (_, _) => transcription.Task, action => action()
+        );
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+        audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+        pageStop = sut.ToggleRecordingCommand.ExecuteAsync(null);
+        await WaitForStatusAsync(sut, "Recorder.StatusSavedTranscribing");
+        await recorder.StartAsync();
+        audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+        await RecoverCutOffRecordingAsync(sut);
+
+        if (limitStop)
+        {
+            limitStopping = true;
+            clock.Advance(RecorderService.MaximumActiveDuration);
+        }
+        else
+        {
+            transcription.SetResult("text");
+            await pageStop.WaitAsync(s_testGuard);
+            Assert.Equal(Loc.Instance["Recorder.StatusDone"], sut.StatusText);
+            await recorder.StopAsync();
+        }
+
+        await WaitForStatusAsync(sut, "Recorder.StatusRecovered");
+        Assert.True(await sut.QuiesceAsync(s_testGuard));
+        Assert.True(pageStopEndedFirst);
+        Assert.Equal(Loc.Instance["Recorder.StatusRecovered"], sut.StatusText);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]

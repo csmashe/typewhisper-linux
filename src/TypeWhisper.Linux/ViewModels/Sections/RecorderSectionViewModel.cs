@@ -46,7 +46,7 @@ public partial class RecorderSectionViewModel : ObservableObject
     private bool _commandIngressClosed;
     private bool _uiInitiatedSession;
     private bool _recoveryNoticePending;
-    private bool _stopResultPending;
+    private int _pendingStopResults;
     private Task _publishedWorkflow = Task.CompletedTask;
     private Task _fallbackStop = Task.CompletedTask;
 
@@ -207,14 +207,14 @@ public partial class RecorderSectionViewModel : ObservableObject
         {
             if (stopRecording)
             {
-                _stopResultPending = true;
+                _pendingStopResults++;
                 try
                 {
                     await StopRecordingAsync(transcribeOnStop, transcriptionCancellationToken);
                 }
                 finally
                 {
-                    _stopResultPending = false;
+                    _pendingStopResults--;
                 }
 
                 ShowRecoveryNoticeWhenIdle();
@@ -336,7 +336,7 @@ public partial class RecorderSectionViewModel : ObservableObject
 
     private void ShowRecoveryNoticeWhenIdle()
     {
-        if (!_recoveryNoticePending || _stopResultPending || _recorder.State != RecorderState.Ready || IsTranscribing)
+        if (!_recoveryNoticePending || _pendingStopResults > 0 || _recorder.State != RecorderState.Ready || IsTranscribing)
         {
             return;
         }
@@ -470,8 +470,9 @@ public partial class RecorderSectionViewModel : ObservableObject
                          || StatusText == Loc.Instance["Recorder.StatusPaused"]))
             {
                 StatusText = Loc.Instance["Recorder.StatusReady"];
-                ShowRecoveryNoticeWhenIdle();
             }
+
+            ShowRecoveryNoticeWhenIdle();
         }
     }
 
@@ -506,10 +507,13 @@ public partial class RecorderSectionViewModel : ObservableObject
                 timer.Stop();
                 lock (_workflowGate)
                 {
-                    if (!_commandIngressClosed && _fallbackStop.IsCompleted)
+                    if (_commandIngressClosed || !_fallbackStop.IsCompleted)
                     {
-                        _fallbackStop = Task.Run(StopAtLimitAsync);
+                        return;
                     }
+
+                    _pendingStopResults++;
+                    _fallbackStop = Task.Run(StopAtLimitAsync);
                 }
             }
         });
@@ -534,6 +538,7 @@ public partial class RecorderSectionViewModel : ObservableObject
         _postToUiThread(() =>
         {
             StatusText = Loc.Instance[status];
+            _pendingStopResults--;
             ShowRecoveryNoticeWhenIdle();
         });
     }
