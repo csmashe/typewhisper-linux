@@ -31,19 +31,25 @@ public sealed class TextInsertionServiceTests
     public async Task LockedField_RevalidatesEligibilityBeforeInsertion(
         bool initiallyFocused, bool? password, bool? editable, TextInsertionStrategy strategy)
     {
+        var target = new AtSpiElementRef("app", "/field");
         var client = new FakeAtSpiEventClient
         {
             FocusedResult = initiallyFocused,
             PasswordResult = password,
             EditableResult = editable,
         };
-        client.OnGrabFocus = () => client.FocusedResult = true;
+        client.CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other");
+        client.OnGrabFocus = () =>
+        {
+            client.FocusedResult = true;
+            client.CurrentFocusedElement = target;
+        };
         var platform = new FakeTextInsertionPlatform();
         var sut = new TextInsertionService(platform, atSpiClient: client);
 
         var result = await sut.InsertTextAsync(new TextInsertionRequest(
             "dictated", Strategy: strategy,
-            LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field"))
+            LockedFocusTarget: new LockedFocusTarget(target)
         ));
 
         Assert.Equal(InsertionResult.CopiedToClipboard, result);
@@ -62,15 +68,21 @@ public sealed class TextInsertionServiceTests
     public async Task LockedField_AnotherSessionRecording_NeverGrabsFocus(
         TextInsertionStrategy strategy, bool initiallyFocused)
     {
+        var target = new AtSpiElementRef("app", "/field");
         var client = new FakeAtSpiEventClient { FocusedResult = initiallyFocused };
-        client.OnGrabFocus = () => client.FocusedResult = true;
+        client.CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other");
+        client.OnGrabFocus = () =>
+        {
+            client.FocusedResult = true;
+            client.CurrentFocusedElement = target;
+        };
         var platform = new FakeTextInsertionPlatform();
         var sut = new TextInsertionService(
             platform, isAnotherSessionRecording: static () => true, atSpiClient: client);
 
         var result = await sut.InsertTextAsync(new TextInsertionRequest(
             "dictated", Strategy: strategy,
-            LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field"))
+            LockedFocusTarget: new LockedFocusTarget(target)
         ));
 
         Assert.Equal(0, client.GrabFocusCount);
@@ -205,8 +217,10 @@ public sealed class TextInsertionServiceTests
     public async Task LockedField_ConsentWithdrawnDuringEligibilityRead_SkipsTheEditableRead()
     {
         var consent = true;
+        var target = new AtSpiElementRef("app", "/field");
         var client = new FakeAtSpiEventClient
         {
+            CurrentFocusedElement = target,
             FocusedResult = true,
             OnPasswordRead = () => consent = false,
         };
@@ -216,13 +230,46 @@ public sealed class TextInsertionServiceTests
 
         var result = await sut.InsertTextAsync(new TextInsertionRequest(
             "dictated", Strategy: TextInsertionStrategy.DirectTyping,
-            LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field"))
+            LockedFocusTarget: new LockedFocusTarget(target)
         ));
 
         Assert.Equal(InsertionResult.Typed, result);
         Assert.Equal(InsertionFailureReason.None, sut.LastFailureReason);
         Assert.Equal(1, client.EligibilityReadCount);
         Assert.Equal(0, client.GrabFocusCount);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(null, true)]
+    [InlineData(false, false)]
+    [InlineData(false, null)]
+    public async Task LockedField_UnsafeVerdictDuringConsentWithdrawalPreventsInput(bool? password, bool? editable)
+    {
+        var consent = true;
+        var target = new AtSpiElementRef("app", "/field");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = target,
+            PasswordResult = password,
+            EditableResult = editable,
+            OnPasswordRead = () => consent = password == false,
+            OnEditableRead = () => consent = false,
+        };
+        var platform = new FakeTextInsertionPlatform();
+        var sut = new TextInsertionService(platform, atSpiClient: client, learningConsent: () => consent);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest(
+            "dictated", Strategy: TextInsertionStrategy.DirectTyping, AutoEnter: true,
+            LockedFocusTarget: new LockedFocusTarget(target)
+        ));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal("dictated", platform.Clipboard);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+        Assert.Equal(password == false ? 2 : 1, client.EligibilityReadCount);
     }
 
     [Theory]
@@ -622,11 +669,14 @@ public sealed class TextInsertionServiceTests
     public async Task LockedField_RestoresFocusBeforePaste(bool initiallyFocused)
     {
         var order = new List<string>();
+        var target = new AtSpiElementRef("app", "/field");
         var client = new FakeAtSpiEventClient { FocusedResult = initiallyFocused };
+        client.CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other");
         client.OnGrabFocus = () =>
         {
             order.Add("grab");
             client.FocusedResult = true;
+            client.CurrentFocusedElement = target;
         };
         var platform = new FakeTextInsertionPlatform
         {
@@ -641,7 +691,7 @@ public sealed class TextInsertionServiceTests
         };
         var sut = new TextInsertionService(platform, atSpiClient: client);
         var result = await sut.InsertTextAsync(new TextInsertionRequest(
-            "dictated", LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field"))
+            "dictated", LockedFocusTarget: new LockedFocusTarget(target)
         ));
         Assert.Equal(InsertionResult.Pasted, result);
         Assert.Equal(initiallyFocused ? 0 : 1, client.GrabFocusCount);
@@ -687,15 +737,18 @@ public sealed class TextInsertionServiceTests
         // Ordered log of the field gate and the keystrokes: the text may only be typed once
         // the locked field has been verified as focused.
         var events = new List<string>();
+        var target = new AtSpiElementRef("app", "/field");
         var client = new FakeAtSpiEventClient
         {
             FocusedResult = initiallyFocused,
             OnFocusRead = () => events.Add("focus-read"),
         };
+        client.CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other");
         client.OnGrabFocus = () =>
         {
             events.Add("grab-focus");
             client.FocusedResult = true;
+            client.CurrentFocusedElement = target;
         };
         var platform = new FakeTextInsertionPlatform
         {
@@ -707,7 +760,7 @@ public sealed class TextInsertionServiceTests
 
         var result = await sut.InsertTextAsync(new TextInsertionRequest(
             "dictated", Strategy: TextInsertionStrategy.DirectTyping,
-            LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field"))
+            LockedFocusTarget: new LockedFocusTarget(target)
         ));
 
         Assert.Equal(InsertionResult.Typed, result);
@@ -749,6 +802,176 @@ public sealed class TextInsertionServiceTests
         Assert.Null(platform.TypedText);
         Assert.False(platform.PasteSent);
         Assert.Equal(hasElement ? 1 : 0, client.FocusReadCount);
+    }
+
+    [Theory]
+    [InlineData(TextInsertionStrategy.Auto, "chrome", true)]
+    [InlineData(TextInsertionStrategy.Auto, "editor", true)]
+    [InlineData(TextInsertionStrategy.DirectTyping, "chrome", true)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, "chrome", true)]
+    [InlineData(TextInsertionStrategy.DirectTyping, "chrome", false)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, "chrome", false)]
+    public async Task TabLock_StaleOrMissingEventFocusOverridesTheHiddenFieldsFocusedBit(
+        TextInsertionStrategy strategy, string process, bool hasNewFocus)
+    {
+        var target = new AtSpiElementRef("browser", "/first-tab");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = hasNewFocus ? new AtSpiElementRef("browser", "/address") : null,
+            FocusedResult = true,
+        };
+        var platform = new FakeTextInsertionPlatform();
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("private", TargetProcessName: process,
+            AutoEnter: true, Strategy: strategy, LockedFocusTarget: new LockedFocusTarget(target)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.LockedFieldUnavailable, sut.LastFailureReason);
+        Assert.Equal("private", platform.Clipboard);
+        Assert.False(platform.PasteSent);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.EnterSent);
+        Assert.Equal(0, client.GrabFocusCount);
+    }
+
+    [Theory]
+    [InlineData("stopped")]
+    [InlineData("role")]
+    [InlineData("editable")]
+    [InlineData("grab")]
+    [InlineData("listener")]
+    public async Task TabLock_DeliveryRequiresLiveEventFocusAfterEveryRestoreWait(string timing)
+    {
+        var target = new AtSpiElementRef("browser", "/first-tab");
+        var other = new AtSpiElementRef("browser", "/other");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = timing == "grab" ? other : target,
+            FocusedResult = timing != "grab",
+            IsRunning = timing != "stopped",
+        };
+        client.OnGrabFocus = () => client.FocusedResult = true; // No confirming event.
+        client.OnPasswordRead = () =>
+        {
+            if (timing == "role")
+                client.CurrentFocusedElement = other;
+        };
+        client.OnEditableRead = () =>
+        {
+            switch (timing)
+            {
+                case "editable": client.CurrentFocusedElement = other; break;
+                case "listener": client.IsRunning = false; break;
+            }
+        };
+        var platform = new FakeTextInsertionPlatform();
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("private", AutoEnter: true,
+            Strategy: TextInsertionStrategy.ClipboardPaste, LockedFocusTarget: new LockedFocusTarget(target)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.LockedFieldUnavailable, sut.LastFailureReason);
+        Assert.Equal("private", platform.Clipboard);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Fact]
+    public async Task TabLock_EnterOnlyDoesNotSubmitAnotherTab()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = new AtSpiElementRef("browser", "/address") };
+        var platform = new FakeTextInsertionPlatform();
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("", AutoEnter: true,
+            LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("browser", "/first-tab"))));
+
+        Assert.Equal(InsertionResult.NoText, result);
+        Assert.Equal(InsertionFailureReason.LockedFieldUnavailable, sut.LastFailureReason);
+        Assert.False(platform.EnterSent);
+        Assert.Equal(0, platform.SetClipboardCount);
+    }
+
+    [Theory]
+    [InlineData(TextInsertionStrategy.DirectTyping)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste)]
+    public async Task TabLock_FocusLostAfterDeliverySuppressesEnterWithoutReplaying(TextInsertionStrategy strategy)
+    {
+        var target = new AtSpiElementRef("browser", "/first-tab");
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = target };
+        Action moveFocus = () => client.CurrentFocusedElement = new AtSpiElementRef("browser", "/other");
+        var platform = new FakeTextInsertionPlatform { OnTypeText = moveFocus };
+        var confirmation = new FakePasteConfirmationSource { Result = true, OnWait = moveFocus };
+        var sut = new TextInsertionService(platform, pasteConfirmation: confirmation, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("dictated", AutoEnter: true,
+            Strategy: strategy, LockedFocusTarget: new LockedFocusTarget(target)));
+
+        Assert.Equal(strategy == TextInsertionStrategy.DirectTyping ? InsertionResult.Typed : InsertionResult.Pasted, result);
+        Assert.False(platform.EnterSent);
+        Assert.Equal(0, client.GrabFocusCount);
+        Assert.Equal(strategy == TextInsertionStrategy.DirectTyping ? 0 : 1, platform.PasteAttemptCount);
+    }
+
+    [Fact]
+    public async Task TabLock_FocusChangesWhileArmingPasteConfirmation()
+    {
+        var target = new AtSpiElementRef("browser", "/first-tab");
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = target };
+        var platform = new FakeTextInsertionPlatform();
+        var confirmation = new FakePasteConfirmationSource
+        {
+            OnBeginWatch = () => client.CurrentFocusedElement = new AtSpiElementRef("browser", "/address"),
+        };
+        var sut = new TextInsertionService(platform, pasteConfirmation: confirmation, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("private", AutoEnter: true,
+            Strategy: TextInsertionStrategy.ClipboardPaste, LockedFocusTarget: new LockedFocusTarget(target)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.LockedFieldUnavailable, sut.LastFailureReason);
+        Assert.True(confirmation.LastWatch?.Disposed);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+        Assert.Equal("private", platform.Clipboard);
+    }
+
+    [Fact]
+    public async Task TabLock_AutoDoesNotAttemptAPasteIfClipboardFallbackFailed()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = new AtSpiElementRef("browser", "/address") };
+        var platform = new FakeTextInsertionPlatform { ClipboardSetResults = new Queue<bool>([false, true]) };
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("private", TargetProcessName: "chrome",
+            AutoEnter: true, LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("browser", "/first-tab"))));
+
+        Assert.Equal(InsertionResult.Failed, result);
+        Assert.Equal(1, platform.SetClipboardCount);
+        Assert.False(platform.PasteSent);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Fact]
+    public async Task TabLock_LostFocusStopsPasteRetries()
+    {
+        var target = new AtSpiElementRef("browser", "/first-tab");
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = target };
+        var platform = new FakeTextInsertionPlatform { PasteResults = new Queue<bool>([false, true]) };
+        platform.OnPasteSent = () => platform.OnDelay = _ => client.CurrentFocusedElement = null;
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("private", AutoEnter: true,
+            Strategy: TextInsertionStrategy.ClipboardPaste, LockedFocusTarget: new LockedFocusTarget(target)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.LockedFieldUnavailable, sut.LastFailureReason);
+        Assert.Equal(1, platform.PasteAttemptCount);
+        Assert.False(platform.EnterSent);
+        Assert.Equal("private", platform.Clipboard);
     }
 
     [Fact]
@@ -6524,6 +6747,7 @@ public sealed class TextInsertionServiceTests
         public Action? OnGrabFocus { get; set; }
         public Action? OnFocusRead { get; init; }
         public Action? OnPasswordRead { get; set; }
+        public Action? OnEditableRead { get; set; }
 
         public Task<bool?> IsElementFocusedAsync(AtSpiElementRef element)
         {
@@ -6535,6 +6759,7 @@ public sealed class TextInsertionServiceTests
         public Task<bool?> IsElementEditableAsync(AtSpiElementRef element)
         {
             EligibilityReadCount++;
+            OnEditableRead?.Invoke();
             return Task.FromResult(EditableResult);
         }
 
