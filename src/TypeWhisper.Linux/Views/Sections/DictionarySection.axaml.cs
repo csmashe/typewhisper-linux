@@ -60,7 +60,7 @@ public partial class DictionarySection : UserControl
                 }
             }
 
-            var file = await topLevel.StorageProvider.SaveFilePickerAsync(
+            var path = await topLevel.StorageProvider.PickExportPathAsync(
                 new FilePickerSaveOptions
                 {
                     Title = Loc.Instance["Dialog.ExportDictionary"],
@@ -70,7 +70,6 @@ public partial class DictionarySection : UserControl
                 }
             );
 
-            var path = file?.TryGetLocalPath();
             if (string.IsNullOrWhiteSpace(path))
             {
                 return;

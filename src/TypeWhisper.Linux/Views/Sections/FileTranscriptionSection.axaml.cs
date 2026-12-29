@@ -179,7 +179,7 @@ public partial class FileTranscriptionSection : UserControl
 
         var baseName = viewModel.GetExportBaseName(item) ?? "transcription";
 
-        var file = await topLevel.StorageProvider.SaveFilePickerAsync(
+        var path = await topLevel.StorageProvider.PickExportPathAsync(
             new FilePickerSaveOptions
             {
                 Title = Loc.Instance["Dialog.ExportText"],
@@ -189,7 +189,6 @@ public partial class FileTranscriptionSection : UserControl
             }
         );
 
-        var path = file?.TryGetLocalPath();
         if (!string.IsNullOrWhiteSpace(path))
         {
             await File.WriteAllTextAsync(path, content);
@@ -253,7 +252,7 @@ public partial class FileTranscriptionSection : UserControl
         }
 
         var baseName = viewModel.GetExportBaseName(item) ?? "transcription";
-        var file = await topLevel.StorageProvider.SaveFilePickerAsync(
+        var path = await topLevel.StorageProvider.PickExportPathAsync(
             new FilePickerSaveOptions
             {
                 Title = Loc.Instance.GetString("Dialog.ExportSubtitle", label),
@@ -263,7 +262,6 @@ public partial class FileTranscriptionSection : UserControl
             }
         );
 
-        var path = file?.TryGetLocalPath();
         if (!string.IsNullOrWhiteSpace(path))
         {
             await File.WriteAllTextAsync(path, content);
