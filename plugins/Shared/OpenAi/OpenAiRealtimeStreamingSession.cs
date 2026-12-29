@@ -717,9 +717,9 @@ internal sealed class OpenAiRealtimeTranscriptCollector
 
     private List<StreamingTranscriptEvent> Complete(string id, string transcript)
     {
-        // Only the same text is a repeat. A server that reuses item ids sends new speech.
-        var completed = _items.FindLast(known => known.Id == id && known.Completed);
-        if (completed is not null && (transcript.Length == 0 || transcript == completed.Text))
+        // Without an open item, the same text is a repeat. A server that reuses item ids sends new speech.
+        var last = _items.FindLast(known => known.Id == id);
+        if (last is { Completed: true } && (transcript.Length == 0 || transcript == last.Text))
             return [];
 
         var item = GetOpenItem(id);

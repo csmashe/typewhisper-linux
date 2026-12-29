@@ -122,6 +122,32 @@ public sealed class OpenAiRealtimeItemOrderTests
     }
 
     [Fact]
+    public void ReusedItemIdWithSameText_IsInsertedAgain()
+    {
+        Committed("same");
+        Assert.Equal(["Yes."], Finals(Completed("same", "Yes.")));
+
+        Delta("same", "Yes.");
+        Assert.Equal(["Yes."], Finals(Completed("same", "Yes.")));
+        Assert.Empty(Finals(Completed("same", "Yes.")));
+        Assert.Equal("Yes. Yes.", _adapter.Collector.CurrentText);
+    }
+
+    [Fact]
+    public void ReusedItemIdWithoutSpeech_ReleasesLaterItem()
+    {
+        Committed("same");
+        Completed("same", "First.");
+        Delta("same", "Um");
+        Committed("same");
+        Committed("b");
+
+        Assert.Empty(Finals(Completed("b", "Second.")));
+        Assert.Equal(["Second."], Finals(Completed("same", "")));
+        Assert.False(_adapter.Collector.HasPendingCommittedItem);
+    }
+
+    [Fact]
     public void Preview_StaysOnTheNewestSentence()
     {
         Committed("a");
