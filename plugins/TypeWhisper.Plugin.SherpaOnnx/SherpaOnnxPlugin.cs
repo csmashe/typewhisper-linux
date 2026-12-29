@@ -184,7 +184,8 @@ public sealed partial class SherpaOnnxPlugin
                 ParakeetUltraGgufUrl,
                 739_508_704,
                 "b8752062d51d5d24f6e1355a0b5973d9a47f0d9cd6db8c29385c191ff6f5dcd9"
-            )
+            ),
+            RecoverMissingSpeech: true
         ),
         // No GGUF of it exists, so it stays on sherpa-onnx.
         new(
@@ -263,7 +264,8 @@ public sealed partial class SherpaOnnxPlugin
                 ParakeetGgufUrl,
                 739_508_576,
                 "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7"
-            )
+            ),
+            RecoverMissingSpeech: true
         ),
         new(
             "canary-180m-flash",
@@ -1464,13 +1466,13 @@ public sealed partial class SherpaOnnxPlugin
                     SherpaDecodeResult decoded;
                     try
                     {
-                        decoded = DecodeLoaded(audioSamples, model.SupportsTranslation, ct);
+                        decoded = DecodeLoaded(model, audioSamples, ct);
                     }
                     catch (TranscribeCppBackendException ex) when (_gpuSession is not null && !ct.IsCancellationRequested)
                     {
                         // transcribe.h: a run's backend error is recoverable; redo the whole recording on the CPU.
                         SwitchGpuSessionToCpu(model, ex.Message);
-                        decoded = DecodeLoaded(audioSamples, model.SupportsTranslation, ct);
+                        decoded = DecodeLoaded(model, audioSamples, ct);
                     }
 
                     ct.ThrowIfCancellationRequested();
@@ -1490,7 +1492,7 @@ public sealed partial class SherpaOnnxPlugin
     }
 
     // Called under _sync with the loaded recognizer or GPU session.
-    private SherpaDecodeResult DecodeLoaded(float[] audioSamples, bool parseCanaryPayload, CancellationToken ct)
+    private SherpaDecodeResult DecodeLoaded(ModelDefinition model, float[] audioSamples, CancellationToken ct)
     {
         var recognizer = _recognizer;
         var gpu = _gpuSession;
@@ -1513,8 +1515,9 @@ public sealed partial class SherpaOnnxPlugin
                     SherpaNativeDurations.Read(stream, result.Timestamps)
                 );
             },
-            message => _host?.Log(PluginLogLevel.Warning, message)
-        ).Decode(audioSamples, parseCanaryPayload, ct);
+            message => _host?.Log(PluginLogLevel.Warning, message),
+            model.RecoverMissingSpeech
+        ).Decode(audioSamples, model.SupportsTranslation, ct);
     }
 
     // Called under _sync. Replaces the failed GPU session with the sherpa CPU recognizer for this load;
@@ -2554,7 +2557,9 @@ public sealed partial class SherpaOnnxPlugin
         // With no language set, this model opens each window with "language <Name>" as plain text.
         bool WritesLanguageTag = false,
         // The transcribe.cpp GGUF the Vulkan path runs; null for models that stay on sherpa-onnx.
-        ModelFileDefinition? GpuFile = null
+        ModelFileDefinition? GpuFile = null,
+        // Decodes in the longer chunks measured for this model and looks for speech it left out.
+        bool RecoverMissingSpeech = false
     );
 
     internal enum SherpaModelFamily
