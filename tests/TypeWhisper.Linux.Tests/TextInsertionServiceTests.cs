@@ -525,6 +525,29 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
+    public async Task EnterOnly_SkipsEnterWhenTheWindowLosesFocusDuringFieldRestoration()
+    {
+        var focused = true;
+        var client = new FakeAtSpiEventClient { FocusedResult = false };
+        client.OnGrabFocus = () =>
+        {
+            client.FocusedResult = true;
+            focused = false;
+        };
+        var platform = new FakeTextInsertionPlatform();
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest(
+            "", AutoEnter: true, LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field")),
+            TargetStillFocused: () => Task.FromResult(focused)
+        ));
+
+        Assert.Equal(1, client.GrabFocusCount);
+        Assert.Equal(InsertionResult.ActionFailed, result);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Fact]
     public async Task EnterOnly_ConsentWithdrawnDuringRestore_StillSendsEnter()
     {
         var consent = true;
@@ -876,6 +899,63 @@ public sealed class TextInsertionServiceTests
         Assert.Equal(InsertionResult.Pasted, result);
         Assert.Equal("previous", platform.Clipboard);
         Assert.Equal(3, platform.PasteAttemptCount);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_focus_leaving_the_target_before_a_paste_retry_stops_and_keeps_the_text()
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            PasteResults = new Queue<bool>([false, true]),
+        };
+        var sut = new TextInsertionService(platform);
+
+        // Focus leaves after the first paste attempt, regardless of how often focus is checked.
+        var result = await sut.InsertTextAsync(
+            new TextInsertionRequest("new text", TargetStillFocused: () => Task.FromResult(!platform.PasteSent))
+        );
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        Assert.Equal(1, platform.PasteAttemptCount);
+        Assert.Equal("new text", platform.Clipboard);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_terminal_multiline_target_focus_refusal_keeps_the_dictation_on_the_clipboard()
+    {
+        var platform = new FakeTextInsertionPlatform { Clipboard = "previous" };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(
+            new TextInsertionRequest("line1\nline2", TargetProcessName: "konsole", TargetStillFocused: () => Task.FromResult(false))
+        );
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        Assert.False(platform.PasteSent);
+        Assert.Equal("line1\nline2", platform.Clipboard);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_terminal_multiline_focus_leaving_before_a_retry_keeps_the_dictation_on_the_clipboard()
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            PasteResults = new Queue<bool>([false, true]),
+        };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(
+            new TextInsertionRequest("line1\nline2", TargetProcessName: "konsole",
+                TargetStillFocused: () => Task.FromResult(!platform.PasteSent))
+        );
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(1, platform.PasteAttemptCount);
+        Assert.Equal("line1\nline2", platform.Clipboard);
     }
 
     [Fact]
@@ -3124,6 +3204,34 @@ public sealed class TextInsertionServiceTests
 
         var first = sut.InsertTextAsync(request);
         var queued = sut.InsertTextAsync(request with { Text = "queued text" });
+        restoreFloor.SetResult();
+
+        Assert.Equal(InsertionResult.Pasted, await first);
+        Assert.Equal(expected, await queued);
+    }
+
+    [Theory]
+    [InlineData(true, InsertionResult.Pasted)]
+    [InlineData(false, InsertionResult.CopiedToClipboard)]
+    public async Task InsertTextAsync_queued_behind_another_insertion_pastes_where_its_focus_check_still_passes(
+        bool stillFocused,
+        InsertionResult expected
+    )
+    {
+        var restoreFloor = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            DelayOverride = delay =>
+                delay >= TimeSpan.FromMilliseconds(400) ? restoreFloor.Task : Task.CompletedTask,
+        };
+        var sut = new TextInsertionService(platform);
+        var request = new TextInsertionRequest("text", Strategy: TextInsertionStrategy.ClipboardPaste);
+
+        var first = sut.InsertTextAsync(request);
+        var queued = sut.InsertTextAsync(
+            request with { Text = "queued text", TargetStillFocused = () => Task.FromResult(stillFocused) }
+        );
         restoreFloor.SetResult();
 
         Assert.Equal(InsertionResult.Pasted, await first);

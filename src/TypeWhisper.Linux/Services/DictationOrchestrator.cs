@@ -118,6 +118,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     private static readonly TimeSpan s_insertionContextReadLimit = TimeSpan.FromMilliseconds(500);
 
     private readonly ActiveWindowService _activeWindow;
+    private readonly TargetAppSwitcher _targetApps;
     private readonly ActionPluginExecutionHost _actionPluginExecutionHost;
     private readonly AudioRecordingService _audio;
     private readonly IAudioDuckingService _audioDucking;
@@ -268,7 +269,8 @@ public sealed partial class DictationOrchestrator : IDisposable
         IUsageStatisticsService? usageStatistics = null,
         SpokenFormattingStrategyResolver? spokenFormattingResolver = null,
         SpokenFormattingService? spokenFormatting = null,
-        IDiagnosticsReporter? diagnostics = null
+        IDiagnosticsReporter? diagnostics = null,
+        IFocusedFieldProbe? focusedField = null
     )
     {
         _diagnostics = diagnostics;
@@ -287,6 +289,19 @@ public sealed partial class DictationOrchestrator : IDisposable
         _usageStatistics = usageStatistics;
         _settings = settings;
         _activeWindow = activeWindow;
+        _targetApps = new TargetAppSwitcher(
+            activeWindow.GetTargetAppBackend,
+            () => _atSpiClient,
+            () => audio.IsRecording,
+            recordingSession: () =>
+            {
+                lock (_recordingSessionLock)
+                {
+                    return _recordingSession;
+                }
+            },
+            focusedField: focusedField
+        );
         _profiles = profiles;
         _promptActions = promptActions;
         _dictionary = dictionary;
@@ -2989,6 +3004,8 @@ public sealed partial class DictationOrchestrator : IDisposable
             ActionPluginExecutionResult? actionExecutionResult = null;
             var insertionThrew = false;
             var enterSuppressed = false;
+            var targetApp = ProfileTargetApp.Of(context.Profile);
+            string? targetAppNotice = null;
             try
             {
                 // Final lock check before synthesizing any keystroke, re-evaluated
@@ -3029,6 +3046,13 @@ public sealed partial class DictationOrchestrator : IDisposable
                     insertion = actionExecutionResult.Success
                         ? InsertionResult.ActionHandled
                         : InsertionResult.ActionFailed;
+                }
+                else if (targetApp is not null)
+                {
+                    insertionOperation?.SetTag("insertion.kind", "target_app");
+                    (insertion, targetAppNotice, enterSuppressed) = await DeliverToTargetAppAsync(
+                        context, targetApp, insertionText, pressEnter, cancelToken
+                    ).ConfigureAwait(false);
                 }
                 else
                 {
@@ -3129,10 +3153,13 @@ public sealed partial class DictationOrchestrator : IDisposable
                 {
                     InsertionResult.Pasted when commandResult.AutoEnter && finalText.Length == 0 =>
                         Localization.Loc.Instance["Overlay.PressedEnter"],
+                    InsertionResult.Pasted or InsertionResult.Typed when targetApp is not null && enterSuppressed =>
+                        Localization.Loc.Instance.GetString("Overlay.TargetAppEnterSkipped", targetApp),
                     InsertionResult.Pasted or InsertionResult.Typed =>
                         Localization.Loc.Instance.GetString("Overlay.TypedChars", finalText.Length),
+                    InsertionResult.CopiedToClipboard when targetAppNotice is not null => targetAppNotice,
                     InsertionResult.CopiedToClipboard =>
-                        ClipboardFallbackMessage(context.AppProcess),
+                        ClipboardFallbackMessage(targetApp ?? context.AppProcess),
                     InsertionResult.ActionHandled => Localization.Loc.Instance["ActionResult.Completed"],
                     InsertionResult.ActionFailed => Localization.Loc.Instance["ActionResult.Failed"],
                     InsertionResult.ActionUnavailable => Localization.Loc.Instance[promptActionUnavailable
@@ -3159,7 +3186,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                         or InsertionResult.ActionFailed
                         or InsertionResult.ActionUnavailable
                         or InsertionResult.MissingClipboardTool
-                        or InsertionResult.MissingPasteTool;
+                        or InsertionResult.MissingPasteTool
+                    || (insertion is InsertionResult.CopiedToClipboard && targetAppNotice is not null);
                 var isCanceled =
                     insertion is InsertionResult.NoText && commandResult.CancelInsertion;
                 ReportStatus(context, completionMessage);
@@ -3180,11 +3208,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                 )
                 {
                     _models.PluginManager.EventBus.Publish(
-                        new TextInsertedEvent { Text = insertionText, AppName = context.AppTitle }
+                        new TextInsertedEvent { Text = insertionText, AppName = targetApp ?? context.AppTitle }
                     );
                 }
 
-                if (ShouldArmTargetAppLearning(insertion, actionPlugin, insertionText))
+                if (targetApp is null && ShouldArmTargetAppLearning(insertion, actionPlugin, insertionText))
                 {
                     // Fire-and-forget: arm a bounded tracking window on the field that just
                     // received the text, so a follow-up type-over is learned silently. Mirrors
