@@ -1415,6 +1415,21 @@ public class App : Application
             Debug.WriteLine($"[App] History search shutdown failed: {ex.GetType().Name}");
         }
 
+        // Recorder quiesce leaves an active capture alone. Once API starts have drained,
+        // give even a late notification ID a bounded chance to be withdrawn before exit.
+        try
+        {
+            if (services.GetService<RecorderIndicatorService>() is { } indicator)
+            {
+                indicator.Dispose();
+                await indicator.PendingCloses.WaitAsync(s_shutdownQuiesceBudget).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[App] Dismissing recorder notices failed: {ex.Message}");
+        }
+
         // After the HTTP quiesce: an admitted PUT /v1/profiles/toggle handler calls
         // into HotkeyService, so disposing it (or the control socket) before the
         // drain completes would let a live request touch a disposed service. Still
