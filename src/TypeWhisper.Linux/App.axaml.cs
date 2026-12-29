@@ -13,6 +13,7 @@ using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Cli.Commands;
+using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Hotkey.DeSetup;
 using TypeWhisper.Linux.Services.Ipc;
@@ -78,6 +79,7 @@ public class App : Application
         BootTrace.Stage("App.Initialize begin");
         AvaloniaXamlLoader.Load(this);
         ScrollBarAccessibleNames.Register();
+        DropDownWheel.Register();
         BootTrace.Stage("App.Initialize end");
     }
 
