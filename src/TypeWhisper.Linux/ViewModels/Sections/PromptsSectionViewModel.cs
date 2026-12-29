@@ -5,6 +5,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
@@ -1056,7 +1057,7 @@ public partial class PromptsSectionViewModel : ObservableObject
 ///     One entry of the provider dropdown. IsUnavailable marks a provider that is listed but
 ///     cannot serve a request (signed out, missing key, no longer installed).
 /// </summary>
-public sealed record ProviderOption(string? Value, string Label, bool IsUnavailable = false)
+public sealed record ProviderOption(string? Value, string Label, bool IsUnavailable = false) : IKeyedChoice
 {
     // A collapsed ComboBox announces its selected item through ToString().
     public override string ToString() => Label;

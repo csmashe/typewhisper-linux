@@ -1907,7 +1907,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
     }
 }
 
-public sealed record ProfileModelOption(string? Value, string Label)
+public sealed record ProfileModelOption(string? Value, string Label) : IKeyedChoice
 {
     // A collapsed ComboBox announces its selected item through ToString().
     public override string ToString() => Label;
