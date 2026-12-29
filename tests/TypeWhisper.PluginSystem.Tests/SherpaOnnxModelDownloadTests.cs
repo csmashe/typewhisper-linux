@@ -21,6 +21,9 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
         ["tokens.txt"] = "<blk> 0\na 1\nb 2\n"u8.ToArray(),
     };
 
+    // A structurally valid encoder of another size, as an earlier pin would have published.
+    private static readonly byte[] s_olderEncoder = [0x08, 0x09, 0x12, 0x00, 0x3a, 0x02, 0x12, 0x00];
+
     private readonly string _root = Path.Join(
         Path.GetTempPath(),
         "tw-sherpa-download-" + Guid.NewGuid().ToString("N")
@@ -75,6 +78,29 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
         );
         Assert.True(ultra.RequiresBlankToken);
         Assert.False(ultra.SupportsTranslation);
+    }
+
+    [Fact]
+    public void Catalog_UltraDownloadsTheEncoderWithOnlyItsMatMulsQuantizedAndReplacesV1s()
+    {
+        var ultra = SherpaOnnxPlugin.DefaultModelsForTests.Single(m => m.Id == "parakeet-ultra-0.6b");
+
+        Assert.All(ultra.Files, file => Assert.StartsWith(
+            "https://github.com/csmashe/typewhisper-linux/releases/download/model-parakeet-ultra-int8-v2/",
+            file.DownloadUrl,
+            StringComparison.Ordinal));
+        Assert.Equal(
+            [
+                ("encoder.int8.onnx", 879_747_336L, "04f2c974fddac63b39620d4c834d3a99c4270aec7d16725e9a4081a70b105bc9", true),
+                // Byte-identical to model-parakeet-ultra-int8-v1, so an install keeps them.
+                ("decoder.int8.onnx", 11_845_274L, "1fab98fe6c12aded87d2da66272cc9e148d0a0044ce3850a12fe56302ec4a922", false),
+                ("joiner.int8.onnx", 6_355_277L, "8a71aaccfdba3d451775507a889afd2257d2e754463fd81095a8c8f290f924c2", false),
+                ("tokens.txt", 93_939L, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d", false),
+            ],
+            ultra.Files.Select(f => (f.FileName, f.SizeBytes, f.Sha256, f.ReplacesOlderDownload)));
+        // v1's encoder, which a size check alone must tell apart.
+        Assert.NotEqual(652_282_332L, ultra.Files[0].SizeBytes);
+        Assert.Equal(("~900 MB", 900), (ultra.SizeDescription, ultra.EstimatedSizeMB));
     }
 
     [Fact]
@@ -182,7 +208,27 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
         Assert.True(plugin.IsModelDownloaded(ModelId));
     }
 
-    private SherpaOnnxPlugin Create(FakeRepository server, long sizeOffset = 0)
+    [Fact]
+    public async Task Download_ReplacesAnOlderVersionOnlyOfAFileMarkedToReplaceIt()
+    {
+        Directory.CreateDirectory(ModelDir);
+        await File.WriteAllBytesAsync(Path.Join(ModelDir, "encoder.int8.onnx"), s_olderEncoder);
+        // Unmarked files keep whichever version downloaded them.
+        var olderTokens = "<blk> 0\na 1\n"u8.ToArray();
+        await File.WriteAllBytesAsync(Path.Join(ModelDir, "tokens.txt"), olderTokens);
+        var server = new FakeRepository();
+        using var plugin = Create(server, replacesOlderEncoder: true);
+
+        // The older file still works, so the model is not offered for download again.
+        Assert.True(plugin.IsModelDownloaded(ModelId));
+        await plugin.DownloadModelAsync(ModelId, null, CancellationToken.None);
+
+        Assert.Equal(["/repo/encoder.int8.onnx"], server.RequestedPaths);
+        Assert.Equal(s_content["encoder.int8.onnx"], await File.ReadAllBytesAsync(Path.Join(ModelDir, "encoder.int8.onnx")));
+        Assert.Equal(olderTokens, await File.ReadAllBytesAsync(Path.Join(ModelDir, "tokens.txt")));
+    }
+
+    private SherpaOnnxPlugin Create(FakeRepository server, long sizeOffset = 0, bool replacesOlderEncoder = false)
     {
         var host = new Mock<IPluginHostServices>();
         host.Setup(h => h.PluginDataDirectory).Returns(_root);
@@ -207,7 +253,8 @@ public sealed class SherpaOnnxModelDownloadTests : IDisposable
                             entry.Key,
                             $"{BaseUrl}/{entry.Key}",
                             entry.Value.Length + sizeOffset,
-                            Convert.ToHexStringLower(SHA256.HashData(entry.Value))
+                            Convert.ToHexStringLower(SHA256.HashData(entry.Value)),
+                            replacesOlderEncoder && entry.Key == "encoder.int8.onnx"
                         ))
                         .ToList()
                 ),

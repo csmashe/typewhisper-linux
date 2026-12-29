@@ -23,6 +23,9 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
     private static readonly byte[] s_onnx = [0x08, 0x09, 0x3a, 0x02, 0x12, 0x00];
     private static readonly byte[] s_gguf = [.. "GGUF"u8, 3, 0, 0, 0, 1, 2, 3, 4];
 
+    // A structurally valid encoder of another size, as an earlier pin would have published.
+    private static readonly byte[] s_olderEncoder = [0x08, 0x09, 0x12, 0x00, 0x3a, 0x02, 0x12, 0x00];
+
     private readonly System.Collections.Concurrent.ConcurrentQueue<string> _log = new();
     private readonly string _root = Path.Join(Path.GetTempPath(), "tw-sherpa-vulkan-" + Guid.NewGuid().ToString("N"));
 
@@ -668,6 +671,97 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Load_ReplacesAnOlderEncoderInTheBackgroundAfterwards()
+    {
+        var server = new FakeRepository();
+        using var plugin = CreateLoadablePlugin(server);
+
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        Assert.Equal(ModelId, plugin.LoadedModelIdForTests);
+        await plugin.OlderDownloadReplacementForTests;
+
+        Assert.Equal(["/encoder.int8.onnx"], server.RequestedPaths);
+        Assert.Equal(s_onnx, await File.ReadAllBytesAsync(Path.Join(ModelDir, "encoder.int8.onnx")));
+        Assert.Empty(Directory.GetFiles(ModelDir, "*.partial"));
+
+        // The next load finds nothing to replace.
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        await plugin.OlderDownloadReplacementForTests;
+        Assert.Single(server.RequestedPaths);
+    }
+
+    [Fact]
+    public async Task Load_KeepsTheOlderEncoderWhenItsReplacementFails()
+    {
+        var server = new FakeRepository { Tamper = "/encoder.int8.onnx" };
+        using var plugin = CreateLoadablePlugin(server);
+
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        await plugin.OlderDownloadReplacementForTests;
+
+        Assert.Equal(ModelId, plugin.LoadedModelIdForTests);
+        Assert.Equal(s_olderEncoder, await File.ReadAllBytesAsync(Path.Join(ModelDir, "encoder.int8.onnx")));
+        Assert.Contains(_log, line => line.Contains("keeping the older Parakeet Test files", StringComparison.Ordinal));
+
+        // The next load tries again.
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        await plugin.OlderDownloadReplacementForTests;
+        Assert.Equal(["/encoder.int8.onnx", "/encoder.int8.onnx"], server.RequestedPaths);
+    }
+
+    [Fact]
+    public async Task Delete_StopsARunningReplacementFirst()
+    {
+        var server = new FakeRepository { Stall = "/encoder.int8.onnx" };
+        using var plugin = CreateLoadablePlugin(server);
+
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        await server.Stalled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var replacement = plugin.OlderDownloadReplacementForTests;
+        Assert.False(replacement.IsCompleted);
+        await plugin.DeleteModelAsync(ModelId, CancellationToken.None);
+
+        Assert.True(replacement.IsCompleted);
+        Assert.Null(plugin.LoadedModelIdForTests);
+        Assert.False(Directory.Exists(ModelDir));
+    }
+
+    [Fact]
+    public async Task Load_StartsNoReplacementWhenThePluginWasDeactivatedDuringIt()
+    {
+        var server = new FakeRepository();
+        using var plugin = CreateLoadablePlugin(server);
+        Task? deactivation = null;
+        // The session opens inside the load, so the deactivation lands before the load finishes.
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) =>
+        {
+            // ReSharper disable once AccessToDisposedClosure -- runs only during the load below, before the using disposes the plugin.
+            deactivation = plugin.DeactivateAsync();
+            return new FakeGpuSession();
+        });
+
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        await deactivation!;
+
+        Assert.True(plugin.OlderDownloadReplacementForTests.IsCompleted);
+        Assert.Empty(server.RequestedPaths);
+    }
+
+    private string ModelDir => Path.Join(_root, "Models", ModelId);
+
+    // A Vulkan load of a model whose GGUF is on disk and whose encoder is an earlier version.
+    private SherpaOnnxPlugin CreateLoadablePlugin(FakeRepository server)
+    {
+        var plugin = CreatePlugin(server, replacesOlderEncoder: true);
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) => new FakeGpuSession());
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+        WriteOnnxFiles();
+        File.WriteAllBytes(Path.Join(ModelDir, "encoder.int8.onnx"), s_olderEncoder);
+        File.WriteAllBytes(Path.Join(ModelDir, "model.gguf"), s_gguf);
+        return plugin;
+    }
+
     private static void HardLink(string source, string destination)
     {
         using var ln = System.Diagnostics.Process.Start("ln", [source, destination]);
@@ -685,7 +779,13 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         return recognizer;
     }
 
-    private SherpaOnnxPlugin CreatePlugin(FakeRepository server, long? ggufSize = null, string? ggufSha = null, string? root = null)
+    private SherpaOnnxPlugin CreatePlugin(
+        FakeRepository server,
+        long? ggufSize = null,
+        string? ggufSha = null,
+        string? root = null,
+        bool replacesOlderEncoder = false
+    )
     {
         var plugin = new SherpaOnnxPlugin();
         plugin.SetHostForTests(CreateHost(root).Object);
@@ -704,7 +804,13 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
                     true,
                     [
                         .. new[] { "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx" }.Select(name =>
-                            new SherpaOnnxPlugin.ModelFileDefinition(name, "https://example.test/" + name, s_onnx.Length, Sha256(s_onnx))
+                            new SherpaOnnxPlugin.ModelFileDefinition(
+                                name,
+                                "https://example.test/" + name,
+                                s_onnx.Length,
+                                Sha256(s_onnx),
+                                replacesOlderEncoder && name == "encoder.int8.onnx"
+                            )
                         ),
                         new SherpaOnnxPlugin.ModelFileDefinition("tokens.txt", "https://example.test/tokens.txt", 8, ""),
                     ],
@@ -855,10 +961,27 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
     {
         public List<string> RequestedPaths { get; } = [];
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        public string? Tamper { get; init; }
+
+        // Sends nothing for this path until the request is cancelled.
+        public string? Stall { get; init; }
+
+        public TaskCompletionSource Stalled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            RequestedPaths.Add(request.RequestUri!.AbsolutePath);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(s_gguf) });
+            var path = request.RequestUri!.AbsolutePath;
+            RequestedPaths.Add(path);
+            if (path == Stall)
+            {
+                Stalled.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+
+            var body = (path.EndsWith(".onnx", StringComparison.Ordinal) ? s_onnx : s_gguf).ToArray();
+            if (path == Tamper)
+                body[^1] ^= 0xFF;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(body) };
         }
     }
 }
