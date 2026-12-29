@@ -97,6 +97,14 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
     [ObservableProperty]
     private string? _watchFolderPath;
 
+    // What the path boxes show. A half-typed path can name a real folder whose recordings would be
+    // transcribed and deleted, so it only reaches the properties above through an Apply method.
+    [ObservableProperty]
+    private string? _watchFolderOutputPathInput;
+
+    [ObservableProperty]
+    private string? _watchFolderPathInput;
+
     public FileTranscriptionSectionViewModel(
         IFileTranscriptionProcessor processor,
         ISettingsService settings,
@@ -237,12 +245,26 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
 
     public void SetWatchFolderPath(string path)
     {
-        WatchFolderPath = path;
+        WatchFolderPathInput = path;
+        ApplyWatchFolderPath();
     }
 
-    public void SetWatchFolderOutputPath(string path)
+    public void SetWatchFolderOutputPath(string? path)
     {
-        WatchFolderOutputPath = path;
+        WatchFolderOutputPathInput = path;
+        ApplyWatchFolderOutputPath();
+    }
+
+    [RelayCommand]
+    internal void ApplyWatchFolderPath()
+    {
+        WatchFolderPath = WatchFolderPathInput = CleanSettingValue(WatchFolderPathInput);
+    }
+
+    [RelayCommand]
+    internal void ApplyWatchFolderOutputPath()
+    {
+        WatchFolderOutputPath = WatchFolderOutputPathInput = CleanSettingValue(WatchFolderOutputPathInput);
     }
 
     [RelayCommand]
@@ -555,12 +577,14 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
     [RelayCommand]
     private void ClearWatchFolderOutputPath()
     {
-        WatchFolderOutputPath = null;
+        SetWatchFolderOutputPath(null);
     }
 
     [RelayCommand]
     private void StartWatchFolder()
     {
+        ApplyWatchFolderPath();
+        ApplyWatchFolderOutputPath();
         if (string.IsNullOrWhiteSpace(WatchFolderPath))
         {
             return;
@@ -773,6 +797,7 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
 
     partial void OnWatchFolderPathChanged(string? value)
     {
+        WatchFolderPathInput = value;
         WatchFolderStartError = null;
         OnPropertyChanged(nameof(HasWatchFolderPath));
         SaveWatchFolderSettings(true);
@@ -780,6 +805,7 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
 
     partial void OnWatchFolderOutputPathChanged(string? value)
     {
+        WatchFolderOutputPathInput = value;
         OnPropertyChanged(nameof(HasWatchFolderOutputPath));
         OnPropertyChanged(nameof(WatchFolderOutputPathDisplay));
         SaveWatchFolderSettings(true);
