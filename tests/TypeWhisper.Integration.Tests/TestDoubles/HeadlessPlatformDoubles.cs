@@ -270,7 +270,7 @@ internal sealed class HeadlessAtSpiClient : IAtSpiEventClient
     public Task<bool> EnsureStartedAsync()
     {
         StartRequestCount++;
-        return Task.FromResult(false);
+        return Task.FromResult(FieldText is not null);
     }
 
     public IDisposable AcquireTextChangedEvents()
@@ -295,9 +295,18 @@ internal sealed class HeadlessAtSpiClient : IAtSpiEventClient
         return Task.FromResult(CaretContext);
     }
 
+    internal string? FieldText { get; set; }
+
+    internal void EditAndLeave(string text)
+    {
+        FieldText = text;
+        TextChanged?.Invoke(CurrentFocusedElement!.Value);
+        FocusChanged?.Invoke(new AtSpiElementRef("other-app", "/field"));
+    }
+
     public Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength)
     {
-        return Task.FromResult<string?>(null);
+        return Task.FromResult(FieldText);
     }
 
     public event Action? RunningChanged

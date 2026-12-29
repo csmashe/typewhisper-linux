@@ -40,6 +40,77 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("Ask Jonson for the key")]
+    [InlineData("Ask Jonson for the key ")]
+    [InlineData("Ask Jonson for the key! ")]
+    [InlineData("Ask Jonson for the keys ")]
+    public async Task Relearning_RevertAfterIdleRemovesTheNewRule(string reverted)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, TextToReturn = "Ask Jonson for the key" };
+        using var service = CreateService(client, enabled: true);
+        await service.ArmAsync("Ask Jonson for the key ");
+        client.TextToReturn = "Ask Johnson for the key ";
+        client.RaiseText(s_field);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        Assert.Single(_dictionary.Entries);
+
+        client.TextToReturn = reverted;
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.DoesNotContain(new DictionaryService(_dictionaryPath).Entries, entry => entry.Original == "Jonson");
+    }
+
+    [Theory]
+    [InlineData("Jonson")]
+    [InlineData("Johnston")]
+    public async Task Relearning_RevertingAnIdleRevisionRestoresTheEarlierMapping(string correction)
+    {
+        _dictionary.LearnCorrections([new CorrectionSuggestion("Jonson", "Johnson")]);
+        var trace = new DictionaryCorrectionTrace();
+        var text = _dictionary.ApplyCorrections("Ask Jonson today", trace);
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, TextToReturn = text };
+        using var service = CreateService(client, enabled: true);
+        var notifications = 0;
+        service.CorrectionsLearned += _ => notifications++;
+        await service.ArmAsync(text, trace);
+        client.TextToReturn = $"Ask {correction} today";
+        client.RaiseText(s_field);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        Assert.Equal(correction, new DictionaryService(_dictionaryPath).PreviewCorrections("Jonson"));
+        Assert.Equal(correction == "Jonson" ? 0 : 1, notifications);
+
+        client.TextToReturn = text;
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        var restored = Assert.Single(new DictionaryService(_dictionaryPath).Entries);
+        Assert.Equal("Jonson", restored.Original);
+        Assert.Equal("Johnson", restored.Replacement);
+    }
+
+    [Fact]
+    public async Task Relearning_ManualEditBetweenIdleAndFinalWins()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, TextToReturn = "Ask Jonson today" };
+        using var service = CreateService(client, enabled: true);
+        await service.ArmAsync(client.TextToReturn);
+        client.TextToReturn = "Ask Johnson today";
+        client.RaiseText(s_field);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        _dictionary.UpsertCorrection("Jonson", "My choice", false);
+        client.TextToReturn = "Ask Johnston today";
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("My choice", Assert.Single(new DictionaryService(_dictionaryPath).Entries).Replacement);
+    }
+
     [Fact]
     public async Task Arm_ThenEdit_ThenFocusOut_LearnsCorrectionSilently()
     {

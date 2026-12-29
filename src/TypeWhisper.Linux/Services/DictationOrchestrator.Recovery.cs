@@ -94,6 +94,9 @@ public sealed partial class DictationOrchestrator
             context.Profile?.TranslationTarget ?? _settings.Current.TranslationTargetLanguage;
         // With usageOnDelivery the counts wait there until the text can no longer be cancelled.
         var recordUsageNow = recordUsage && usageOnDelivery is null;
+        Func<string, string> applyCorrections = _settings.Current.TargetAppCorrectionLearningEnabled
+            ? text => _dictionary.ApplyCorrections(text, context.CorrectionTrace = new DictionaryCorrectionTrace())
+            : _dictionary.ApplyCorrections;
         var cleanupLevel = ResolveCleanupLevel(context, promptAction);
         var referenceContext = BuildReferenceContext(context);
 
@@ -109,9 +112,9 @@ public sealed partial class DictationOrchestrator
         {
             DictionaryCorrector = SelectFinalDictionaryCorrector(
                 usedPreviewFallback,
-                recordUsageNow ? _dictionary.ApplyCorrections : text =>
+                recordUsageNow ? applyCorrections : text =>
                 {
-                    usageOnDelivery?.Add(() => _dictionary.ApplyCorrections(text));
+                    usageOnDelivery?.Add(() => applyCorrections(text));
                     return _dictionary.PreviewCorrections(text);
                 }
             ),

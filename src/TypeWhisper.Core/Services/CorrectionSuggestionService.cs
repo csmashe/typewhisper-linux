@@ -10,6 +10,25 @@ public sealed class CorrectionSuggestionService
 {
     private const int MaxChangedWords = 5;
 
+    /// <summary>Only undo an individual idle edit when its original word is back at the same unambiguous position.</summary>
+    public static IEnumerable<string> RestoredWords(string insertedText, string editedText, IEnumerable<string> learned)
+    {
+        var original = Tokenize(insertedText);
+        var edited = Tokenize(editedText);
+        if (original.Count != edited.Count)
+            yield break;
+
+        foreach (var word in learned)
+        {
+            Predicate<Token> matches = token => token.Trimmed.Equals(word, StringComparison.OrdinalIgnoreCase);
+            var index = original.FindIndex(matches);
+            if (index >= 0 && edited[index].Trimmed == word
+                && original.FindLastIndex(matches) == index
+                && edited.FindIndex(matches) == index && edited.FindLastIndex(matches) == index)
+                yield return word;
+        }
+    }
+
     public static IReadOnlyList<CorrectionSuggestion> GenerateSuggestions(
         string insertedText,
         string correctedText
