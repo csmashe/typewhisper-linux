@@ -1175,7 +1175,7 @@
   "Profiles.OpenLiveContext": "打开实时上下文",
   "Profiles.Overrides": "覆盖设置",
   "Profiles.Priority": "优先级",
-  "Profiles.PriorityHint": "多条规则匹配时，优先级较高的配置方案优先。",
+  "Profiles.PriorityHint": "同时匹配应用和网站的配置方案最优先，其次是匹配网站的，再次是匹配应用的，最后是没有规则的。同一组内，优先级较高的优先。",
   "Profiles.ProcessNameWatermark": "添加进程名并按Enter",
   "Profiles.ProcessNamesHint": "输入进程名并按Enter，或使用实时上下文获取当前应用。",
   "Profiles.ProfileHotkey": "配置方案快捷键",

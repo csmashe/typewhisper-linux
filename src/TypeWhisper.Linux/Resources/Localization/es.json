@@ -1175,7 +1175,7 @@
   "Profiles.OpenLiveContext": "Abrir contexto en vivo",
   "Profiles.Overrides": "Anulaciones",
   "Profiles.Priority": "Prioridad",
-  "Profiles.PriorityHint": "Los perfiles con mayor prioridad ganan cuando coinciden varias reglas.",
+  "Profiles.PriorityHint": "Primero van los perfiles que coinciden con la aplicación y el sitio web; después, los de sitio web, los de aplicación y los que no tienen reglas. Dentro del mismo grupo, gana la prioridad más alta.",
   "Profiles.ProcessNameWatermark": "Añade un nombre de proceso y pulsa Enter",
   "Profiles.ProcessNamesHint": "Introduce nombres de proceso y pulsa Enter, o usa Contexto en vivo para la app actual.",
   "Profiles.ProfileHotkey": "Atajo del perfil",

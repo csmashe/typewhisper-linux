@@ -1175,7 +1175,7 @@
   "Profiles.OpenLiveContext": "Open live context",
   "Profiles.Overrides": "Overrides",
   "Profiles.Priority": "Priority",
-  "Profiles.PriorityHint": "Higher priority profiles win when multiple rules match.",
+  "Profiles.PriorityHint": "Profiles matching both app and website come first, then website, then app, then profiles without rules. Within the same group, the higher priority wins.",
   "Profiles.ProcessNameWatermark": "Add process name and press Enter",
   "Profiles.ProcessNamesHint": "Enter process names and press Enter, or use Live Context for the current app.",
   "Profiles.ProfileHotkey": "Profile Hotkey",
