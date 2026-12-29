@@ -170,6 +170,67 @@ public sealed class RecorderFailedSaveTests : IDisposable
         Assert.True(File.Exists(Path.ChangeExtension(other, ".txt")));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveAs_OverARecordingStillBeingTranscribed_DropsThatTranscript(bool endsBeforeThePageNotices)
+    {
+        var transcription = new TaskCompletionSource<string?>();
+        var sut = CreateViewModel(transcribe: () => transcription.Task);
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+        _audio.ProcessAudioBufferForTest([0.4f]);
+        var pageStop = sut.ToggleRecordingCommand.ExecuteAsync(null);
+        await WaitUntilAsync(() => sut.IsTranscribing);
+        var listed = Assert.Single(sut.Recordings).FilePath;
+        await FailToSaveAsync(Copy.CompleteOnDisk, () => _recorder.StopAsync());
+        MakeWritable();
+        var writtenBeforeThePageNoticed = false;
+        _recorder.Changed += () =>
+        {
+            if (!endsBeforeThePageNotices || _recorder.State != RecorderState.Ready)
+            {
+                return;
+            }
+
+            transcription.SetResult("old text");
+            Assert.True(pageStop.Wait(TimeSpan.FromSeconds(10)));
+            writtenBeforeThePageNoticed = File.Exists(Path.ChangeExtension(listed, ".txt"));
+        };
+        await sut.SaveUnsavedAsAsync(sut.UnsavedSessionId, listed);
+
+        transcription.TrySetResult("old text");
+        await pageStop;
+        Assert.Equal(endsBeforeThePageNotices, writtenBeforeThePageNoticed);
+
+        Assert.Equal(s_recorded, await ReadPcmAsync(listed));
+        Assert.False(File.Exists(Path.ChangeExtension(listed, ".txt")));
+        Assert.Null(Assert.Single(sut.Recordings).Transcript);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SaveAs_OverAListedRecording_StopsPlaybackOnlyOfThatOne(bool replacePlaying)
+    {
+        string[] listed = [Path.Join(_directory, "recording-1.wav"), Path.Join(_directory, "recording-2.wav")];
+        foreach (var file in listed)
+        {
+            await File.WriteAllTextAsync(file, "old audio");
+        }
+
+        var stops = 0;
+        var sut = CreateViewModel(stopPlayback: () => stops++);
+        await FailToSaveAsync(Copy.CompleteOnDisk, () => _recorder.StopAsync());
+        MakeWritable();
+        sut.Recordings.Single(item => item.FilePath == listed[0]).IsPlaying = true;
+        var earlierStops = stops;
+
+        await sut.SaveUnsavedAsAsync(sut.UnsavedSessionId, listed[replacePlaying ? 0 : 1]);
+
+        Assert.Equal(replacePlaying ? 1 : 0, stops - earlierStops);
+        Assert.Equal(!replacePlaying, sut.Recordings.Any(item => item.IsPlaying));
+    }
+
     [Fact]
     public async Task Pause_FreesTheRawAudioItNoLongerNeeds()
     {
@@ -263,6 +324,67 @@ public sealed class RecorderFailedSaveTests : IDisposable
     }
 
     [Fact]
+    public async Task TryAgain_ThatWaitsWhileTheApiRecordsAgain_LeavesTheApiRecordingAlone()
+    {
+        var sut = CreateViewModel();
+        await FailToSaveAsync(Copy.CompleteOnDisk, () => sut.ToggleRecordingCommand.ExecuteAsync(null));
+        MakeWritable();
+        Task? apiStop = null;
+        Task? retry = null;
+        // Both wait for the API start below: it saves the first recording, then starts its own.
+        _recorder.Changed += () =>
+        {
+            // ReSharper disable once ConvertIfStatementToSwitchStatement -- only two states matter; a switch would need empty arms.
+            if (_recorder.State == RecorderState.Saving && retry is null)
+            {
+                apiStop = _recorder.StopAsync();
+                retry = sut.RetrySaveCommand.ExecuteAsync(null);
+            }
+            else if (_recorder.State == RecorderState.Recording)
+            {
+                _audio.ProcessAudioBufferForTest([0.4f]);
+                File.SetUnixFileMode(_directory, ReadOnly);
+            }
+        };
+
+        Assert.True(await _recorder.StartAsync());
+        await Assert.ThrowsAnyAsync<UnauthorizedAccessException>(() => apiStop!);
+        MakeWritable();
+        await retry!;
+
+        Assert.True(sut.IsUnsaved);
+        Assert.Equal(Loc.Instance["Recorder.StatusSaveFailed"], sut.StatusText);
+        Assert.Single(Directory.GetFiles(_directory, "*.wav"));
+
+        await sut.RetrySaveCommand.ExecuteAsync(null);
+        Assert.False(sut.IsUnsaved);
+        Assert.Equal(2, sut.Recordings.Count);
+        Assert.Equal(0, _transcriptions);
+    }
+
+    [Fact]
+    public async Task TryAgain_AfterTheRecordingWasSaved_DoesNotReportAFailure()
+    {
+        var sut = CreateViewModel();
+        await FailToSaveAsync(Copy.CompleteOnDisk, () => _recorder.StopAsync());
+        MakeWritable();
+        Task? second = null;
+        _recorder.Changed += () =>
+        {
+            if (_recorder.State == RecorderState.Saving)
+            {
+                second ??= sut.RetrySaveCommand.ExecuteAsync(null);
+            }
+        };
+
+        await _recorder.RetrySaveAsync(sut.UnsavedSessionId);
+        await second!;
+
+        Assert.Single(sut.Recordings);
+        Assert.Equal(Loc.Instance["Recorder.StatusReady"], sut.StatusText);
+    }
+
+    [Fact]
     public async Task ApiRecording_CanBeSavedFromThePageWithoutTranscribing()
     {
         var sut = CreateViewModel();
@@ -349,14 +471,28 @@ public sealed class RecorderFailedSaveTests : IDisposable
 
     private void MakeWritable() => File.SetUnixFileMode(_directory, ReadOnly | UnixFileMode.UserWrite);
 
-    private RecorderSectionViewModel CreateViewModel(Action<Action>? postToUiThread = null) => new(
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (!condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline);
+            await Task.Delay(20);
+        }
+    }
+
+    private RecorderSectionViewModel CreateViewModel(
+        Action<Action>? postToUiThread = null,
+        Func<Task<string?>>? transcribe = null,
+        Action? stopPlayback = null
+    ) => new(
         _recorder,
-        new AudioPlaybackService(() => { }, () => { }, _ => { }),
+        new AudioPlaybackService(() => { }, () => { }, _ => { }, stopPlayback),
         _directory,
         (_, _) =>
         {
             _transcriptions++;
-            return Task.FromResult<string?>("text");
+            return transcribe?.Invoke() ?? Task.FromResult<string?>("text");
         },
         postToUiThread ?? (action => action())
     );

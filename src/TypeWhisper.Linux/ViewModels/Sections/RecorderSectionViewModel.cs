@@ -211,7 +211,9 @@ public partial class RecorderSectionViewModel : ObservableObject
         _ = RunWorkflowAsync(
             publishedWorkflow,
             () => stopRecording
-                ? StopRecordingAsync(() => _recorder.StopAsync(this), transcribeOnStop, _transcriptionCancellation.Token)
+                ? StopRecordingAsync(
+                    () => _recorder.StopAsync(this), transcribeOnStop, isRetry: false, _transcriptionCancellation.Token
+                )
                 : StartRecordingAsync()
         );
         return workflow;
@@ -384,7 +386,8 @@ public partial class RecorderSectionViewModel : ObservableObject
     {
         // Without a transcription there is nothing to run beside the recorder, which queues the save
         // itself, so an earlier transcription that still runs must not block it.
-        if (_transcribeUnsavedSession != _recorder.ActiveSessionId)
+        var sessionId = UnsavedSessionId;
+        if (_transcribeUnsavedSession != sessionId)
         {
             return RetryAsync(transcribe: false);
         }
@@ -397,8 +400,28 @@ public partial class RecorderSectionViewModel : ObservableObject
         _ = RunWorkflowAsync(completion, () => RetryAsync(transcribe: true));
         return completion.Task;
 
-        Task RetryAsync(bool transcribe) =>
-            StopRecordingAsync(() => _recorder.RetrySaveAsync(this), transcribe, _transcriptionCancellation.Token);
+        async Task RetryAsync(bool transcribe)
+        {
+            try
+            {
+                await StopRecordingAsync(
+                    () => _recorder.RetrySaveAsync(sessionId, this),
+                    transcribe,
+                    isRetry: true,
+                    _transcriptionCancellation.Token
+                );
+            }
+            catch (RecorderBusyException)
+            {
+                // Saved or discarded in the meantime, for example by an API start.
+                if (_recorder.State == RecorderState.Ready && StatusText == Loc.Instance["Recorder.StatusSaveFailed"])
+                {
+                    StatusText = Loc.Instance["Recorder.StatusReady"];
+                }
+
+                ShowRecoveryNoticeWhenIdle();
+            }
+        }
     }
 
     internal async Task SaveUnsavedAsAsync(string sessionId, string filePath)
@@ -407,7 +430,7 @@ public partial class RecorderSectionViewModel : ObservableObject
         {
             await _recorder.SaveUnsavedAsAsync(sessionId, filePath);
             RefreshRecorderState();
-            ForgetReplacedTranscript(filePath);
+            UpdateReplacedRecording(filePath);
             StatusText = Loc.Instance.GetString("Recorder.StatusSavedTo", filePath);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -417,12 +440,17 @@ public partial class RecorderSectionViewModel : ObservableObject
         }
     }
 
-    // Save as can replace a listed recording, whose transcript does not match the new audio.
-    private void ForgetReplacedTranscript(string filePath)
+    // Save as can replace a listed recording, whose transcript and playback do not match the new audio.
+    private void UpdateReplacedRecording(string filePath)
     {
         if (Recordings.FirstOrDefault(item => item.FilePath == filePath) is not { } replaced)
         {
             return;
+        }
+
+        if (replaced.IsPlaying)
+        {
+            _audioPlayback.Stop();
         }
 
         try
@@ -700,13 +728,14 @@ public partial class RecorderSectionViewModel : ObservableObject
     private async Task StopRecordingAsync(
         Func<Task<RecorderStopResult?>> stopAndSave,
         bool transcribe,
+        bool isRetry,
         CancellationToken transcriptionCancellationToken
     )
     {
         _pendingStopResults++;
         try
         {
-            await StopAndReportAsync(stopAndSave, transcribe, transcriptionCancellationToken);
+            await StopAndReportAsync(stopAndSave, transcribe, isRetry, transcriptionCancellationToken);
         }
         finally
         {
@@ -719,6 +748,7 @@ public partial class RecorderSectionViewModel : ObservableObject
     private async Task StopAndReportAsync(
         Func<Task<RecorderStopResult?>> stopAndSave,
         bool transcribe,
+        bool isRetry,
         CancellationToken transcriptionCancellationToken
     )
     {
@@ -735,7 +765,7 @@ public partial class RecorderSectionViewModel : ObservableObject
                 return;
             }
         }
-        catch
+        catch (Exception ex) when (!isRetry || ex is not RecorderBusyException)
         {
             StatusText = Loc.Instance["Recorder.StatusSaveFailed"];
             _transcribeUnsavedSession = transcribe ? sessionId : null;
@@ -791,7 +821,8 @@ public partial class RecorderSectionViewModel : ObservableObject
         var transcriptPersisted = false;
         // The row is listed while transcription runs, so Delete can remove the WAV
         // first. Writing the sidecar then would strand a .txt with no row to delete it.
-        if (!string.IsNullOrWhiteSpace(transcript) && File.Exists(filePath))
+        // Save as can replace both, and this text does not match the new audio.
+        if (!string.IsNullOrWhiteSpace(transcript) && File.Exists(filePath) && Recordings.Contains(pendingItem))
         {
             try
             {

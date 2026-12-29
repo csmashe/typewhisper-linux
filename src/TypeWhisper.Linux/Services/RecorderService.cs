@@ -337,13 +337,16 @@ public sealed class RecorderService : IDisposable
         }
     }
 
-    /// <summary>Tries again to save a recording that is <see cref="RecorderState.Unsaved" />.</summary>
-    public async Task<RecorderStopResult?> RetrySaveAsync(object? initiator = null)
+    /// <summary>
+    ///     Tries again to save a recording that is <see cref="RecorderState.Unsaved" />.
+    ///     Throws <see cref="RecorderBusyException" /> when that is no longer the given session.
+    /// </summary>
+    public async Task<RecorderStopResult?> RetrySaveAsync(string sessionId, object? initiator = null)
     {
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            RequireState(RecorderState.Unsaved);
+            RequireUnsaved(sessionId);
             return await SaveUnsavedLockedAsync(initiator).ConfigureAwait(false);
         }
         finally
@@ -427,7 +430,7 @@ public sealed class RecorderService : IDisposable
             }
             else if (State == RecorderState.Unsaved)
             {
-                await RetrySaveAsync().ConfigureAwait(false);
+                await RetrySaveAsync(ActiveSessionId!).ConfigureAwait(false);
             }
         }
         catch (RecorderBusyException)
