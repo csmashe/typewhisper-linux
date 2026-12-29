@@ -5,10 +5,8 @@ namespace TypeWhisper.Linux;
 
 internal static class BootTrace
 {
-    // Per-launch file so menu launches (no stdout) still produce a trace.
-    // Truncates on each Main() entry — a launch's own startup is what we care
-    // about, not a history across launches. Stays null if the file can't be
-    // opened, so failures here never block startup.
+    // Only a new desktop instance opens this file. Commands sent to the
+    // running instance leave its startup trace intact.
     private static StreamWriter? s_fileWriter;
     private static readonly Lock s_lock = new();
 
