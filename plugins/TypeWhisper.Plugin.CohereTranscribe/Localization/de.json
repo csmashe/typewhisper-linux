@@ -1,0 +1,5 @@
+{
+  "Provider.DisplayName": "Cohere Transcribe (lokal)",
+  "Manifest.Name": "Cohere Transcribe (lokal)",
+  "Manifest.Description": "Offline-Spracherkennung mit Cohere Transcribe 2 in 14 Sprachen. Läuft auf der CPU, mit NVIDIA CUDA oder Vulkan über eine lokale CrispASR-Laufzeit."
+}

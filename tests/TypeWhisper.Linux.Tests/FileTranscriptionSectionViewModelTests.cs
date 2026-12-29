@@ -174,6 +174,118 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("boom", true)]
+    [InlineData(null, false)]
+    public async Task WatchFolder_WithDeleteSource_KeepsTheRecordingWhenSpeakerLabelsAreMissing(string? labelError, bool kept)
+    {
+        var labelWarning = labelError is null ? null : SpeakerLabelWarning.Failed(null, labelError);
+        var watchPath = Path.Join(_tempDir, "speaker-labels-watch");
+        Directory.CreateDirectory(watchPath);
+        var sourcePath = Path.Join(watchPath, "meeting.wav");
+        File.WriteAllBytes(sourcePath, [1, 2, 3]);
+        var plugin = new FakeTranscriptionPlugin("com.test.speaker-labels", "speaker-labels");
+        var pluginManager = CreatePluginManager(plugin);
+        await pluginManager.EnablePluginAsync(plugin.PluginId);
+        var settings = CreateSettingsWithWatchFolder(watchPath, autoStart: true);
+        settings.Save(
+            settings.Current with
+            {
+                SelectedModelId = plugin.FullModelId,
+                WatchFolderOutputPath = Path.Join(_tempDir, "speaker-labels-output"),
+                WatchFolderDeleteSource = true,
+            }
+        );
+        var watchFolder = new WatchFolderService(Path.Join(_tempDir, "speaker-labels-data"));
+        var completion = new TaskCompletionSource<WatchFolderHistoryItem>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        watchFolder.FileProcessed += (_, item) => completion.TrySetResult(item);
+        var vm = CreateViewModel(
+            settings,
+            new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(labelWarning))),
+            watchFolder,
+            pluginManager: pluginManager
+        );
+
+        try
+        {
+            vm.TryAutoStartWatchFolder();
+
+            var item = await completion.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.True(item.Success);
+            Assert.True(File.Exists(item.OutputPath));
+            Assert.Equal(kept, item.ShowsWarning);
+            Assert.Equal(labelWarning?.Text, item.ErrorMessage);
+            Assert.Equal(kept, File.Exists(sourcePath));
+        }
+        finally
+        {
+            await watchFolder.StopAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            await watchFolder.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task QueueItem_WithoutRequestedSpeakerLabels_SaysWhy()
+    {
+        var vm = CreateViewModel(processor: new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(SpeakerLabelWarning.Failed(null, "boom")))));
+
+        var item = await StartAndWaitForTerminalAsync(vm, "meeting.wav");
+
+        Assert.Equal(FileTranscriptionQueueItemStatus.Completed, item.Status);
+        Assert.EndsWith(" boom", item.StatusText);
+        // A UI-language switch rebuilds the text.
+        item.RefreshLocalizedText();
+        Assert.EndsWith(" boom", item.StatusText);
+    }
+
+    [Fact]
+    public async Task QueueItem_LanguageChange_TranslatesTheSpeakerLabelWarning()
+    {
+        var original = Loc.Instance.CurrentLanguage;
+        try
+        {
+            Loc.Instance.CurrentLanguage = "en";
+            SpeakerLabelWarning[] warnings =
+            [
+                SpeakerLabelWarning.Failed("FileTranscription.SpeakerLabelsNoTiming"),
+                new("FileTranscription.SpeakerLabelsPartial"),
+                SpeakerLabelWarning.Failed(null, "boom {0}"),
+            ];
+            var items = new List<FileTranscriptionQueueItemViewModel>();
+            foreach (var warning in warnings)
+            {
+                var vm = CreateViewModel(processor: new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(warning))));
+                items.Add(await StartAndWaitForTerminalAsync(vm, "meeting.wav"));
+            }
+
+            Assert.EndsWith(" No speaker labels: The engine didn't provide timestamps that match the full transcript.", items[0].StatusText);
+
+            Loc.Instance.CurrentLanguage = "de";
+            items.ForEach(item => item.RefreshLocalizedText());
+
+            Assert.EndsWith(
+                " Keine Sprecherkennzeichnung: Die Engine hat keine Zeitangaben geliefert, die zum vollständigen Transkript passen.",
+                items[0].StatusText
+            );
+            Assert.EndsWith(
+                " Einige Abschnitte haben keine Sprecherkennzeichnung, weil darin mehrere Personen sprechen.",
+                items[1].StatusText
+            );
+            // The provider's own error text has no translation.
+            Assert.EndsWith(" Keine Sprecherkennzeichnung: boom {0}", items[2].StatusText);
+        }
+        finally
+        {
+            Loc.Instance.CurrentLanguage = original;
+        }
+    }
+
+    private static FileTranscriptionProcessResult UnlabelledResult(SpeakerLabelWarning? labelWarning) =>
+        new(new TranscriptionResult { Text = "transcribed" }, "transcribed", labelWarning);
+
     [Fact]
     public async Task AutoStart_WhenDefaultSelectedEngineIsUnavailableButAnotherEngineExists_RetriesWithoutCallingProcessor()
     {
@@ -352,6 +464,33 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
             Assert.Null(settings.Current.WatchFolderPath);
             Assert.False(vm.IsWatchFolderRunning);
             Assert.Equal(Loc.Instance["FileTranscription.Stopped"], vm.WatchFolderStatusText);
+        }
+        finally
+        {
+            vm.StopWatchFolderCommand.Execute(null);
+        }
+    }
+
+    [Fact]
+    public void StartWatchFolder_AppliesBothTypedPaths()
+    {
+        var watchPath = Path.Join(_tempDir, "typed-watch-folder");
+        var outputPath = Path.Join(_tempDir, "typed-output-folder");
+        var settings = CreateSettingsWithWatchFolder(_tempDir, autoStart: false);
+        var vm = CreateViewModel(settings);
+        vm.WatchFolderPathInput = watchPath;
+        vm.WatchFolderOutputPathInput = outputPath;
+        Assert.Equal(_tempDir, settings.Current.WatchFolderPath);
+
+        try
+        {
+            vm.StartWatchFolderCommand.Execute(null);
+
+            Assert.True(vm.IsWatchFolderRunning);
+            Assert.Equal(watchPath, settings.Current.WatchFolderPath);
+            Assert.Equal(outputPath, settings.Current.WatchFolderOutputPath);
+            Assert.True(Directory.Exists(watchPath));
+            Assert.True(Directory.Exists(outputPath));
         }
         finally
         {

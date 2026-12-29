@@ -143,10 +143,16 @@ public sealed partial class DictationOrchestrator
     }
 
     /// <summary>Stops live audio at once; the teardown after the stop can take seconds to get there.</summary>
-    private void RevokeLiveStream()
+    private void RevokeLiveStream(DictationLiveTarget? onlyFor = null)
     {
         lock (_recordingSessionLock)
         {
+            // A newer recording keeps its stream when an older dictation is cancelled.
+            if (onlyFor is not null && !ReferenceEquals(onlyFor, _liveTarget))
+            {
+                return;
+            }
+
             _liveTarget?.Revoke();
             try
             {

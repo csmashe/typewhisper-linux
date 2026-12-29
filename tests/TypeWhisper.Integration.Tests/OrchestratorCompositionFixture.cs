@@ -39,7 +39,8 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         bool soundFeedbackEnabled = false,
         (string Process, string? Title)? focusedApp = null,
         IPostProcessingPipeline? pipeline = null,
-        string? focusedWindowId = null
+        string? focusedWindowId = null,
+        TimeSpan? microphoneCheckInterval = null
     )
     {
         IntegrationEnvironment.ResetApplicationState();
@@ -81,7 +82,7 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         ProcessRunner = new HeadlessProcessRunner();
         CueProcessRunner = new GatedCueProcessRunner();
         SystemAudio = new RecordingSystemAudio();
-        AudioBoundary = new RecordingAudioBoundary();
+        AudioBoundary = new RecordingAudioBoundary(microphoneCheckInterval);
         PlaybackBoundary = new RecordingPlaybackBoundary();
         DeviceWatcher = new HeadlessDefaultDeviceWatcher();
         SessionActivity = new HeadlessSessionActivityMonitor();
@@ -166,6 +167,8 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         Orchestrator.SessionCompleted += OnSessionCompleted;
         Orchestrator.TranscriptionCompleted += OnTranscriptionCompleted;
         Orchestrator.Initialize();
+        // Otherwise a slow startup reconcile can still see a test turn learning on and start the listener.
+        Provider.GetRequiredService<TargetAppCorrectionLearningService>().LastListenTask?.GetAwaiter().GetResult();
         ProcessRunner.Reset();
 
         Audio = Provider.GetRequiredService<AudioRecordingService>();

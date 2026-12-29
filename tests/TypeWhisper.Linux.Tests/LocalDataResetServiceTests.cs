@@ -525,6 +525,7 @@ public sealed class LocalDataResetServiceTests : IDisposable
         Write("PluginData/com.example/model/encoder.onnx", "model");
         Write("PluginData/loose.json", "loose");
         Write("Audio/dictation-1.wav", "audio");
+        Write("Audio/recording-1.wav.partial", "recording in progress");
         Write("Logs/settings.log", "log");
         Write("backups/gnome-keybindings-1.txt", "keybindings");
         Write("Models/ggml-base.bin", "model");
@@ -532,6 +533,7 @@ public sealed class LocalDataResetServiceTests : IDisposable
         Write("Plugins/com.example/manifest.json", "plugin");
         Write("Cli/typewhisper-cli", "cli");
         Write("Runtime/control.sock", "socket");
+        Write("HistorySearch/index.sqlite", "history text");
         Write("ManagedArtifacts/journal.json", "journal");
         Write("secret-protection.key", "key");
         Write("retired-provider-secrets.quarantine.json", "quarantine");

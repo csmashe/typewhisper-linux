@@ -63,7 +63,8 @@ public sealed class PluginHostServices : IPluginHostServices
         string? pluginDataRoot = null,
         string? secretProtectionKeyFilePath = null,
         IPluginProcessSupervisor? processes = null,
-        IPluginPcmPlaybackService? pcmPlayback = null
+        IPluginPcmPlaybackService? pcmPlayback = null,
+        bool isStartupActivation = false
     )
     {
         _pluginId = pluginId;
@@ -84,6 +85,7 @@ public sealed class PluginHostServices : IPluginHostServices
                         pluginId,
                         new ProcessRunner()
                     );
+        IsStartupActivation = isStartupActivation;
         PcmPlayback = pcmPlayback ?? UnavailablePluginPcmPlaybackService.Instance;
         var settingsFilePath = Path.Join(_pluginDataDirectory, "settings.json");
         _secretProtectionKeyFilePath = ResolveSecretProtectionKeyFilePath(
@@ -147,6 +149,7 @@ public sealed class PluginHostServices : IPluginHostServices
     public IPluginEventBus EventBus { get; }
     public IPluginProcessSupervisor Processes { get; }
     public IPluginPcmPlaybackService PcmPlayback { get; }
+    public bool IsStartupActivation { get; }
 
     // Local text models share the speech model's idle setting (0 = never).
     public TimeSpan? LocalModelIdleTimeout =>

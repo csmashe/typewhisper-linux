@@ -2,6 +2,9 @@ using System.Diagnostics;
 using System.Text.Json.Serialization;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
+using TypeWhisper.Linux.Services.Localization;
 
 namespace TypeWhisper.Linux.Services;
 
@@ -11,11 +14,44 @@ public enum RecorderState
     Recording,
     Paused,
     Saving,
+
+    /// <summary>The last recording could not be written. It is kept until it is saved or discarded.</summary>
+    Unsaved,
+}
+
+public enum RecorderSaveFailureKind
+{
+    NoPermission,
+    DiskFull,
+    Other,
+}
+
+public sealed record RecorderSaveFailure(RecorderSaveFailureKind Kind, string SystemMessage)
+{
+    private const int NoSpaceLeft = 28;
+    private const int QuotaExceeded = 122;
+
+    internal static RecorderSaveFailure From(Exception ex) => new(
+        ex switch
+        {
+            UnauthorizedAccessException => RecorderSaveFailureKind.NoPermission,
+            IOException { HResult: NoSpaceLeft or QuotaExceeded } => RecorderSaveFailureKind.DiskFull,
+            _ => RecorderSaveFailureKind.Other,
+        },
+        ex.Message
+    );
 }
 
 // Distinguishes "another owner holds the recorder" from a capture device fault, so
 // callers can absorb the conflict without swallowing real start failures.
-public sealed class RecorderBusyException(string message) : InvalidOperationException(message);
+public class RecorderBusyException(string message) : InvalidOperationException(message);
+
+/// <summary>The last recording still cannot be saved, and a new one would replace it.</summary>
+public sealed class RecorderUnsavedException(RecorderSaveFailure failure)
+    : RecorderBusyException("The last recording is not saved yet.")
+{
+    public RecorderSaveFailure Failure { get; } = failure;
+}
 
 public sealed record RecorderStopResult(string SessionId, string FilePath, byte[] Wav, TimeSpan Duration);
 public sealed record RecorderSavedEventArgs(RecorderStopResult Result, object? Initiator);
@@ -45,6 +81,8 @@ public sealed class RecorderService : IDisposable
     private readonly ISettingsService _settings;
     private readonly string _recordingDirectory;
     private readonly TimeProvider _timeProvider;
+    private readonly IProcessRunner? _notifications;
+    private readonly IErrorLogService? _errorLog;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Lock _snapshotLock = new();
     private readonly List<byte[]> _segments = [];
@@ -52,16 +90,27 @@ public sealed class RecorderService : IDisposable
     private readonly Queue<string> _sessionOrder = new();
     private AudioRecordingService.CaptureReservation? _reservation;
     private AudioRecordingService.AudioCaptureSession? _capture;
+    private RecorderPartialFile? _partialFile;
     private RecorderState _state;
     private string? _activeSessionId;
     private int _samples;
     private long _segmentStarted;
     private TimeSpan _finalizingSegment;
+    // The complete WAV of a recording that could not be written, and why.
+    private byte[]? _unsaved;
+    private RecorderSaveFailure? _saveFailure;
     private bool _whisperMode;
+    private MicrophoneLoss? _microphoneLoss;
     private bool _disposed;
+    private bool _closing;
 
-    public RecorderService(AudioRecordingService audio, ISettingsService settings)
-        : this(audio, settings, TypeWhisperEnvironment.AudioPath)
+    public RecorderService(
+        AudioRecordingService audio,
+        ISettingsService settings,
+        IProcessRunner notifications,
+        IErrorLogService errorLog
+    )
+        : this(audio, settings, TypeWhisperEnvironment.AudioPath, notifications: notifications, errorLog: errorLog)
     {
     }
 
@@ -69,13 +118,17 @@ public sealed class RecorderService : IDisposable
         AudioRecordingService audio,
         ISettingsService settings,
         string recordingDirectory,
-        TimeProvider? timeProvider = null
+        TimeProvider? timeProvider = null,
+        IProcessRunner? notifications = null,
+        IErrorLogService? errorLog = null
     )
     {
         _audio = audio;
         _settings = settings;
         _recordingDirectory = recordingDirectory;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _notifications = notifications;
+        _errorLog = errorLog;
     }
 
     public RecorderState State
@@ -100,6 +153,26 @@ public sealed class RecorderService : IDisposable
         }
     }
 
+    /// <summary>Why the paused recording stopped on its own; null after a normal pause.</summary>
+    public string? MicrophoneLostMessage
+    {
+        get
+        {
+            MicrophoneLoss? loss;
+            lock (_snapshotLock)
+            {
+                loss = _state == RecorderState.Paused ? _microphoneLoss : null;
+            }
+
+            return loss is null ? null : Describe(loss);
+        }
+    }
+
+    private static string Describe(MicrophoneLoss loss) =>
+        loss.Replacement is { } replacement
+            ? Loc.Instance.GetString("Recorder.StatusMicrophoneSwitched", replacement)
+            : Loc.Instance["Recorder.StatusMicrophoneLost"];
+
     public bool IsSessionActive => State is RecorderState.Recording or RecorderState.Paused;
 
     public TimeSpan ActiveDuration
@@ -109,6 +182,18 @@ public sealed class RecorderService : IDisposable
             lock (_snapshotLock)
             {
                 return DurationLocked();
+            }
+        }
+    }
+
+    /// <summary>Why the last attempt to save failed; null once the recording is saved or discarded.</summary>
+    public RecorderSaveFailure? SaveFailure
+    {
+        get
+        {
+            lock (_snapshotLock)
+            {
+                return _saveFailure;
             }
         }
     }
@@ -131,7 +216,24 @@ public sealed class RecorderService : IDisposable
 
         try
         {
+            if (State == RecorderState.Unsaved && !_closing)
+            {
+                try
+                {
+                    await SaveUnsavedLockedAsync(initiator: null).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    throw new RecorderUnsavedException(RecorderSaveFailure.From(ex));
+                }
+            }
+
             RequireState(RecorderState.Ready);
+            if (_closing)
+            {
+                throw new RecorderBusyException("TypeWhisper is closing.");
+            }
+
             var reservation = _audio.TryReserveCapture();
             if (reservation is null)
             {
@@ -153,7 +255,10 @@ public sealed class RecorderService : IDisposable
                 {
                     _reservation = reservation;
                     _capture = capture;
+                    _partialFile = new RecorderPartialFile(_audio, _recordingDirectory);
+                    _partialFile.BeginSegment(capture);
                     _segments.Clear();
+                    _microphoneLoss = null;
                     _samples = 0;
                     _segmentStarted = _timeProvider.GetTimestamp();
                     if (_sessions.Count == 100)
@@ -176,6 +281,7 @@ public sealed class RecorderService : IDisposable
                 }
             }
 
+            WatchMicrophone(resumedFrom: null);
             NotifyChanged();
             NotifyStarted(source);
             return true;
@@ -192,20 +298,83 @@ public sealed class RecorderService : IDisposable
         try
         {
             RequireState(RecorderState.Recording);
-            try
-            {
-                await FinishSegmentAsync(RecorderState.Paused, "paused").ConfigureAwait(false);
-            }
-            catch
-            {
-                // The segment's audio is lost; a resumable session would later save without it.
-                CompleteSession("failed", error: "Could not save recording");
-                throw;
-            }
+            await PauseWhileHoldingGateAsync().ConfigureAwait(false);
         }
         finally
         {
             _gate.Release();
+        }
+    }
+
+    private async Task PauseWhileHoldingGateAsync()
+    {
+        try
+        {
+            var capture = await FinishSegmentAsync(RecorderState.Paused, "paused").ConfigureAwait(false);
+            _partialFile?.EndSegment();
+            _audio.ReleaseCapturedAudio(capture);
+        }
+        catch (Exception ex)
+        {
+            // The segment is missing in memory; a resumable session could later save without it.
+            FailSave(ex);
+            throw;
+        }
+    }
+
+    private void WatchMicrophone(MicrophoneLoss? resumedFrom)
+    {
+        var capture = _capture!;
+        _audio.WatchMicrophone(
+            capture,
+            loss =>
+            {
+                if (loss is not null)
+                {
+                    _ = PauseAfterMicrophoneLossAsync(capture, loss);
+                }
+            },
+            resumedFrom
+        );
+    }
+
+    private async Task PauseAfterMicrophoneLossAsync(
+        AudioRecordingService.AudioCaptureSession capture,
+        MicrophoneLoss loss
+    )
+    {
+        try
+        {
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                lock (_snapshotLock)
+                {
+                    // The user paused or stopped first.
+                    if (_state != RecorderState.Recording || !ReferenceEquals(_capture, capture))
+                    {
+                        return;
+                    }
+
+                    _microphoneLoss = loss;
+                }
+
+                // Before the pause: writing a long segment can take a while.
+                if (_notifications is not null)
+                {
+                    _ = DesktopNotification.SendAsync(_notifications, "TypeWhisper", Describe(loss), "Recorder");
+                }
+
+                await PauseWhileHoldingGateAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.WriteLine($"[Recorder] Pausing after the microphone was lost failed: {ex.Message}");
         }
     }
 
@@ -222,12 +391,17 @@ public sealed class RecorderService : IDisposable
 
             var capture = _audio.TryStartRecording(_whisperMode, _reservation)
                 ?? throw new InvalidOperationException("Could not resume recording.");
+            MicrophoneLoss? resumedFrom;
             lock (_snapshotLock)
             {
                 _capture = capture;
                 _segmentStarted = _timeProvider.GetTimestamp();
+                resumedFrom = _microphoneLoss;
+                _microphoneLoss = null;
             }
 
+            _partialFile?.BeginSegment(capture);
+            WatchMicrophone(resumedFrom);
             SetState(RecorderState.Recording, "recording");
         }
         finally
@@ -246,63 +420,137 @@ public sealed class RecorderService : IDisposable
                 throw new RecorderBusyException("No recorder session is active.");
             }
 
-            RecorderStopResult result;
-            try
+            return await SaveSessionAsync(StopAndSaveAsync, initiator).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        async Task<(string FilePath, byte[] Wav)?> StopAndSaveAsync()
+        {
+            // AudioRecordingService releases the capture before it can throw, so a
+            // failed finalization must end the session, not stay Recording.
+            AudioRecordingService.AudioCaptureSession? capture = null;
+            if (State == RecorderState.Recording)
             {
-                // AudioRecordingService releases the capture before it can throw, so a
-                // failed finalization must fall into the cleanup below, not stay Recording.
-                if (State == RecorderState.Recording)
-                {
-                    await FinishSegmentAsync(RecorderState.Saving, "finalizing").ConfigureAwait(false);
-                }
-                else
-                {
-                    SetState(RecorderState.Saving, "finalizing");
-                }
-
-                var wav = await Task.Run(() => RecorderWavSegments.Combine(_segments)).ConfigureAwait(false);
-                if (wav.Length == 0)
-                {
-                    CompleteSession("failed", error: "No audio captured");
-                    return null;
-                }
-
-                var filePath = await Task.Run(() =>
-                    RecorderFileNamer.CommitRecording(_recordingDirectory, DateTime.Now, wav)
-                ).ConfigureAwait(false);
-                result = new RecorderStopResult(ActiveSessionId!, filePath, wav, ActiveDuration);
+                capture = await FinishSegmentAsync(RecorderState.Saving, "finalizing", buildWav: false)
+                    .ConfigureAwait(false);
             }
-            catch
+            else
             {
-                CompleteSession("failed", error: "Could not save recording");
-                throw;
+                SetState(RecorderState.Saving, "finalizing");
             }
 
-            CompleteSession("completed", result.FilePath);
-            if (RecordingSaved is not { } saved)
-            {
-                return result;
-            }
+            return await Task.Run(() => Save(capture)).ConfigureAwait(false);
+        }
+    }
 
-            foreach (var handler in saved.GetInvocationList().Cast<Action<RecorderSavedEventArgs>>())
-            {
-                try
-                {
-                    handler(new RecorderSavedEventArgs(result, initiator));
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    Trace.WriteLine($"[Recorder] Save observer failed: {ex}");
-                }
-            }
-
-            return result;
+    /// <summary>
+    ///     Tries again to save a recording that is <see cref="RecorderState.Unsaved" />.
+    ///     Throws <see cref="RecorderBusyException" /> when that is no longer the given session.
+    /// </summary>
+    public async Task<RecorderStopResult?> RetrySaveAsync(string sessionId, object? initiator = null)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            RequireUnsaved(sessionId);
+            return await SaveUnsavedLockedAsync(initiator).ConfigureAwait(false);
         }
         finally
         {
             _gate.Release();
         }
     }
+
+    /// <summary>
+    ///     Saves an <see cref="RecorderState.Unsaved" /> recording to a file the user chose, replacing it.
+    ///     The session tells a dialog that outlived its recording from one for the current recording.
+    /// </summary>
+    public async Task SaveUnsavedAsAsync(string sessionId, string filePath)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            RequireUnsaved(sessionId);
+            SetState(RecorderState.Saving, "finalizing");
+            try
+            {
+                await Task.Run(() =>
+                {
+                    try
+                    {
+                        AtomicFileWrite.WriteAllBytes(filePath, _unsaved!);
+                    }
+                    catch (AtomicFileWriteIndeterminateCommitException)
+                    {
+                        // The file is there.
+                    }
+
+                    _partialFile?.Delete();
+                }).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                FailSave(ex);
+                throw;
+            }
+
+            CompleteSession("completed", filePath);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    ///     Gives up an <see cref="RecorderState.Unsaved" /> recording. Only for an explicit user request.
+    ///     Throws and keeps it when the next start would still recover it.
+    /// </summary>
+    public async Task DiscardUnsavedAsync(string sessionId)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            RequireUnsaved(sessionId);
+            _partialFile?.Discard();
+            CompleteSession("failed", error: "Could not save recording; discarded");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>Saves an active or unsaved recording and refuses new ones, for when the app closes.</summary>
+    public async Task CloseAsync()
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        _closing = true;
+        _gate.Release();
+
+        try
+        {
+            if (IsSessionActive)
+            {
+                await StopAsync().ConfigureAwait(false);
+            }
+            else if (State == RecorderState.Unsaved)
+            {
+                await RetrySaveAsync(ActiveSessionId!).ConfigureAwait(false);
+            }
+        }
+        catch (RecorderBusyException)
+        {
+            // Another stop came first, and this one waited until it had saved the recording.
+        }
+    }
+
+    /// <summary>Saves the recordings an earlier run was closed or crashed in the middle of.</summary>
+    internal IReadOnlyList<RecoveredRecording> RecoverInterrupted() =>
+        RecorderPartialFile.RecoverAll(_recordingDirectory);
 
     public bool TryGetSession(string id, out RecorderSessionSnapshot snapshot)
     {
@@ -342,7 +590,7 @@ public sealed class RecorderService : IDisposable
         {
             try
             {
-                _audio.StopRecording(capture);
+                _audio.StopRecording(capture, buildWav: false);
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
@@ -350,10 +598,173 @@ public sealed class RecorderService : IDisposable
             }
         }
 
+        _partialFile?.Dispose();
         _gate.Dispose();
     }
 
-    private async Task FinishSegmentAsync(RecorderState nextState, string status)
+    // Null when there is no audio. Memory is only needed when the partial file could not be written.
+    private (string FilePath, byte[] Wav)? Save(AudioRecordingService.AudioCaptureSession? unfinishedSegment)
+    {
+        _partialFile?.EndSegment();
+        if (_partialFile?.TrySave() is { } saved)
+        {
+            lock (_snapshotLock)
+            {
+                _samples = RecorderWavSegments.SampleCount(saved.Wav);
+                _finalizingSegment = TimeSpan.Zero;
+            }
+
+            return saved;
+        }
+
+        if (unfinishedSegment is not null)
+        {
+            AddSegment(_audio.BuildCapturedWav(unfinishedSegment));
+        }
+
+        var wav = RecorderWavSegments.Combine(_segments);
+        if (wav.Length == 0)
+        {
+            _partialFile?.Delete();
+            return null;
+        }
+
+        // From here on the only copy in memory, also for later attempts.
+        _unsaved = wav;
+        if (unfinishedSegment is not null)
+        {
+            _audio.ReleaseCapturedAudio(unfinishedSegment);
+        }
+
+        lock (_snapshotLock)
+        {
+            _segments.Clear();
+        }
+
+        return (SaveFromMemory(wav), wav);
+    }
+
+    private string SaveFromMemory(byte[] wav)
+    {
+        var filePath = _partialFile?.TrySave(wav);
+        if (filePath is null)
+        {
+            try
+            {
+                filePath = RecorderFileNamer.CommitRecording(_recordingDirectory, DateTime.Now, wav);
+            }
+            catch (AtomicFileWriteIndeterminateCommitException ex)
+            {
+                filePath = ex.PublishedPath;
+            }
+        }
+
+        _partialFile?.Delete();
+        return filePath;
+    }
+
+    private Task<RecorderStopResult?> SaveUnsavedLockedAsync(object? initiator)
+    {
+        SetState(RecorderState.Saving, "finalizing");
+        var wav = _unsaved!;
+        return SaveSessionAsync(
+            () => Task.Run<(string FilePath, byte[] Wav)?>(() => (SaveFromMemory(wav), wav)),
+            initiator
+        );
+    }
+
+    private async Task<RecorderStopResult?> SaveSessionAsync(
+        Func<Task<(string FilePath, byte[] Wav)?>> save,
+        object? initiator
+    )
+    {
+        RecorderStopResult result;
+        try
+        {
+            if (await save().ConfigureAwait(false) is not var (filePath, wav))
+            {
+                CompleteSession("failed", error: "No audio captured");
+                return null;
+            }
+
+            result = new RecorderStopResult(ActiveSessionId!, filePath, wav, ActiveDuration);
+        }
+        catch (Exception ex)
+        {
+            FailSave(ex);
+            throw;
+        }
+
+        CompleteSession("completed", result.FilePath);
+        if (RecordingSaved is not { } saved)
+        {
+            return result;
+        }
+
+        foreach (var handler in saved.GetInvocationList().Cast<Action<RecorderSavedEventArgs>>())
+        {
+            try
+            {
+                handler(new RecorderSavedEventArgs(result, initiator));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.WriteLine($"[Recorder] Save observer failed: {ex}");
+            }
+        }
+
+        return result;
+    }
+
+    // Keeps the recording when all of it is in memory; otherwise the partial file is all there is.
+    private void FailSave(Exception ex)
+    {
+        var failure = RecorderSaveFailure.From(ex);
+        if (_unsaved is null)
+        {
+            CompleteSession("failed", error: "Could not save recording");
+        }
+        else
+        {
+            lock (_snapshotLock)
+            {
+                _reservation?.Dispose();
+                _reservation = null;
+                _saveFailure = failure;
+                _state = RecorderState.Unsaved;
+                UpdateSessionLocked("failed", error: "Could not save recording");
+            }
+
+            NotifyChanged();
+        }
+
+        // No message: it can hold a path the user chose.
+        var error = $"Could not save a recording: {failure.Kind} ({ex.GetType().Name}, 0x{ex.HResult:X})";
+        Trace.WriteLine($"[Recorder] {error}");
+        _errorLog?.AddEntry(error, ErrorCategory.Recording);
+    }
+
+    private void AddSegment(byte[] wav)
+    {
+        lock (_snapshotLock)
+        {
+            if (wav.Length != 0)
+            {
+                var segment = RecorderWavSegments.Clamp(wav, RecorderWavSegments.MaximumSamples - _samples);
+                _segments.Add(segment);
+                _samples += RecorderWavSegments.SampleCount(segment);
+            }
+
+            _finalizingSegment = TimeSpan.Zero;
+        }
+    }
+
+    // With buildWav false, the caller has to save the returned capture before another one starts.
+    private async Task<AudioRecordingService.AudioCaptureSession> FinishSegmentAsync(
+        RecorderState nextState,
+        string status,
+        bool buildWav = true
+    )
     {
         // Materializing a long segment's WAV can take tens of seconds; publish the transition now,
         // with the elapsed time frozen, so status does not keep reporting a growing recording.
@@ -371,7 +782,7 @@ public sealed class RecorderService : IDisposable
         byte[] wav;
         try
         {
-            wav = await _audio.StopRecordingAsync(capture, CancellationToken.None).ConfigureAwait(false);
+            wav = await _audio.StopRecordingAsync(capture, buildWav, CancellationToken.None).ConfigureAwait(false);
         }
         catch
         {
@@ -384,21 +795,26 @@ public sealed class RecorderService : IDisposable
             throw;
         }
 
-        lock (_snapshotLock)
+        if (!buildWav)
         {
-            if (wav.Length != 0)
+            // The frozen time stays until the length is known.
+            lock (_snapshotLock)
             {
-                var segment = RecorderWavSegments.Clamp(wav, RecorderWavSegments.MaximumSamples - _samples);
-                _segments.Add(segment);
-                _samples += RecorderWavSegments.SampleCount(segment);
+                _capture = null;
             }
 
+            return capture;
+        }
+
+        AddSegment(wav);
+        lock (_snapshotLock)
+        {
             _capture = null;
-            _finalizingSegment = TimeSpan.Zero;
             UpdateSessionLocked(status);
         }
 
         NotifyChanged();
+        return capture;
     }
 
     private TimeSpan DurationLocked() =>
@@ -419,6 +835,15 @@ public sealed class RecorderService : IDisposable
         }
     }
 
+    private void RequireUnsaved(string sessionId)
+    {
+        RequireState(RecorderState.Unsaved);
+        if (ActiveSessionId != sessionId)
+        {
+            throw new RecorderBusyException("Another recording is unsaved now.");
+        }
+    }
+
     private void SetState(RecorderState state, string status)
     {
         lock (_snapshotLock)
@@ -432,12 +857,18 @@ public sealed class RecorderService : IDisposable
 
     private void CompleteSession(string status, string? outputFile = null, string? error = null)
     {
+        // Still there only when stopping the microphone failed; the next start recovers it.
+        _partialFile?.EndSegment();
+        _partialFile?.Dispose();
+        _partialFile = null;
         lock (_snapshotLock)
         {
             _reservation?.Dispose();
             _reservation = null;
             _capture = null;
             _segments.Clear();
+            _unsaved = null;
+            _saveFailure = null;
             _state = RecorderState.Ready;
             UpdateSessionLocked(status, outputFile, error);
         }

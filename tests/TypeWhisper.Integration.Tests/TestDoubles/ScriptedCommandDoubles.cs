@@ -27,6 +27,10 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
 
     internal Action? BeforeBatchResponse { get; set; }
 
+    internal Func<CancellationToken, Task>? BeforeDelta { get; set; }
+    internal Func<Task>? BeforeBatchResult { get; set; }
+    internal Func<Task>? OnStreamDisposed { get; set; }
+
     internal int StreamCalls => Volatile.Read(ref _streamCalls);
     internal int BatchCalls => Volatile.Read(ref _batchCalls);
     internal Exception? Failure { get; set; }
@@ -36,7 +40,7 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
         _streams.Enqueue(deltas);
     }
 
-    public Task<string> ProcessAsync(
+    public async Task<string> ProcessAsync(
         string systemPrompt,
         string userText,
         string model,
@@ -48,9 +52,9 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
         BeforeBatchResponse?.Invoke();
         if (Failure is { } failure)
             throw failure;
-        return Task.FromResult(
-            _streams.TryDequeue(out var deltas) ? string.Concat(deltas) : string.Empty
-        );
+        if (BeforeBatchResult is { } beforeBatchResult)
+            await beforeBatchResult();
+        return _streams.TryDequeue(out var deltas) ? string.Concat(deltas) : string.Empty;
     }
 
     public async IAsyncEnumerable<string> ProcessStreamingAsync(
@@ -69,13 +73,23 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
             throw new InvalidOperationException("No scripted LLM stream remains.");
         }
 
-        foreach (var delta in deltas)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            // Yield so the consumer really resumes between deltas rather than draining a
-            // synchronous iterator in one pass.
-            await Task.Yield();
-            yield return delta;
+            foreach (var delta in deltas)
+            {
+                ct.ThrowIfCancellationRequested();
+                // Yield so the consumer really resumes between deltas rather than draining a
+                // synchronous iterator in one pass.
+                await Task.Yield();
+                if (BeforeDelta is { } beforeDelta)
+                    await beforeDelta(ct);
+                yield return delta;
+            }
+        }
+        finally
+        {
+            if (OnStreamDisposed is { } onStreamDisposed)
+                await onStreamDisposed();
         }
     }
 }
@@ -96,6 +110,8 @@ internal sealed class ScriptedActiveWindowProvider : IActiveWindowProvider
         _snapshot = new ActiveWindowSnapshot(processName, title, windowId, null, Name);
     }
 
+    internal Action? OnQuery { get; set; }
+
     public string Name => "integration-scripted";
 
     public bool IsApplicable()
@@ -109,6 +125,7 @@ internal sealed class ScriptedActiveWindowProvider : IActiveWindowProvider
     public async Task<ActiveWindowSnapshot?> TryGetActiveWindowAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        OnQuery?.Invoke();
         if (Gate is { } gate)
         {
             await gate.WaitAsync(ct).ConfigureAwait(false);

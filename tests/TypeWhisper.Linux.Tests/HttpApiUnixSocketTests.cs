@@ -11,6 +11,7 @@ using Moq;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Localization;
@@ -133,6 +134,54 @@ public sealed class HttpApiUnixSocketTests
         using var again = await client.PostAsync("/v1/recorder/stop", null);
         Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
     }
+
+#pragma warning disable CA1416 // TypeWhisper.Linux is a Linux-only assembly.
+    [Fact]
+    public async Task RecorderSaveFailure_IsExplainedAndBlocksStartUntilItIsSaved()
+    {
+        using var fixture = new ApiFixture();
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var start = await client.PostAsync("/v1/recorder/start", null);
+        using var started = JsonDocument.Parse(await start.Content.ReadAsStringAsync());
+        var id = started.RootElement.GetProperty("id").GetString();
+        fixture.Audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+        File.SetUnixFileMode(fixture.RecordingDirectory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            using var stop = await client.PostAsync("/v1/recorder/stop", null);
+            Assert.Equal(HttpStatusCode.InternalServerError, stop.StatusCode);
+            using var stopped = JsonDocument.Parse(await stop.Content.ReadAsStringAsync());
+            Assert.Equal("Failed to save recording", stopped.RootElement.GetProperty("error").GetString());
+            Assert.Equal("failed", stopped.RootElement.GetProperty("status").GetString());
+            Assert.Equal("no_permission", stopped.RootElement.GetProperty("reason").GetString());
+
+            using var status = JsonDocument.Parse(await client.GetStringAsync("/v1/recorder/status"));
+            Assert.False(status.RootElement.GetProperty("recording").GetBoolean());
+            Assert.Equal("idle", status.RootElement.GetProperty("state").GetString());
+            Assert.True(status.RootElement.GetProperty("unsaved_recording").GetBoolean());
+
+            using var refused = await client.PostAsync("/v1/recorder/start", null);
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            Assert.Contains("could not be saved", await refused.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.SetUnixFileMode(
+                fixture.RecordingDirectory,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            );
+        }
+
+        using var next = await client.PostAsync("/v1/recorder/start", null);
+        Assert.Equal(HttpStatusCode.OK, next.StatusCode);
+        using var session = JsonDocument.Parse(await client.GetStringAsync($"/v1/recorder/session?id={id}"));
+        Assert.Equal("completed", session.RootElement.GetProperty("status").GetString());
+        Assert.True(File.Exists(session.RootElement.GetProperty("output_file").GetString()));
+        using var active = JsonDocument.Parse(await client.GetStringAsync("/v1/recorder/status"));
+        Assert.False(active.RootElement.GetProperty("unsaved_recording").GetBoolean());
+    }
+#pragma warning restore CA1416
 
     [Theory]
     [InlineData("", HttpStatusCode.BadRequest)]
@@ -1090,6 +1139,8 @@ public sealed class HttpApiUnixSocketTests
             Assert.Contains(route.Path, html);
             Assert.Contains(route.Description, html);
         }
+        Assert.DoesNotContain("{{", html);
+        Assert.DoesNotContain("queue is full", html);
         Assert.Contains("typewhisper-cli models", html);
         Assert.Contains("typewhisper-cli transcribe &lt;file&gt;", html);
         Assert.DoesNotContain("typewhisper models", html);
@@ -2479,47 +2530,112 @@ public sealed class HttpApiUnixSocketTests
     }
 
     [Fact]
-    public async Task ThirdConcurrentRequestGetsPinned429Response()
+    public async Task TwoRunningTranscriptions_RefuseMoreWorkButNotStopsOrReads()
     {
-        using var entered = new CountdownEvent(HttpApiService.MaxConcurrentRequests);
-        using var release = new ManualResetEventSlim();
-        var history = new Mock<IHistoryService>();
-        history
-            .Setup(service => service.SearchWithStatus(""))
-            // ReSharper disable AccessToDisposedClosure -- the finally block awaits both in-flight requests, so the callback is done before these leave scope.
-            .Returns(() =>
-            {
-                entered.Signal();
-                release.Wait(TimeSpan.FromSeconds(5));
-                return ([], null);
-            });
-        // ReSharper restore AccessToDisposedClosure
-
-        using var fixture = new ApiFixture(history: history);
+        var engine = new ParkedTranscriptionEngine();
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.GetEnabledTerms()).Returns([]);
+        dictionary.Setup(service => service.GetCorrections()).Returns([]);
+        using var fixture = new ApiFixture(
+            transcriptionEngine: engine,
+            dictionary: dictionary.Object,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
         fixture.Start();
-        using var client = fixture.CreateTcpClient(withBearer: true);
-        var first = client.GetAsync("/v1/history");
-        var second = client.GetAsync("/v1/history");
+        using var tcp = fixture.CreateTcpClient(withBearer: true);
+        using var unix = fixture.CreateUnixClient(withBearer: true);
+        using var anonymous = fixture.CreateTcpClient(withBearer: false);
+        // No timeout: a timed-out request would free its place mid-test.
+        using var parkedTcp = fixture.CreateTcpClient(withBearer: true, Timeout.InfiniteTimeSpan);
+        using var parkedUnix = fixture.CreateUnixClient(withBearer: true, Timeout.InfiniteTimeSpan);
+        using var disconnect = new CancellationTokenSource();
+        // ReSharper disable MethodSupportsCancellation -- the token stands for the two parked clients going away; nothing else may be cancelled by it.
+        // One runs in the engine; the other waits for the transcription lease and holds its place too.
+        var running = new[] { Transcribe(parkedTcp, disconnect.Token), Transcribe(parkedUnix, disconnect.Token) };
+        await engine.Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(async () => await StatusOfAsync(tcp, "PUT", "/v1/dictionary/terms") == 429);
 
-        try
+        foreach (var client in new[] { tcp, unix })
         {
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
-            using var third = await client.GetAsync("/v1/status");
-            var body = await third.Content.ReadAsStringAsync();
-
-            Assert.Equal(HttpStatusCode.TooManyRequests, third.StatusCode);
-            Assert.Equal("1", third.Headers.RetryAfter?.ToString());
-            using var json = JsonDocument.Parse(body);
-            Assert.Equal(
-                "Too many concurrent requests",
-                json.RootElement.GetProperty("error").GetString()
-            );
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/v1/status"));
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/v1/recorder/status"));
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/v1/dictionary/terms"));
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/docs"));
+            // Reached the handler, which has no recorder session to stop.
+            Assert.Equal(409, await StatusOfAsync(client, "POST", "/v1/recorder/stop"));
+            foreach (var (method, path) in new[]
+                     {
+                         ("POST", "/v1/transcribe"), ("POST", "/v1/transcribe/local-file"),
+                         ("POST", "/v1/models/load"), ("POST", "/v1/models/unload"), ("DELETE", "/v1/models"),
+                         ("POST", "/v1/text/process"), ("PUT", "/v1/dictionary/terms"),
+                         ("PUT", "/v1/browser/context"), ("GET", "/v1/nope"), ("PUT", "/v1/status"),
+                     })
+            {
+                Assert.Equal(429, await StatusOfAsync(client, method, path));
+            }
         }
-        finally
+
+        Assert.Equal(200, await StatusOfAsync(anonymous, "GET", "/docs"));
+        Assert.Equal(401, await StatusOfAsync(anonymous, "GET", "/v1/status"));
+        Assert.Equal(401, await StatusOfAsync(anonymous, "POST", "/v1/transcribe"));
+
+        using (var refused = await tcp.PostAsync("/v1/transcribe", new ByteArrayContent([1, 2, 3])))
         {
-            release.Set();
-            using var firstResponse = await first;
-            using var secondResponse = await second;
+            Assert.Equal("1", refused.Headers.RetryAfter?.ToString());
+            using var json = JsonDocument.Parse(await refused.Content.ReadAsStringAsync());
+            Assert.Equal("Too many concurrent requests", json.RootElement.GetProperty("error").GetString());
+        }
+
+        // Both clients go away, which must free both places.
+        await disconnect.CancelAsync();
+        foreach (var request in running)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+        }
+
+        await WaitUntilAsync(async () => await StatusOfAsync(tcp, "GET", "/v1/nope") == 404);
+        return;
+
+        static Task<HttpResponseMessage> Transcribe(HttpClient client, CancellationToken ct) =>
+            client.PostAsync("/v1/transcribe", new ByteArrayContent([1, 2, 3]), ct);
+
+        static async Task<int> StatusOfAsync(HttpClient client, string method, string path)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), path);
+            using var response = await client.SendAsync(request);
+            return (int)response.StatusCode;
+        }
+
+        static async Task WaitUntilAsync(Func<Task<bool>> condition)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (!await condition())
+            {
+                Assert.True(DateTime.UtcNow < deadline, "The condition was not met in time.");
+                await Task.Delay(20);
+            }
+        }
+        // ReSharper restore MethodSupportsCancellation
+    }
+
+    private sealed class ParkedTranscriptionEngine : ITranscriptionEngineRole
+    {
+        public string PluginId => "test-parked";
+        public string ProviderId => "test-parked";
+        public string ProviderDisplayName => "Test parked";
+        public bool IsConfigured => true;
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("test", "Test")];
+        public string SelectedModelId => "test";
+        public bool SupportsTranslation => false;
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void SelectModel(string modelId) { }
+        public async Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct)
+        {
+            Entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException("Only cancellation ends this transcription.");
         }
     }
 
@@ -3323,6 +3439,57 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal("ok", record.GetProperty("id").GetString());
     }
 
+    [Fact]
+    public async Task HistorySearch_ListsRankedMatchesFirstThenPlainMatches()
+    {
+        TranscriptionRecord[] records =
+        [
+            Record("mention", "The report mentions the budget once among many other words about rain and wind."),
+            Record("app", "nothing here", "Budget Planner"),
+            Record("focus", "Budget, budget, budget."),
+        ];
+        var history = new Mock<IHistoryService>();
+        history.SetupGet(service => service.Records).Returns(records);
+        history.Setup(service => service.SearchWithStatus("")).Returns((records, null));
+        var directory = TestPaths.CreateTempDirectory("TypeWhisper.HistorySearchApi");
+        using var index = new HistorySearchIndex(Path.Join(directory, HistorySearchIndex.DirectoryName));
+        index.Upsert([.. records.Select(HistorySearchRecord.From).OfType<HistorySearchRecord>()]);
+        // On, without a pass during the test: the index above is what it searches.
+        var indexer = new HistorySearchIndexer(history.Object, index, (_, _) => { }, startupDelay: TimeSpan.FromHours(1));
+        indexer.Start();
+        try
+        {
+            using var fixture = new ApiFixture(
+                history: history,
+                historySearch: new HistorySearchService(index, indexer, (_, _) => { })
+            );
+            fixture.Start();
+            using var client = fixture.CreateTcpClient(withBearer: true);
+
+            using var response = await client.GetAsync("/v1/history?q=budget");
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(3, json.RootElement.GetProperty("total").GetInt32());
+            Assert.Equal(
+                ["focus", "mention", "app"],
+                json.RootElement.GetProperty("records").EnumerateArray().Select(record => record.GetProperty("id").GetString())
+            );
+        }
+        finally
+        {
+            await indexer.StopAsync();
+            TestPaths.DeleteDirectory(directory);
+        }
+
+        return;
+
+        static TranscriptionRecord Record(string id, string text, string? app = null) => new()
+        {
+            Id = id, Timestamp = DateTime.UtcNow, RawText = text, FinalText = text, AppName = app,
+        };
+    }
+
     private sealed class ApiFixture : IDisposable
     {
         private readonly string? _originalConfigHome =
@@ -3346,7 +3513,8 @@ public sealed class HttpApiUnixSocketTests
             IReadOnlyList<ITranscriptionEngineRole>? transcriptionEngines = null,
             bool vocabularyBoostingEnabled = false,
             IActiveWindowService? activeWindow = null,
-            BrowserExtensionContextStore? browserContext = null
+            BrowserExtensionContextStore? browserContext = null,
+            HistorySearchService? historySearch = null
         )
         {
             Port = GetFreeTcpPort();
@@ -3436,12 +3604,15 @@ public sealed class HttpApiUnixSocketTests
                 SocketPath,
                 validateUnixPeer,
                 activeWindow,
-                browserContext
+                browserContext,
+                historySearch
             );
         }
 
         internal AudioRecordingService Audio { get; }
         internal RecorderService Recorder { get; }
+        // ReSharper disable once ConvertToAutoPropertyWhenPossible -- the field is the fixture's whole folder; this names one use of it.
+        internal string RecordingDirectory => _tempDirectory;
 
         internal ModelManagerService Models { get; }
 
@@ -3527,18 +3698,18 @@ public sealed class HttpApiUnixSocketTests
             return Service.ApplySettingsInBackground();
         }
 
-        internal HttpClient CreateTcpClient(bool withBearer)
+        internal HttpClient CreateTcpClient(bool withBearer, TimeSpan? timeout = null)
         {
             var client = new HttpClient
             {
                 BaseAddress = new Uri($"http://localhost:{Port}"),
-                Timeout = TimeSpan.FromSeconds(3),
+                Timeout = timeout ?? TimeSpan.FromSeconds(3),
             };
             AddBearer(client, withBearer);
             return client;
         }
 
-        internal HttpClient CreateUnixClient(bool withBearer)
+        internal HttpClient CreateUnixClient(bool withBearer, TimeSpan? timeout = null)
         {
             var handler = new SocketsHttpHandler
             {
@@ -3568,7 +3739,7 @@ public sealed class HttpApiUnixSocketTests
             var client = new HttpClient(handler)
             {
                 BaseAddress = new Uri("http://localhost"),
-                Timeout = TimeSpan.FromSeconds(3),
+                Timeout = timeout ?? TimeSpan.FromSeconds(3),
             };
             AddBearer(client, withBearer);
             return client;

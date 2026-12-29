@@ -427,16 +427,27 @@
                     <Border Grid.Row="2"
                             Classes="row">
                         <Grid ColumnDefinitions="Auto,*"
+                              RowDefinitions="Auto,Auto"
                               ColumnSpacing="12">
-                            <Button Grid.Column="0"
+                            <Button Grid.Row="0"
+                                    Grid.Column="0"
                                     Content="{loc:Str Common.Refresh}"
                                     Command="{Binding RefreshDevicesCommand}" />
-                            <ProgressBar Grid.Column="1"
+                            <ProgressBar Grid.Row="0"
+                                         Grid.Column="1"
                                          Minimum="0"
                                          Maximum="1"
                                          Value="{Binding PreviewLevel}"
                                          Height="8"
                                          VerticalAlignment="Center" />
+                            <TextBlock Grid.Row="1"
+                                       Grid.Column="0"
+                                       Grid.ColumnSpan="2"
+                                       Margin="0,8,0,0"
+                                       Text="{Binding MicrophoneStatus}"
+                                       IsVisible="{Binding IsMicrophoneUnavailable}"
+                                       AutomationProperties.LiveSetting="Polite"
+                                       TextWrapping="Wrap" />
                         </Grid>
                     </Border>
 
