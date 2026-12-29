@@ -175,8 +175,18 @@ public sealed partial class DictationOrchestrator
             _spokenFormattingResolver, engineProviderId, engineModelId, languageHints, postProcessingLanguage,
             translate && engineSupportsTranslation, _settings.Current.SpokenFormattingStrategy);
 
+        // The text API also works without an engine, so it can have a requested
+        // language but no engine-specific formatting profile.
+        var automaticLanguage = string.IsNullOrWhiteSpace(engineProviderId)
+            ? SpokenFormattingLanguageNormalizer.Normalize(postProcessingLanguage)
+            : spokenStrategy.LanguageCode;
+
         return new PipelineOptions
         {
+            AutomaticSpokenFormatter = spokenStrategy.Strategy == SpokenFormattingStrategy.Automatic
+                && automaticLanguage is not null and not "en"
+                    ? (text, category) => _spokenFormatting.NormalizeAutomatic(text, automaticLanguage, category)
+                    : null,
             NormalizeSpokenLineBreaks = spokenStrategy.Strategy != SpokenFormattingStrategy.NativeOnly,
             NormalizeSpokenPunctuation = spokenStrategy.Strategy != SpokenFormattingStrategy.NativeOnly,
             SpokenFormatter = CreateSpokenFormatter(_spokenFormatting, spokenStrategy),
