@@ -11,6 +11,7 @@ using Moq;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Localization;
@@ -622,6 +623,78 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(0, engine.UnloadCount);
     }
 
+    [Fact]
+    public async Task ModelLoadWithAFormerModelIdLoadsTheCurrentModel()
+    {
+        var engine = new DownloadableTranscriptionEngine();
+        using var fixture = new ApiFixture(transcriptionEngine: engine);
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var content = new StringContent("""{"engine":"downloadable","model":"other-retired"}""", Encoding.UTF8, "application/json");
+
+        using var response = await client.PostAsync("/v1/models/load", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("other", json.RootElement.GetProperty("model").GetString());
+        Assert.Equal(ModelManagerService.GetPluginModelId(engine.PluginId, "other"), fixture.Models.ActiveModelId);
+    }
+
+    [Theory]
+    [InlineData(null, "other-retired", "plugin:test.downloadable:other")]
+    [InlineData(null, "plugin:test.downloadable:other-retired", "plugin:test.downloadable:other")]
+    [InlineData("downloadable", "other-retired", "plugin:test.downloadable:other")]
+    // A provider that offers the ID now wins over one that lists it as former.
+    [InlineData(null, "shared-id", "plugin:test-shared:shared-id")]
+    public void RequestedFormerModelIdsResolveToTheCurrentModel(string? engine, string model, string expected)
+    {
+        using var fixture = new ApiFixture(
+            transcriptionEngines: [new DownloadableTranscriptionEngine(), new SharedIdTranscriptionEngine()]);
+
+        Assert.Equal(expected, fixture.Service.ResolveRequestedModelId(engine, model));
+    }
+
+    [Fact]
+    public async Task ARetiredGlobalSelectionCountsAsItsCurrentModel()
+    {
+        var engine = new DownloadableTranscriptionEngine();
+        using var fixture = new ApiFixture(transcriptionEngine: engine);
+        fixture.Settings.Object.Update(settings => settings with
+        {
+            SelectedModelId = ModelManagerService.GetPluginModelId(engine.PluginId, "other-retired"),
+        });
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+
+        Assert.Equal(
+            ModelManagerService.GetPluginModelId(engine.PluginId, "other"),
+            fixture.Service.ResolveRequestedModelId(null, null)
+        );
+        using var list = JsonDocument.Parse(await client.GetStringAsync("/v1/models"));
+        Assert.True(list.RootElement.GetProperty("models").EnumerateArray()
+            .Single(model => model.GetProperty("id").GetString() == "other").GetProperty("selected").GetBoolean());
+        using var response = await client.DeleteAsync("/v1/models?engine=downloadable&model=other");
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Equal(0, engine.DeleteCount);
+    }
+
+    private sealed class SharedIdTranscriptionEngine : ITranscriptionEngineRole
+    {
+        public string PluginId => "test-shared";
+        public string ProviderId => "test-shared";
+        public string ProviderDisplayName => "Test shared";
+        public bool IsConfigured => true;
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("shared-id", "Shared")];
+        public string SelectedModelId => "shared-id";
+        public bool SupportsTranslation => false;
+
+        public void SelectModel(string modelId) { }
+
+        public Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct) =>
+            Task.FromResult(new PluginTranscriptionResult("shared", "en", 1));
+    }
+
     [Theory]
     [InlineData("?engine=downloadable&model=test", true, HttpStatusCode.Conflict, "The selected model cannot be deleted")]
     [InlineData("?engine=downloadable&model=other", false, HttpStatusCode.NotFound, "Downloaded model not found")]
@@ -730,7 +803,8 @@ public sealed class HttpApiUnixSocketTests
         public string ProviderId => "downloadable";
         public string ProviderDisplayName => "Downloadable";
         public bool IsConfigured => true;
-        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("test", "Test"), new("other", "Other")];
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels =>
+            [new("test", "Test"), new("other", "Other") { FormerIds = ["other-retired", "shared-id"] }];
         public string SelectedModelId => "test";
         public bool SupportsTranslation => false;
         public bool SupportsModelDownload => true;
@@ -832,6 +906,64 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(
             "Translation did not preserve the subtitle segments. Retry with another LLM model.",
             json.RootElement.GetProperty("error").GetString());
+    }
+
+    [Theory]
+    [InlineData("srt")]
+    [InlineData("vtt")]
+    [InlineData("verbose_json")]
+    public async Task UntranslatableSegmentKeepsItsTextAndIsReported(string format)
+    {
+        var translation = CreateFailingTranslationMock("Hallo", null);
+        using var fixture = CreateSegmentFixture(translation.Object);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, format, "de");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("Hallo", body);
+        Assert.Contains("World", body);
+        Assert.Equal("1", Assert.Single(response.Headers.GetValues("X-Untranslated-Segments")));
+        if (format == "verbose_json")
+        {
+            using var json = JsonDocument.Parse(body);
+            Assert.Equal("Hallo World", json.RootElement.GetProperty("text").GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData("srt")]
+    [InlineData("vtt")]
+    [InlineData("verbose_json")]
+    [InlineData("json")]
+    [InlineData("text")]
+    public async Task NothingTranslatedIsAnError(string format)
+    {
+        var translation = CreateFailingTranslationMock(null, null);
+        using var fixture = CreateSegmentFixture(translation.Object);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, format, "de");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
+        Assert.Contains("could not translate", await response.Content.ReadAsStringAsync());
+    }
+
+    private static Mock<ITranslationService> CreateFailingTranslationMock(params string?[] segments)
+    {
+        var translation = new Mock<ITranslationService>(MockBehavior.Strict);
+        translation.Setup(service => service.TranslateAsync(
+                "Hello World", "en", "de", null, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new UnusableTranslationException("en", "de"));
+        translation.Setup(service => service.TranslateSegmentsAsync(
+                It.IsAny<IReadOnlyList<string>>(), "en", "de", null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(segments);
+        return translation;
     }
 
     [Fact]
@@ -959,6 +1091,8 @@ public sealed class HttpApiUnixSocketTests
             Assert.Contains(route.Path, html);
             Assert.Contains(route.Description, html);
         }
+        Assert.DoesNotContain("{{", html);
+        Assert.DoesNotContain("queue is full", html);
         Assert.Contains("typewhisper-cli models", html);
         Assert.Contains("typewhisper-cli transcribe &lt;file&gt;", html);
         Assert.DoesNotContain("typewhisper models", html);
@@ -1813,6 +1947,90 @@ public sealed class HttpApiUnixSocketTests
         }
     }
 
+    [Theory]
+    [InlineData("test-fallback", "retired", "Unknown model for engine test-fallback: retired")]
+    [InlineData(null, "retired", "Unknown model: retired")]
+    [InlineData(null, "plugin:test-fallback:retired", "Unknown model: plugin:test-fallback:retired")]
+    public async Task LocalFileEndpointRejectsAnUnlistedModelTheEngineWouldReplace(
+        string? engineId, string model, string expected)
+    {
+        var engine = new FallbackTranscriptionEngine();
+        using var fixture = new ApiFixture(
+            transcriptionEngine: engine,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { path = fixture.CreateSupportedAudioFile(), engine = engineId, model }),
+            Encoding.UTF8,
+            "application/json");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(expected, json.RootElement.GetProperty("error").GetString());
+        Assert.Equal(0, engine.Calls);
+    }
+
+    [Fact]
+    public async Task LocalFileEndpointRunsAnUnlistedModelTheEngineAccepts()
+    {
+        var engine = new FallbackTranscriptionEngine { RunsUnlistedModels = true };
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.GetEnabledTerms()).Returns([]);
+        var pipeline = new Mock<IPostProcessingPipeline>();
+        pipeline.Setup(service => service.ProcessAsync(It.IsAny<string>(), It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PostProcessingResult { Text = "transcribed" });
+        using var fixture = new ApiFixture(
+            transcriptionEngine: engine,
+            dictionary: dictionary.Object,
+            pipeline: pipeline.Object,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = new StringContent(
+            JsonSerializer.Serialize(
+                new { path = fixture.CreateSupportedAudioFile(), language = "en", model = "plugin:test-fallback:custom" }),
+            Encoding.UTF8,
+            "application/json");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("custom", engine.SelectedModelId);
+        Assert.Equal(1, engine.Calls);
+    }
+
+    // Accepts any model. It runs its only listed one instead, like the cloud plugins whose lists refresh
+    // themselves, or the named one, like a custom server.
+    private sealed class FallbackTranscriptionEngine : ITranscriptionEngineRole
+    {
+        public int Calls { get; private set; }
+        public string PluginId => "test-fallback";
+        public string ProviderId => "test-fallback";
+        public string ProviderDisplayName => "Test fallback";
+        public bool IsConfigured => true;
+        public bool RunsUnlistedModels { get; init; }
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("test", "Test")];
+        public string SelectedModelId { get; private set; } = "test";
+        public bool SupportsTranslation => false;
+
+        public void SelectModel(string modelId)
+        {
+            if (RunsUnlistedModels)
+                SelectedModelId = modelId;
+        }
+        public Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult(new PluginTranscriptionResult("transcribed", "en", 1));
+        }
+    }
+
     [Fact]
     public async Task LocalFileEndpointClipsDictionaryPromptToEngineBudget()
     {
@@ -2243,12 +2461,12 @@ public sealed class HttpApiUnixSocketTests
     {
         var history = new Mock<IHistoryService>();
         history
-            .SetupGet(service => service.Records)
+            .Setup(service => service.SearchWithStatus(""))
             .Returns(() =>
             {
                 entered.Set();
                 release.Wait(TimeSpan.FromSeconds(10));
-                return [];
+                return ([], null);
             });
         return history;
     }
@@ -2264,47 +2482,112 @@ public sealed class HttpApiUnixSocketTests
     }
 
     [Fact]
-    public async Task ThirdConcurrentRequestGetsPinned429Response()
+    public async Task TwoRunningTranscriptions_RefuseMoreWorkButNotStopsOrReads()
     {
-        using var entered = new CountdownEvent(HttpApiService.MaxConcurrentRequests);
-        using var release = new ManualResetEventSlim();
-        var history = new Mock<IHistoryService>();
-        history
-            .SetupGet(service => service.Records)
-            // ReSharper disable AccessToDisposedClosure -- the finally block awaits both in-flight requests, so the callback is done before these leave scope.
-            .Returns(() =>
-            {
-                entered.Signal();
-                release.Wait(TimeSpan.FromSeconds(5));
-                return [];
-            });
-        // ReSharper restore AccessToDisposedClosure
-
-        using var fixture = new ApiFixture(history: history);
+        var engine = new ParkedTranscriptionEngine();
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.GetEnabledTerms()).Returns([]);
+        dictionary.Setup(service => service.GetCorrections()).Returns([]);
+        using var fixture = new ApiFixture(
+            transcriptionEngine: engine,
+            dictionary: dictionary.Object,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
         fixture.Start();
-        using var client = fixture.CreateTcpClient(withBearer: true);
-        var first = client.GetAsync("/v1/history");
-        var second = client.GetAsync("/v1/history");
+        using var tcp = fixture.CreateTcpClient(withBearer: true);
+        using var unix = fixture.CreateUnixClient(withBearer: true);
+        using var anonymous = fixture.CreateTcpClient(withBearer: false);
+        // No timeout: a timed-out request would free its place mid-test.
+        using var parkedTcp = fixture.CreateTcpClient(withBearer: true, Timeout.InfiniteTimeSpan);
+        using var parkedUnix = fixture.CreateUnixClient(withBearer: true, Timeout.InfiniteTimeSpan);
+        using var disconnect = new CancellationTokenSource();
+        // ReSharper disable MethodSupportsCancellation -- the token stands for the two parked clients going away; nothing else may be cancelled by it.
+        // One runs in the engine; the other waits for the transcription lease and holds its place too.
+        var running = new[] { Transcribe(parkedTcp, disconnect.Token), Transcribe(parkedUnix, disconnect.Token) };
+        await engine.Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await WaitUntilAsync(async () => await StatusOfAsync(tcp, "PUT", "/v1/dictionary/terms") == 429);
 
-        try
+        foreach (var client in new[] { tcp, unix })
         {
-            Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
-            using var third = await client.GetAsync("/v1/status");
-            var body = await third.Content.ReadAsStringAsync();
-
-            Assert.Equal(HttpStatusCode.TooManyRequests, third.StatusCode);
-            Assert.Equal("1", third.Headers.RetryAfter?.ToString());
-            using var json = JsonDocument.Parse(body);
-            Assert.Equal(
-                "Too many concurrent requests",
-                json.RootElement.GetProperty("error").GetString()
-            );
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/v1/status"));
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/v1/recorder/status"));
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/v1/dictionary/terms"));
+            Assert.Equal(200, await StatusOfAsync(client, "GET", "/docs"));
+            // Reached the handler, which has no recorder session to stop.
+            Assert.Equal(409, await StatusOfAsync(client, "POST", "/v1/recorder/stop"));
+            foreach (var (method, path) in new[]
+                     {
+                         ("POST", "/v1/transcribe"), ("POST", "/v1/transcribe/local-file"),
+                         ("POST", "/v1/models/load"), ("POST", "/v1/models/unload"), ("DELETE", "/v1/models"),
+                         ("POST", "/v1/text/process"), ("PUT", "/v1/dictionary/terms"),
+                         ("PUT", "/v1/browser/context"), ("GET", "/v1/nope"), ("PUT", "/v1/status"),
+                     })
+            {
+                Assert.Equal(429, await StatusOfAsync(client, method, path));
+            }
         }
-        finally
+
+        Assert.Equal(200, await StatusOfAsync(anonymous, "GET", "/docs"));
+        Assert.Equal(401, await StatusOfAsync(anonymous, "GET", "/v1/status"));
+        Assert.Equal(401, await StatusOfAsync(anonymous, "POST", "/v1/transcribe"));
+
+        using (var refused = await tcp.PostAsync("/v1/transcribe", new ByteArrayContent([1, 2, 3])))
         {
-            release.Set();
-            using var firstResponse = await first;
-            using var secondResponse = await second;
+            Assert.Equal("1", refused.Headers.RetryAfter?.ToString());
+            using var json = JsonDocument.Parse(await refused.Content.ReadAsStringAsync());
+            Assert.Equal("Too many concurrent requests", json.RootElement.GetProperty("error").GetString());
+        }
+
+        // Both clients go away, which must free both places.
+        await disconnect.CancelAsync();
+        foreach (var request in running)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
+        }
+
+        await WaitUntilAsync(async () => await StatusOfAsync(tcp, "GET", "/v1/nope") == 404);
+        return;
+
+        static Task<HttpResponseMessage> Transcribe(HttpClient client, CancellationToken ct) =>
+            client.PostAsync("/v1/transcribe", new ByteArrayContent([1, 2, 3]), ct);
+
+        static async Task<int> StatusOfAsync(HttpClient client, string method, string path)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method), path);
+            using var response = await client.SendAsync(request);
+            return (int)response.StatusCode;
+        }
+
+        static async Task WaitUntilAsync(Func<Task<bool>> condition)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (!await condition())
+            {
+                Assert.True(DateTime.UtcNow < deadline, "The condition was not met in time.");
+                await Task.Delay(20);
+            }
+        }
+        // ReSharper restore MethodSupportsCancellation
+    }
+
+    private sealed class ParkedTranscriptionEngine : ITranscriptionEngineRole
+    {
+        public string PluginId => "test-parked";
+        public string ProviderId => "test-parked";
+        public string ProviderDisplayName => "Test parked";
+        public bool IsConfigured => true;
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("test", "Test")];
+        public string SelectedModelId => "test";
+        public bool SupportsTranslation => false;
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void SelectModel(string modelId) { }
+        public async Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct)
+        {
+            Entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException("Only cancellation ends this transcription.");
         }
     }
 
@@ -2315,13 +2598,13 @@ public sealed class HttpApiUnixSocketTests
         using var release = new ManualResetEventSlim();
         var history = new Mock<IHistoryService>();
         history
-            .SetupGet(service => service.Records)
+            .Setup(service => service.SearchWithStatus(""))
             // ReSharper disable AccessToDisposedClosure -- the finally block releases and observes the parked request before the gates leave scope.
             .Returns(() =>
             {
                 entered.Set();
                 release.Wait(TimeSpan.FromSeconds(5));
-                return [];
+                return ([], null);
             });
         // ReSharper restore AccessToDisposedClosure
 
@@ -2392,13 +2675,13 @@ public sealed class HttpApiUnixSocketTests
         using var release = new ManualResetEventSlim();
         var history = new Mock<IHistoryService>();
         history
-            .SetupGet(service => service.Records)
+            .Setup(service => service.SearchWithStatus(""))
             // ReSharper disable AccessToDisposedClosure -- the finally releases and observes the request before the gates leave scope.
             .Returns(() =>
             {
                 entered.Set();
                 release.Wait(TimeSpan.FromSeconds(5));
-                return [];
+                return ([], null);
             });
         // ReSharper restore AccessToDisposedClosure
 
@@ -3002,14 +3285,88 @@ public sealed class HttpApiUnixSocketTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HistoryListing_DamagedHistory_AddsAWarningToTheNormalAnswer(bool damaged)
+    {
+        var history = new Mock<IHistoryService>();
+        var problem = damaged ? new HistoryFileProblem(IsUnreadable: false, "/data/history.json.broken-1", DateTime.UtcNow) : null;
+        history.Setup(service => service.SearchWithStatus("")).Returns(([], problem));
+        using var fixture = new ApiFixture(history: history);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+
+        using var response = await client.GetAsync("/v1/history");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(0, json.RootElement.GetProperty("total").GetInt32());
+        Assert.Equal(damaged, json.RootElement.TryGetProperty("warning", out _));
+    }
+
+    [Theory]
+    [InlineData("/v1/history", 1)]
+    [InlineData("/v1/history?q=final", 1)]
+    [InlineData("/v1/history?q=missing", 0)]
+    public async Task HistoryListing_ReadThatFailsOnce_IsNotAnsweredAsEmpty(string url, int expected)
+    {
+        var directory = TestPaths.CreateTempDirectory("TypeWhisper.HistoryReadFailsOnce");
+        try
+        {
+            var path = Path.Join(directory, "history.json");
+            new HistoryService(path).AddRecord(new TranscriptionRecord
+            {
+                Id = "existing", Timestamp = DateTime.UtcNow, RawText = "raw", FinalText = "final",
+            });
+            await using var unreadable = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            var errorLog = new Mock<IErrorLogService>();
+            errorLog.SetupGet(log => log.Entries).Returns([]);
+            // The first failed read is logged, so every read after it succeeds.
+            errorLog.Setup(log => log.AddEntry(It.IsAny<string>(), It.IsAny<string>())).Callback(unreadable.Dispose);
+            var real = new HistoryService(path, errorLog: errorLog.Object);
+            var history = new Mock<IHistoryService>();
+            history.Setup(service => service.SearchWithStatus(It.IsAny<string>())).Returns<string>(real.SearchWithStatus);
+            using var fixture = new ApiFixture(history: history);
+            fixture.Start();
+            using var client = fixture.CreateTcpClient(withBearer: true);
+
+            using var failed = await client.GetAsync(url);
+            using var next = await client.GetAsync(url);
+
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+            Assert.Equal(HttpStatusCode.OK, next.StatusCode);
+            using var json = JsonDocument.Parse(await next.Content.ReadAsStringAsync());
+            Assert.Equal(expected, json.RootElement.GetProperty("total").GetInt32());
+        }
+        finally
+        {
+            TestPaths.DeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
+    public async Task HistoryListing_UnreadableHistory_IsNotAnsweredAsEmpty()
+    {
+        var history = new Mock<IHistoryService>();
+        history.Setup(service => service.SearchWithStatus(""))
+            .Returns(([], new HistoryFileProblem(IsUnreadable: true, "/data/history.json")));
+        using var fixture = new ApiFixture(history: history);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+
+        using var response = await client.GetAsync("/v1/history");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+    }
+
     [Fact]
     public async Task HistoryListing_SkipsRecordsThatDidNotSucceed()
     {
         var history = new Mock<IHistoryService>();
         history
-            .SetupGet(service => service.Records)
-            .Returns(
-            [
+            .Setup(service => service.SearchWithStatus(""))
+            .Returns(([
                 new TranscriptionRecord
                 {
                     Id = "ok", Timestamp = DateTime.UtcNow, RawText = "raw", FinalText = "kept final",
@@ -3019,7 +3376,7 @@ public sealed class HttpApiUnixSocketTests
                     Id = "failed", Timestamp = DateTime.UtcNow, RawText = "", FinalText = "",
                     Status = TranscriptionRecordStatus.TranscriptionFailed, FailureMessage = "dropped failure",
                 },
-            ]);
+            ], null));
 
         using var fixture = new ApiFixture(history: history);
         fixture.Start();
@@ -3032,6 +3389,57 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(1, json.RootElement.GetProperty("total").GetInt32());
         var record = Assert.Single(json.RootElement.GetProperty("records").EnumerateArray().ToList());
         Assert.Equal("ok", record.GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task HistorySearch_ListsRankedMatchesFirstThenPlainMatches()
+    {
+        TranscriptionRecord[] records =
+        [
+            Record("mention", "The report mentions the budget once among many other words about rain and wind."),
+            Record("app", "nothing here", "Budget Planner"),
+            Record("focus", "Budget, budget, budget."),
+        ];
+        var history = new Mock<IHistoryService>();
+        history.SetupGet(service => service.Records).Returns(records);
+        history.Setup(service => service.SearchWithStatus("")).Returns((records, null));
+        var directory = TestPaths.CreateTempDirectory("TypeWhisper.HistorySearchApi");
+        using var index = new HistorySearchIndex(Path.Join(directory, HistorySearchIndex.DirectoryName));
+        index.Upsert([.. records.Select(HistorySearchRecord.From).OfType<HistorySearchRecord>()]);
+        // On, without a pass during the test: the index above is what it searches.
+        var indexer = new HistorySearchIndexer(history.Object, index, (_, _) => { }, startupDelay: TimeSpan.FromHours(1));
+        indexer.Start();
+        try
+        {
+            using var fixture = new ApiFixture(
+                history: history,
+                historySearch: new HistorySearchService(index, indexer, (_, _) => { })
+            );
+            fixture.Start();
+            using var client = fixture.CreateTcpClient(withBearer: true);
+
+            using var response = await client.GetAsync("/v1/history?q=budget");
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(3, json.RootElement.GetProperty("total").GetInt32());
+            Assert.Equal(
+                ["focus", "mention", "app"],
+                json.RootElement.GetProperty("records").EnumerateArray().Select(record => record.GetProperty("id").GetString())
+            );
+        }
+        finally
+        {
+            await indexer.StopAsync();
+            TestPaths.DeleteDirectory(directory);
+        }
+
+        return;
+
+        static TranscriptionRecord Record(string id, string text, string? app = null) => new()
+        {
+            Id = id, Timestamp = DateTime.UtcNow, RawText = text, FinalText = text, AppName = app,
+        };
     }
 
     private sealed class ApiFixture : IDisposable
@@ -3057,7 +3465,8 @@ public sealed class HttpApiUnixSocketTests
             IReadOnlyList<ITranscriptionEngineRole>? transcriptionEngines = null,
             bool vocabularyBoostingEnabled = false,
             IActiveWindowService? activeWindow = null,
-            BrowserExtensionContextStore? browserContext = null
+            BrowserExtensionContextStore? browserContext = null,
+            HistorySearchService? historySearch = null
         )
         {
             Port = GetFreeTcpPort();
@@ -3147,7 +3556,8 @@ public sealed class HttpApiUnixSocketTests
                 SocketPath,
                 validateUnixPeer,
                 activeWindow,
-                browserContext
+                browserContext,
+                historySearch
             );
         }
 
@@ -3168,7 +3578,7 @@ public sealed class HttpApiUnixSocketTests
 
         internal FakeProcessRunner ProcessRunner { get; }
 
-        private Mock<ISettingsService> Settings { get; }
+        internal Mock<ISettingsService> Settings { get; }
 
         internal HttpApiService Service { get; }
 
@@ -3238,18 +3648,18 @@ public sealed class HttpApiUnixSocketTests
             return Service.ApplySettingsInBackground();
         }
 
-        internal HttpClient CreateTcpClient(bool withBearer)
+        internal HttpClient CreateTcpClient(bool withBearer, TimeSpan? timeout = null)
         {
             var client = new HttpClient
             {
                 BaseAddress = new Uri($"http://localhost:{Port}"),
-                Timeout = TimeSpan.FromSeconds(3),
+                Timeout = timeout ?? TimeSpan.FromSeconds(3),
             };
             AddBearer(client, withBearer);
             return client;
         }
 
-        internal HttpClient CreateUnixClient(bool withBearer)
+        internal HttpClient CreateUnixClient(bool withBearer, TimeSpan? timeout = null)
         {
             var handler = new SocketsHttpHandler
             {
@@ -3279,7 +3689,7 @@ public sealed class HttpApiUnixSocketTests
             var client = new HttpClient(handler)
             {
                 BaseAddress = new Uri("http://localhost"),
-                Timeout = TimeSpan.FromSeconds(3),
+                Timeout = timeout ?? TimeSpan.FromSeconds(3),
             };
             AddBearer(client, withBearer);
             return client;

@@ -192,6 +192,26 @@ public sealed class SupportReportServiceTests : IDisposable
     }
 
     [Fact]
+    public void Model_saved_under_a_former_id_is_reported_as_the_current_model()
+    {
+        var sherpa = new Mock<ITranscriptionEngineRole>();
+        sherpa.SetupGet(role => role.PluginId).Returns(SherpaId);
+        sherpa.SetupGet(role => role.ProviderId).Returns("sherpa-onnx");
+        sherpa.SetupGet(role => role.SupportsModelDownload).Returns(true);
+        sherpa.SetupGet(role => role.TranscriptionModels).Returns([new PluginModelInfo("model-v2", "Model") { FormerIds = ["model-v1"] }]);
+        sherpa.Setup(role => role.IsModelDownloaded("model-v2")).Returns(true);
+        sherpa.SetupGet(role => role.AccelerationStatus).Returns(new TranscriptionAccelerationStatus(TranscriptionAccelerationBackend.Cpu, "CPU"));
+        var settings = AppSettings.Default with { SelectedModelId = "plugin:" + SherpaId + ":model-v1" };
+        using var pluginManager = TestPluginManagerFactory.Create(transcriptionEngines: [sherpa.Object]);
+        using var models = new ModelManagerService(pluginManager, TestPluginManagerFactory.CreateSettings(settings).Object);
+
+        var model = SupportReportService.CollectModel(models, settings, s_trusted);
+
+        Assert.Equal("model-v2", model.ModelId);
+        Assert.Equal(nameof(ModelStatusType.Ready), model.Status);
+    }
+
+    [Fact]
     public void Model_ids_of_user_controlled_or_unknown_providers_are_omitted()
     {
         const string server = "com.typewhisper.openai-compatible";

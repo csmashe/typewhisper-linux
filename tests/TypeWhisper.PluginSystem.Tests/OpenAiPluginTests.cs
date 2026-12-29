@@ -207,11 +207,11 @@ public partial class OpenAiPluginTests
     }
 
     [Theory]
-    [InlineData("whisper-1", "fetchedTranscriptionModels", "selectedModel")]
-    [InlineData("gpt-4.1", "fetchedLLMModels", "selectedLLMModel")]
-    [InlineData("unrelated-model", null, null)]
+    [InlineData("whisper-1", "fetchedTranscriptionModels")]
+    [InlineData("gpt-4.1", "fetchedLLMModels")]
+    [InlineData("unrelated-model", null)]
     public async Task RefreshModelCatalogAsync_SparseCategoriesPreserveOtherCacheAndSelection(
-        string fetchedId, string? changedCache, string? changedSelection)
+        string fetchedId, string? changedCache)
     {
         var host = new TestPluginHostServices
         {
@@ -235,14 +235,16 @@ public partial class OpenAiPluginTests
 
         Assert.Equal(changedCache == "fetchedLLMModels" ? fetchedId : "gpt-4.1-mini", Assert.Single(sut.SupportedModels).Id);
         Assert.Equal(changedCache == "fetchedTranscriptionModels" ? fetchedId : "gpt-4o-transcribe", Assert.Single(sut.TranscriptionModels).Id);
-        Assert.Equal(changedSelection == "selectedLLMModel" ? fetchedId : "gpt-4.1-mini", sut.SelectedLlmModelId);
-        Assert.Equal(changedSelection == "selectedModel" ? fetchedId : "gpt-4o-transcribe", sut.SelectedModelId);
-        Assert.Equal(changedCache is null ? Array.Empty<string>() : [changedCache, changedSelection!], host.SettingWrites);
+        Assert.Equal(changedCache == "fetchedLLMModels" ? fetchedId : "gpt-4.1-mini", sut.SelectedLlmModelId);
+        Assert.Equal(changedCache == "fetchedTranscriptionModels" ? fetchedId : "gpt-4o-transcribe", sut.SelectedModelId);
+        Assert.Equal("gpt-4.1-mini", host.GetSetting<string>("selectedLLMModel"));
+        Assert.Equal("gpt-4o-transcribe", host.GetSetting<string>("selectedModel"));
+        Assert.Equal(changedCache is null ? Array.Empty<string>() : [changedCache, "fetchedApiModelsAtUtc"], host.SettingWrites);
         Assert.Equal(notifications + (changedCache is null ? 0 : 1), host.NotifyCapabilitiesChangedCount);
         host.SettingWrites.Clear();
         notifications = host.NotifyCapabilitiesChangedCount;
         await sut.RefreshModelCatalogAsync();
-        Assert.Empty(host.SettingWrites);
+        Assert.Equal(changedCache is null ? Array.Empty<string>() : ["fetchedApiModelsAtUtc"], host.SettingWrites);
         Assert.Equal(notifications, host.NotifyCapabilitiesChangedCount);
     }
 
@@ -720,7 +722,7 @@ public partial class OpenAiPluginTests
         Assert.Equal(["gpt-5.6-sol", "gpt-5.5"], sut.SupportedModels.Select(model => model.Id).ToArray());
         Assert.Equal("GPT-5.6-Sol", sut.SupportedModels[0].DisplayName);
         Assert.Equal("gpt-5.6-sol", sut.SelectedLlmModelId);
-        Assert.Equal("gpt-5.6-sol", host.GetSetting<string>("selectedChatGPTModel"));
+        Assert.Equal("stale-model", host.GetSetting<string>("selectedChatGPTModel"));
         Assert.Equal(1, host.NotifyCapabilitiesChangedCount);
 
         var cachedModels =
@@ -1830,7 +1832,16 @@ public partial class OpenAiPluginTests
     [InlineData("gpt-6-astra", true)]
     [InlineData("gpt-6-astra-2026-09-01", true)]
     [InlineData("GPT-6-ASTRA", true)]
-    [InlineData("gpt-6-astral", false)]
+    [InlineData("gpt-6", true)]
+    [InlineData("gpt-6-luna", true)]
+    [InlineData("gpt-6-luna-2026-11-20", true)]
+    [InlineData("gpt-6-sol", true)]
+    [InlineData("GPT-6.1-Terra", true)]
+    [InlineData("gpt-6.1-sol-2026-12-01", true)]
+    [InlineData("gpt-6.2-astra", true)]
+    [InlineData("ft:gpt-6-luna-2026-11-20:org::id", true)]
+    [InlineData("gpt-60", false)]
+    [InlineData("gpt-6o", false)]
     [InlineData("o10", false)]
     [InlineData("o30", false)]
     [InlineData("o1", true)]
@@ -1842,14 +1853,34 @@ public partial class OpenAiPluginTests
     {
         Assert.Equal(expected, OpenAiPlugin.UsesResponsesApi(modelId));
         Assert.Equal(expected, OpenAiPlugin.SupportsReasoningEffort(modelId));
-        Assert.Equal(expected ? "max_completion_tokens" : "max_tokens", OpenAiPlugin.OutputTokenParameter(modelId));
     }
+
+    [Theory]
+    [InlineData("gpt-6-luna", "max_completion_tokens")]
+    [InlineData("gpt-6.1-terra", "max_completion_tokens")]
+    [InlineData("gpt-5.5", "max_completion_tokens")]
+    [InlineData("o4-mini", "max_completion_tokens")]
+    [InlineData("ft:o4-mini-2025-04-16:org::id", "max_completion_tokens")]
+    [InlineData("gpt-7-nova", "max_completion_tokens")]
+    [InlineData("chatgpt-future", "max_completion_tokens")]
+    [InlineData("chatgpt-5-latest", "max_completion_tokens")]
+    [InlineData("gpt-4o", "max_tokens")]
+    [InlineData("gpt-4.1-mini", "max_tokens")]
+    [InlineData("gpt-3.5-turbo", "max_tokens")]
+    [InlineData("chatgpt-4o-latest", "max_tokens")]
+    [InlineData("ft:gpt-4o-mini:org:suffix:id", "max_tokens")]
+    [InlineData("ft:gpt-4o", "max_tokens")]
+    public void OutputTokenParameter_KeepsMaxTokensOnlyForLegacyChatModels(string modelId, string expected) =>
+        Assert.Equal(expected, OpenAiPlugin.OutputTokenParameter(modelId));
 
     [Theory]
     [InlineData("gpt-6-astra", null, null)]
     [InlineData("GPT-6-ASTRA-2026-09-01", "medium", null)]
+    [InlineData("gpt-6-luna", null, null)]
+    [InlineData("gpt-6.1-terra", "low", null)]
+    [InlineData("gpt-6.2-sol-2026-12-01", null, null)]
     [InlineData("gpt-4.1", null, 0.3)]
-    public void ChatCompletionTemperature_DisablesCustomTemperatureForAstra(
+    public void ChatCompletionTemperature_DisablesCustomTemperatureForGpt6(
         string modelId, string? reasoningEffort, double? expected)
     {
         Assert.Equal(expected, OpenAiPlugin.ChatCompletionTemperature(modelId, reasoningEffort));
@@ -2019,6 +2050,11 @@ public partial class OpenAiPluginTests
     [InlineData("gpt-5.5")]
     [InlineData("gpt-6-astra")]
     [InlineData("gpt-6-astra-2026-09-01")]
+    [InlineData("gpt-6-luna")]
+    [InlineData("gpt-6-sol")]
+    [InlineData("gpt-6.1-sol")]
+    [InlineData("gpt-6.1-terra")]
+    [InlineData("gpt-6.2-astra")]
     [InlineData("ft:o4-mini-2025-04-16:org::id")]
     public async Task ProcessAsync_UsesResponsesApiForReasoningModels(string modelId)
     {
@@ -2051,6 +2087,64 @@ public partial class OpenAiPluginTests
         Assert.False(doc.RootElement.GetProperty("store").GetBoolean());
         Assert.Equal("medium", doc.RootElement.GetProperty("reasoning").GetProperty("effort").GetString());
         Assert.False(doc.RootElement.TryGetProperty("temperature", out _));
+        Assert.False(doc.RootElement.TryGetProperty("max_tokens", out _));
+    }
+
+    [Theory]
+    [InlineData("gpt-6-luna", "low", "low")]
+    [InlineData("gpt-6.1-terra", "high", "high")]
+    [InlineData("gpt-6.2-astra", "xhigh", "high")]
+    [InlineData("gpt-6-sol", "bogus", "medium")]
+    public async Task ProcessAsync_SendsAReasoningEffortEveryGpt6ModelAccepts(
+        string modelId, string savedEffort, string expectedEffort)
+    {
+        string? capturedBody = null;
+        var handler = new CapturingHandler((_, body) =>
+        {
+            capturedBody = body;
+            return Task.FromResult(JsonResponse("""{"output_text":"OK"}"""));
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "sk-live" } };
+        host.SetSetting("reasoningEffort", savedEffort);
+        host.SetSetting("llmTemperatureMode", "custom");
+        host.SetSetting("llmTemperatureValue", 0.7);
+        var sut = new OpenAiPlugin(httpClient);
+        await sut.ActivateAsync(host);
+
+        await sut.ProcessAsync("system", "user", modelId, CancellationToken.None);
+
+        Assert.NotNull(capturedBody);
+        using var doc = JsonDocument.Parse(capturedBody!);
+        Assert.Equal(expectedEffort, doc.RootElement.GetProperty("reasoning").GetProperty("effort").GetString());
+        Assert.False(doc.RootElement.TryGetProperty("temperature", out _));
+    }
+
+    [Fact]
+    public async Task ProcessAsync_SendsMaxCompletionTokensToChatModelsOfAnUnknownFamily()
+    {
+        HttpRequestMessage? capturedRequest = null;
+        string? capturedBody = null;
+        var handler = new CapturingHandler((request, body) =>
+        {
+            capturedRequest = request;
+            capturedBody = body;
+            return Task.FromResult(JsonResponse(
+                """{"choices":[{"message":{"content":"OK"}}]}"""));
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "sk-test" } };
+        var sut = new OpenAiPlugin(httpClient);
+        await sut.ActivateAsync(host);
+
+        await sut.ProcessAsync("system", "user", "gpt-7-nova", CancellationToken.None);
+
+        Assert.Equal("https://api.openai.com/v1/chat/completions", capturedRequest?.RequestUri?.ToString());
+        Assert.NotNull(capturedBody);
+        using var doc = JsonDocument.Parse(capturedBody!);
+        Assert.Equal(2048, doc.RootElement.GetProperty("max_completion_tokens").GetInt32());
         Assert.False(doc.RootElement.TryGetProperty("max_tokens", out _));
     }
 
@@ -2103,7 +2197,7 @@ public partial class OpenAiPluginTests
         Assert.Equal(2, models.LlmCount);
         Assert.Equal(["gpt-4.1-mini", "o4-mini"], sut.SupportedModels.Select(m => m.Id).ToArray());
         Assert.Equal("gpt-4.1-mini", sut.SelectedLlmModelId);
-        Assert.Equal("gpt-4.1-mini", host.GetSetting<string>("selectedLLMModel"));
+        Assert.Equal("stale-model", host.GetSetting<string>("selectedLLMModel"));
         Assert.Equal("whisper-1", sut.SelectedModelId);
         Assert.Equal(
             [
@@ -2179,13 +2273,9 @@ public partial class OpenAiPluginTests
     }
 
     [Fact]
-    public async Task RefreshAvailableLlmModels_NormalizesSelectedModelWhenItIsNotInFetchedCatalog()
+    public async Task RefreshAvailableLlmModels_UsesTheDefaultWhileTheSavedModelIsMissing()
     {
-        // Upstream's RefreshAvailableLlmModelsAsync did not re-normalize the
-        // selected model after replacing the fallback catalog with fetched
-        // ones, so a previously persisted "gpt-5.5" would dangle when the API
-        // catalog only contained other models — sending the dangling ID would
-        // 404 at runtime.
+        // Sending an id the fetched list lacks would 404, but the saved choice must survive the refresh.
         var handler = new CapturingHandler((_, _) => Task.FromResult(JsonResponse("""
         {
           "data": [
@@ -2204,7 +2294,7 @@ public partial class OpenAiPluginTests
         await sut.RefreshAvailableLlmModelsAsync(CancellationToken.None);
 
         Assert.Equal("gpt-4.1-mini", sut.SelectedLlmModelId);
-        Assert.Equal("gpt-4.1-mini", host.GetSetting<string>("selectedLLMModel"));
+        Assert.Equal("gpt-5.5", host.GetSetting<string>("selectedLLMModel"));
     }
 
     [Fact]
@@ -3828,6 +3918,23 @@ public partial class OpenAiPluginTests
         Assert.Equal("https://api.openai.com/v1/chat/completions", capturedRequest?.RequestUri?.ToString());
         using var doc = JsonDocument.Parse(capturedBody!);
         Assert.True(doc.RootElement.GetProperty("stream").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("gpt-4o", true, true)]
+    [InlineData("gpt-4o", false, false)]
+    [InlineData("gpt-5.5", true, false)]
+    [InlineData("", true, false)] // The default model uses the Responses API.
+    public async Task StreamsResponse_OnlyForChatCompletionsWithStreamingOn(
+        string model, bool streamResponses, bool expected)
+    {
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "sk-test" } };
+        host.SetSetting("streamResponses", streamResponses);
+        using var httpClient = new HttpClient(new CapturingHandler((_, _) => Task.FromResult(JsonResponse("{}"))));
+        var sut = new OpenAiPlugin(httpClient);
+        await sut.ActivateAsync(host);
+
+        Assert.Equal(expected, sut.StreamsResponse(model));
     }
 
     [Fact]

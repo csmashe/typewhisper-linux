@@ -114,6 +114,9 @@ public record AppSettings
     public string? FileTranscriptionEngineOverride { get; init; }
     public string? FileTranscriptionModelOverride { get; init; }
 
+    // Labels who spoke when in file and watch-folder transcripts through a diarization plugin.
+    public bool FileTranscriptionLabelSpeakers { get; init; }
+
     // Cloud Provider API Keys
     public string? GroqApiKey { get; init; }
     public string? OpenAiApiKey { get; init; }

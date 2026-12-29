@@ -17,6 +17,7 @@ using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Ipc;
 using TypeWhisper.Linux.Services.Localization;
@@ -30,23 +31,43 @@ internal sealed class HttpApiRequestDispatcher : IDisposable
 {
     private readonly Lock _admissionLock = new();
     private readonly Action<Exception> _reportException;
-    private readonly SemaphoreSlim _slots;
+    private readonly Dictionary<HttpApiRequestGroup, SemaphoreSlim> _slots;
     private int _admittedHandlerCount;
     private bool _closed;
     private bool _slotsDisposed;
     private TaskCompletionSource? _handlersCompleted;
 
-    public HttpApiRequestDispatcher(int capacity, Action<Exception>? reportException = null)
+    public HttpApiRequestDispatcher(
+        int workCapacity,
+        Action<Exception>? reportException = null,
+        int shortRequestCapacity = HttpApiService.MaxConcurrentShortRequests
+    )
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
-        _slots = new SemaphoreSlim(capacity, capacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(workCapacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(shortRequestCapacity);
+        _slots = Enum.GetValues<HttpApiRequestGroup>().ToDictionary(
+            group => group,
+            group =>
+            {
+                var capacity = group == HttpApiRequestGroup.Work ? workCapacity : shortRequestCapacity;
+                return new SemaphoreSlim(capacity, capacity);
+            }
+        );
         _reportException = reportException ?? (ex =>
             Trace.WriteLine($"[HttpApiService] Dispatched request failed: {ex}"));
     }
 
-    public HttpApiDispatchResult TryRun(Func<Task> handler)
+    public HttpApiDispatchResult TryRun(Func<Task> handler) =>
+        TryRun(HttpApiRequestGroup.Work, _ => handler());
+
+    /// <summary>
+    ///     Runs the handler if its group has a free slot. The handler may call the action it is given to
+    ///     free the slot before it finishes; <see cref="DrainAsync" /> still waits for the handler.
+    /// </summary>
+    public HttpApiDispatchResult TryRun(HttpApiRequestGroup group, Func<Action, Task> handler)
     {
         ArgumentNullException.ThrowIfNull(handler);
+        var slots = _slots[group];
         lock (_admissionLock)
         {
             if (_closed)
@@ -54,7 +75,7 @@ internal sealed class HttpApiRequestDispatcher : IDisposable
                 return new HttpApiDispatchResult(HttpApiDispatchStatus.Closed, null);
             }
 
-            if (!_slots.Wait(0))
+            if (!slots.Wait(0))
             {
                 return new HttpApiDispatchResult(
                     HttpApiDispatchStatus.CapacityExceeded,
@@ -72,7 +93,7 @@ internal sealed class HttpApiRequestDispatcher : IDisposable
 
         return new HttpApiDispatchResult(
             HttpApiDispatchStatus.Admitted,
-            RunAsync(handler)
+            RunAsync(slots, handler)
         );
     }
 
@@ -126,16 +147,21 @@ internal sealed class HttpApiRequestDispatcher : IDisposable
                 return;
             }
 
-            _slots.Dispose();
+            foreach (var slots in _slots.Values)
+            {
+                slots.Dispose();
+            }
+
             _slotsDisposed = true;
         }
     }
 
-    private async Task RunAsync(Func<Task> handler)
+    private async Task RunAsync(SemaphoreSlim slots, Func<Action, Task> handler)
     {
+        var slotReleased = false;
         try
         {
-            await handler();
+            await handler(ReleaseSlot);
         }
         catch (Exception ex)
         {
@@ -144,9 +170,9 @@ internal sealed class HttpApiRequestDispatcher : IDisposable
         finally
         {
             TaskCompletionSource? handlersCompleted = null;
+            ReleaseSlot();
             lock (_admissionLock)
             {
-                _slots.Release();
                 if (--_admittedHandlerCount == 0)
                 {
                     handlersCompleted = _handlersCompleted;
@@ -156,7 +182,42 @@ internal sealed class HttpApiRequestDispatcher : IDisposable
 
             handlersCompleted?.TrySetResult();
         }
+
+        return;
+
+        void ReleaseSlot()
+        {
+            lock (_admissionLock)
+            {
+                if (slotReleased)
+                {
+                    return;
+                }
+
+                slotReleased = true;
+                slots.Release();
+            }
+        }
     }
+}
+
+/// <summary>Requests with a concurrency limit of their own, so one kind cannot crowd out another.</summary>
+internal enum HttpApiRequestGroup
+{
+    /// <summary>
+    ///     Uploads, transcription, model and text work, every route that reads a JSON body, and anything
+    ///     that is not in the route catalog.
+    /// </summary>
+    Work,
+
+    /// <summary>Stopping dictation and the recorder. Nothing else may use up the slots a stop needs.</summary>
+    Stop,
+
+    /// <summary>Reads, starts and other short calls that take no request body.</summary>
+    Short,
+
+    /// <summary>The documentation and every request without a valid token.</summary>
+    Public,
 }
 
 internal enum HttpApiDispatchStatus
@@ -196,7 +257,10 @@ internal readonly record struct BearerTokenProtectionResult(
 /// </summary>
 public sealed partial class HttpApiService : IDisposable
 {
+    // Protects memory: work may hold a 100 MiB upload and decoded audio.
     internal const int MaxConcurrentRequests = 2;
+    // Applies to each of the other groups separately.
+    internal const int MaxConcurrentShortRequests = 16;
     internal const long MaxTranscribeRequestBytes = 100 * 1024 * 1024;
     private const string ApiVersion = "1.0";
     private const string UploadFilePrefix = "typewhisper-api-";
@@ -213,6 +277,8 @@ public sealed partial class HttpApiService : IDisposable
     private const string AllowedCorsHeaders =
         "Authorization, Content-Type, X-Language, X-Language-Hints, X-Task, X-Target-Language, "
         + "X-Response-Format, X-Prompt, X-Engine, X-Model, X-Apply-Corrections";
+
+    private const string UntranslatedSegmentsHeader = "X-Untranslated-Segments";
 
     private static readonly JsonSerializerOptions s_jsonOptions = new()
     {
@@ -231,6 +297,7 @@ public sealed partial class HttpApiService : IDisposable
     private readonly IDictionaryService _dictionary;
     private readonly ApiDiscoveryFile _discoveryFile;
     private readonly IHistoryService _history;
+    private readonly HistorySearchService? _historySearch;
     private readonly ModelManagerService _models;
     private readonly IPostProcessingPipeline _pipeline;
     private readonly IProfileService _profiles;
@@ -284,6 +351,7 @@ public sealed partial class HttpApiService : IDisposable
         ApiDiscoveryFile discoveryFile,
         IActiveWindowService activeWindow,
         BrowserExtensionContextStore browserContext,
+        HistorySearchService? historySearch = null,
         string? secretProtectionKeyFilePath = null
     )
         : this(
@@ -307,7 +375,8 @@ public sealed partial class HttpApiService : IDisposable
             null,
             null,
             activeWindow,
-            browserContext
+            browserContext,
+            historySearch
         )
     {
     }
@@ -333,10 +402,12 @@ public sealed partial class HttpApiService : IDisposable
         string? apiSocketPath,
         Func<Socket, bool>? validateUnixPeer,
         IActiveWindowService? activeWindow = null,
-        BrowserExtensionContextStore? browserContext = null
+        BrowserExtensionContextStore? browserContext = null,
+        HistorySearchService? historySearch = null
     )
     {
         _activeWindow = activeWindow;
+        _historySearch = historySearch;
         _browserContext = browserContext;
         _models = models;
         _settings = settings;
@@ -1218,10 +1289,15 @@ public sealed partial class HttpApiService : IDisposable
         context.RequestAborted = requestLifetime.Token;
         try
         {
+            // Checked once, so a token changed in between cannot let work run under the public limit.
+            var isAuthorized = IsAuthorized(context.Request);
+            var group = isAuthorized
+                ? HttpApiRoutes.GroupOf(context.Request.Method, context.Request.Path.Value ?? "")
+                : HttpApiRequestGroup.Public;
             // ReSharper disable once AccessToDisposedClosure -- the dispatcher runs the handler
             // to completion before this method's finally disposes requestLifetime.
-            var dispatch = _requestDispatcher.TryRun(() =>
-                HandleRequestAsync(context, requestLifetime.Token)
+            var dispatch = _requestDispatcher.TryRun(group, releaseSlot =>
+                HandleRequestAsync(context, isAuthorized, releaseSlot, requestLifetime.Token)
             );
             // ReSharper disable once ConvertIfStatementToSwitchStatement -- the chain continues with a different kind of check; a partial switch would split it.
             if (dispatch.Status == HttpApiDispatchStatus.CapacityExceeded)
@@ -1314,7 +1390,12 @@ public sealed partial class HttpApiService : IDisposable
         }
     }
 
-    private async Task HandleRequestAsync(HttpContext context, CancellationToken ct)
+    private async Task HandleRequestAsync(
+        HttpContext context,
+        bool isAuthorized,
+        Action releaseSlot,
+        CancellationToken ct
+    )
     {
         var response = context.Response;
         try
@@ -1349,7 +1430,7 @@ public sealed partial class HttpApiService : IDisposable
                 return;
             }
 
-            if (!isPublicRoute && !IsAuthorized(request))
+            if (!isPublicRoute && !isAuthorized)
             {
                 response.Headers["WWW-Authenticate"] = "Bearer";
                 // Include CORS so browser clients from allowed loopback origins can read the 401.
@@ -1406,7 +1487,7 @@ public sealed partial class HttpApiService : IDisposable
                 ("/v1/profiles" or "/v1/rules", "GET") => HandleProfilesList(),
                 ("/v1/profiles/toggle" or "/v1/rules/toggle", "PUT") => HandleProfileToggle(request),
                 ("/v1/dictation/start", "POST") => await HandleDictationStartAsync(),
-                ("/v1/dictation/stop", "POST") => await HandleDictationStopAsync(),
+                ("/v1/dictation/stop", "POST") => await HandleDictationStopAsync(releaseSlot),
                 ("/v1/dictation/status", "GET") => HandleDictationStatus(),
                 ("/v1/dictation/transcription", "GET") => HandleDictationTranscription(request),
                 ("/v1/browser/context", "PUT") => await HandleBrowserContextAsync(context, ct),
@@ -1603,6 +1684,7 @@ public sealed partial class HttpApiService : IDisposable
 
     private (int, string) HandleModels()
     {
+        var selectedModelId = _models.ResolveCurrentModelId(_settings.Current.SelectedModelId);
         var models = _models.PluginManager.TranscriptionEngines.SelectMany(engine =>
             engine.TranscriptionModels.Select(model =>
             {
@@ -1618,7 +1700,7 @@ public sealed partial class HttpApiService : IDisposable
                     // Null when the engine declares translation only engine-wide (see /v1/status).
                     supportsTranslation = model.SupportsTranslation,
                     downloaded = _models.IsDownloaded(id),
-                    selected = _settings.Current.SelectedModelId == id,
+                    selected = selectedModelId == id,
                     active = _models.ActiveModelId == id,
                     status = _models.IsDownloaded(id) ? "ready"
                         : engine.SupportsModelDownload ? "not_downloaded"
@@ -1772,7 +1854,7 @@ public sealed partial class HttpApiService : IDisposable
         }
 
         var id = ResolveRequestedModelId(engine, model)!;
-        if (_settings.Current.SelectedModelId == id)
+        if (_models.ResolveCurrentModelId(_settings.Current.SelectedModelId) == id)
         {
             return (409, Serialize(new { error = "The selected model cannot be deleted" }));
         }
@@ -2279,6 +2361,18 @@ public sealed partial class HttpApiService : IDisposable
         await using (lease)
         {
             var plugin = lease.Plugin;
+            // An engine may accept a model it doesn't list and run its default instead. Checked once
+            // selected, because other engines run an unlisted model as named.
+            if (!string.IsNullOrWhiteSpace(opts.Model)
+                && ModelManagerService.IsPluginModel(opts.Model)
+                && resolvedModelId is not null
+                && ModelManagerService.ParsePluginModelId(resolvedModelId).ModelId is var namedModel
+                && plugin.SelectedModelId != namedModel
+                && plugin.TranscriptionModels.All(candidate => candidate.Id != namedModel))
+            {
+                throw new HttpApiRequestException(404, $"Unknown model: {opts.Model}");
+            }
+
             // Not ignored like dictation's global setting: an explicit task gets refused. Checked
             // here because the engine flag reflects the requested model only once leased.
             if (opts.Task == TranscriptionTask.Translate && !CanTranslate(plugin))
@@ -2385,6 +2479,7 @@ public sealed partial class HttpApiService : IDisposable
         );
 
         var finalText = processed.Text;
+        string? untranslatedSegments = null;
         var sourceLanguage = result.DetectedLanguage ?? configuredLanguage ?? "en";
         var outputLanguage = !string.IsNullOrWhiteSpace(opts.TargetLanguage)
             && sourceLanguage != opts.TargetLanguage
@@ -2403,12 +2498,27 @@ public sealed partial class HttpApiService : IDisposable
         {
             try
             {
-                finalText = await _translation.TranslateAsync(
-                    finalText,
-                    sourceLanguage,
-                    opts.TargetLanguage,
-                    ct: ct
-                );
+                var fullTextTranslated = false;
+                // Subtitles are built from the segments alone.
+                if (opts.ResponseFormat is not ("srt" or "vtt"))
+                {
+                    try
+                    {
+                        finalText = await _translation.TranslateAsync(
+                            finalText,
+                            sourceLanguage,
+                            opts.TargetLanguage,
+                            ct: ct
+                        );
+                        fullTextTranslated = true;
+                    }
+                    catch (UnusableTranslationException)
+                        when (opts.ResponseFormat == "verbose_json" && responseSegments.Count > 0)
+                    {
+                        // The translated segments supply the text below.
+                    }
+                }
+
                 // The API translates after the pipeline, so respell the translated text here —
                 // but only when the translator actually ran: it returns the input untouched when
                 // source and target are equal, and that text already carries the dictionary's
@@ -2442,10 +2552,28 @@ public sealed partial class HttpApiService : IDisposable
                             opts.TargetLanguage,
                             ct: ct
                         );
+                        var untranslated = Enumerable.Range(0, translated.Count)
+                            .Where(index => translated[index] is null).ToList();
+                        if (untranslated.Count > 0)
+                        {
+                            // One short segment must not fail a whole file, but nothing translated is a failure.
+                            if (!fullTextTranslated && translated.All(string.IsNullOrWhiteSpace))
+                            {
+                                throw new UnusableTranslationException(sourceLanguage, opts.TargetLanguage);
+                            }
+
+                            untranslatedSegments = string.Join(',', untranslated);
+                        }
+
                         responseSegments = responseSegments.Select((segment, index) =>
                         {
+                            if (translated[index] is not { } translatedText)
+                            {
+                                return segment;
+                            }
+
                             var text = EnglishOutputNormalizationService.NormalizeText(
-                                translated[index],
+                                translatedText,
                                 settings.EnglishOutputVariant,
                                 effectiveTask,
                                 result.DetectedLanguage,
@@ -2464,6 +2592,10 @@ public sealed partial class HttpApiService : IDisposable
                             );
                             return segment with { Text = text };
                         }).ToList();
+                        if (!fullTextTranslated)
+                        {
+                            finalText = string.Join(' ', responseSegments.Select(segment => segment.Text.Trim()));
+                        }
                     }
                 }
             }
@@ -2513,12 +2645,14 @@ public sealed partial class HttpApiService : IDisposable
 
             return opts.ResponseFormat == "srt"
                 ? new HttpApiResponse(200, SubtitleExporter.ToSrt(subtitles), "application/x-subrip; charset=utf-8")
-                : new HttpApiResponse(200, SubtitleExporter.ToWebVtt(subtitles), "text/vtt; charset=utf-8");
+                    { UntranslatedSegments = untranslatedSegments }
+                : new HttpApiResponse(200, SubtitleExporter.ToWebVtt(subtitles), "text/vtt; charset=utf-8")
+                    { UntranslatedSegments = untranslatedSegments };
         }
 
         if (opts.ResponseFormat.Equals("verbose_json", StringComparison.OrdinalIgnoreCase))
         {
-            return (
+            return new HttpApiResponse(
                 200,
                 Serialize(
                     new
@@ -2538,7 +2672,7 @@ public sealed partial class HttpApiService : IDisposable
                         }),
                     }
                 )
-            );
+            ) { UntranslatedSegments = untranslatedSegments };
         }
 
         return (
@@ -2567,9 +2701,18 @@ public sealed partial class HttpApiService : IDisposable
             ? parsedOffset
             : 0;
 
+        var (matches, fileProblem) = _history.SearchWithStatus(_historySearch is null ? query : "");
+        if (fileProblem is { IsUnreadable: true })
+        {
+            return (503, Serialize(new { error = "The History file could not be read" }));
+        }
+
         // Failed records exist so the History UI can offer a retry; they carry no usable text, so
         // the API sees only successes — the same rule the exports and TotalRecords follow.
-        var records = (string.IsNullOrWhiteSpace(query) ? _history.Records : _history.Search(query))
+        // A search lists ranked full-text matches first; see HistorySearchService. Offset paging over a search is
+        // best-effort: the ranking shifts while the index catches up, even with History unchanged, so pages can
+        // repeat or skip an entry.
+        var records = (string.IsNullOrWhiteSpace(query) ? matches : _historySearch?.Search(matches, query) ?? matches)
             .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
             .ToArray();
 
@@ -2590,6 +2733,14 @@ public sealed partial class HttpApiService : IDisposable
                 profile = record.ProfileName,
                 words = record.WordCount,
             });
+
+        // ReSharper disable once InvertIf -- the warning is the special case; the normal answer stays last.
+        if (fileProblem is not null)
+        {
+            const string warning =
+                "The History file was damaged and set aside, so earlier entries are missing. See the History page.";
+            return (200, Serialize(new { total = records.Length, offset, limit, records = paged, warning }));
+        }
 
         return (
             200,
@@ -2872,18 +3023,36 @@ public sealed partial class HttpApiService : IDisposable
             : (200, Serialize(new { state = "not_found" }));
     }
 
-    private async Task<(int, string)> HandleDictationStopAsync()
+    private async Task<(int, string)> HandleDictationStopAsync(Action releaseSlot)
     {
         if (!_dictation.IsRecording)
         {
             return (409, Serialize(new { error = "Not recording" }));
         }
 
-        await _dictation.StopAsync();
+        // StopAsync also waits for the text, possibly for minutes. Free the slot once the recording
+        // has ended, so waiting stops cannot block the next one.
+        _dictation.RecordingStateChanged += OnRecordingStateChanged;
+        try
+        {
+            await _dictation.StopAsync();
+        }
+        finally
+        {
+            _dictation.RecordingStateChanged -= OnRecordingStateChanged;
+        }
 
         return _dictation.IsRecording
             ? (409, Serialize(new { error = "Failed to stop dictation" }))
             : (200, Serialize(new { stopped = true }));
+
+        void OnRecordingStateChanged(object? sender, bool recording)
+        {
+            if (!recording)
+            {
+                releaseSlot();
+            }
+        }
     }
 
     private async Task<(int, string)> HandleBrowserContextAsync(HttpContext context, CancellationToken ct)
@@ -3170,14 +3339,14 @@ public sealed partial class HttpApiService : IDisposable
         );
     }
 
-    private string? ResolveRequestedModelId(string? requestedEngine, string? requestedModel)
+    internal string? ResolveRequestedModelId(string? requestedEngine, string? requestedModel)
     {
         if (
             !string.IsNullOrWhiteSpace(requestedModel)
             && ModelManagerService.IsPluginModel(requestedModel)
         )
         {
-            return requestedModel;
+            return _models.ResolveCurrentModelId(requestedModel);
         }
 
         if (!string.IsNullOrWhiteSpace(requestedEngine))
@@ -3202,10 +3371,11 @@ public sealed partial class HttpApiService : IDisposable
             var model = string.IsNullOrWhiteSpace(requestedModel)
                 ? engine.SelectedModelId ?? (engine.TranscriptionModels.Count > 0 ? engine.TranscriptionModels[0] : null)?.Id
                 : requestedModel;
-            if (
-                string.IsNullOrWhiteSpace(model)
-                || engine.TranscriptionModels.All(candidate => candidate.Id != model)
-            )
+            // A retired ID resolves to its current model.
+            var current = string.IsNullOrWhiteSpace(model)
+                ? null
+                : ModelManagerService.FindTranscriptionModel(engine.TranscriptionModels, model);
+            if (current is null)
             {
                 throw new HttpApiRequestException(
                     404,
@@ -3213,22 +3383,19 @@ public sealed partial class HttpApiService : IDisposable
                 );
             }
 
-            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), model);
+            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), current.Id);
         }
 
         if (string.IsNullOrWhiteSpace(requestedModel))
         {
-            return _settings.Current.SelectedModelId;
+            return _models.ResolveCurrentModelId(_settings.Current.SelectedModelId);
         }
 
         // A bare model id is no longer globally unique: multiple engines/profiles
         // can advertise the same id. Don't silently route to the first match —
         // require the caller to disambiguate with an explicit engine.
-        var matches = _models
-            .PluginManager.TranscriptionEngines.Where(candidate =>
-                candidate.TranscriptionModels.Any(model => model.Id == requestedModel)
-            )
-            .ToList();
+        var matches = ModelManagerService.FindTranscriptionModels(_models.PluginManager.TranscriptionEngines, requestedModel);
+
         return matches.Count switch
         {
             0 => throw new HttpApiRequestException(404, $"Unknown model: {requestedModel}"),
@@ -3237,7 +3404,7 @@ public sealed partial class HttpApiService : IDisposable
                 $"Ambiguous model '{requestedModel}': provided by multiple engines. "
                     + "Specify the engine explicitly or use the full plugin-qualified model id."
             ),
-            _ => ModelManagerService.GetPluginModelId(matches[0].GetTranscriptionSelectionId(), requestedModel),
+            _ => ModelManagerService.GetPluginModelId(matches[0].Engine.GetTranscriptionSelectionId(), matches[0].Model.Id),
         };
     }
 
@@ -3265,6 +3432,12 @@ public sealed partial class HttpApiService : IDisposable
         {
             response.Headers["Access-Control-Allow-Origin"] = origin;
             response.Headers["Access-Control-Allow-Headers"] = AllowedCorsHeaders;
+            response.Headers["Access-Control-Expose-Headers"] = UntranslatedSegmentsHeader;
+        }
+
+        if (apiResponse.UntranslatedSegments is not null)
+        {
+            response.Headers[UntranslatedSegmentsHeader] = apiResponse.UntranslatedSegments;
         }
 
         var bytes = Encoding.UTF8.GetBytes(apiResponse.Body);
@@ -3301,7 +3474,9 @@ public sealed partial class HttpApiService : IDisposable
 
     // The model's declaration wins, so an unconfigured engine reports that, not a refusal.
     private static bool CanTranslate(ITranscriptionEngineRole plugin) =>
-        plugin.TranscriptionModels.FirstOrDefault(model => model.Id == plugin.SelectedModelId)?.SupportsTranslation
+        (plugin.SelectedModelId is { } selected
+            ? ModelManagerService.FindTranscriptionModel(plugin.TranscriptionModels, selected)
+            : null)?.SupportsTranslation
         ?? plugin.SupportsTranslation;
 
     private static string Serialize<T>(T value)

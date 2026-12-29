@@ -1,3 +1,4 @@
+extern alias CohereTranscribe;
 extern alias GigaAm;
 extern alias SherpaOnnx;
 
@@ -29,6 +30,7 @@ using TypeWhisper.Plugin.Voxtral;
 using TypeWhisper.Plugin.WhisperCpp;
 using TypeWhisper.Plugin.Xai;
 using TypeWhisper.Plugin.Zoom;
+using CohereTranscribePlugin = CohereTranscribe::TypeWhisper.Plugin.CohereTranscribe.CohereTranscribePlugin;
 using GigaAmPlugin = GigaAm::TypeWhisper.Plugin.GigaAm.GigaAmPlugin;
 using SherpaOnnxPlugin = SherpaOnnx::TypeWhisper.Plugin.SherpaOnnx.SherpaOnnxPlugin;
 
@@ -270,6 +272,7 @@ public sealed class BundledTranscriptionLanguageConformanceTests
             new AssemblyAiPlugin(),
             new CloudflareAsrPlugin(),
             new CoherePlugin(),
+            new CohereTranscribePlugin(),
             new DeepgramPlugin(),
             new ElevenLabsPlugin(),
             new FishAudioPlugin(),

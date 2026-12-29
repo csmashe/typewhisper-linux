@@ -10,8 +10,8 @@ namespace TypeWhisper.Core.Models;
 ///     Also the static <see cref="LanguageCatalog" /> (display metadata) and
 ///     <see cref="AvailableModels" /> (the models that actually exist), with
 ///     <see cref="FindModel" /> to resolve a pair. The target picker's membership is
-///     derived from <see cref="AvailableModels" /> so it can never offer a target no
-///     model can produce.
+///     derived from <see cref="AvailableModels" /> plus the LLM-only targets, so it can
+///     never offer a target nothing can produce.
 /// </summary>
 public sealed record TranslationModelInfo
 {
@@ -82,7 +82,8 @@ public sealed record TranslationModelInfo
         Pair("vi", "en"),
         Pair("id", "en"),
         Pair("th", "en"),
-        // EN → X (confirmed Xenova exports)
+        // EN → X (confirmed Xenova exports). No en→ja: opus-mt-en-jap answers everyday
+        // sentences with unrelated Bible-style text, so Japanese is in s_llmOnlyTargets.
         Pair("en", "de"),
         Pair("en", "fr"),
         Pair("en", "es"),
@@ -95,7 +96,6 @@ public sealed record TranslationModelInfo
         Pair("en", "ru"),
         Pair("en", "zh"),
         Pair("en", "ar"),
-        Pair("en", "ja", "en-jap"), // Xenova repo slug uses "jap", not the BCP-47 "ja"
         Pair("en", "hi"),
         Pair("en", "vi"),
         Pair("en", "uk"),
@@ -112,6 +112,11 @@ public sealed record TranslationModelInfo
     private static readonly IReadOnlyList<string> s_producibleTargets =
         AvailableModels.Select(m => m.TargetLanguage).Distinct().ToList();
 
+    // Offered although no local model produces them; translating needs an LLM provider.
+    private static readonly IReadOnlyList<string> s_llmOnlyTargets = ["ja"];
+
+    private static readonly IReadOnlyList<string> s_offeredTargets = [.. s_producibleTargets, .. s_llmOnlyTargets];
+
     /// <summary>Options list for the Settings (global) ComboBox; first item is "no translation".</summary>
     public static IReadOnlyList<TranslationTargetOption> GlobalTargetOptions { get; } =
         BuildOptions(false);
@@ -125,6 +130,11 @@ public sealed record TranslationModelInfo
         return AvailableModels.FirstOrDefault(m =>
             m.SourceLanguage == sourceLang && m.TargetLanguage == targetLang
         );
+    }
+
+    public static bool NeedsLlmProvider(string? targetLang)
+    {
+        return targetLang is not null && s_llmOnlyTargets.Contains(targetLang);
     }
 
     private static List<TranslationTargetOption> BuildOptions(bool includeGlobal)
@@ -141,13 +151,13 @@ public sealed record TranslationModelInfo
             list.Add(new TranslationTargetOption(null, "No translation"));
         }
 
-        // Curated order, but only languages we can actually produce a model for. A
-        // catalog entry with no producible model (today: "pl") is dropped here, so
+        // Curated order, but only languages a model or an LLM-only entry covers. A
+        // catalog entry with neither (today: "pl") is dropped here, so
         // the picker can never offer a target that silently no-ops.
         // ReSharper disable once LoopCanBeConvertedToQuery
         foreach (var lang in LanguageCatalog)
         {
-            if (s_producibleTargets.Contains(lang.Code))
+            if (s_offeredTargets.Contains(lang.Code))
             {
                 list.Add(new TranslationTargetOption(lang.Code, lang.DisplayName));
             }
@@ -175,9 +185,9 @@ public sealed record TranslationModelInfo
 
     // All entries are confirmed ONNX quantized exports from the Xenova organisation on HuggingFace.
 
-    private static TranslationModelInfo Pair(string src, string tgt, string? repoOverride = null)
+    private static TranslationModelInfo Pair(string src, string tgt)
     {
-        var repo = repoOverride ?? $"{src}-{tgt}";
+        var repo = $"{src}-{tgt}";
         return new TranslationModelInfo
         {
             Id = $"opus-mt-{repo}",

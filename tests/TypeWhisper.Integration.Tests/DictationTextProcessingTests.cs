@@ -2,8 +2,10 @@ using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Integration.Tests.TestDoubles;
 using TypeWhisper.Linux.Models;
 using TypeWhisper.Linux.Services;
+using TypeWhisper.PluginSDK.Models;
 using Xunit;
 
 namespace TypeWhisper.Integration.Tests;
@@ -130,6 +132,35 @@ public sealed class DictationTextProcessingTests
             Assert.All(processed.Steps, step => Assert.True(step.Milliseconds >= 0));
             Assert.Equal(CleanupLevel.None, processed.CleanupLevel);
             Assert.Empty(processed.LlmCalls);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Integration")]
+    public Task ProcessText_ReportsTheCurrentModelForASavedFormerId(bool fromProfile)
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture();
+            fixture.Plugin.TranscriptionModels =
+                [new PluginModelInfo(RecordingTranscriptionPlugin.ModelId, "Scripted model") { FormerIds = ["retired-model"] }];
+            var formerId = ModelManagerService.GetPluginModelId(RecordingTranscriptionPlugin.Id, "retired-model");
+            if (fromProfile)
+            {
+                fixture.Provider.GetRequiredService<IProfileService>().AddProfile(
+                    new Profile { Id = "p", Name = "P", TranscriptionModelOverride = formerId });
+            }
+            else
+            {
+                fixture.Settings.Update(current => current with { SelectedModelId = formerId });
+            }
+
+            var processed = await fixture.Orchestrator.ProcessTextAsync(
+                new TextProcessingRequest("hello", ProfileId: fromProfile ? "p" : null));
+
+            Assert.Equal(RecordingTranscriptionPlugin.ModelId, processed.EngineModelId);
         });
     }
 

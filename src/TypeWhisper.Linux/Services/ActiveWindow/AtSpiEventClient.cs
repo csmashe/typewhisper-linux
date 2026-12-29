@@ -29,10 +29,10 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     // ReSharper disable once InconsistentNaming -- see A11yBusName; keep the "a11y" numeronym mirroring the bus interface.
     private const string A11yBusInterface = "org.a11y.Bus";
 
-    private const string RegistryBusName = "org.a11y.atspi.Registry";
+    internal const string RegistryBusName = "org.a11y.atspi.Registry";
     private const string RegistryPath = "/org/a11y/atspi/registry";
     private const string RegistryInterface = "org.a11y.atspi.Registry";
-    private const string RegistryRootPath = "/org/a11y/atspi/accessible/root";
+    internal const string RegistryRootPath = "/org/a11y/atspi/accessible/root";
 
     // How many top-level children (windows) of each application root get the Chromium
     // unlock poke; one window is the normal case, a few more cover multi-window apps.
@@ -41,8 +41,8 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     private const string EventObjectInterface = "org.a11y.atspi.Event.Object";
     private const string TextInterface = "org.a11y.atspi.Text";
     private const string ComponentInterface = "org.a11y.atspi.Component";
-    private const string AccessibleInterface = "org.a11y.atspi.Accessible";
-    private const string PropertiesInterface = "org.freedesktop.DBus.Properties";
+    internal const string AccessibleInterface = "org.a11y.atspi.Accessible";
+    internal const string PropertiesInterface = "org.freedesktop.DBus.Properties";
 
     // ATSPI_COORD_TYPE_SCREEN: GetExtents returns the element's box in global screen pixels
     // (not window- or parent-relative), which is what we need to place the toast beside it.
@@ -74,16 +74,16 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
     // AtspiRole.PASSWORD_TEXT — confirmed against the existing extractor's role numbering
     // (ROLE_FRAME = 23) which shares the same AtspiRole enum.
-    private const uint RolePasswordText = 40;
+    internal const uint RolePasswordText = 40;
     private const uint RoleInvalid = 0;
     private const uint RoleUnknown = 67;
 
     // AtspiStateType bit positions within GetState's first bitfield word. ACTIVE marks a
     // toolkit's currently activated top-level window; FOCUSED the widget holding keyboard
     // focus. FOCUSED is 12 — 11 is FOCUSABLE, a classic off-by-one when reading the enum.
-    private const int StateActiveBit = 1;
-    private const int StateEditableBit = 7;
-    private const int StateFocusedBit = 12;
+    internal const int StateActiveBit = 1;
+    internal const int StateEditableBit = 7;
+    internal const int StateFocusedBit = 12;
 
     // Bounds for the cold-start focus bootstrap (TryBootstrapFocusAsync): how many top-level
     // windows per application get a state probe, and the breadth-first budget inside an
@@ -121,7 +121,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     private static readonly MessageValueReader<int> s_readVariantInt32 =
         static (m, _) => m.GetBodyReader().ReadVariantValue().GetInt32();
 
-    private static readonly MessageValueReader<uint> s_readUInt32 =
+    internal static readonly MessageValueReader<uint> s_readUInt32 =
         static (m, _) => m.GetBodyReader().ReadUInt32();
 
     private static readonly MessageValueReader<int> s_readInt32 =
@@ -174,7 +174,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
     // Reads a D-Bus a(so) array — the (unique bus name, object path) pairs the registry
     // and Accessible.GetChildren return.
-    private static readonly MessageValueReader<List<AtSpiElementRef>> s_readElementRefArray =
+    internal static readonly MessageValueReader<List<AtSpiElementRef>> s_readElementRefArray =
         static (m, _) =>
         {
             var reader = m.GetBodyReader();
@@ -761,7 +761,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         {
             // Past the caller's deadline the paste has gone ahead; send no further requests.
             cancellationToken.ThrowIfCancellationRequested();
-            if (!IsReadableCaretContextRole(await GetRoleAsync(conn, element).ConfigureAwait(false)))
+            if (!IsReadableCaretContextRole(await GetRoleAsync(conn, element, cancellationToken).ConfigureAwait(false)))
             {
                 return null;
             }
@@ -1413,7 +1413,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         return SeedFocus(found, capturedGeneration, CancellationToken.None);
     }
 
-    private static async Task<uint> GetStateWord0Async(
+    internal static async Task<uint> GetStateWord0Async(
         DBusConnection conn,
         AtSpiElementRef element,
         CancellationToken ct = default
@@ -1436,7 +1436,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             .ConfigureAwait(false);
     }
 
-    private static bool HasState(uint stateWord0, int bit)
+    internal static bool HasState(uint stateWord0, int bit)
     {
         return (stateWord0 & (1u << bit)) != 0;
     }
@@ -1450,7 +1450,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     // is isolated (see TouchElementAsync), so one unavailable member or defunct child never
     // skips the rest. Returns false only when nothing reached the app at all, so the caller can
     // un-mark it for a later retry; a partial success still counts as poked.
-    private static async Task<bool> PokeAppAsync(DBusConnection conn, AtSpiElementRef appRoot)
+    internal static async Task<bool> PokeAppAsync(DBusConnection conn, AtSpiElementRef appRoot)
     {
         var anyTouched = await TouchElementAsync(conn, appRoot).ConfigureAwait(false);
 
@@ -1516,7 +1516,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         return touched;
     }
 
-    private static async Task<List<AtSpiElementRef>> GetChildrenAsync(
+    internal static async Task<List<AtSpiElementRef>> GetChildrenAsync(
         DBusConnection conn,
         string busName,
         string objectPath,
@@ -1544,7 +1544,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     {
         try
         {
-            var address = await ResolveA11yBusAddressAsync().ConfigureAwait(false);
+            var address = await ResolveA11yBusAddressAsync(LogOnce).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(address))
             {
                 LogOnce("AT-SPI event client: a11y bus address unavailable.");
@@ -1826,7 +1826,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     }
 
     // ReSharper disable once InconsistentNaming -- "a11y" is the standard accessibility numeronym mirroring org.a11y.Bus; ReSharper's PascalCase splitter mis-reads "11y".
-    private async Task<string?> ResolveA11yBusAddressAsync()
+    internal static async Task<string?> ResolveA11yBusAddressAsync(Action<string> log)
     {
         // Standard override honored by libatspi and Qt; takes precedence over the
         // org.a11y.Bus lookup (test rigs, nested/remote sessions).
@@ -1857,7 +1857,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         }
         catch (Exception ex)
         {
-            LogOnce($"AT-SPI GetAddress failed: {ex.Message}");
+            log($"AT-SPI GetAddress failed: {ex.Message}");
             return null;
         }
     }
@@ -1945,7 +1945,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     internal static bool IsReadableCaretContextRole(uint role) =>
         role is not (RolePasswordText or RoleInvalid or RoleUnknown);
 
-    private static async Task<uint> GetRoleAsync(DBusConnection conn, AtSpiElementRef element)
+    internal static async Task<uint> GetRoleAsync(DBusConnection conn, AtSpiElementRef element, CancellationToken ct = default)
     {
         MessageBuffer message;
         using (var writer = conn.GetMessageWriter())
@@ -1960,7 +1960,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         }
 
         return await conn.CallMethodAsync(message, s_readUInt32)
-            .WaitOrAbandonAsync(s_callTimeout)
+            .WaitOrAbandonAsync(s_callTimeout, ct)
             .ConfigureAwait(false);
     }
 

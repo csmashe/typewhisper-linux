@@ -344,7 +344,7 @@ public partial class Reson8PluginTests
     }
 
     [Fact]
-    public async Task ValidateAsync_DropsASelectedModelReson8NoLongerLists()
+    public async Task ValidateAsync_RunsTheDefaultWhenReson8NoLongerListsTheSavedModel()
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
         using var httpClient = new HttpClient(ModelListHandler(
@@ -355,7 +355,7 @@ public partial class Reson8PluginTests
         await sut.ValidateAsync();
 
         Assert.Equal(Reson8Plugin.DefaultModelId, sut.SelectedModelId);
-        Assert.Equal(Reson8Plugin.DefaultModelId, host.GetSetting<string>("selectedModel"));
+        Assert.Equal("rumble-2-flash", host.GetSetting<string>("selectedModel"));
     }
 
     [Fact]

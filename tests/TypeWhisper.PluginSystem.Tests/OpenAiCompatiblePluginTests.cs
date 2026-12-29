@@ -1581,6 +1581,27 @@ public sealed class OpenAiCompatiblePluginTests
         Assert.Equal("llama3", doc.RootElement.GetProperty("model").GetString());
     }
 
+    [Theory]
+    [InlineData("chat-completions", true, true)]
+    [InlineData("chat-completions", false, false)]
+    [InlineData("responses", true, false)]
+    public async Task StreamsResponse_OnlyForChatCompletionsWithStreamingOn(
+        string textApi, bool streamResponses, bool expected)
+    {
+        var host = CachedProfileHost();
+        var profiles = host.GetSetting<List<OpenAiCompatibleProfile>>("additionalProfiles")!;
+        profiles[0].TextApi = textApi;
+        host.SetSetting("additionalProfiles", profiles);
+        host.SetSetting("textApi", textApi);
+        host.SetSetting("streamResponses", streamResponses);
+        using var client = ModelsClient();
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+
+        Assert.Equal(expected, sut.StreamsResponse("m1"));
+        Assert.Equal(expected, sut.AdditionalLlmProviders[0].StreamsResponse("m1"));
+    }
+
     [Fact]
     public async Task ProcessStreamingAsync_ToggleOff_YieldsSingleBulkChunk()
     {

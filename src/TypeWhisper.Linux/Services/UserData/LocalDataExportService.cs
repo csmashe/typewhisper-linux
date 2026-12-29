@@ -310,6 +310,7 @@ public sealed class LocalDataExportService
             LocalDataCategory.Runtimes => "downloaded GPU runtimes",
             LocalDataCategory.InstalledPlugins => "installed plugins",
             LocalDataCategory.CommandLineTool => "the installed command line tool",
+            LocalDataCategory.SearchIndex => "the History search index, which TypeWhisper builds again from your history",
             LocalDataCategory.Internal => "sockets, locks and temporary files",
             LocalDataCategory.Unrecognized => "files and folders TypeWhisper did not create",
             _ => throw new ArgumentOutOfRangeException(nameof(category), category, null),
@@ -637,7 +638,8 @@ public sealed class LocalDataExportService
                 content = Encoding.UTF8.GetBytes(document.ToJsonString(s_jsonOptions));
                 return true;
             }
-            catch (JsonException)
+            // JsonObject reports a repeated key with an ArgumentException.
+            catch (Exception ex) when (ex is JsonException or ArgumentException)
             {
                 return false;
             }
