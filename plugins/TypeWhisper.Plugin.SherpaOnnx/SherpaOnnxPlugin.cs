@@ -1477,7 +1477,7 @@ public sealed partial class SherpaOnnxPlugin
 
                     ct.ThrowIfCancellationRequested();
                     return new PluginTranscriptionResult(
-                        decoded.Text,
+                        model.SupportsTranslation ? FormatCanaryText(decoded.Text, _canaryTgtLang) : decoded.Text,
                         decoded.DetectedLanguage,
                         audioDuration,
                         NoSpeechProbability: null
@@ -2397,6 +2397,14 @@ public sealed partial class SherpaOnnxPlugin
         _canarySrcLang = srcLang;
         _canaryTgtLang = tgtLang;
     }
+
+    // Canary inserts spaces before punctuation in German. Translations target English,
+    // and French deliberately keeps its spaces before some punctuation marks.
+    internal static string FormatCanaryText(string text, string target) =>
+        target == "de" ? GermanPunctuationSpacing().Replace(text, "$1") : text;
+
+    [GeneratedRegex("(?<! ) +([,.?!:;])", RegexOptions.CultureInvariant)]
+    private static partial Regex GermanPunctuationSpacing();
 
     internal static string NormalizeCanaryLanguage(string? language)
     {

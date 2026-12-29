@@ -407,6 +407,18 @@ public sealed class SherpaOnnxQwenTests : IDisposable
     }
 
     [Fact]
+    public void DecodeQwen_EndMarkerDiscardsOnlyTheRestOfItsWindow()
+    {
+        var windows = new Queue<string>(["जानवरों का पी<|endoftext|>#Trending+New+Reviews", "पीछा करते हैं।"]);
+        var coordinator = new SherpaDecodeCoordinator(_ => new SherpaDecodeChunk(windows.Dequeue()));
+
+        var result = coordinator.DecodeQwen(Speech(11), CancellationToken.None);
+
+        Assert.Empty(windows);
+        Assert.Equal("जानवरों का पी पीछा करते हैं।", result.Text);
+    }
+
+    [Fact]
     public void DecodeQwen_SkipsDigitalSilenceAndRaisesQuietWindows()
     {
         // Quiet speech, then a window of digital silence, then quiet speech again.
