@@ -51,6 +51,11 @@ internal sealed class IsolatedTranscriptionEngine
     private string? _computeBackend;
     private string? _workerComputeBackend;
 
+    // Downloads of GPU files run one at a time in a worker of their own, beside the one that transcribes.
+    private readonly SemaphoreSlim _downloadGate = new(1, 1);
+    private CancellationTokenSource _downloadStop = new();
+    private string? _accelerationDownloadFailure;
+
     // The saved settings the running worker read at its start.
     private string? _workerSettings;
 
@@ -206,8 +211,75 @@ internal sealed class IsolatedTranscriptionEngine
 
     public async Task ClearCudaRuntimeAsync(CancellationToken ct)
     {
-        // The worker may have the runtime's libraries loaded.
-        await StopWorkerThenAsync(() => _inner.ClearCudaRuntimeAsync(ct)).ConfigureAwait(false);
+        await StopDownloadThenAsync(
+            // The worker may have the runtime's libraries loaded.
+            () => StopWorkerThenAsync(() => _inner.ClearCudaRuntimeAsync(ct))
+        ).ConfigureAwait(false);
+    }
+
+    public bool NeedsAccelerationDownload(string modelId, TranscriptionAccelerationPreference preference)
+    {
+        // The next load stays on the CPU while the crash fallback holds.
+        return !(_cpuFallback && preference == _fallbackFrom) && _inner.NeedsAccelerationDownload(modelId, preference);
+    }
+
+    /// <summary>
+    ///     Downloads GPU files in a separate short-lived worker: checking for a usable GPU loads its
+    ///     driver, which must stay out of the app, and the engine's own worker keeps transcribing.
+    /// </summary>
+    public async Task DownloadAccelerationFilesAsync(
+        string modelId,
+        TranscriptionAccelerationPreference preference,
+        IProgress<double>? progress,
+        CancellationToken ct
+    )
+    {
+        var stop = _downloadStop.Token;
+        using var running = CancellationTokenSource.CreateLinkedTokenSource(ct, stop);
+        try
+        {
+            await _downloadGate.WaitAsync(running.Token).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                // Another model's download may have fetched the same files while this one waited.
+                if (!_inner.NeedsAccelerationDownload(modelId, preference))
+                {
+                    return;
+                }
+
+                var worker = await _start(preference, null, running.Token).ConfigureAwait(false);
+                await using (worker.ConfigureAwait(false))
+                {
+                    var response = await worker.SendAsync(
+                        new TranscriptionWorkerMessage
+                        {
+                            Command = TranscriptionWorkerCommands.DownloadAcceleration, ModelId = modelId,
+                        },
+                        default,
+                        running.Token,
+                        progress
+                    ).ConfigureAwait(false);
+                    if (response.Error is { } error)
+                    {
+                        throw TranscriptionWorkerProtocol.ToException(error);
+                    }
+                }
+            }
+            finally
+            {
+                _downloadGate.Release();
+            }
+        }
+        catch (OperationCanceledException ex) when (stop.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw StoppedException(ex);
+        }
+    }
+
+    public void SetAccelerationDownloadFailure(string? reason)
+    {
+        _accelerationDownloadFailure = reason;
     }
 
     public bool IsModelDownloaded(string modelId)
@@ -252,7 +324,7 @@ internal sealed class IsolatedTranscriptionEngine
     public async Task LoadModelAsync(string modelId, CancellationToken ct)
     {
         var response = await RunAsync(
-            new TranscriptionWorkerMessage { Command = TranscriptionWorkerCommands.Load, ModelId = modelId },
+            LoadRequest(modelId),
             default,
             ct,
             explicitLoad: true
@@ -265,7 +337,17 @@ internal sealed class IsolatedTranscriptionEngine
         }
     }
 
-    // Progress callbacks cannot cross the process boundary.
+    private TranscriptionWorkerMessage LoadRequest(string modelId)
+    {
+        return new TranscriptionWorkerMessage
+        {
+            Command = TranscriptionWorkerCommands.Load,
+            ModelId = modelId,
+            AccelerationDownloadFailure = _accelerationDownloadFailure,
+        };
+    }
+
+    // The slow part, downloading GPU files, runs before the load and reports its own progress.
     public Task LoadModelAsync(string modelId, IProgress<double>? progress, CancellationToken ct)
     {
         return LoadModelAsync(modelId, ct);
@@ -486,11 +568,7 @@ internal sealed class IsolatedTranscriptionEngine
         )
         {
             var load = await worker
-                .SendAsync(
-                    new TranscriptionWorkerMessage { Command = TranscriptionWorkerCommands.Load, ModelId = modelId },
-                    default,
-                    token
-                )
+                .SendAsync(LoadRequest(modelId), default, token)
                 .ConfigureAwait(false);
             if (load.Error is not null)
             {
@@ -638,6 +716,22 @@ internal sealed class IsolatedTranscriptionEngine
         }
     }
 
+    // The follow-up runs once no worker of this engine writes GPU files.
+    private async Task StopDownloadThenAsync(Func<Task> then)
+    {
+        await _downloadStop.CancelAsync().ConfigureAwait(false);
+        await _downloadGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            _downloadStop = new CancellationTokenSource();
+            await then().ConfigureAwait(false);
+        }
+        finally
+        {
+            _downloadGate.Release();
+        }
+    }
+
     // A stop cancels the running and queued requests rather than waiting behind a hung worker, which
     // gets its cancellation grace and is then ended.
     private async Task EnterGateToStopAsync()
@@ -664,6 +758,11 @@ internal sealed class IsolatedTranscriptionEngine
 
     /// <summary>Ends the worker. The in-process engine belongs to its plugin and is not disposed here.</summary>
     public async ValueTask DisposeAsync()
+    {
+        await StopDownloadThenAsync(DisposeWorkerAsync).ConfigureAwait(false);
+    }
+
+    private async Task DisposeWorkerAsync()
     {
         await EnterGateToStopAsync().ConfigureAwait(false);
         try

@@ -188,6 +188,82 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task GpuFilesDownloadInTheirOwnWorkerWhileTheEngineTranscribes()
+    {
+        var engine = Engine();
+        var pid = Fields(await engine.TranscribeAsync(s_audio, "en", false, null, CancellationToken.None))["pid"];
+        var progress = new RecordedProgress();
+        using var cancellation = new CancellationTokenSource();
+
+        var download = engine.DownloadAccelerationFilesAsync(
+            "large", TranscriptionAccelerationPreference.NvidiaCuda, progress, cancellation.Token);
+        Assert.Equal(0.5, await progress.First.Task.WaitAsync(TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        var during = await engine.TranscribeAsync(s_audio, "en", false, null, CancellationToken.None);
+        Assert.Equal(pid, Fields(during)["pid"]);
+        Assert.False(download.IsCompleted);
+        var downloader = int.Parse(
+            Logs().Single(line => line.StartsWith("downloading for large with NvidiaCuda", StringComparison.Ordinal)).Split(' ')[^1],
+            CultureInfo.InvariantCulture);
+        Assert.NotEqual(pid, downloader.ToString(CultureInfo.InvariantCulture));
+
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download);
+        await WaitUntilGoneAsync(downloader);
+        Assert.Equal(pid, engine.WorkerProcessId?.ToString(CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public async Task AFailedGpuFileDownloadIsReportedAndItsReasonReachesTheLoad()
+    {
+        var engine = Engine();
+
+        var error = await Assert.ThrowsAsync<IOException>(() => engine.DownloadAccelerationFilesAsync(
+            "broken", TranscriptionAccelerationPreference.NvidiaCuda, null, CancellationToken.None));
+        Assert.Equal("The probe download failed.", error.Message);
+
+        engine.SetAccelerationDownloadFailure(error.Message);
+        await engine.LoadModelAsync("small", CancellationToken.None);
+        await WaitForLogAsync("download failure: The probe download failed.");
+    }
+
+    [Fact]
+    public async Task OnlyAGpuFileDownloadWithoutProgressHitsTheDeadline()
+    {
+        var engine = Engine(Launch() with { RequestTimeout = TimeSpan.FromSeconds(1.5) });
+
+        // Takes three seconds, twice the deadline, but keeps reporting progress.
+        await engine.DownloadAccelerationFilesAsync(
+            "steady", TranscriptionAccelerationPreference.NvidiaCuda, null, CancellationToken.None);
+
+        await Assert.ThrowsAsync<TranscriptionWorkerRequestTimeoutException>(() => engine.DownloadAccelerationFilesAsync(
+            "stuck", TranscriptionAccelerationPreference.NvidiaCuda, null, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ClearingTheGpuFilesStopsTheirDownloadFirst()
+    {
+        var engine = Engine();
+        var progress = new RecordedProgress();
+        var download = engine.DownloadAccelerationFilesAsync(
+            "large", TranscriptionAccelerationPreference.NvidiaCuda, progress, CancellationToken.None);
+        await progress.First.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        await engine.ClearCudaRuntimeAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => download);
+        await engine.DownloadAccelerationFilesAsync(
+            "small", TranscriptionAccelerationPreference.NvidiaCuda, null, CancellationToken.None);
+    }
+
+    private sealed class RecordedProgress : IProgress<double>
+    {
+        internal TaskCompletionSource<double> First { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Report(double value) => First.TrySetResult(value);
+    }
+
+    [Fact]
     public async Task TheDictationPurposeReachesTheEngineInTheWorkerProcess()
     {
         var engine = Engine();
@@ -1186,6 +1262,11 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
         Assert.Equal(
             TimeSpan.FromMinutes(10),
             launch.TimeoutFor(new TranscriptionWorkerMessage { Command = TranscriptionWorkerCommands.Load }, 0)
+        );
+        Assert.Equal(
+            TimeSpan.FromMinutes(10),
+            launch.TimeoutFor(
+                new TranscriptionWorkerMessage { Command = TranscriptionWorkerCommands.DownloadAcceleration }, 0)
         );
         Assert.Equal(
             Timeout.InfiniteTimeSpan,

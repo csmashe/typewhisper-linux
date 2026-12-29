@@ -283,6 +283,9 @@ public sealed partial class WhisperCppPlugin
     // at the single pin site so the two can never drift.
     private string? _pinnedRuntimeBackend;
 
+    // Why the host could not download the GPU files for the next load.
+    private string? _accelerationDownloadFailure;
+
     // Set when WhisperFactory.FromPath throws at the native LIBRARY-load layer.
     // Whisper.net caches that failure in a process-wide static Lazy, so once it
     // happens no later FromPath (on any backend) can succeed — the only recovery is
@@ -781,6 +784,8 @@ public sealed partial class WhisperCppPlugin
         {
             try
             {
+                if (_accelerationDownloadFailure is { } failure)
+                    throw new InvalidOperationException(failure);
                 await EnsureCudaRuntimeReadyAsync(progress, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1292,6 +1297,23 @@ public sealed partial class WhisperCppPlugin
         _downloadLifetime.Dispose();
         _httpClient.Dispose();
     }
+
+    public bool NeedsAccelerationDownload(string modelId, TranscriptionAccelerationPreference preference) =>
+        preference == TranscriptionAccelerationPreference.NvidiaCuda
+        && RuntimeInformation.ProcessArchitecture == Architecture.X64
+        && !IsCudaRuntimeProvisioned;
+
+    public Task DownloadAccelerationFilesAsync(
+        string modelId,
+        TranscriptionAccelerationPreference preference,
+        IProgress<double>? progress,
+        CancellationToken ct
+    ) =>
+        preference == TranscriptionAccelerationPreference.NvidiaCuda
+            ? EnsureCudaRuntimeReadyAsync(progress, ct)
+            : Task.CompletedTask;
+
+    public void SetAccelerationDownloadFailure(string? reason) => _accelerationDownloadFailure = reason;
 
     // Provisions everything whisper.cpp's CUDA build needs, on demand:
     //   1. the CUDA math libraries (cudart + cuBLAS) it links against, preloaded

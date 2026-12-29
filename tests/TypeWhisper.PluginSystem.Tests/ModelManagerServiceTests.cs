@@ -2156,6 +2156,149 @@ public class ModelManagerServiceTests
         return pluginManager;
     }
 
+    private (ModelManagerService Sut, string GpuModel, string OtherModel) CreateAccelerationDownload(
+        FakeTranscriptionPlugin gpu, string acceleration = AppSettings.LocalModelAccelerationNvidiaCuda)
+    {
+        var other = new FakeTranscriptionPlugin("com.test.other", true, null, true)
+        {
+            SupportedAccelerationBackends = [TranscriptionAccelerationBackend.Cpu],
+        };
+        var gpuModel = ModelManagerService.GetPluginModelId(gpu.PluginId, "whisper");
+        _settings.Setup(s => s.Current).Returns(new AppSettings
+        {
+            SelectedModelId = gpuModel, LocalModelAcceleration = acceleration,
+        });
+        var sut = new ModelManagerService(CreatePluginManager(gpu, other), _settings.Object)
+        {
+            CudaRuntimePreflight = () => (false, "no system CUDA"),
+        };
+        return (sut, gpuModel, ModelManagerService.GetPluginModelId(other.PluginId, "parakeet"));
+    }
+
+    private static FakeTranscriptionPlugin MissingGpuFiles(
+        TranscriptionAccelerationPreference preference = TranscriptionAccelerationPreference.NvidiaCuda,
+        bool gated = false, bool staysMissing = false) =>
+        new("com.test.gpu", true, null, true)
+        {
+            ProvisionsCudaRuntimeOnDemand = true,
+            SupportedAccelerationBackends =
+            [
+                TranscriptionAccelerationBackend.Cpu, TranscriptionAccelerationBackend.NvidiaCuda,
+                TranscriptionAccelerationBackend.Vulkan,
+            ],
+            MissingAcceleration = preference,
+            AccelerationDownloadGate = gated ? new TaskCompletionSource() : null,
+            AccelerationDownloadLeavesFilesMissing = staysMissing,
+        };
+
+    [Theory]
+    [InlineData(AppSettings.LocalModelAccelerationNvidiaCuda, TranscriptionAccelerationPreference.NvidiaCuda)]
+    [InlineData(AppSettings.LocalModelAccelerationVulkan, TranscriptionAccelerationPreference.Vulkan)]
+    public async Task GpuFileDownload_LeavesOtherModelsUsable(string setting, TranscriptionAccelerationPreference preference)
+    {
+        var gpu = MissingGpuFiles(preference, gated: true);
+        var (sut, gpuModel, otherModel) = CreateAccelerationDownload(gpu, setting);
+        using var _ = sut;
+
+        var load = sut.LoadModelAsync(gpuModel);
+        await gpu.AccelerationDownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(sut.IsDownloading(gpuModel));
+        Assert.Equal(ModelStatusType.Downloading, sut.GetStatus(gpuModel).Type);
+        await using (await sut.AcquireTranscriptionAsync(otherModel).WaitAsync(TimeSpan.FromSeconds(10)))
+        {
+            Assert.Equal(otherModel, sut.ActiveModelId);
+        }
+
+        Assert.Equal(0, gpu.LoadCallCount);
+        gpu.AccelerationDownloadGate!.SetResult();
+        await load.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(gpuModel, sut.ActiveModelId);
+        Assert.Equal(ModelStatusType.Ready, sut.GetStatus(gpuModel).Type);
+        Assert.Null(gpu.AccelerationFailureAtLoad);
+    }
+
+    [Fact]
+    public async Task GpuFileDownload_KeepsItsProgressWhenTheModelIsUnloaded()
+    {
+        var gpu = MissingGpuFiles(gated: true);
+        var (sut, gpuModel, _) = CreateAccelerationDownload(gpu, AppSettings.LocalModelAccelerationCpu);
+        using var disposed = sut;
+        await sut.LoadModelAsync(gpuModel);
+        _settings.Setup(s => s.Current).Returns(new AppSettings
+        {
+            SelectedModelId = gpuModel, LocalModelAcceleration = AppSettings.LocalModelAccelerationNvidiaCuda,
+        });
+        var reload = sut.EnsureModelLoadedAsync(gpuModel);
+        await gpu.AccelerationDownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // As the idle timer does.
+        await sut.UnloadModelAsync();
+
+        Assert.Null(sut.ActiveModelId);
+        Assert.Equal(ModelStatusType.Downloading, sut.GetTrackedStatus(gpuModel)?.Type);
+        gpu.AccelerationDownloadGate!.SetResult();
+        Assert.True(await reload.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task GpuFileDownload_CanBeCanceledAndThenLoadsNothing()
+    {
+        var gpu = MissingGpuFiles(gated: true);
+        var (sut, gpuModel, _) = CreateAccelerationDownload(gpu);
+        using var disposed = sut;
+        var load = sut.DownloadAndLoadModelAsync(gpuModel);
+        await gpu.AccelerationDownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(sut.CancelDownload(gpuModel));
+
+        await Assert.ThrowsAsync<ModelDownloadCanceledException>(() => load.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(0, gpu.LoadCallCount);
+        Assert.False(sut.IsDownloading(gpuModel));
+        Assert.Null(sut.GetTrackedStatus(gpuModel));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GpuFileDownload_ThatFailsLoadsOnceWithTheReasonAndIsRetriedByTheNextLoad(bool staysMissing)
+    {
+        var gpu = MissingGpuFiles(staysMissing: staysMissing);
+        gpu.AccelerationDownloadFault = staysMissing ? null : new HttpRequestException("offline");
+        var (sut, gpuModel, _) = CreateAccelerationDownload(gpu);
+        using var disposed = sut;
+
+        Assert.True(await sut.EnsureModelLoadedAsync(gpuModel).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Contains(staysMissing ? "incomplete" : "offline", gpu.AccelerationFailureAtLoad);
+
+        // The loaded model is used as it is, so a dictation doesn't wait for another attempt.
+        await using (await sut.AcquireTranscriptionAsync(gpuModel).WaitAsync(TimeSpan.FromSeconds(10)))
+        {
+            Assert.Equal(1, gpu.AccelerationDownloadCount);
+        }
+
+        gpu.AccelerationDownloadFault = null;
+        await sut.LoadModelAsync(gpuModel).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, gpu.AccelerationDownloadCount);
+        Assert.Equal(staysMissing, gpu.AccelerationFailureAtLoad is not null);
+    }
+
+    [Theory]
+    [InlineData(AppSettings.LocalModelAccelerationCpu)]
+    [InlineData(AppSettings.LocalModelAccelerationAuto)]
+    public async Task GpuFiles_AreNotDownloadedForALoadOnTheCpu(string acceleration)
+    {
+        var gpu = MissingGpuFiles();
+        var (sut, gpuModel, _) = CreateAccelerationDownload(gpu, acceleration);
+        using var disposed = sut;
+
+        await sut.LoadModelAsync(gpuModel);
+
+        Assert.Equal(0, gpu.AccelerationDownloadCount);
+        Assert.Equal(TranscriptionAccelerationPreference.Cpu, gpu.AccelerationPreferenceAtLoad);
+    }
+
     private static void SetPrivateField(object target, string fieldName, object value)
     {
         var field =
@@ -2236,6 +2379,36 @@ public class ModelManagerServiceTests
             [TranscriptionAccelerationBackend.Cpu, TranscriptionAccelerationBackend.NvidiaCuda];
 
         public bool ProvisionsCudaRuntimeOnDemand { get; set; }
+
+        /// <summary>The preference whose GPU files are missing.</summary>
+        public TranscriptionAccelerationPreference? MissingAcceleration { get; set; }
+
+        public bool AccelerationDownloadLeavesFilesMissing { get; init; }
+        public int AccelerationDownloadCount { get; private set; }
+        public TaskCompletionSource AccelerationDownloadStarted { get; } = new();
+        public TaskCompletionSource? AccelerationDownloadGate { get; init; }
+        public Exception? AccelerationDownloadFault { get; set; }
+        public string? AccelerationFailureAtLoad { get; private set; }
+        private string? _accelerationFailure;
+
+        public bool NeedsAccelerationDownload(string modelId, TranscriptionAccelerationPreference preference) =>
+            MissingAcceleration == preference;
+
+        public async Task DownloadAccelerationFilesAsync(
+            string modelId, TranscriptionAccelerationPreference preference, IProgress<double>? progress, CancellationToken ct)
+        {
+            AccelerationDownloadCount++;
+            progress?.Report(0.5);
+            AccelerationDownloadStarted.TrySetResult();
+            if (AccelerationDownloadGate is not null)
+                await AccelerationDownloadGate.Task.WaitAsync(ct);
+            if (AccelerationDownloadFault is not null)
+                throw AccelerationDownloadFault;
+            if (!AccelerationDownloadLeavesFilesMissing)
+                MissingAcceleration = null;
+        }
+
+        public void SetAccelerationDownloadFailure(string? reason) => _accelerationFailure = reason;
 
         /// <summary>Last preference passed to <see cref="SetAccelerationPreference" />.</summary>
         private TranscriptionAccelerationPreference? LastAccelerationPreference { get; set; }
@@ -2340,6 +2513,7 @@ public class ModelManagerServiceTests
             LastLoadedModelId = modelId;
             SelectedModelId = modelId;
             AccelerationPreferenceAtLoad = LastAccelerationPreference;
+            AccelerationFailureAtLoad = _accelerationFailure;
         }
 
         public int UnloadCount { get; private set; }

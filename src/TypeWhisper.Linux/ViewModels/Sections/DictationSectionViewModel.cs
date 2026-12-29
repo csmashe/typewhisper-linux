@@ -1899,6 +1899,10 @@ public partial class DictationSectionViewModel : ObservableObject
         {
             await _models.EnsureModelLoadedAsync(selected.ModelId);
         }
+        catch (ModelDownloadCanceledException)
+        {
+            // The user canceled the download of the GPU files.
+        }
         catch (Exception ex)
         {
             StatusText = Loc.Instance.GetString(

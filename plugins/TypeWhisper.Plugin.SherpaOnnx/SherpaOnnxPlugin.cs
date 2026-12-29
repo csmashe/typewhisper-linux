@@ -422,6 +422,9 @@ public sealed partial class SherpaOnnxPlugin
     // rather than "cpu", so a later CPU↔CUDA recognizer swap doesn't read as restart-required.
     private bool _cudaOrtRuntimeWired;
 
+    // Why the host could not download the GPU files for the next load.
+    private string? _accelerationDownloadFailure;
+
     private string _canarySrcLang = "en";
     private string _canaryTgtLang = "en";
 
@@ -966,6 +969,7 @@ public sealed partial class SherpaOnnxPlugin
         {
             try
             {
+                ThrowIfAccelerationDownloadFailed();
                 await EnsureCudaRuntimeReadyAsync(progress, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -996,6 +1000,7 @@ public sealed partial class SherpaOnnxPlugin
         {
             try
             {
+                ThrowIfAccelerationDownloadFailed();
                 await EnsureVulkanFilesAsync(model, gpuFile, dir, progress, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1139,6 +1144,44 @@ public sealed partial class SherpaOnnxPlugin
         }
 
         StartReplacingOlderDownloads(model, dir, generation);
+    }
+
+    public bool NeedsAccelerationDownload(string modelId, TranscriptionAccelerationPreference preference) =>
+        RuntimeInformation.ProcessArchitecture == Architecture.X64
+        && preference switch
+        {
+            TranscriptionAccelerationPreference.NvidiaCuda => !IsCudaRuntimeProvisioned,
+            // Models without a GGUF run on the CPU, so they need nothing for Vulkan.
+            TranscriptionAccelerationPreference.Vulkan =>
+                GetModelDefinition(modelId).GpuFile is { } gpuFile
+                && (_vulkanRuntimeInstaller?.IsInstalled != true
+                    || !IsGpuFileComplete(Path.Join(GetModelDirectory(modelId), gpuFile.FileName), gpuFile)),
+            _ => false,
+        };
+
+    public Task DownloadAccelerationFilesAsync(
+        string modelId,
+        TranscriptionAccelerationPreference preference,
+        IProgress<double>? progress,
+        CancellationToken ct
+    )
+    {
+        var model = GetModelDefinition(modelId);
+        return preference switch
+        {
+            TranscriptionAccelerationPreference.NvidiaCuda => EnsureCudaRuntimeReadyAsync(progress, ct),
+            TranscriptionAccelerationPreference.Vulkan when model.GpuFile is { } gpuFile =>
+                EnsureVulkanFilesAsync(model, gpuFile, GetModelDirectory(modelId), progress, ct),
+            _ => Task.CompletedTask,
+        };
+    }
+
+    public void SetAccelerationDownloadFailure(string? reason) => _accelerationDownloadFailure = reason;
+
+    private void ThrowIfAccelerationDownloadFailed()
+    {
+        if (_accelerationDownloadFailure is { } reason)
+            throw new InvalidOperationException(reason);
     }
 
     public async Task EnsureCudaRuntimeReadyAsync(IProgress<double>? progress, CancellationToken ct)

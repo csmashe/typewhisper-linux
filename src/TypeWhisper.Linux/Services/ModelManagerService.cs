@@ -86,6 +86,11 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     public static bool IsDownloadFailure(Exception exception) =>
         exception is ModelDownloadCanceledException || s_downloadFailures.TryGetValue(exception, out _);
 
+    // Why the last download of a model's GPU files failed. Its load then uses the CPU and says so.
+    private readonly ConcurrentDictionary<string, AccelerationDownloadFailure> _accelerationDownloadFailures = new();
+
+    private sealed record AccelerationDownloadFailure(TranscriptionAccelerationPreference Preference, string Reason);
+
     private sealed record ModelFileOperation(
         CancellationTokenSource? Download,
         Task<ModelFileOperationOutcome> Completion);
@@ -470,7 +475,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         }
 
         var (_, pluginModelId) = ParsePluginModelId(modelId);
-        await RunDownloadAsync(plugin, modelId, pluginModelId, clearStatusWhenDone: true, cancellationToken);
+        await RunModelDownloadAsync(plugin, modelId, pluginModelId, clearStatusWhenDone: true, cancellationToken);
     }
 
     public bool IsAnyModelDownloading
@@ -511,15 +516,28 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         return true;
     }
 
+    private Task RunModelDownloadAsync(
+        ITranscriptionEngineRole plugin,
+        string modelId,
+        string pluginModelId,
+        bool clearStatusWhenDone,
+        CancellationToken cancellationToken) =>
+        RunDownloadAsync(
+            modelId,
+            () => Task.FromResult(plugin.IsModelDownloaded(pluginModelId)),
+            (progress, ct) => plugin.DownloadModelAsync(pluginModelId, progress, ct),
+            clearStatusWhenDone,
+            cancellationToken);
+
     /// <summary>
-    ///     Downloads <paramref name="modelId" /> unless it is already on disk. The download that owns
+    ///     Downloads files of <paramref name="modelId" /> unless they are on disk. The download that owns
     ///     the model's slot records its own end state before releasing it; a caller that only waited
     ///     for another download never writes status, so it cannot overwrite a newer download's.
     /// </summary>
     private async Task RunDownloadAsync(
-        ITranscriptionEngineRole plugin,
         string modelId,
-        string pluginModelId,
+        Func<Task<bool>> isDownloaded,
+        Func<IProgress<double>, CancellationToken, Task> downloadFiles,
         bool clearStatusWhenDone,
         CancellationToken cancellationToken)
     {
@@ -538,7 +556,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             try
             {
                 // Checked inside the slot, so a download that just finished is not repeated.
-                if (plugin.IsModelDownloaded(pluginModelId))
+                if (await isDownloaded())
                 {
                     return;
                 }
@@ -551,7 +569,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 var progress = new Progress<double>(p =>
                     SetStatusFromProgress(modelId, generation, ModelStatus.DownloadingModel(p))
                 );
-                await plugin.DownloadModelAsync(pluginModelId, progress, download.Token);
+                await downloadFiles(progress, download.Token);
 
                 // A cancellation-ignoring plugin may have finished writing its artifact;
                 // that work is uninterruptible here, so checkpoint before the service
@@ -617,7 +635,139 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             return;
         }
 
-        await RunDownloadAsync(plugin, modelId, pluginModelId, clearStatusWhenDone: true, cancellationToken);
+        await RunModelDownloadAsync(plugin, modelId, pluginModelId, clearStatusWhenDone: true, cancellationToken);
+    }
+
+    /// <summary>
+    ///     Downloads the GPU files a load of <paramref name="modelId" /> needs, before the caller takes
+    ///     <c>_modelLock</c>. A failure doesn't throw: the load then uses the CPU and shows the reason.
+    /// </summary>
+    private async Task PrepareAccelerationFilesAsync(string? modelId, CancellationToken cancellationToken)
+    {
+        if (modelId is null || await FindAccelerationDownloadAsync(modelId) is not { } preference)
+        {
+            return;
+        }
+
+        var plugin = GetTranscriptionPlugin(modelId)!;
+        var (_, pluginModelId) = ParsePluginModelId(modelId);
+        var earlierFailure = _accelerationDownloadFailures.GetValueOrDefault(modelId);
+        await RunDownloadAsync(
+            modelId,
+            // A failure recorded while this waited for another caller's download counts for both.
+            () => Task.Run(
+                () => HasNewFailure() || !plugin.NeedsAccelerationDownload(pluginModelId, preference),
+                cancellationToken),
+            async (progress, ct) =>
+            {
+                try
+                {
+                    await Task.Run(() => plugin.DownloadAccelerationFilesAsync(pluginModelId, preference, progress, ct), ct);
+                    // Recorded as a failure, or the load would ask for the same download forever.
+                    if (await Task.Run(() => plugin.NeedsAccelerationDownload(pluginModelId, preference), ct))
+                    {
+                        throw new InvalidOperationException("The GPU files are incomplete after the download.");
+                    }
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    Trace.WriteLine($"[ModelManager] GPU files for {modelId} are unavailable: {ex.Message}");
+                    _accelerationDownloadFailures[modelId] = new AccelerationDownloadFailure(preference, ex.Message);
+                }
+            },
+            clearStatusWhenDone: true,
+            cancellationToken);
+        return;
+
+        bool HasNewFailure() =>
+            _accelerationDownloadFailures.GetValueOrDefault(modelId) is { } failure
+            && failure.Preference == preference
+            && !ReferenceEquals(failure, earlierFailure);
+    }
+
+    /// <summary>
+    ///     The acceleration whose files must be downloaded before <paramref name="modelId" /> can load
+    ///     with the current setting, or null when none are missing.
+    /// </summary>
+    private async Task<TranscriptionAccelerationPreference?> FindAccelerationDownloadAsync(string modelId)
+    {
+        var requested = GetAccelerationPreference(_settings.Current.LocalModelAcceleration);
+        if (requested == TranscriptionAccelerationPreference.Cpu
+            || GetTranscriptionPlugin(modelId) is not { SupportsModelDownload: true } plugin
+            || plugin.SupportedAccelerationBackends.All(backend => backend == TranscriptionAccelerationBackend.Cpu))
+        {
+            return null;
+        }
+
+        // Off the caller's thread: looking for system CUDA libraries can start ldconfig.
+        return await Task.Run<TranscriptionAccelerationPreference?>(() =>
+        {
+            var (_, pluginModelId) = ParsePluginModelId(modelId);
+            var preference = requested == TranscriptionAccelerationPreference.Auto
+                ? TranscriptionAccelerationPreference.NvidiaCuda
+                : requested;
+            if (!plugin.NeedsAccelerationDownload(pluginModelId, preference)
+                || !plugin.IsModelDownloaded(pluginModelId)
+                || (preference == TranscriptionAccelerationPreference.NvidiaCuda && _commands is { HasCudaGpu: false }))
+            {
+                return null;
+            }
+
+            return requested != TranscriptionAccelerationPreference.Auto || CudaRuntimePreflight().Success
+                ? preference
+                : null;
+        });
+    }
+
+    // True when a load now would download GPU files, or wait for them, while holding _modelLock.
+    private async Task<bool> LoadWouldDownloadAsync(string modelId) =>
+        IsDownloading(modelId)
+        || (await FindAccelerationDownloadAsync(modelId) is { } preference
+            && _accelerationDownloadFailures.GetValueOrDefault(modelId)?.Preference != preference);
+
+    private bool IsLoadedAsRequested(string? modelId) =>
+        modelId is not null
+        && modelId == ActiveModelId
+        && ActiveTranscriptionPlugin is not null
+        && _activeModelAccelerationPreference == GetAccelerationPreference(_settings.Current.LocalModelAcceleration);
+
+    /// <summary>
+    ///     Downloads what a load of <paramref name="modelId" /> needs, then takes <c>_modelLock</c>. A
+    ///     download that becomes necessary while this waits for the lock also runs without it.
+    /// </summary>
+    private async Task PrepareAndLockAsync(string? modelId, bool reload, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            await PrepareModelFilesAsync(modelId, cancellationToken);
+            if (reload || !IsLoadedAsRequested(modelId))
+            {
+                await PrepareAccelerationFilesAsync(modelId, cancellationToken);
+            }
+
+            await _modelLock.WaitAsync(cancellationToken);
+            var ready = false;
+            try
+            {
+                ready = modelId is null
+                        || (!reload && IsLoadedAsRequested(modelId))
+                        || !await LoadWouldDownloadAsync(modelId);
+            }
+            finally
+            {
+                if (!ready)
+                {
+                    _modelLock.Release();
+                }
+            }
+
+            if (ready)
+            {
+                return;
+            }
+
+            await WaitForFileOperationAsync(modelId, cancellationToken);
+        }
     }
 
     private bool HasFileOperation(string modelId)
@@ -706,8 +856,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        await PrepareModelFilesAsync(modelId, cancellationToken);
-        await _modelLock.WaitAsync(cancellationToken);
+        await PrepareAndLockAsync(modelId, reload: true, cancellationToken);
         try
         {
             await DownloadAndLoadModelCoreAsync(modelId, cancellationToken);
@@ -730,11 +879,27 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         while (true)
         {
             await WaitForFileOperationAsync(modelId, cancellationToken);
+            await PrepareAccelerationFilesAsync(modelId, cancellationToken);
             await _modelLock.WaitAsync(cancellationToken);
             // A download that started while this waited for the lock is waited out without it.
-            if (!TryBeginLoad(modelId, out var slot))
+            TaskCompletionSource<ModelFileOperationOutcome>? slot = null;
+            try
             {
-                _modelLock.Release();
+                if (!await LoadWouldDownloadAsync(modelId) && TryBeginLoad(modelId, out var claimed))
+                {
+                    slot = claimed;
+                }
+            }
+            finally
+            {
+                if (slot is null)
+                {
+                    _modelLock.Release();
+                }
+            }
+
+            if (slot is null)
+            {
                 continue;
             }
 
@@ -764,9 +929,18 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         return TryBeginFileOperation(modelId, new ModelFileOperation(null, slot.Task), out _);
     }
 
-    /// <summary>Loads a model without waiting for another operation; returns false when busy.</summary>
+    /// <summary>
+    ///     Loads a model without waiting for another operation; returns false when busy. Missing GPU
+    ///     files are downloaded first.
+    /// </summary>
     public async Task<bool> TryLoadModelAsync(string modelId, CancellationToken ct)
     {
+        if (IsDownloading(modelId))
+        {
+            return false;
+        }
+
+        await PrepareAccelerationFilesAsync(modelId, ct);
         if (!await _modelLock.WaitAsync(0, ct))
         {
             return false;
@@ -882,6 +1056,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         }
 
         await PrepareModelFilesAsync(modelId, ct);
+        await PrepareAccelerationFilesAsync(modelId, ct);
         if (!await _modelLock.WaitAsync(0, ct))
         {
             return false;
@@ -1166,8 +1341,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     )
     {
         modelId = ResolveCurrentModelId(modelId ?? _settings.Current.SelectedModelId);
-        await PrepareModelFilesAsync(modelId, cancellationToken);
-        await _modelLock.WaitAsync(cancellationToken);
+        await PrepareAndLockAsync(modelId, reload: false, cancellationToken);
         try
         {
             return await EnsureModelLoadedCoreAsync(modelId, cancellationToken);
@@ -1197,8 +1371,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     )
     {
         modelId = ResolveCurrentModelId(modelId ?? _settings.Current.SelectedModelId);
-        await PrepareModelFilesAsync(modelId, cancellationToken);
-        await _modelLock.WaitAsync(cancellationToken);
+        await PrepareAndLockAsync(modelId, reload: false, cancellationToken);
         try
         {
             if (!await EnsureModelLoadedCoreAsync(modelId, cancellationToken))
@@ -1480,10 +1653,11 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             PluginManager.TranscriptionEngines.FirstOrDefault(e => e.GetTranscriptionSelectionId() == pluginId)
             ?? throw new ArgumentException($"Unknown plugin: {pluginId}");
 
-        if (plugin.SupportsModelDownload)
+        // A downloaded model's slot may be held for minutes by a download of its GPU files.
+        if (plugin.SupportsModelDownload && !plugin.IsModelDownloaded(pluginModelId))
         {
             // Records its own end state; see RunDownloadAsync.
-            await RunDownloadAsync(plugin, modelId, pluginModelId, clearStatusWhenDone: false, cancellationToken);
+            await RunModelDownloadAsync(plugin, modelId, pluginModelId, clearStatusWhenDone: false, cancellationToken);
         }
 
         try
@@ -1515,15 +1689,24 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
     /// <summary>
     ///     Loads under <c>_modelLock</c> while holding the model's slot, so no download or delete of its
-    ///     files runs meanwhile. Callers have downloaded the files first, so a download that claims the
-    ///     slot in between only finds them on disk and releases it at once.
+    ///     files runs meanwhile. Gives the lock up while another operation holds the slot, because a
+    ///     download of GPU files can take minutes.
     /// </summary>
     private async Task LoadModelCoreAsync(string modelId, CancellationToken cancellationToken)
     {
         TaskCompletionSource<ModelFileOperationOutcome> slot;
         while (!TryBeginLoad(modelId, out slot))
         {
-            await WaitForFileOperationAsync(modelId, cancellationToken);
+            _modelLock.Release();
+            try
+            {
+                await WaitForFileOperationAsync(modelId, cancellationToken);
+            }
+            finally
+            {
+                // Never canceled: the caller releases the lock it took.
+                await _modelLock.WaitAsync(CancellationToken.None);
+            }
         }
 
         try
@@ -1633,8 +1816,16 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
             if (plugin.SupportsModelDownload)
             {
-                // A self-provisioning engine may download a multi-hundred-MB GPU runtime
-                // during the load (first CUDA use). Surface that as DownloadingModel so the
+                var failure = _accelerationDownloadFailures.GetValueOrDefault(modelId);
+                plugin.SetAccelerationDownloadFailure(
+                    failure?.Preference == resolvedPreference
+                    && plugin.NeedsAccelerationDownload(pluginModelId, resolvedPreference)
+                        ? failure.Reason
+                        : null
+                );
+
+                // An engine that doesn't implement NeedsAccelerationDownload may still download a
+                // multi-hundred-MB GPU runtime during the load. Surface that as DownloadingModel so the
                 // UI shows a real progress bar instead of the static LoadingModel spinner
                 // set above; when provisioning finishes (or none is needed) the plugin
                 // reports 1.0 and we drop back to LoadingModel for the native init.
