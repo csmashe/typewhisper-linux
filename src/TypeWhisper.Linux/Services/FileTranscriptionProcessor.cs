@@ -91,14 +91,14 @@ public sealed class FileTranscriptionProcessor(
         onProgress(
             new FileTranscriptionProcessProgress(
                 FileTranscriptionQueueItemStatus.Loading,
-                "Loading audio..."
+                Loc.Instance["FileTranscription.LoadingAudio"]
             )
         );
 
         var modelId = ResolveModelId(options);
         if (string.IsNullOrWhiteSpace(modelId))
         {
-            throw new InvalidOperationException("No transcription model loaded.");
+            throw new InvalidOperationException(Loc.Instance["Dictation.NoModelLoaded"]);
         }
 
         var task =
@@ -119,12 +119,21 @@ public sealed class FileTranscriptionProcessor(
 
         // Decode audio before acquiring the lease — ffmpeg shells out and must
         // not monopolize the global model lock while no transcription runs.
-        var wav = await audioFile.LoadAudioAsWavAsync(filePath, cancellationToken);
+        byte[] wav;
+        try
+        {
+            wav = await audioFile.LoadAudioAsWavAsync(filePath, cancellationToken);
+        }
+        catch (AudioDecodeException ex)
+        {
+            Trace.WriteLine($"[FileTranscription] Audio decode failed: {ex.Message}");
+            throw new InvalidOperationException(Loc.Instance["FileTranscription.DecodeFailed"], ex);
+        }
 
         onProgress(
             new FileTranscriptionProcessProgress(
                 FileTranscriptionQueueItemStatus.Transcribing,
-                "Transcribing..."
+                Loc.Instance["FileTranscription.Transcribing"]
             )
         );
 
@@ -314,7 +323,7 @@ public sealed class FileTranscriptionProcessor(
                         var mark = Loc.Instance["FileTranscription.SeveralSpeakers"];
                         result = result with
                         {
-                            Segments = labelled
+                            Segments = WithCorrections(labelled)
                                 .Select(segment => IsUnlabelled(segment) ? segment with { Text = $"{mark} {segment.Text.Trim()}" } : segment)
                                 .ToArray(),
                         };
@@ -350,10 +359,21 @@ public sealed class FileTranscriptionProcessor(
         );
 
         return new FileTranscriptionProcessResult(
-            result,
+            result with { Segments = WithCorrections(result.Segments) },
             pipelineResult.Text,
             speakerLabelWarning
         );
+    }
+
+    // The full-text pipeline already counted correction usage. Only preview
+    // corrections on the timed copy used by both file and watch-folder exports.
+    private IReadOnlyList<TranscriptionSegment> WithCorrections(IReadOnlyList<TranscriptionSegment> segments)
+    {
+        if (segments.Count == 0)
+            return segments;
+
+        var corrected = dictionary.PreviewSegmentCorrections(segments.Select(segment => segment.Text).ToList());
+        return segments.Select((segment, index) => segment with { Text = corrected[index] }).ToArray();
     }
 
     private static bool IsUnlabelled(TranscriptionSegment segment) =>
