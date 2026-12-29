@@ -1,6 +1,7 @@
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services.Hotkey.DeSetup;
+using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.Tests;
 using Xunit;
 
@@ -141,6 +142,82 @@ public sealed class DictationShortcutSpecFactoryTests : IDisposable
         var spec = DictationShortcutSpecFactory.Build(settings, CreateWriter(writerId));
 
         Assert.Null(spec);
+    }
+
+    [Theory]
+    [InlineData("sway")]
+    [InlineData("hyprland")]
+    [InlineData("gnome")]
+    [InlineData("kde")]
+    public void AppImageCommands_UseTheSameQuotedPathForSetupAndInstructions(string desktop)
+    {
+        var originalAppImage = Environment.GetEnvironmentVariable("APPIMAGE");
+        var originalDesktop = Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP");
+        var swaySocket = Environment.GetEnvironmentVariable("SWAYSOCK");
+        var hyprland = Environment.GetEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
+        var path = Path.Join(_tempDir, "TypeWhisper (Build #2).AppImage");
+        File.WriteAllText(path, "");
+        try
+        {
+            Environment.SetEnvironmentVariable("SWAYSOCK", null);
+            Environment.SetEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE", null);
+            Environment.SetEnvironmentVariable("APPIMAGE", path);
+            Environment.SetEnvironmentVariable("XDG_CURRENT_DESKTOP", desktop);
+            var writer = CreateWriter(desktop);
+            var settings = CreateSettings(RecordingMode.Toggle);
+            var command = $"\"{path}\"";
+            var toggle = Assert.IsType<DeShortcutSpec>(DictationShortcutSpecFactory.Build(settings, writer));
+            Assert.Equal(command, toggle.OnPressCommand);
+            var configured = desktop == "hyprland" ? command.Replace("#", "##") : command;
+            Assert.Contains(configured, writer.PreviewLines(toggle));
+
+            using var hotkey = TestShortcutBackend.CreateHotkeyService();
+            using var panel = new ShortcutsSectionViewModel(hotkey, settings, [], action => action());
+            Assert.Equal(command, panel.CustomShortcutCommand);
+            if (!writer.SupportsPushToTalk)
+                return;
+
+            settings.Update(current => current with { Mode = RecordingMode.PushToTalk });
+            var push = Assert.IsType<DeShortcutSpec>(DictationShortcutSpecFactory.Build(settings, writer));
+            Assert.Equal($"{command} record start", push.OnPressCommand);
+            Assert.Equal($"{command} record stop", push.OnReleaseCommand);
+            Assert.Equal($"{command} record cancel", push.OnCancelCommand);
+            Assert.EndsWith($"{configured} record start", panel.PushToTalkPressSnippet);
+            Assert.EndsWith($"{configured} record stop", panel.PushToTalkReleaseSnippet);
+            Assert.Contains($"{configured} record cancel", writer.PreviewLines(push));
+            Assert.Contains(configured, panel.DesktopInstructions);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SWAYSOCK", swaySocket);
+            Environment.SetEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE", hyprland);
+            Environment.SetEnvironmentVariable("APPIMAGE", originalAppImage);
+            Environment.SetEnvironmentVariable("XDG_CURRENT_DESKTOP", originalDesktop);
+        }
+    }
+
+    [Fact]
+    public void AppImageCommands_EscapeShellExpansionAndDesktopFieldCodes()
+    {
+        var original = Environment.GetEnvironmentVariable("APPIMAGE");
+        var path = Path.Join(_tempDir, "Type \"QA\" $HOME `test` 100%.AppImage");
+        File.WriteAllText(path, "");
+        try
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", path);
+            var settings = CreateSettings(RecordingMode.Toggle);
+            var kde = new KdeShortcutWriter();
+            var spec = Assert.IsType<DeShortcutSpec>(DictationShortcutSpecFactory.Build(settings, kde));
+            Assert.Contains("""Type \"QA\" \$HOME \`test\` 100%.AppImage""", spec.OnPressCommand);
+            Assert.Contains("100%%.AppImage", kde.PreviewLines(spec));
+
+            File.Delete(path);
+            Assert.Equal("typewhisper", DictationShortcutSpecFactory.ResolveGuiCommand(manual: true));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", original);
+        }
     }
 
     private SettingsService CreateSettings(RecordingMode mode, string trigger = "Ctrl+Shift+Space")

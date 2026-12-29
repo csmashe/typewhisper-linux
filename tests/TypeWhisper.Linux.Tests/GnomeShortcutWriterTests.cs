@@ -679,6 +679,20 @@ public sealed class GnomeShortcutWriterTests : IDisposable
         );
     }
 
+    [Fact]
+    public async Task WriteAsync_PreservesTheQuotesAroundAnAppImagePathInGSettings()
+    {
+        var runner = new StatefulGSettingsRunner("[]");
+        var writer = new GnomeShortcutWriter(runner, _tempDirectory);
+        var spec = CreateSpec() with { OnPressCommand = "\"/opt/Type Whisper.AppImage\"" };
+
+        Assert.True((await writer.WriteAsync(spec, CancellationToken.None)).Success);
+
+        var set = Assert.Single(runner.Invocations, call => call.Args is ["set", _, "command", _]);
+        Assert.Equal($"'{spec.OnPressCommand}'", set.Args[3]);
+        Assert.True(await writer.IsInstalledAsync(spec, CancellationToken.None));
+    }
+
     private static DeShortcutSpec CreateSpec()
     {
         return new DeShortcutSpec(
@@ -821,7 +835,10 @@ public sealed class GnomeShortcutWriterTests : IDisposable
             else if (args.Count > 0 && args[0] == "set")
             {
                 PropertySetCount++;
-                _properties[(args[1], args[2])] = args[3];
+                // The command is passed as a serialized GVariant to keep literal path quotes.
+                _properties[(args[1], args[2])] = args[2] == "command"
+                    ? Assert.Single(GnomeShortcutWriter.ParseGSettingsList($"[{args[3]}]"))
+                    : args[3];
             }
             else if (args.Count > 0 && args[0] == "reset")
             {
