@@ -46,12 +46,19 @@ internal static partial class X11StickyWindow
     /// <summary>
     ///     Asks the window manager to show the given already-mapped X11 window on all
     ///     desktops. Safe to call repeatedly. Does nothing if the window id is zero or no
-    ///     X display is reachable.
+    ///     X display is reachable. <paramref name="title" /> identifies the window on KDE Wayland,
+    ///     where KWin ignores the X11 request.
     /// </summary>
-    public static void MakeSticky(nuint window)
+    public static void MakeSticky(nuint window, string? title)
     {
         if (window == 0)
         {
+            return;
+        }
+
+        if (KWinStickyWindow.IsNeeded())
+        {
+            _ = KWinStickyWindow.MakeStickyAsync(title ?? "");
             return;
         }
 

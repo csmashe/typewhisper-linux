@@ -168,7 +168,7 @@ public partial class LearnedCorrectionToastWindow : Window
                 var handle = TryGetPlatformHandle();
                 if (handle is { Handle: var xid } && xid != IntPtr.Zero)
                 {
-                    X11StickyWindow.MakeSticky((nuint)xid);
+                    X11StickyWindow.MakeSticky((nuint)xid, Title);
                 }
             },
             DispatcherPriority.Loaded
