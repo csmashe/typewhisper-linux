@@ -143,19 +143,19 @@ public sealed class DictionaryLayoutTests(UiSession ui)
                 {
                     window.Width = width;
                     MainWindowRenderTests.Settle();
-                    var cards = window.GetVisualDescendants().OfType<Border>()
-                        .Where(border => border.Classes.Contains("entry-card")
-                            && border.DataContext is DictionaryEntry { Id: "row-fit-term" or "row-fit-correction" or "row-fit-long" })
-                        .ToList();
-                    if (cards.Count != entries.Length)
+                    var size = $"{width}px";
+                    var list = window.GetVisualDescendants().OfType<ItemsControl>().Single(items => items.Name == "EntriesList");
+                    foreach (var entry in entries)
                     {
-                        found.Add($"{width}px: found {cards.Count} of {entries.Length} rows");
-                        continue;
+                        // Only the rows near the view exist.
+                        list.ScrollIntoView(entry);
+                        MainWindowRenderTests.Settle();
+                        var card = list.ContainerFromItem(entry)?.GetVisualDescendants().OfType<Border>()
+                            .FirstOrDefault(border => border.Classes.Contains("entry-card"));
+                        found.AddRange(card is null
+                            ? [$"{size}: no row for {entry.Id}"]
+                            : RowProblems(card).Select(problem => $"{size} {entry.Id}: {problem}"));
                     }
-
-                    foreach (var card in cards)
-                        found.AddRange(RowProblems(card).Select(problem =>
-                            $"{width}px {((DictionaryEntry)card.DataContext!).Id}: {problem}"));
                 }
             }
             finally

@@ -141,7 +141,7 @@ public class XaiPluginTests
         var sut = new XaiPlugin(httpClient);
         await sut.ActivateAsync(host);
 
-        var models = await sut.FetchLlmModelsAsync();
+        var models = await sut.FetchLlmModelsAsync("xai-key");
 
         Assert.Equal(["grok-4.20-0309-non-reasoning", "grok-4.3"], models.Select(m => m.Id).ToArray());
     }
@@ -1033,13 +1033,15 @@ public class XaiPluginTests
     }
 
     [Fact]
-    public async Task FetchVoicesAsync_ParsesVoiceListAndPersistsSelectedVoice()
+    public async Task ValidateAsync_LoadsVoicesAndSelectedVoicePersists()
     {
         var handler = new CapturingHandler((request, _) =>
         {
             Assert.Equal(HttpMethod.Get, request.Method);
-            Assert.Equal("https://api.x.ai/v1/tts/voices", request.RequestUri?.ToString());
             Assert.Equal("Bearer xai-key", request.Headers.Authorization?.ToString());
+            if (request.RequestUri?.ToString() == "https://api.x.ai/v1/models")
+                return JsonResponse("""{"data":[]}""");
+            Assert.Equal("https://api.x.ai/v1/tts/voices", request.RequestUri?.ToString());
             return JsonResponse("""
                 {
                   "voices": [
@@ -1056,8 +1058,7 @@ public class XaiPluginTests
         var sut = new XaiPlugin(httpClient);
         await sut.ActivateAsync(host);
 
-        var voices = await sut.FetchVoicesAsync();
-        sut.SetFetchedVoices(voices);
+        Assert.True((await sut.ValidateAsync())!.IsSuccess);
         sut.SelectVoice("rex");
         sut.SetCustomVoiceId("custom-voice");
 

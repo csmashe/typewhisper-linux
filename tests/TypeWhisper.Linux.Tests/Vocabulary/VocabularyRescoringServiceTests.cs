@@ -161,7 +161,7 @@ public sealed class VocabularyRescoringServiceTests : IDisposable
         var input = Input();
         Assert.True(IsEligible(_service, input));
         var result = await _service.RefineAsync(input, CancellationToken.None);
-        Assert.Equal(new VocabularyRescoringOutcome("TypeWhisper", true, true, null), result);
+        AssertTypeWhisperApplied(result);
         Assert.Equal(1, _plugin.CallCount);
     }
 
@@ -176,7 +176,7 @@ public sealed class VocabularyRescoringServiceTests : IDisposable
         Assert.True(IsEligible(_service, input));
         var result = await _service.RefineAsync(input, CancellationToken.None);
 
-        Assert.Equal(new VocabularyRescoringOutcome("TypeWhisper", true, true, null), result);
+        AssertTypeWhisperApplied(result);
         Assert.Equal(1, _plugin.CallCount);
     }
 
@@ -214,7 +214,7 @@ public sealed class VocabularyRescoringServiceTests : IDisposable
         Assert.Single(request.TokenTimings);
         Assert.Equal(s_distinctTerms, request.Terms.Select(t => t.Text));
         Assert.All(request.Terms, term => Assert.Null(term.MinimumSimilarity));
-        Assert.Equal(new VocabularyRescoringOutcome("TypeWhisper", true, true, null), result);
+        AssertTypeWhisperApplied(result);
     }
 
     [Fact]
@@ -254,7 +254,7 @@ public sealed class VocabularyRescoringServiceTests : IDisposable
             );
         var result = await _service.RefineAsync(Input(), CancellationToken.None);
         Assert.Equal(s_aliasAndCanonical, _plugin.Request!.Terms.Select(t => t.Text));
-        Assert.Equal(new VocabularyRescoringOutcome("TypeWhisper", true, true, null), result);
+        AssertTypeWhisperApplied(result);
     }
 
     [Fact]
@@ -274,7 +274,7 @@ public sealed class VocabularyRescoringServiceTests : IDisposable
                 )
             );
         var result = await _service.RefineAsync(Input(), CancellationToken.None);
-        Assert.Equal(new VocabularyRescoringOutcome("TypeWhisper", true, true, null), result);
+        AssertTypeWhisperApplied(result);
     }
 
     [Fact]
@@ -488,5 +488,11 @@ public sealed class VocabularyRescoringServiceTests : IDisposable
     {
         _models.Dispose();
         _plugins.Dispose();
+    }
+
+    private static void AssertTypeWhisperApplied(VocabularyRescoringOutcome result)
+    {
+        Assert.Equal(new VocabularyRescoringOutcome("TypeWhisper", true, true, null) { Replacements = result.Replacements }, result);
+        Assert.Equal("TypeWhisper", Assert.Single(result.Replacements).Term);
     }
 }

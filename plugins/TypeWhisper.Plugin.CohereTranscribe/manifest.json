@@ -1,0 +1,12 @@
+{
+  "id": "com.typewhisper.cohere-transcribe",
+  "name": "Cohere Transcribe (Local)",
+  "version": "1.0.0",
+  "minHostVersion": "0.20.0",
+  "author": "TypeWhisper",
+  "description": "Offline speech-to-text with Cohere Transcribe 2 in 14 languages. Runs on the CPU, NVIDIA CUDA or Vulkan through a local CrispASR runtime.",
+  "networkAccess": "local",
+  "categories": ["transcription"],
+  "assemblyName": "TypeWhisper.Plugin.CohereTranscribe.dll",
+  "pluginClass": "TypeWhisper.Plugin.CohereTranscribe.CohereTranscribePlugin"
+}
