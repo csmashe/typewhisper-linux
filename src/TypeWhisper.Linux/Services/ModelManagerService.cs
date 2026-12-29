@@ -1141,8 +1141,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
-    ///     Migrates bare model IDs (pre-plugin-scheme builds) to "plugin:pluginId:modelId" format.
-    ///     Idempotent — no-ops when the stored ID is already in the new format.
+    ///     Migrates legacy bare model IDs and retired selections in the default and file settings.
     /// </summary>
     public void MigrateSettings()
     {
@@ -1150,11 +1149,11 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             current with
             {
                 SelectedModelId = MigrateModelId(current.SelectedModelId),
-                FileTranscriptionModelOverride = MigrateOverrideModelId(
+                FileTranscriptionModelOverride = MigrateRetiredModelId(
                     current.FileTranscriptionModelOverride,
                     current.FileTranscriptionEngineOverride
                 ),
-                WatchFolderModelOverride = MigrateOverrideModelId(
+                WatchFolderModelOverride = MigrateRetiredModelId(
                     current.WatchFolderModelOverride,
                     current.WatchFolderEngineOverride
                 ),
@@ -1170,7 +1169,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     {
         foreach (var profile in profiles.Profiles)
         {
-            var migrated = MigrateOverrideModelId(profile.TranscriptionModelOverride);
+            var migrated = MigrateRetiredModelId(profile.TranscriptionModelOverride);
             if (!string.Equals(migrated, profile.TranscriptionModelOverride, StringComparison.Ordinal))
                 profiles.UpdateProfile(profile with { TranscriptionModelOverride = migrated });
         }
@@ -1188,28 +1187,24 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 "com.typewhisper.sherpa-onnx",
                 "canary-180m-flash"
             ),
-            "plugin:com.typewhisper.voxtral:mistral-whisper"
-                or "plugin:com.typewhisper.voxtral:voxtral-mini-latest" =>
-                GetPluginModelId("com.typewhisper.voxtral", "voxtral-mini-transcribe-3-0"),
-            "plugin:com.typewhisper.assemblyai:universal-3-pro"
-                or "plugin:com.typewhisper.assemblyai:universal-3-5-pro" =>
-                GetPluginModelId("com.typewhisper.assemblyai", "assemblyai-stt-3-7"),
-            _ => modelId,
+            _ => MigrateRetiredModelId(modelId),
         };
     }
 
     /// <summary>
-    ///     Unlike the global selection, overrides are (engine, model) pairs, so only
-    ///     fully-qualified legacy IDs are rewritten: a bare "mistral-whisper" may belong
-    ///     to a different engine (e.g. an OpenAI-compatible custom model), unless
-    ///     <paramref name="engineId" /> names the engine it belongs to.
+    ///     A bare override can name a custom model on another provider. Migrate it only when
+    ///     the saved engine identifies its owner. Qualified IDs already include the plugin.
     /// </summary>
-    private static string? MigrateOverrideModelId(string? modelId, string? engineId = null)
+    private static string? MigrateRetiredModelId(string? modelId, string? engineId = null)
     {
         var assemblyAi = string.Equals(engineId, "assemblyai", StringComparison.OrdinalIgnoreCase)
                          || string.Equals(engineId, "com.typewhisper.assemblyai", StringComparison.OrdinalIgnoreCase);
+        var elevenLabs = string.Equals(engineId, "elevenlabs", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(engineId, "com.typewhisper.elevenlabs", StringComparison.OrdinalIgnoreCase);
         return modelId switch
         {
+            "scribe_v1" when elevenLabs => "scribe_v3",
+            "plugin:com.typewhisper.elevenlabs:scribe_v1" => GetPluginModelId("com.typewhisper.elevenlabs", "scribe_v3"),
             "universal-3-pro" or "universal-3-5-pro" when assemblyAi => "assemblyai-stt-3-7",
             "plugin:com.typewhisper.voxtral:mistral-whisper"
                 or "plugin:com.typewhisper.voxtral:voxtral-mini-latest" =>
