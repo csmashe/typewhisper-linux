@@ -455,8 +455,24 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
     internal static string SpokenForm(string value) =>
         value.Replace('-', ' ').Replace('–', ' ').Replace('—', ' ');
 
-    internal static bool WindowAlreadyContainsTerm(string original, string term) =>
-        Regex.IsMatch(original, $@"(?<![\p{{L}}\p{{N}}]){Regex.Escape(term)}(?![\p{{L}}\p{{N}}])");
+    // Check the complete transcript. A scoring window can cover only "Node" in "Node.js",
+    // or be proposed for a different term such as "Nuxt.js" when "Next.js" was already right.
+    internal static IEnumerable<int> ExactTermStarts(string text, string term)
+    {
+        for (var from = 0; from < text.Length; )
+        {
+            var index = text.IndexOf(term, from, StringComparison.Ordinal);
+            if (index < 0)
+                yield break;
+
+            var end = index + term.Length;
+            if ((index == 0 || !char.IsLetterOrDigit(text[index - 1]))
+                && (end == text.Length || !char.IsLetterOrDigit(text[end])))
+                yield return index;
+
+            from = index + 1;
+        }
+    }
 
     internal static IReadOnlyList<VocabularyReplacement> SelectReplacements(
         IReadOnlyList<(
@@ -518,6 +534,18 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         CancellationToken cancellation
     )
     {
+        var active = terms.Take(256).DistinctBy(term => term.Text, StringComparer.Ordinal)
+            .Where(term => !string.IsNullOrWhiteSpace(term.Text) && term.Text.Length <= 160
+                && term.MinimumSimilarity is null or >= 0 and <= 1)
+            .ToList();
+        var protectedText = new bool[text.Length];
+        foreach (var term in active)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            foreach (var start in ExactTermStarts(text, term.Text))
+                protectedText.AsSpan(start, term.Text.Length).Fill(true);
+        }
+
         // Every term is compared with the same windows, so they are built once.
         var words = WordRegex().Matches(text);
         var windows = new List<Window>(words.Count * 3);
@@ -533,15 +561,11 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         var similarityRejected = 0;
         var timingRejected = 0;
         double bestSimilarity = 0;
-        foreach (var term in terms.Take(256).DistinctBy(t => t.Text, StringComparer.Ordinal))
+        foreach (var term in active)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(term.Text) || term.Text.Length > 160)
-                continue;
             var threshold =
                 term.MinimumSimilarity ?? CtcBiasPolicy.MinimumSimilarity(Math.Min(terms.Count, 256));
-            if (!float.IsFinite(threshold) || threshold is < 0 or > 1)
-                continue;
             var termLetters = LettersOf(term.Text);
             var row = new int[termLetters.Length + 1];
             foreach (var (start, end, original, letters) in windows)
@@ -566,12 +590,7 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
                 bestSimilarity = Math.Max(bestSimilarity, similarity);
                 // Compare at the threshold's float precision: .60f promoted to double sits
                 // just above 0.6 and would reject a window at exactly the minimum.
-                if (original == term.Text || (float)similarity < threshold)
-                {
-                    similarityRejected++;
-                    continue;
-                }
-                if (WindowAlreadyContainsTerm(original, term.Text))
+                if ((float)similarity < threshold || protectedText.AsSpan(start, end - start).Contains(true))
                 {
                     similarityRejected++;
                     continue;
