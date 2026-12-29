@@ -2579,7 +2579,7 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(401, await StatusOfAsync(anonymous, "GET", "/v1/status"));
         Assert.Equal(401, await StatusOfAsync(anonymous, "POST", "/v1/transcribe"));
 
-        using (var refused = await tcp.PostAsync("/v1/transcribe", new ByteArrayContent([1, 2, 3])))
+        using (var refused = await Transcribe(tcp, CancellationToken.None))
         {
             Assert.Equal("1", refused.Headers.RetryAfter?.ToString());
             using var json = JsonDocument.Parse(await refused.Content.ReadAsStringAsync());
@@ -2596,8 +2596,11 @@ public sealed class HttpApiUnixSocketTests
         await WaitUntilAsync(async () => await StatusOfAsync(tcp, "GET", "/v1/nope") == 404);
         return;
 
-        static Task<HttpResponseMessage> Transcribe(HttpClient client, CancellationToken ct) =>
-            client.PostAsync("/v1/transcribe", new ByteArrayContent([1, 2, 3]), ct);
+        static async Task<HttpResponseMessage> Transcribe(HttpClient client, CancellationToken ct)
+        {
+            using var content = new ByteArrayContent([1, 2, 3]);
+            return await client.PostAsync("/v1/transcribe", content, ct);
+        }
 
         static async Task<int> StatusOfAsync(HttpClient client, string method, string path)
         {

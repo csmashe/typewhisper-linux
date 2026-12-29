@@ -2209,8 +2209,10 @@ public sealed class WatchFolderServiceTests : IDisposable
             var stream = new FileStream(path, FileMode.Append);
             if (!staysOpen)
             {
-                stream.WriteByte(2);
-                stream.Dispose();
+                using (stream)
+                {
+                    stream.WriteByte(2);
+                }
             }
 
             writer.SetResult(stream);

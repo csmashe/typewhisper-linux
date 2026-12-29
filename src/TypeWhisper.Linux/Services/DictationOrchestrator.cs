@@ -5920,16 +5920,16 @@ public sealed partial class DictationOrchestrator : IDisposable
         // the plugin's StartStreamingAsync would still fire after the recording
         // had ended. Owning a startup CTS here lets teardown cancel the
         // connect at any point in its lifecycle.
-        var startupCts = new CancellationTokenSource();
+        CancellationTokenSource startupCts;
         lock (_recordingSessionLock)
         {
             // A held stream opens in the background, so its recording may be over.
             if (_disposed || _recordingSession != sessionId || !_audio.IsRecordingOwnedBy(captureSession))
             {
-                startupCts.Dispose();
                 return false;
             }
 
+            startupCts = new CancellationTokenSource();
             _streamingStartupCts = startupCts;
             _streamingCoordinator = coordinator;
             // Capture the engine identity bound to this streaming session so the
