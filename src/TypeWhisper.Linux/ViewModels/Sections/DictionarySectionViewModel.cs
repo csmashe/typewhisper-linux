@@ -87,7 +87,13 @@ public partial class DictionarySectionViewModel : ObservableObject
         _acousticVocabularyBoostingEnabled = settings.Current.AcousticVocabularyBoostingEnabled;
         _vocabularyBoostingEnabled = settings.Current.VocabularyBoostingEnabled;
 
-        _dict.EntriesChanged += () => Dispatcher.UIThread.Post(Refresh);
+        _dict.EntriesChanged += () =>
+            Dispatcher.UIThread.Post(() =>
+            {
+                EntriesRefreshing?.Invoke();
+                Refresh();
+                EntriesRefreshed?.Invoke();
+            });
         _settings.SettingsChanged += _ =>
             Dispatcher.UIThread.Post(() =>
             {
@@ -125,6 +131,11 @@ public partial class DictionarySectionViewModel : ObservableObject
         InitializePacks();
         Refresh();
     }
+
+    /// <summary>Raised around a refresh for changed entries, so the view can keep its place in the refilled list.</summary>
+    public event Action? EntriesRefreshing;
+
+    public event Action? EntriesRefreshed;
 
     public DictionaryAliasSuggestionsViewModel AliasSuggestions { get; }
 
