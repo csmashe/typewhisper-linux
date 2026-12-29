@@ -23,6 +23,38 @@ public partial class WhisperCppPluginTests
     private static readonly TimeSpan s_coordinationTimeout = TimeSpan.FromSeconds(5);
 
     [Fact]
+    public async Task FailedDeleteKeepsTheSelectedWhisperModel()
+    {
+        if (!OperatingSystem.IsLinux() || Environment.UserName == "root")
+            return;
+
+        using var temp = new TempAssetDir();
+        var host = CreateHostMock(temp.Path);
+        using var plugin = new WhisperCppPlugin();
+        await plugin.ActivateAsync(host.Object);
+        plugin.SelectModel("tiny");
+        WriteDummyModel(temp.Path, "ggml-tiny.bin");
+        var directory = Path.Join(temp.Path, "Models");
+        var mode = File.GetUnixFileMode(directory);
+        try
+        {
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                plugin.DeleteModelAsync("tiny", CancellationToken.None));
+            Assert.Equal("tiny", plugin.SelectedModelId);
+            Assert.True(plugin.IsModelDownloaded("tiny"));
+        }
+        finally
+        {
+            File.SetUnixFileMode(directory, mode);
+        }
+
+        await plugin.DeleteModelAsync("tiny", CancellationToken.None);
+        Assert.False(plugin.IsModelDownloaded("tiny"));
+        Assert.Null(plugin.SelectedModelId);
+    }
+
+    [Fact]
     public void ProviderDisplayName_IsEnglishWithoutACatalogAndFollowsTheInterfaceLanguage()
     {
         using var plugin = new WhisperCppPlugin();

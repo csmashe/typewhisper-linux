@@ -1271,13 +1271,12 @@ public sealed partial class WhisperCppPlugin
                 _loadedModelId = null;
             }
 
+            File.Delete(modelPath);
             if (SelectedModelId == modelId)
             {
                 SelectedModelId = null;
                 _host?.SetSetting("selectedModel", "");
             }
-
-            TryDeleteFile(modelPath);
         }
         finally
         {

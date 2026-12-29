@@ -939,7 +939,12 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 return ModelDeleteOutcome.Deleted;
             }
 
-            // The plugin swallowed a filesystem failure; let GetStatus re-derive from disk.
+            // Some plugins swallow filesystem failures. Re-check disk on the next status read.
+            ClearStatus(modelId);
+            return ModelDeleteOutcome.Failed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
             ClearStatus(modelId);
             return ModelDeleteOutcome.Failed;
         }
