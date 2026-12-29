@@ -720,6 +720,7 @@ public partial class AdvancedSectionViewModel : ObservableObject
                     _configuredSpokenFeedbackProviderId,
                     StringComparison.Ordinal
                 )
+                && !SpeechFeedbackService.IsDefaultVoiceOptionId(_configuredSpokenFeedbackVoiceId)
                     ? _configuredSpokenFeedbackVoiceId
                     : _speechFeedback.GetSelectedVoiceId(SelectedSpokenFeedbackProviderId);
             var selectedVoiceId = SpokenFeedbackVoices.Any(voice =>
