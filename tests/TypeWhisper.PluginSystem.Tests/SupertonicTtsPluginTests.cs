@@ -357,6 +357,43 @@ public class SupertonicTtsPluginTests
         Assert.Equal("<de>Hallo!</de>", SupertonicTextProcessor.PreprocessText("Hallo!", "de"));
     }
 
+    [Theory]
+    [InlineData("exactly 2.71828 volts")]
+    [InlineData("Version 2.5 of the program")]
+    [InlineData("email anna.schmidt@example.org")]
+    [InlineData("visit docs.example.com/reports?year=2026")]
+    [InlineData("ask Mrs. Jones")]
+    [InlineData("talk to Dr. Smith")]
+    public void ChunkText_DoesNotTreatInternalPunctuationAsASentenceEnd(string phrase)
+    {
+        var text = phrase + string.Concat(Enumerable.Repeat(" and more words", 30));
+        var chunks = SupertonicOnnxSynthesizer.ChunkText(text, 300);
+
+        Assert.StartsWith(phrase + " and", chunks[0]);
+        Assert.Equal(text, string.Join(' ', chunks));
+        Assert.All(chunks, chunk => Assert.InRange(chunk.Length, 1, 300));
+    }
+
+    [Theory]
+    [InlineData("。")]
+    [InlineData("！")]
+    [InlineData("？")]
+    [InlineData("、")]
+    public void ChunkText_PrefersJapanesePunctuationWithoutSpaces(string boundary)
+    {
+        var first = new string('あ', 112) + boundary;
+        var text = first + "新しいコミュニケーションツールです";
+        Assert.Equal([first, "新しいコミュニケーションツールです"], SupertonicOnnxSynthesizer.ChunkText(text, 120));
+    }
+
+    [Fact]
+    public void ChunkText_PrefersSentenceEndsToLaterCommasOrSpaces()
+    {
+        const string text = "First sentence. More words, later words";
+        Assert.Equal("First sentence.", SupertonicOnnxSynthesizer.ChunkText(text, 28)[0]);
+        Assert.Equal("一。", SupertonicOnnxSynthesizer.ChunkText("一。二、三四五六七八", 6)[0]);
+    }
+
     [Fact]
     public void ChunkText_NeverSplitsASurrogatePair()
     {
