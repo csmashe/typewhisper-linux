@@ -11,7 +11,9 @@ using System.Net.Sockets;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Cli.Commands;
+using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Hotkey.DeSetup;
 using TypeWhisper.Linux.Services.Ipc;
@@ -28,6 +30,7 @@ namespace TypeWhisper.Linux;
 public class App : Application
 {
     private static readonly TimeSpan s_shutdownQuiesceBudget = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan s_historySearchStopBudget = TimeSpan.FromSeconds(5);
     private static int s_skipProviderDisposal;
 
     // Held so the signal registration is not finalized away.
@@ -76,18 +79,48 @@ public class App : Application
         BootTrace.Stage("App.Initialize begin");
         AvaloniaXamlLoader.Load(this);
         ScrollBarAccessibleNames.Register();
+        DropDownWheel.Register();
         BootTrace.Stage("App.Initialize end");
+    }
+
+    private static void InitializeLanguage(string? uiLanguage)
+    {
+        Loc.SystemLanguage = Loc.CatalogLanguageFor(System.Globalization.CultureInfo.CurrentUICulture);
+        Loc.Instance.Initialize();
+        Loc.Instance.CurrentLanguage = Loc.Instance.ResolveLanguage(uiLanguage);
+    }
+
+    // A null uiLanguage means the system's language.
+    internal static MessageDialogWindow ShowUnreadableFile(string path, string? uiLanguage)
+    {
+        InitializeLanguage(uiLanguage);
+        var dialog = new MessageDialogWindow
+        {
+            ShowInTaskbar = true, WindowStartupLocation = WindowStartupLocation.CenterScreen,
+        };
+        dialog.Opened += (_, _) => LinuxStartupNotification.NotifyComplete();
+        _ = dialog.ShowMessageAsync(
+            Loc.Instance["Startup.FileUnreadableTitle"],
+            Loc.Instance.GetString("Startup.FileUnreadable", path)
+        );
+        return dialog;
     }
 
     public override void OnFrameworkInitializationCompleted()
     {
         BootTrace.Stage("OnFrameworkInitializationCompleted begin");
+        if (Program.UnreadableFile is { } unreadableFile)
+        {
+            // Closing the message is closing the last window, which ends the app.
+            ShowUnreadableFile(unreadableFile.Path, unreadableFile.UiLanguage);
+            base.OnFrameworkInitializationCompleted();
+            return;
+        }
+
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             var services = Program.Services;
             var settings = services.GetRequiredService<ISettingsService>();
-            settings.Load();
-            BootTrace.Stage("settings.Load");
             try
             {
                 services.GetRequiredService<SentryTelemetryService>().Start();
@@ -104,9 +137,7 @@ public class App : Application
             // override (so "Auto (System)" can restore it), load the JSON
             // catalogs, then apply the saved preference. Must run before
             // MainWindow is built so the first render is in the right language.
-            Loc.SystemLanguage = Loc.CatalogLanguageFor(System.Globalization.CultureInfo.CurrentUICulture);
-            Loc.Instance.Initialize();
-            Loc.Instance.CurrentLanguage = Loc.Instance.ResolveLanguage(settings.Current.UiLanguage);
+            InitializeLanguage(settings.Current.UiLanguage);
             BootTrace.Stage("Loc.Initialize");
 
             // Before any window exists, so the first render already uses the saved theme.
@@ -188,6 +219,7 @@ public class App : Application
             // GeneralSection's close-to-tray binding latches (the probe raises no PropertyChanged).
             var tray = services.GetRequiredService<TrayIconService>();
             tray.Initialize();
+            services.GetRequiredService<RecorderIndicatorService>().Initialize();
             BootTrace.Stage("tray.Initialize");
 
             var main = services.GetRequiredService<MainWindow>();
@@ -1350,6 +1382,22 @@ public class App : Application
             Debug.WriteLine($"[App] HTTP API quiesce failed: {ex.Message}");
         }
 
+        try
+        {
+            // After the recorder and HTTP API drains, so the last sweep also removes what an admitted
+            // DELETE /v1/history dropped. A drain that failed still gets it, within its own budget.
+            // A batch in progress finishes first; SQLite waits at most a few seconds for its file.
+            var historySearch = services.GetService<HistorySearchIndexer>();
+            if (historySearch is not null)
+            {
+                await historySearch.StopAsync().WaitAsync(s_historySearchStopBudget).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[App] History search shutdown failed: {ex.GetType().Name}");
+        }
+
         // After the HTTP quiesce: an admitted PUT /v1/profiles/toggle handler calls
         // into HotkeyService, so disposing it (or the control socket) before the
         // drain completes would let a live request touch a disposed service. Still
@@ -1455,7 +1503,7 @@ public class App : Application
 
         try
         {
-            services.GetService<SessionAudioFileService>()?.ApplyRetention(services.GetRequiredService<ISettingsService>().Current.DictationRecoveryRetentionDays);
+            services.GetService<SessionAudioFileService>()?.ApplyRetention(services.GetRequiredService<ISettingsService>().Current);
         }
         catch (Exception ex)
         {
@@ -1608,13 +1656,25 @@ public class App : Application
                 Required: false
             ),
             new(
+                BootstrapStageNames.HistorySearchIndex,
+                [],
+                () =>
+                {
+                    // Background work after a startup delay; it loads History itself, so it needs no History load stage.
+                    services.GetRequiredService<HistorySearchIndexer>().Start();
+                    return Task.CompletedTask;
+                },
+                Required: false
+            ),
+            new(
                 BootstrapStageNames.SessionCleanup,
                 [],
                 () =>
                 {
-                    services
-                        .GetRequiredService<SessionAudioFileService>()
-                        .ApplyRetention(services.GetRequiredService<ISettingsService>().Current.DictationRecoveryRetentionDays);
+                    var sessionAudio = services.GetRequiredService<SessionAudioFileService>();
+                    var settings = services.GetRequiredService<ISettingsService>().Current;
+                    sessionAudio.RecoverInterrupted(settings);
+                    sessionAudio.ApplyRetention(settings);
                     return Task.CompletedTask;
                 },
                 Required: false
@@ -1697,7 +1757,9 @@ public class App : Application
                 {
                     var modelManager = services.GetRequiredService<ModelManagerService>();
                     modelManager.MigrateSettings();
-                    ModelManagerService.MigrateProfiles(services.GetRequiredService<IProfileService>());
+                    var profiles = services.GetRequiredService<IProfileService>();
+                    ModelManagerService.MigrateProfiles(profiles);
+                    modelManager.ApplyOneTimeModelMoves(profiles);
                     return Task.CompletedTask;
                 },
                 Required: false
@@ -1709,7 +1771,7 @@ public class App : Application
                 {
                     var settings = services.GetRequiredService<ISettingsService>();
                     var modelManager = services.GetRequiredService<ModelManagerService>();
-                    var selectedModel = settings.Current.SelectedModelId;
+                    var selectedModel = modelManager.ResolveCurrentModelId(settings.Current.SelectedModelId);
                     if (
                         !string.IsNullOrEmpty(selectedModel)
                         && modelManager.IsDownloaded(selectedModel)
@@ -1820,6 +1882,7 @@ public class App : Application
     internal static class BootstrapStageNames
     {
         public const string HistoryLoad = "History load";
+        public const string HistorySearchIndex = "History search index";
         public const string SessionCleanup = "Session cleanup";
         public const string AudioConfiguration = "Audio configuration";
         public const string BundledPluginDeployment = "Bundled-plugin deployment";

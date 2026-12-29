@@ -1,0 +1,17 @@
+{
+  "Settings.ApiKey": "APIキー",
+  "Settings.ApiKeyDescription": "zoom.aiのConfigure > API Keysでキーを作成してください。利用料金はBuild Creditsで請求されます。検証では音声を送らず、クレジットも使わずにキーを確認します。",
+  "Settings.TranscriptionModel": "文字起こしモデル",
+  "Settings.ModelDescription": "Scribe Multilingualは英語、ドイツ語、スペイン語、フランス語、イタリア語、ポルトガル語、日本語、韓国語、中国語、アラビア語に対応し、言語が設定されていないときは自動で判別します。辞書の用語は使いません。Scribe Single Languageは音声入力の言語に合わせたZoomのモデルを辞書の用語付きで使い、韓国語を除く同じ言語に対応します。音声入力の言語がない場合はScribe Multilingualが判別します。Scribe English ProはZoomで最も精度の高い英語モデルで、辞書の用語を使います。ほかの言語はScribe Multilingualが処理します。",
+  "Settings.TranscriptionMode": "文字起こし",
+  "Settings.TranscriptionModeDescription": "ライブは話している間に音声入力をZoomへストリーミングし、ライブテキストを表示します。最終テキストは通常、停止から0.5秒ほどで届きます。録音、ファイル、ライブテキストのない音声入力は終了時に送信されます。録音後は停止したときに各録音をZoomへ送信します。テキストは通常1秒ほどで届きます。「オンラインバッチのライブプレビュー」をオンにしていない限りZoomのライブテキストはありません。オンの場合は話している間も録音が送信されます。",
+  "Settings.TranscriptionMode.Live": "ライブ（話している間にストリーミング）",
+  "Settings.TranscriptionMode.Batch": "録音後",
+  "Settings.EnterApiKey": "先にAPIキーを入力してください。",
+  "Settings.ApiKeyValid": "接続を確認しました。APIキーは有効です。",
+  "Settings.ApiKeyInvalid": "APIキーが無効です。",
+  "Settings.CheckFailed": "APIキーを確認できませんでした: {0}",
+  "Settings.NotConfiguredApiKeyRequired": "プラグインが設定されていません。APIキーが必要です。",
+  "Manifest.Name": "Zoom Scribe",
+  "Manifest.Description": "Zoom Scribeによるクラウド文字起こし: 10言語対応の多言語モデル、辞書の用語を使う単一言語モデル、English Pro、音声入力のライブストリーミング。Zoom AI ServicesのAPIキーが必要です。"
+}

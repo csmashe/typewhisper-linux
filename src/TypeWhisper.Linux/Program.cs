@@ -4,6 +4,8 @@ using Microsoft.Extensions.DependencyInjection;
 using System.Diagnostics;
 using System.Net.Sockets;
 using TypeWhisper.Core;
+using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Cli;
 using TypeWhisper.Linux.Cli.Commands;
 using TypeWhisper.Linux.Services;
@@ -23,6 +25,9 @@ public static class Program
 
     /// <summary>The <c>--page</c> destination for this launch, when it starts the GUI itself.</summary>
     internal static SettingsPage? StartPage { get; private set; }
+
+    /// <summary>The data file that canceled startup; <see cref="App" /> then only shows a message about it.</summary>
+    internal static (string Path, string? UiLanguage)? UnreadableFile { get; private set; }
 
     public static int Main(string[] args)
     {
@@ -209,8 +214,18 @@ public static class Program
                 return 1;
         }
 
-        Services = BuildServices();
-        BootTrace.Stage("BuildServices");
+        string? uiLanguage = null;
+        try
+        {
+            Services = BuildServices();
+            BootTrace.Stage("BuildServices");
+            uiLanguage = Services.GetRequiredService<ISettingsService>().Current.UiLanguage;
+            LoadRequiredDataFiles(Services);
+        }
+        catch (Exception ex) when (UnreadableDataFile.GetPath(ex) is { } path)
+        {
+            return ReportUnreadableFile(path, ex.Message, uiLanguage);
+        }
 
         try
         {
@@ -246,6 +261,37 @@ public static class Program
                 }
             }
         }
+    }
+
+    // Like settings.json, these decide what happens to a recording: its provider, its prompts and its
+    // text. Without one of them the app would dictate differently and could not save changes to it.
+    private static void LoadRequiredDataFiles(ServiceProvider services)
+    {
+        _ = services.GetRequiredService<IProfileService>().Profiles;
+        _ = services.GetRequiredService<ISnippetService>().Snippets;
+        _ = services.GetRequiredService<IPromptActionService>().Actions;
+    }
+
+    // Only a window tells the user: a desktop or autostart launch has no terminal.
+    private static int ReportUnreadableFile(string path, string reason, string? uiLanguage)
+    {
+        Console.Error.WriteLine(
+            $"TypeWhisper could not read '{path}': {reason} "
+            + "The file was not changed. Startup was canceled."
+        );
+        BootTrace.Stage($"unreadable data file: {path}");
+        UnreadableFile = (path, uiLanguage);
+        try
+        {
+            BuildAvaloniaApp().StartWithClassicDesktopLifetime([]);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[Program] Could not show the unreadable file message: {ex.Message}");
+        }
+
+        LinuxStartupNotification.NotifyComplete();
+        return 1;
     }
 
     // A reset requested in the previous session runs here: after the single-instance check, before
@@ -306,20 +352,7 @@ public static class Program
         var builder = AppBuilder
             .Configure<App>()
             .UsePlatformDetect()
-            .With(
-                new X11PlatformOptions
-                {
-                    // Set TYPEWHISPER_DISABLE_IME=1 to suppress noisy IBus DBus errors.
-                    EnableIme = !IsImeDisabled(),
-                    // GLX first: it's the only X11 backend that reliably picks an ARGB framebuffer
-                    // for the transparent overlay window. EGL on X11/Mesa typically returns RGB-only
-                    // (giving a black box behind the overlay). GLX on Mesa/XWayland and NVIDIA hybrid
-                    // throws a per-frame SynchronizationLockException from GlxContext.RestoreContext.Dispose,
-                    // but only after rendering — transparency works and the log noise is filtered by
-                    // SuppressGlxRenderExceptionLogSink. EGL is the fallback if GLX init fails.
-                    RenderingMode = [X11RenderingMode.Glx, X11RenderingMode.Egl, X11RenderingMode.Software],
-                }
-            )
+            .With(CreateX11PlatformOptions())
 #if DEBUG
             .WithDeveloperTools()
 #endif
@@ -351,6 +384,24 @@ public static class Program
         BootTrace.Stage("ServiceProvider built");
         return provider;
     }
+
+    internal static X11PlatformOptions CreateX11PlatformOptions() =>
+        new()
+        {
+            // Set TYPEWHISPER_DISABLE_IME=1 to suppress noisy IBus DBus errors.
+            EnableIme = !IsImeDisabled(),
+            // GLX first: it's the only X11 backend that reliably picks an ARGB framebuffer
+            // for the transparent overlay window. EGL on X11/Mesa typically returns RGB-only
+            // (giving a black box behind the overlay). GLX on Mesa/XWayland and NVIDIA hybrid
+            // throws a per-frame SynchronizationLockException from GlxContext.RestoreContext.Dispose,
+            // but only after rendering — transparency works and the log noise is filtered by
+            // SuppressGlxRenderExceptionLogSink. EGL is the fallback if GLX init fails.
+            RenderingMode = [X11RenderingMode.Glx, X11RenderingMode.Egl, X11RenderingMode.Software],
+            // Avalonia turns a logout into a window close, and the main window cancels closes,
+            // which cancels the logout (KDE: "Logout canceled by ''"). The session's SIGTERM
+            // already runs the normal quit.
+            EnableSessionManagement = false,
+        };
 
     private static bool IsImeDisabled()
     {

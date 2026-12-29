@@ -50,6 +50,14 @@
       "sdkAbi": "net10.0"
     },
     {
+      "id": "com.typewhisper.cohere-transcribe",
+      "projectPath": "plugins/TypeWhisper.Plugin.CohereTranscribe/TypeWhisper.Plugin.CohereTranscribe.csproj",
+      "releaseSlug": "cohere-transcribe",
+      "platforms": ["linux"],
+      "rids": ["linux-x64"],
+      "sdkAbi": "net10.0"
+    },
+    {
       "id": "com.typewhisper.deepgram",
       "projectPath": "plugins/TypeWhisper.Plugin.Deepgram/TypeWhisper.Plugin.Deepgram.csproj",
       "releaseSlug": "deepgram",
@@ -85,6 +93,14 @@
       "id": "com.typewhisper.fireworks",
       "projectPath": "plugins/TypeWhisper.Plugin.Fireworks/TypeWhisper.Plugin.Fireworks.csproj",
       "releaseSlug": "fireworks",
+      "platforms": ["linux"],
+      "rids": ["linux-x64"],
+      "sdkAbi": "net10.0"
+    },
+    {
+      "id": "com.typewhisper.fish-audio",
+      "projectPath": "plugins/TypeWhisper.Plugin.FishAudio/TypeWhisper.Plugin.FishAudio.csproj",
+      "releaseSlug": "fish-audio",
       "platforms": ["linux"],
       "rids": ["linux-x64"],
       "sdkAbi": "net10.0"
@@ -169,6 +185,15 @@
       "releaseSlug": "microsoft-ai",
       "platforms": ["linux"],
       "rids": ["linux-x64"],
+      "sdkAbi": "net10.0"
+    },
+    {
+      "id": "com.typewhisper.nemotron-diarization",
+      "projectPath": "plugins/TypeWhisper.Plugin.NemotronDiarization/TypeWhisper.Plugin.NemotronDiarization.csproj",
+      "releaseSlug": "nemotron-diarization",
+      "platforms": ["linux"],
+      "rids": ["linux-x64"],
+      "nativeRuntimes": ["linux-x64"],
       "sdkAbi": "net10.0"
     },
     {
@@ -315,6 +340,14 @@
       "id": "com.typewhisper.xai",
       "projectPath": "plugins/TypeWhisper.Plugin.Xai/TypeWhisper.Plugin.Xai.csproj",
       "releaseSlug": "xai",
+      "platforms": ["linux"],
+      "rids": ["linux-x64"],
+      "sdkAbi": "net10.0"
+    },
+    {
+      "id": "com.typewhisper.zoom",
+      "projectPath": "plugins/TypeWhisper.Plugin.Zoom/TypeWhisper.Plugin.Zoom.csproj",
+      "releaseSlug": "zoom",
       "platforms": ["linux"],
       "rids": ["linux-x64"],
       "sdkAbi": "net10.0"

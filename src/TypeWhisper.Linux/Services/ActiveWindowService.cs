@@ -33,15 +33,18 @@ public sealed class ActiveWindowService : IActiveWindowService
     private readonly IProcessRunner _processRunner;
 
     private readonly IReadOnlyList<IActiveWindowProvider> _providers;
+    private readonly Func<bool> _isWaylandSession;
 
     public ActiveWindowService(
         IEnumerable<IActiveWindowProvider> providers,
         AtSpiUrlExtractor atSpiUrlExtractor,
         IProcessRunner? processRunner = null,
-        BrowserExtensionContextStore? browserContext = null
+        BrowserExtensionContextStore? browserContext = null,
+        Func<bool>? isWaylandSession = null
     )
     {
         _providers = providers.ToList();
+        _isWaylandSession = isWaylandSession ?? WaylandSessionDetector.IsWaylandSession;
         _atSpiUrlExtractor = atSpiUrlExtractor;
         _browserContext = browserContext;
         _processRunner = processRunner ?? new ProcessRunner();
@@ -294,6 +297,26 @@ public sealed class ActiveWindowService : IActiveWindowService
         {
             return false;
         }
+    }
+
+    /// <summary>
+    ///     The provider that can find and bring forward another app's window in this session, or null where none can
+    ///     (GNOME on Wayland). On Wayland xdotool only sees XWayland windows, so only the compositor's own tool counts.
+    /// </summary>
+    internal TargetAppBackend? GetTargetAppBackend()
+    {
+        var wayland = _isWaylandSession();
+        foreach (var provider in _providers)
+        {
+            if (provider is IAppWindowLocator locator
+                && !(wayland && provider is XdotoolActiveWindowProvider)
+                && provider.IsApplicable())
+            {
+                return new TargetAppBackend(provider, locator);
+            }
+        }
+
+        return null;
     }
 
     // kept instance: injected as a DI/test seam by callers

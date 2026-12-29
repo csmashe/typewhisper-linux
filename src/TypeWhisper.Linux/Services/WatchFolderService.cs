@@ -787,6 +787,24 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
                 return;
             }
 
+            if (run.Options.DeleteSource && !HasTextToExport(run.Options.OutputFormat, result))
+            {
+                AddProcessedFingerprint(run, fingerprint);
+                AddHistory(
+                    run,
+                    new WatchFolderHistoryItem
+                    {
+                        Id = Guid.NewGuid().ToString(),
+                        FileName = fileName,
+                        ProcessedAtUtc = DateTime.UtcNow,
+                        OutputPath = "",
+                        Success = true,
+                        ErrorMessage = Loc.Instance["FileTranscription.NoTextRecognized"],
+                    }
+                );
+                return;
+            }
+
             var outputFolder = string.IsNullOrWhiteSpace(run.Options.OutputPath)
                 ? run.Options.WatchPath
                 : run.Options.OutputPath!;
@@ -826,7 +844,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             committedOutputPath = outputPath;
 
             string? sourceKeptReason = null;
-            if (run.Options.DeleteSource)
+            if (run.Options.DeleteSource && result.Warning is null)
             {
                 // The export write ignores the token; re-check so a Stop that lands mid-commit
                 // can't still delete the source.
@@ -864,7 +882,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
                     ProcessedAtUtc = DateTime.UtcNow,
                     OutputPath = outputPath,
                     Success = true,
-                    ErrorMessage = sourceKeptReason,
+                    ErrorMessage = result.Warning ?? sourceKeptReason,
                 }
             );
         }
@@ -994,6 +1012,18 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
     private static bool PathIsOccupied(string path)
     {
         return File.Exists(path) || Directory.Exists(path);
+    }
+
+    // Subtitle files hold the segments' text, which can differ from the full text.
+    private static bool HasTextToExport(
+        WatchFolderOutputFormat format,
+        WatchFolderTranscriptionResult result
+    )
+    {
+        return format is WatchFolderOutputFormat.Srt or WatchFolderOutputFormat.Vtt
+               && result.Segments.Count > 0
+            ? result.Segments.Any(segment => !string.IsNullOrWhiteSpace(segment.Text))
+            : !string.IsNullOrWhiteSpace(result.Text);
     }
 
     private static string ResolveEngineName(WatchFolderTranscriptionResult result)

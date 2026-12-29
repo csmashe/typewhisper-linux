@@ -29,9 +29,10 @@ public class TranslationModelInfoTests
     private static void AssertOfferedMatchesProducible(IReadOnlyList<TranslationTargetOption> options)
     {
         // Both directions at once: nothing offered that can't be produced, and
-        // nothing producible left silently missing from the picker.
+        // nothing producible left silently missing from the picker. Japanese is
+        // offered for LLM providers only.
         Assert.Equal(
-            ProducibleTargets().OrderBy(c => c, StringComparer.Ordinal),
+            ProducibleTargets().Append("ja").OrderBy(c => c, StringComparer.Ordinal),
             OfferedTargets(options).OrderBy(c => c, StringComparer.Ordinal)
         );
     }
@@ -53,6 +54,13 @@ public class TranslationModelInfoTests
         Assert.Null(TranslationModelInfo.FindModel("en", "pl"));
         Assert.DoesNotContain("pl", OfferedTargets(TranslationModelInfo.GlobalTargetOptions));
         Assert.DoesNotContain("pl", OfferedTargets(TranslationModelInfo.ProfileTargetOptions));
+    }
+
+    [Fact]
+    public void Japanese_is_translated_from_but_not_into_by_local_models()
+    {
+        Assert.DoesNotContain("ja", ProducibleTargets());
+        Assert.NotNull(TranslationModelInfo.FindModel("ja", "en"));
     }
 
     [Fact]

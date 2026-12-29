@@ -8,11 +8,17 @@ namespace TypeWhisper.Core.Services;
 // logic in DictionaryService.cs because it is a self-contained serialization concern.
 public sealed partial class DictionaryService
 {
+    // Rows to read as written: "True" keeps outer spaces, "Empty" also means a replacement that deletes the phrase.
+    private const int ExactTextColumn = 11;
+    private const string ExactTextHeader = "ExactText";
+    private const string ExactTextEmptyReplacement = "Empty";
+
     public string ExportToCsv()
     {
         var sb = new StringBuilder();
         sb.AppendLine(
-            "EntryType,Original,Replacement,CaseSensitive,IsEnabled,IsStarred,Priority,Source,ExpandEscapes,IsRegex,CtcMinSimilarity"
+            "EntryType,Original,Replacement,CaseSensitive,IsEnabled,IsStarred,Priority,Source,ExpandEscapes,IsRegex,CtcMinSimilarity,"
+                + ExactTextHeader
         );
 
         var entries = _store.Current
@@ -47,6 +53,8 @@ public sealed partial class DictionaryService
                     entry.CtcMinSimilarity?.ToString(CultureInfo.InvariantCulture) ?? string.Empty
                 )
             );
+            sb.Append(',');
+            sb.Append(DescribeExactText(entry));
             sb.AppendLine();
         }
 
@@ -72,27 +80,11 @@ public sealed partial class DictionaryService
         {
             imported = 0;
             var startIndex = LooksLikeHeader(rows[0]) ? 1 : 0;
-            var existingKeys = newCache
-                .Where(entry => entry.EntryType != DictionaryEntryType.Correction)
-                .Select(DictionaryEntryKey)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            // Corrections merge by case-insensitive Original — the same identity
-            // UpsertCorrection uses — so an import can never create a conflicting
-            // duplicate; later rows (in-file or vs. cache) win.
-            var correctionIndexes = new Dictionary<string, int>(
-                StringComparer.OrdinalIgnoreCase
-            );
-            // Regex rules are distinct by exact pattern, so `\s+` and `\S+` never collapse.
-            var regexCorrectionIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
-
-            for (var i = 0; i < newCache.Count; i++)
-            {
-                var existing = newCache[i];
-                if (existing.EntryType == DictionaryEntryType.Correction)
-                {
-                    (existing.IsRegex ? regexCorrectionIndexes : correctionIndexes).TryAdd(existing.Original, i);
-                }
-            }
+            var hasExactText = startIndex == 1
+                               && rows[0].Count > ExactTextColumn
+                               && rows[0][ExactTextColumn].Equals(ExactTextHeader, StringComparison.OrdinalIgnoreCase);
+            var incoming = new List<DictionaryEntry>();
+            var incomingIndexes = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
 
             for (var i = startIndex; i < rows.Count; i++)
             {
@@ -109,30 +101,36 @@ public sealed partial class DictionaryService
                     continue;
                 }
 
+                var exactText = hasExactText && row.Count > ExactTextColumn ? row[ExactTextColumn] : string.Empty;
+                // Every exported row has a value here and is an entry of its own. Among other rows for the
+                // same text, the first term and the last correction win.
+                var isExportedRow = !string.IsNullOrWhiteSpace(exactText);
+                var emptyReplacement = exactText.Equals(ExactTextEmptyReplacement, StringComparison.OrdinalIgnoreCase);
+                var isExact = emptyReplacement || exactText.Equals(bool.TrueString, StringComparison.OrdinalIgnoreCase);
+
                 var isRegex = entryType == DictionaryEntryType.Correction && ReadBool(row, 9);
                 // Leading and trailing whitespace is significant in a pattern.
-                var original = isRegex ? row[1] : row[1].Trim();
+                var original = isRegex || isExact ? row[1] : row[1].Trim();
                 if (string.IsNullOrWhiteSpace(original))
                 {
                     continue;
                 }
 
-                var replacement =
-                    row.Count > 2 && !string.IsNullOrWhiteSpace(row[2]) ? row[2].Trim() : null;
+                // An empty replacement deletes the phrase from every text, so a blank cell alone means "none".
+                var cell = row.Count > 2 ? row[2] : string.Empty;
+                var text = isExact ? cell : cell.Trim();
+                var replacement = text.Length > 0 || emptyReplacement ? text : null;
 
-                if (
-                    entryType == DictionaryEntryType.Correction
-                    && string.IsNullOrWhiteSpace(replacement)
-                )
+                if (!isExportedRow)
                 {
-                    continue;
-                }
-
-                // Term rows must not carry a Replacement: a stray value would break
-                // DictionaryEntryKey-based de-duplication on re-import.
-                if (entryType != DictionaryEntryType.Correction)
-                {
-                    replacement = null;
+                    if (entryType != DictionaryEntryType.Correction)
+                    {
+                        replacement = null;
+                    }
+                    else if (replacement is null)
+                    {
+                        continue;
+                    }
                 }
 
                 var entry = new DictionaryEntry
@@ -151,69 +149,146 @@ public sealed partial class DictionaryService
                     CtcMinSimilarity = DictionaryEntry.SanitizeCtcSimilarity(ReadFloat(row, 10)),
                 };
 
-                if (entryType == DictionaryEntryType.Correction)
+                if (!incomingIndexes.TryGetValue(original, out var indexes))
                 {
-                    var indexes = entry.IsRegex ? regexCorrectionIndexes : correctionIndexes;
-                    if (indexes.TryGetValue(original, out var existingIndex))
+                    incomingIndexes[original] = indexes = [];
+                }
+
+                if (!isExportedRow)
+                {
+                    var duplicate = indexes
+                        .Where(index => IsSameEntry(incoming[index], entry))
+                        .OrderByDescending(index => incoming[index].Original == original)
+                        .FirstOrDefault(-1);
+                    if (duplicate >= 0)
                     {
-                        var existing = newCache[existingIndex];
-                        if (HasSameCsvFields(existing, entry))
+                        if (entryType == DictionaryEntryType.Correction)
                         {
-                            continue;
+                            incoming[duplicate] = entry;
                         }
 
-                        newCache[existingIndex] = existing with
-                        {
-                            Replacement = entry.Replacement,
-                            CaseSensitive = entry.CaseSensitive,
-                            IsEnabled = entry.IsEnabled,
-                            IsStarred = entry.IsStarred,
-                            Priority = entry.Priority,
-                            Source = entry.Source,
-                            ExpandEscapes = entry.ExpandEscapes,
-                            IsRegex = entry.IsRegex,
-                        };
-                        imported++;
                         continue;
                     }
-
-                    indexes.Add(original, newCache.Count);
-                    newCache.Add(entry);
-                    imported++;
-                    continue;
                 }
 
-                // Re-importing a term preserves its existing threshold.
-                if (!existingKeys.Add(DictionaryEntryKey(entry)))
-                {
-                    continue;
-                }
-
-                newCache.Add(entry);
-                imported++;
+                indexes.Add(incoming.Count);
+                incoming.Add(entry);
             }
 
+            imported = Merge(newCache, incoming);
             return imported > 0;
         });
 
         return imported;
     }
 
-    private static bool HasSameCsvFields(DictionaryEntry existing, DictionaryEntry incoming)
+    // Gives each incoming entry at most one existing entry, unchanged ones first, and adds the rest.
+    private static int Merge(List<DictionaryEntry> entries, List<DictionaryEntry> incoming)
     {
-        return existing.Replacement == incoming.Replacement
+        var free = Enumerable
+            .Range(0, entries.Count)
+            .GroupBy(index => entries[index].Original, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.ToList(), StringComparer.OrdinalIgnoreCase);
+        var changed = 0;
+
+        // Reserve exact spellings across the whole export before a case-insensitive row
+        // can claim the only remaining spelling of another row.
+        var pending = incoming.Where(entry => Take(entry, (existing, row) =>
+            existing.Original == row.Original && IsUnchanged(existing, row)) is null).ToList();
+        var reservations = pending.Select(entry => (Entry: entry, Index: Take(entry, SameSpelling))).ToList();
+        foreach (var (entry, exact) in reservations)
+        {
+            if (exact is null && Take(entry, IsUnchanged) is not null)
+            {
+                continue;
+            }
+
+            var match = exact ?? Take(entry, IsSameEntry);
+            if (match is not { } index)
+            {
+                entries.Add(entry);
+            }
+            else if (entry is { EntryType: DictionaryEntryType.Correction, Replacement: not null })
+            {
+                entries[index] = entries[index] with
+                {
+                    Original = entry.CaseSensitive ? entry.Original : entries[index].Original,
+                    Replacement = entry.Replacement,
+                    CaseSensitive = entry.CaseSensitive,
+                    IsEnabled = entry.IsEnabled,
+                    IsStarred = entry.IsStarred,
+                    Priority = entry.Priority,
+                    Source = entry.Source,
+                    ExpandEscapes = entry.ExpandEscapes,
+                    CtcMinSimilarity = entry.CtcMinSimilarity,
+                };
+            }
+            else
+            {
+                // Re-importing a term keeps its threshold, and a row without a replacement has nothing to apply.
+                continue;
+            }
+
+            changed++;
+        }
+
+        return changed;
+
+        int? Take(DictionaryEntry entry, Func<DictionaryEntry, DictionaryEntry, bool> matches)
+        {
+            if (!free.TryGetValue(entry.Original, out var indexes))
+            {
+                return null;
+            }
+
+            var position = indexes.FindIndex(index => matches(entries[index], entry));
+            if (position < 0)
+            {
+                return null;
+            }
+
+            var index = indexes[position];
+            indexes.RemoveAt(position);
+            return index;
+        }
+    }
+
+    /// <summary>Same text ignoring case, except that two case-sensitive corrections or two regex patterns must match exactly.</summary>
+    private static bool IsSameEntry(DictionaryEntry a, DictionaryEntry b)
+    {
+        var exact = a.EntryType == DictionaryEntryType.Correction && (a.IsRegex || (a.CaseSensitive && b.CaseSensitive));
+        return a.EntryType == b.EntryType
+               && a.IsRegex == b.IsRegex
+               && a.Original.Equals(b.Original, exact ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool SameSpelling(DictionaryEntry existing, DictionaryEntry incoming) =>
+        existing.Original == incoming.Original && IsSameEntry(existing, incoming);
+
+    private static bool IsUnchanged(DictionaryEntry existing, DictionaryEntry incoming)
+    {
+        return IsSameEntry(existing, incoming)
+               && (existing.EntryType == DictionaryEntryType.Correction || existing.Original == incoming.Original)
+               && existing.Replacement == incoming.Replacement
                && existing.CaseSensitive == incoming.CaseSensitive
                && existing.IsEnabled == incoming.IsEnabled
                && existing.IsStarred == incoming.IsStarred
                && existing.Priority == incoming.Priority
                && existing.Source == incoming.Source
                && existing.ExpandEscapes == incoming.ExpandEscapes
-               && existing.IsRegex == incoming.IsRegex;
+               && existing.CtcMinSimilarity.Equals(incoming.CtcMinSimilarity);
     }
 
-    private static string DictionaryEntryKey(DictionaryEntry entry)
+    private static string DescribeExactText(DictionaryEntry entry)
     {
-        return $"{entry.EntryType}|{entry.Original.Trim()}|{entry.Replacement?.Trim()}";
+        if (entry.Replacement is { Length: 0 })
+        {
+            return ExactTextEmptyReplacement;
+        }
+
+        var isTrimmed = entry.Replacement == entry.Replacement?.Trim()
+                        && (entry.IsRegex || entry.Original == entry.Original.Trim());
+        return (!isTrimmed).ToString();
     }
 
     private static bool LooksLikeHeader(List<string> row)

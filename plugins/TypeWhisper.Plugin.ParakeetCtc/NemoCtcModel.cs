@@ -16,12 +16,18 @@ public sealed class NemoCtcModel : IDisposable
     internal const int Subsampling = 8;
     private readonly InferenceSession? _session;
     private readonly Action? _onDispose;
+    private readonly Func<ReadOnlyMemory<float>, CtcEmission>? _evaluate;
     public IReadOnlyDictionary<string, string> Metadata { get; }
 
-    internal NemoCtcModel(IReadOnlyDictionary<string, string> metadata, Action onDispose)
+    internal NemoCtcModel(
+        IReadOnlyDictionary<string, string> metadata,
+        Action onDispose,
+        Func<ReadOnlyMemory<float>, CtcEmission>? evaluate = null
+    )
     {
         Metadata = metadata;
         _onDispose = onDispose;
+        _evaluate = evaluate;
     }
 
     public NemoCtcModel(string path)
@@ -38,6 +44,8 @@ public sealed class NemoCtcModel : IDisposable
 
     public CtcEmission Evaluate(ReadOnlyMemory<float> audio, CancellationToken cancellation)
     {
+        if (_evaluate is not null)
+            return _evaluate(audio);
         if (_session is null)
             throw new InvalidOperationException("The test model cannot evaluate audio.");
         if (audio.Length > 16000 * 30)

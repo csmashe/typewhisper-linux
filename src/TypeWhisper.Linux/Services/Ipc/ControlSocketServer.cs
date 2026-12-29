@@ -586,8 +586,7 @@ internal sealed class ControlSocketServer : IDisposable
                     .ConfigureAwait(false),
                 JsonControlProtocol.CmdRecordToggle => await HandleToggleAsync()
                     .ConfigureAwait(false),
-                JsonControlProtocol.CmdRecordCancel => await HandleCancelAsync()
-                    .ConfigureAwait(false),
+                JsonControlProtocol.CmdRecordCancel => HandleCancel(),
                 JsonControlProtocol.CmdStatus => HandleStatus(),
                 JsonControlProtocol.CmdSettingsOpen => HandleSettingsOpen(req.Page),
                 _ => JsonControlProtocol.SerializeError(JsonControlProtocol.ErrUnknownCommand),
@@ -676,12 +675,21 @@ internal sealed class ControlSocketServer : IDisposable
         return Task.FromResult(JsonControlProtocol.SerializeAction(prev, next));
     }
 
-    private Task<string> HandleCancelAsync()
+    private string HandleCancel()
     {
         var prev = SnapshotState();
-        DispatchOrchestratorAsync(_orchestrator.CancelAsync, "CancelAsync");
-        return Task.FromResult(
-            JsonControlProtocol.SerializeAction(prev, JsonControlProtocol.StateIdle)
+        var teardown = _orchestrator.RequestCancel(out var target);
+        DispatchOrchestratorAsync(() => teardown, "CancelAsync");
+        return JsonControlProtocol.SerializeCancel(
+            prev,
+            target is DictationCancelTarget.None ? SnapshotState() : _orchestrator.StateLabelAfterCancel,
+            target switch
+            {
+                DictationCancelTarget.Recording => JsonControlProtocol.CanceledRecording,
+                DictationCancelTarget.Processing => JsonControlProtocol.CanceledProcessing,
+                DictationCancelTarget.HistoryRetry => JsonControlProtocol.CanceledRetry,
+                _ => JsonControlProtocol.CanceledNone,
+            }
         );
     }
 

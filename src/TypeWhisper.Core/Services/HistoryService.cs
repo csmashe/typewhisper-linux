@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services.HistorySearch;
 
 namespace TypeWhisper.Core.Services;
 
@@ -16,10 +17,16 @@ public sealed partial class HistoryService : IHistoryService
 
     private readonly string? _audioDirectory;
     private readonly AtomicJsonStore<ImmutableArray<TranscriptionRecord>> _store;
+    private long _clearCount;
 
-    public HistoryService(string filePath, string? audioDirectory = null)
+    private readonly IErrorLogService? _errorLog;
+    private bool _damageChecked;
+    private bool _unreadableReported;
+
+    public HistoryService(string filePath, string? audioDirectory = null, IErrorLogService? errorLog = null)
     {
         _audioDirectory = audioDirectory;
+        _errorLog = errorLog;
         _store = new AtomicJsonStore<ImmutableArray<TranscriptionRecord>>(
             filePath,
             static () => [],
@@ -48,6 +55,32 @@ public sealed partial class HistoryService : IHistoryService
     public IReadOnlyList<TranscriptionRecord> Records => ReadRecords().ToArray();
 
     public bool RecordsAvailable { get; private set; } = true;
+
+    public HistoryFileProblem? FileProblem => ReadRecords(out _, out _)
+        ? FindDamagedCopy()
+        : new HistoryFileProblem(IsUnreadable: true, _store.FilePath);
+
+    private HistoryFileProblem? FindDamagedCopy()
+    {
+        var directory = Path.GetDirectoryName(_store.FilePath)!;
+        try
+        {
+            return Directory.Exists(directory)
+                ? new DirectoryInfo(directory)
+                    .EnumerateFiles(Path.GetFileName(_store.FilePath) + ".broken-*")
+                    .OrderByDescending(copy => copy.LastWriteTimeUtc)
+                    .Select(copy => new HistoryFileProblem(IsUnreadable: false, copy.FullName, copy.LastWriteTimeUtc))
+                    .FirstOrDefault()
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A copy may exist, so this must not pass for "nothing is missing".
+            Trace.WriteLine($"[HistoryService] Failed to look for damaged copies: {ex.Message}");
+            return new HistoryFileProblem(IsUnreadable: true, directory);
+        }
+    }
+
     public bool TryGetRecords(out IReadOnlyList<TranscriptionRecord> records)
     {
         var available = ReadRecords(out var read, out var reset);
@@ -56,6 +89,8 @@ public sealed partial class HistoryService : IHistoryService
     }
 
     public event Action? RecordsChanged;
+
+    public long ClearCount => Interlocked.Read(ref _clearCount);
 
     public int TotalRecords => ReadRecords().Count(r => r.Status == TranscriptionRecordStatus.Succeeded);
     public int TotalWords => ReadRecords().Where(r => r.Status == TranscriptionRecordStatus.Succeeded).Sum(r => r.WordCount);
@@ -79,14 +114,49 @@ public sealed partial class HistoryService : IHistoryService
         {
             records = _store.GetCurrent(out resetAfterCorruption);
             RecordsAvailable = true;
+            _unreadableReported = false;
+            LogDamageOnFirstRead();
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             RecordsAvailable = false;
             Trace.WriteLine($"[HistoryService] Failed to load history: {ex.Message}");
+            if (!_unreadableReported)
+            {
+                _unreadableReported = true;
+                LogOnce(
+                    $"The History file '{_store.FilePath}' could not be read ({ex.GetType().Name}). It was left unchanged, and new dictations cannot be saved to History until it can be read."
+                );
+            }
+
             records = [];
             return false;
+        }
+    }
+
+    private void LogDamageOnFirstRead()
+    {
+        if (_damageChecked)
+        {
+            return;
+        }
+
+        _damageChecked = true;
+        if (FindDamagedCopy() is { IsUnreadable: false } copy)
+        {
+            LogOnce(
+                $"The History file was damaged and its entries could not be loaded. The damaged file was kept as '{copy.Path}'."
+            );
+        }
+    }
+
+    // The log is a bounded list kept across launches, so a file that stays broken must not fill it.
+    private void LogOnce(string message)
+    {
+        if (_errorLog?.Entries.All(entry => entry.Message != message) == true)
+        {
+            _errorLog.AddEntry(message);
         }
     }
 
@@ -221,6 +291,7 @@ public sealed partial class HistoryService : IHistoryService
     {
         List<string?> audioFiles = [];
         var changed = false;
+        var emptied = false;
         _store.Update(
             current =>
             {
@@ -241,6 +312,7 @@ public sealed partial class HistoryService : IHistoryService
                     .Where(name => !string.IsNullOrWhiteSpace(name) && !references.Contains(name))
                     .ToList();
                 changed = true;
+                emptied = remaining.IsEmpty;
                 return remaining;
             }
         );
@@ -250,25 +322,28 @@ public sealed partial class HistoryService : IHistoryService
             return;
         }
 
+        if (emptied)
+        {
+            Interlocked.Increment(ref _clearCount);
+        }
+
         DeleteAudioFiles(audioFiles);
         RaiseRecordsChanged();
     }
 
-    public IReadOnlyList<TranscriptionRecord> Search(string query)
+    public (IReadOnlyList<TranscriptionRecord> Records, HistoryFileProblem? Problem) SearchWithStatus(string query) =>
+        ReadRecords(out var records, out _)
+            ? (Filter(records, query), FindDamagedCopy())
+            : ([], new HistoryFileProblem(IsUnreadable: true, _store.FilePath));
+
+    private static IReadOnlyList<TranscriptionRecord> Filter(ImmutableArray<TranscriptionRecord> records, string query)
     {
-        var records = ReadRecords();
         if (string.IsNullOrWhiteSpace(query))
         {
             return records.ToArray();
         }
 
-        return records
-            .Where(r =>
-                r.FinalText.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || r.RawText.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || (r.AppName?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
-            )
-            .ToList();
+        return records.Where(r => HistorySearchService.MatchesText(r, query)).ToList();
     }
 
     public void PurgeOldRecords(TimeSpan? retention)

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
@@ -172,6 +173,118 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
             await watchFolder.DisposeAsync();
         }
     }
+
+    [Theory]
+    [InlineData("boom", true)]
+    [InlineData(null, false)]
+    public async Task WatchFolder_WithDeleteSource_KeepsTheRecordingWhenSpeakerLabelsAreMissing(string? labelError, bool kept)
+    {
+        var labelWarning = labelError is null ? null : SpeakerLabelWarning.Failed(null, labelError);
+        var watchPath = Path.Join(_tempDir, "speaker-labels-watch");
+        Directory.CreateDirectory(watchPath);
+        var sourcePath = Path.Join(watchPath, "meeting.wav");
+        File.WriteAllBytes(sourcePath, [1, 2, 3]);
+        var plugin = new FakeTranscriptionPlugin("com.test.speaker-labels", "speaker-labels");
+        var pluginManager = CreatePluginManager(plugin);
+        await pluginManager.EnablePluginAsync(plugin.PluginId);
+        var settings = CreateSettingsWithWatchFolder(watchPath, autoStart: true);
+        settings.Save(
+            settings.Current with
+            {
+                SelectedModelId = plugin.FullModelId,
+                WatchFolderOutputPath = Path.Join(_tempDir, "speaker-labels-output"),
+                WatchFolderDeleteSource = true,
+            }
+        );
+        var watchFolder = new WatchFolderService(Path.Join(_tempDir, "speaker-labels-data"));
+        var completion = new TaskCompletionSource<WatchFolderHistoryItem>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        watchFolder.FileProcessed += (_, item) => completion.TrySetResult(item);
+        var vm = CreateViewModel(
+            settings,
+            new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(labelWarning))),
+            watchFolder,
+            pluginManager: pluginManager
+        );
+
+        try
+        {
+            vm.TryAutoStartWatchFolder();
+
+            var item = await completion.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+            Assert.True(item.Success);
+            Assert.True(File.Exists(item.OutputPath));
+            Assert.Equal(kept, item.ShowsWarning);
+            Assert.Equal(labelWarning?.Text, item.ErrorMessage);
+            Assert.Equal(kept, File.Exists(sourcePath));
+        }
+        finally
+        {
+            await watchFolder.StopAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            await watchFolder.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task QueueItem_WithoutRequestedSpeakerLabels_SaysWhy()
+    {
+        var vm = CreateViewModel(processor: new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(SpeakerLabelWarning.Failed(null, "boom")))));
+
+        var item = await StartAndWaitForTerminalAsync(vm, "meeting.wav");
+
+        Assert.Equal(FileTranscriptionQueueItemStatus.Completed, item.Status);
+        Assert.EndsWith(" boom", item.StatusText);
+        // A UI-language switch rebuilds the text.
+        item.RefreshLocalizedText();
+        Assert.EndsWith(" boom", item.StatusText);
+    }
+
+    [Fact]
+    public async Task QueueItem_LanguageChange_TranslatesTheSpeakerLabelWarning()
+    {
+        var original = Loc.Instance.CurrentLanguage;
+        try
+        {
+            Loc.Instance.CurrentLanguage = "en";
+            SpeakerLabelWarning[] warnings =
+            [
+                SpeakerLabelWarning.Failed("FileTranscription.SpeakerLabelsNoTiming"),
+                new("FileTranscription.SpeakerLabelsPartial"),
+                SpeakerLabelWarning.Failed(null, "boom {0}"),
+            ];
+            var items = new List<FileTranscriptionQueueItemViewModel>();
+            foreach (var warning in warnings)
+            {
+                var vm = CreateViewModel(processor: new DelegateProcessor((_, _) => Task.FromResult(UnlabelledResult(warning))));
+                items.Add(await StartAndWaitForTerminalAsync(vm, "meeting.wav"));
+            }
+
+            Assert.EndsWith(" No speaker labels: The engine didn't provide timestamps that match the full transcript.", items[0].StatusText);
+
+            Loc.Instance.CurrentLanguage = "de";
+            items.ForEach(item => item.RefreshLocalizedText());
+
+            Assert.EndsWith(
+                " Keine Sprecherkennzeichnung: Die Engine hat keine Zeitangaben geliefert, die zum vollständigen Transkript passen.",
+                items[0].StatusText
+            );
+            Assert.EndsWith(
+                " Einige Abschnitte haben keine Sprecherkennzeichnung, weil darin mehrere Personen sprechen.",
+                items[1].StatusText
+            );
+            // The provider's own error text has no translation.
+            Assert.EndsWith(" Keine Sprecherkennzeichnung: boom {0}", items[2].StatusText);
+        }
+        finally
+        {
+            Loc.Instance.CurrentLanguage = original;
+        }
+    }
+
+    private static FileTranscriptionProcessResult UnlabelledResult(SpeakerLabelWarning? labelWarning) =>
+        new(new TranscriptionResult { Text = "transcribed" }, "transcribed", labelWarning);
 
     [Fact]
     public async Task AutoStart_WhenDefaultSelectedEngineIsUnavailableButAnotherEngineExists_RetriesWithoutCallingProcessor()
@@ -359,6 +472,33 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void StartWatchFolder_AppliesBothTypedPaths()
+    {
+        var watchPath = Path.Join(_tempDir, "typed-watch-folder");
+        var outputPath = Path.Join(_tempDir, "typed-output-folder");
+        var settings = CreateSettingsWithWatchFolder(_tempDir, autoStart: false);
+        var vm = CreateViewModel(settings);
+        vm.WatchFolderPathInput = watchPath;
+        vm.WatchFolderOutputPathInput = outputPath;
+        Assert.Equal(_tempDir, settings.Current.WatchFolderPath);
+
+        try
+        {
+            vm.StartWatchFolderCommand.Execute(null);
+
+            Assert.True(vm.IsWatchFolderRunning);
+            Assert.Equal(watchPath, settings.Current.WatchFolderPath);
+            Assert.Equal(outputPath, settings.Current.WatchFolderOutputPath);
+            Assert.True(Directory.Exists(watchPath));
+            Assert.True(Directory.Exists(outputPath));
+        }
+        finally
+        {
+            vm.StopWatchFolderCommand.Execute(null);
+        }
+    }
+
+    [Fact]
     public void StopWatchFolder_AfterFailedStart_ClearsError()
     {
         var settings = CreateSettingsWithPoisonedWatchFolder(autoStart: false);
@@ -515,6 +655,157 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
         var item = Assert.Single(vm.Items);
         Assert.Equal(FileTranscriptionQueueItemStatus.Error, item.Status);
         Assert.Equal("sync fault", item.ErrorText);
+    }
+
+    [Theory]
+    [InlineData(Withdrawal.Cancel, false)]
+    [InlineData(Withdrawal.Cancel, true)]
+    [InlineData(Withdrawal.CancelAll, false)]
+    [InlineData(Withdrawal.CancelAll, true)]
+    [InlineData(Withdrawal.Remove, false)]
+    [InlineData(Withdrawal.Remove, true)]
+    [InlineData(Withdrawal.CancelThenClear, false)]
+    public async Task QueueItem_WithdrawnWhileWatchFolderIsBusy_IsNeverProcessed(
+        Withdrawal withdrawal,
+        bool gateJustOpened
+    )
+    {
+        var watchPath = Path.Join(_tempDir, "busy-watch");
+        Directory.CreateDirectory(watchPath);
+        File.WriteAllBytes(Path.Join(watchPath, "watched.wav"), [1, 2, 3]);
+        var plugin = new FakeTranscriptionPlugin("com.test.busy-watch", "busy-watch");
+        var pluginManager = CreatePluginManager(plugin);
+        await pluginManager.EnablePluginAsync(plugin.PluginId);
+        var settings = CreateSettingsWithWatchFolder(watchPath, autoStart: true);
+        settings.Save(
+            settings.Current with
+            {
+                SelectedModelId = plugin.FullModelId,
+                WatchFolderOutputPath = Path.Join(_tempDir, "busy-output"),
+            }
+        );
+        var watchFolder = new WatchFolderService(Path.Join(_tempDir, "busy-data"));
+        var watchedFile = new TaskCompletionSource<WatchFolderHistoryItem>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        watchFolder.FileProcessed += (_, item) => watchedFile.TrySetResult(item);
+        var processor = new GatedProcessor("watched.wav");
+        var ui = new ManualUiThread();
+        var vm = CreateViewModel(
+            settings,
+            processor,
+            watchFolder,
+            postStatus: action => ui.Post(_ => action(), null),
+            pluginManager: pluginManager
+        );
+
+        try
+        {
+            vm.TryAutoStartWatchFolder();
+            await processor.Entered.WaitAsync(TimeSpan.FromSeconds(15));
+            ui.Run(() => vm.AddFilesCommand.Execute(["first.wav", "second.wav"]));
+            var first = vm.Items[0];
+
+            if (gateJustOpened)
+            {
+                processor.Release();
+                // The queue now owns the gate, but its continuation has not run on the UI thread.
+                await WaitForAsync(() => ui.HasPendingWork, TimeSpan.FromSeconds(15));
+            }
+
+            ui.Run(() => Withdraw(vm, first, withdrawal));
+            if (withdrawal == Withdrawal.CancelThenClear)
+            {
+                // Clear finished only takes the row once its posted Cancelled status has landed.
+                ui.Pump();
+                ui.Run(() => vm.ClearQueueCommand.Execute(null));
+                Assert.DoesNotContain(first, vm.Items);
+            }
+
+            processor.Release();
+            await ui.PumpUntilAsync(() => !vm.IsProcessing);
+
+            Assert.True((await watchedFile.Task.WaitAsync(TimeSpan.FromSeconds(15))).Success);
+            string[] expected = withdrawal == Withdrawal.CancelAll
+                ? ["watched.wav"]
+                : ["watched.wav", "second.wav"];
+            Assert.Equal(expected, processor.Files);
+            if (withdrawal is Withdrawal.Cancel or Withdrawal.CancelAll)
+            {
+                Assert.Equal(FileTranscriptionQueueItemStatus.Cancelled, first.Status);
+            }
+            else
+            {
+                Assert.DoesNotContain(first, vm.Items);
+            }
+
+            ui.Run(() => vm.AddFilesCommand.Execute(["first.wav"]));
+            await ui.PumpUntilAsync(() => !vm.IsProcessing);
+
+            Assert.Equal([.. expected, "first.wav"], processor.Files);
+            Assert.Equal(FileTranscriptionQueueItemStatus.Completed, vm.Items[^1].Status);
+        }
+        finally
+        {
+            processor.Release();
+            await watchFolder.StopAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            await watchFolder.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task CancelAll_WhileAFileIsTranscribing_DoesNotStartTheNextOne()
+    {
+        var processor = new GatedProcessor("running.wav");
+        var ui = new ManualUiThread();
+        var vm = CreateViewModel(
+            processor: processor,
+            postStatus: action => ui.Post(_ => action(), null)
+        );
+        ui.Run(() => vm.AddFilesCommand.Execute(["running.wav", "waiting.wav"]));
+        await ui.PumpUntilAsync(() =>
+            vm.Items[0].Status == FileTranscriptionQueueItemStatus.Transcribing
+        );
+
+        ui.Run(() => vm.CancelCommand.Execute(null));
+        await ui.PumpUntilAsync(() => !vm.IsProcessing);
+
+        Assert.Equal(["running.wav"], processor.Files);
+        Assert.All(
+            vm.Items,
+            item => Assert.Equal(FileTranscriptionQueueItemStatus.Cancelled, item.Status)
+        );
+    }
+
+    public enum Withdrawal
+    {
+        Cancel,
+        CancelAll,
+        Remove,
+        CancelThenClear,
+    }
+
+    private static void Withdraw(
+        FileTranscriptionSectionViewModel vm,
+        FileTranscriptionQueueItemViewModel item,
+        Withdrawal withdrawal
+    )
+    {
+        switch (withdrawal)
+        {
+            case Withdrawal.Cancel:
+            case Withdrawal.CancelThenClear:
+                vm.CancelItemCommand.Execute(item);
+                break;
+            case Withdrawal.CancelAll:
+                vm.CancelCommand.Execute(null);
+                break;
+            case Withdrawal.Remove:
+                vm.RemoveItemCommand.Execute(item);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(withdrawal), withdrawal, null);
+        }
     }
 
     private static async Task<FileTranscriptionQueueItemViewModel> StartAndWaitForTerminalAsync(
@@ -688,6 +979,95 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
                 )
             );
         }
+    }
+
+    // Holds the named file until it is released or cancelled; every other file finishes at once.
+    private sealed class GatedProcessor(string heldFile) : IFileTranscriptionProcessor
+    {
+        private readonly TaskCompletionSource _entered = new(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        private readonly TaskCompletionSource _released = new(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        private readonly ConcurrentQueue<string> _files = new();
+
+        public Task Entered => _entered.Task;
+
+        public IEnumerable<string> Files => _files;
+
+        public void Release() => _released.TrySetResult();
+
+        public async Task<FileTranscriptionProcessResult> ProcessAsync(
+            string filePath,
+            Action<FileTranscriptionProcessProgress> onProgress,
+            FileTranscriptionProcessOptions? options,
+            CancellationToken cancellationToken
+        )
+        {
+            var fileName = Path.GetFileName(filePath);
+            _files.Enqueue(fileName);
+            onProgress(
+                new FileTranscriptionProcessProgress(
+                    FileTranscriptionQueueItemStatus.Transcribing,
+                    "Transcribing"
+                )
+            );
+            // ReSharper disable once InvertIf -- inverting would duplicate the result below into both branches.
+            if (fileName == heldFile)
+            {
+                _entered.TrySetResult();
+                await _released.Task.WaitAsync(cancellationToken);
+            }
+
+            return new FileTranscriptionProcessResult(
+                new TranscriptionResult { Text = "transcribed" },
+                "transcribed"
+            );
+        }
+    }
+
+    // Runs posted work only when pumped, so a test can act between a post and its execution.
+    private sealed class ManualUiThread : SynchronizationContext
+    {
+        private readonly ConcurrentQueue<(SendOrPostCallback Callback, object? State)> _work = new();
+
+        public bool HasPendingWork => !_work.IsEmpty;
+
+        public override void Post(SendOrPostCallback d, object? state) => _work.Enqueue((d, state));
+
+        public void Run(Action action)
+        {
+            var previous = Current;
+            SetSynchronizationContext(this);
+            try
+            {
+                action();
+            }
+            finally
+            {
+                SetSynchronizationContext(previous);
+            }
+        }
+
+        public void Pump() =>
+            Run(() =>
+            {
+                while (_work.TryDequeue(out var work))
+                {
+                    work.Callback(work.State);
+                }
+            });
+
+        public Task PumpUntilAsync(Func<bool> condition) =>
+            WaitForAsync(
+                () =>
+                {
+                    Pump();
+                    return condition();
+                },
+                TimeSpan.FromSeconds(15)
+            );
     }
 
     private sealed class FakeTranscriptionPlugin(string pluginId, string selectionId)

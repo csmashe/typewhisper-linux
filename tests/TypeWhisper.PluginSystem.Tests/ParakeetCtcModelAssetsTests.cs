@@ -51,7 +51,7 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
         return compressed.ToArray();
     }
 
-    private static byte[] ValidArchive() =>
+    internal static byte[] ValidArchive() =>
         Archive(
             ("export/model.int8.onnx", [1, 2, 3]),
             ("export/tokens.txt", "a 0\n<blk> 1024\n"u8.ToArray())
@@ -64,7 +64,7 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
             maximum
         );
 
-    private static CtcModelAssets Create(HttpClient client, byte[] archive) =>
+    internal static CtcModelAssets Create(HttpClient client, byte[] archive) =>
         new(client, Source("model", archive), Source("tokenizer", s_tokenizer));
 
     [Fact]
@@ -563,7 +563,7 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
         Assert.True(File.Exists(Path.Join(Model, "verified-assets.json")));
     }
 
-    private static HttpResponseMessage Response(byte[] bytes) =>
+    internal static HttpResponseMessage Response(byte[] bytes) =>
         new(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
 
     private sealed class EndlessStream : Stream
@@ -597,7 +597,7 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
             throw new NotSupportedException();
     }
 
-    private sealed class Handler(
+    internal sealed class Handler(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler
     ) : HttpMessageHandler
     {

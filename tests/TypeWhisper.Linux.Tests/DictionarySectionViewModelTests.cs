@@ -8,6 +8,7 @@ using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.Services.Vocabulary;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.Tests;
 using Xunit;
 
@@ -377,6 +378,28 @@ public sealed class DictionarySectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void AcousticStatus_NamesTheCurrentModelForASavedFormerId()
+    {
+        var engine = new Mock<ITranscriptionEngineRole>();
+        engine.SetupGet(e => e.PluginId).Returns("cloud");
+        engine.SetupGet(e => e.TranscriptionModels).Returns([new PluginModelInfo("model-v2", "Model") { FormerIds = ["model-v1"] }]);
+        PluginManagerTestAccess.SetTranscriptionEngines(_plugins, [engine.Object]);
+        PluginManagerTestAccess.SetVocabularyRescorers(_plugins, [new FakeVocabularyRescorerPlugin()]);
+        var settings = new SettingsService(Path.Join(_tempDir, "former-model.json"));
+        settings.Update(current => current with { SelectedModelId = ModelManagerService.GetPluginModelId("cloud", "model-v1") });
+
+        var sut = CreateViewModel(CreateDictionaryService(), settings);
+
+        Assert.Equal(
+            Loc.Instance.GetString(
+                "Dictionary.AcousticBoostingStatusEngine",
+                ModelManagerService.GetPluginModelId("cloud", "model-v2")
+            ),
+            sut.AcousticBoostingStatusText
+        );
+    }
+
+    [Fact]
     public void AcousticStatus_ReportsPluginEngineTermsAndReady()
     {
         var dictionary = CreateDictionaryService();
@@ -385,10 +408,17 @@ public sealed class DictionarySectionViewModelTests : IDisposable
             Loc.Instance["Dictionary.AcousticBoostingStatusNoPlugin"],
             sut.AcousticBoostingStatusText
         );
-        PluginManagerTestAccess.SetVocabularyRescorers(
-            _plugins,
-            [new FakeVocabularyRescorerPlugin()]
+        var rescorer = new FakeVocabularyRescorerPlugin { IsReady = false };
+        PluginManagerTestAccess.SetVocabularyRescorers(_plugins, [rescorer]);
+        Assert.Equal(
+            Loc.Instance.GetString(
+                "Dictionary.AcousticBoostingStatusNotReady",
+                rescorer.PluginName
+            ),
+            sut.AcousticBoostingStatusText
         );
+        Assert.Contains(rescorer.PluginName, sut.AcousticBoostingStatusText);
+        rescorer.IsReady = true;
         Assert.Equal(
             Loc.Instance.GetString(
                 "Dictionary.AcousticBoostingStatusEngine",
