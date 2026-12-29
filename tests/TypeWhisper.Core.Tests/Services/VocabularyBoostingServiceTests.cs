@@ -868,6 +868,8 @@ public class VocabularyBoostingServiceTests
             throw new NotSupportedException();
         }
 
+        public DictionaryCsvImportResult ImportCsv(string csv) => throw new NotSupportedException();
+
         public int ImportFromCsv(string csv)
         {
             throw new NotSupportedException();
