@@ -700,7 +700,10 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         }
     }
 
-    public async Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength)
+    public Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength) =>
+        TryReadTextAsync(element, maxLength, null);
+
+    public async Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength, Func<Task<bool>>? beforeGetText)
     {
         var conn = _connection;
         if (conn is null || !element.IsValid || maxLength <= 0)
@@ -711,17 +714,10 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         try
         {
             var characterCount = await GetCharacterCountAsync(conn, element).ConfigureAwait(false);
-            switch (characterCount)
-            {
-                case < 0:
-                    return null;
-                // An emptied field (a chat box after Enter sent it) is readable and holds no text.
-                case 0:
-                    return "";
-            }
-
-            var end = Math.Min(characterCount, maxLength);
-            return await GetTextAsync(conn, element, 0, end).ConfigureAwait(false);
+            return await ReadAfterCountAsync(characterCount, maxLength, beforeGetText,
+                end => ReferenceEquals(_connection, conn)
+                    ? GetTextAsync(conn, element, 0, end)
+                    : Task.FromResult<string?>(null)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -743,6 +739,26 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
             return null;
         }
+    }
+
+    // The character count and the text are separate bus calls. A focus or
+    // consent verdict from before the first call cannot authorize the second.
+    internal static async Task<string?> ReadAfterCountAsync(int count, int maxLength,
+        Func<Task<bool>>? beforeGetText, Func<int, Task<string?>> getText)
+    {
+        switch (count)
+        {
+            case < 0:
+                return null;
+            // An emptied chat field is readable and holds no text.
+            case 0:
+                return "";
+        }
+
+        if (beforeGetText is not null && !await beforeGetText().ConfigureAwait(false))
+            return null;
+
+        return await getText(Math.Min(count, maxLength)).ConfigureAwait(false);
     }
 
     public async Task<DictationInsertionContext?> TryReadTextAroundCaretAsync(
@@ -843,7 +859,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
         try
         {
-            return await GetRoleAsync(conn, element).ConfigureAwait(false) == RolePasswordText;
+            return PasswordStatus(await GetRoleAsync(conn, element).ConfigureAwait(false));
         }
         catch
         {
@@ -1088,6 +1104,24 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         }
     }
 
+    public void DiscardStaleFocus(AtSpiElementRef element)
+    {
+        lock (_focusLock)
+        {
+            // The poke may already have delivered focus for the new window.
+            if (_currentFocused != element)
+                return;
+
+            _currentFocused = null;
+            _recentFocused.Remove(element);
+            _focusEventGeneration++;
+            // A scan started before the failed check cannot seed this recovery.
+            _focusBootstrapCts?.Cancel();
+            _focusBootstrapCts = null;
+            _focusBootstrap = null;
+        }
+    }
+
     public Task<AtSpiElementRef?> TryBootstrapFocusAsync()
     {
         var conn = _connection;
@@ -1193,8 +1227,8 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
     // Locates the element currently holding keyboard focus by walking the a11y tree: find
     // the application window carrying the ACTIVE state, then breadth-first-search its
-    // subtree for FOCUSED nodes. Only used when no state-changed:focused signal has been
-    // observed on this connection — AT-SPI has no "who has focus right now?" query. The walk
+    // subtree for FOCUSED nodes. Used when no focus signal was received or the last
+    // one is stale — AT-SPI has no "who has focus right now?" query. The walk
     // itself also materializes lazily-built trees (Qt/KF6 creates accessibles on demand), so
     // it doubles as the first-contact unlock for those apps. Collection.GetMatches could do
     // this server-side in one call, but toolkit support for Collection is too patchy to rely
@@ -1941,9 +1975,11 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             .ConfigureAwait(false);
     }
 
-    // Stricter than the shared password gate: a role the toolkit can't name could still be a password field.
-    internal static bool IsReadableCaretContextRole(uint role) =>
-        role is not (RolePasswordText or RoleInvalid or RoleUnknown);
+    // A toolkit can return an explicit unknown role even when GetRole succeeded.
+    internal static bool? PasswordStatus(uint role) =>
+        role is RoleInvalid or RoleUnknown ? null : role == RolePasswordText;
+
+    internal static bool IsReadableCaretContextRole(uint role) => PasswordStatus(role) == false;
 
     internal static async Task<uint> GetRoleAsync(DBusConnection conn, AtSpiElementRef element, CancellationToken ct = default)
     {

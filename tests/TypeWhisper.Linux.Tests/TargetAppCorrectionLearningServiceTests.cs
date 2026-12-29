@@ -173,6 +173,330 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         Assert.Equal(0, client.TextReadCalls);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Arm_FocusProof_StaleFieldIsNeverRead(bool? focused)
+    {
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            FocusProvider = _ => focused,
+            TextToReturn = "private field",
+        };
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("new dictation");
+
+        Assert.Equal(0, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+        Assert.Equal(1, client.BootstrapCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Arm_FocusProof_StaleFieldRecoversTheFirstDictationViaFreshScan(bool? staleFocus)
+    {
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_otherAppField,
+            FocusProvider = field => field == s_field ? true : staleFocus,
+            BootstrapResult = s_field,
+            TextToReturn = "Ask Jonson",
+        };
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("Ask Jonson");
+        Assert.Equal([s_field], client.TextReads);
+        Assert.Equal(1, client.BootstrapCalls);
+        Assert.Equal(1, client.ActiveAcquisitions);
+
+        client.TextToReturn = "Ask Johnson";
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+        Assert.Equal("Johnson", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_PokeEventSupersedesTheStaleCache()
+    {
+        var poke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_otherAppField,
+            FocusProvider = field => field == s_field,
+            PokeGate = poke,
+            TextToReturn = "new dictation",
+        };
+        using var service = CreateService(client, enabled: true);
+
+        var arm = service.ArmAsync("new dictation");
+        Assert.Equal(1, client.PokeCalls);
+        Assert.False(arm.IsCompleted);
+        client.RaiseFocus(s_field);
+        poke.SetResult();
+        await arm.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal([s_field], client.TextReads);
+        Assert.Equal(1, client.ActiveAcquisitions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Arm_FocusProof_RecentSiblingAlsoNeedsPositiveFocus(bool? siblingFocus)
+    {
+        var pane = new AtSpiElementRef("app", "/pane");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = pane,
+            FocusProvider = field => field == pane ? true : siblingFocus,
+            TextProvider = field => field == s_field ? "new dictation" : null,
+        };
+        client.RecentFocusedElements.AddRange([pane, s_field]);
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("new dictation");
+
+        Assert.DoesNotContain(s_field, client.TextReads);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Arm_FocusProof_ColdScanResultStillNeedsFocus(bool? focused)
+    {
+        var client = new FakeAtSpiEventClient
+        {
+            BootstrapResult = s_field,
+            FocusProvider = _ => focused,
+            TextToReturn = "new dictation",
+        };
+        using var service = CreateService(client, enabled: true);
+        await service.ArmAsync("new dictation");
+
+        Assert.Equal(0, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Arm_FocusProof_RechecksBeforeEveryRetry(bool? afterFirst)
+    {
+        var focused = (bool?)true;
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            FocusProvider = _ => focused,
+            TextProvider = _ =>
+            {
+                focused = afterFirst;
+                return "partial";
+            },
+        };
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("partial dictation");
+
+        Assert.Equal(1, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_DisablingDuringFocusReadStopsTheTextRead()
+    {
+        var settings = new FakeSettingsService(AppSettings.Default with { TargetAppCorrectionLearningEnabled = true });
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            TextToReturn = "new dictation",
+            FocusProvider = _ =>
+            {
+                settings.Save(AppSettings.Default with { TargetAppCorrectionLearningEnabled = false });
+                return true;
+            },
+        };
+        using var service = CreateService(client, settings);
+
+        await service.ArmAsync("new dictation");
+
+        Assert.Equal(0, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_StalledPokeStillAllowsABoundedFreshScan()
+    {
+        var poke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_otherAppField,
+            FocusProvider = field => field == s_field,
+            PokeGate = poke,
+            BootstrapResult = s_field,
+            TextToReturn = "new dictation",
+        };
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("new dictation").WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal([s_field], client.TextReads);
+        Assert.Equal(1, client.ActiveAcquisitions);
+        poke.SetResult();
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_RechecksPasswordBeforeRetrying()
+    {
+        var password = false;
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            PasswordProvider = _ => password,
+            TextProvider = _ =>
+            {
+                password = true;
+                return "partial";
+            },
+        };
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("partial dictation");
+
+        Assert.Equal(1, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_OptOutDuringSiblingRoleReadStopsBeforeItsText()
+    {
+        var settings = new FakeSettingsService(AppSettings.Default with { TargetAppCorrectionLearningEnabled = true });
+        var pane = new AtSpiElementRef("app", "/pane");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = pane,
+            PasswordProvider = field =>
+            {
+                if (field == s_field)
+                    settings.Save(AppSettings.Default with { TargetAppCorrectionLearningEnabled = false });
+                return false;
+            },
+            TextProvider = field => field == s_field ? "new dictation" : null,
+        };
+        client.RecentFocusedElements.Add(s_field);
+        using var service = CreateService(client, settings);
+
+        await service.ArmAsync("new dictation");
+
+        Assert.Equal([pane], client.TextReads);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_FocusChangeDuringBaselineReadPreventsTracking()
+    {
+        var read = new ReadGate();
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, NextReadGate = read };
+        using var service = CreateService(client, enabled: true);
+        var arm = service.ArmAsync("new dictation");
+        await read.Reached.WaitAsync(TimeSpan.FromSeconds(5));
+
+        client.RaiseFocus(s_otherAppField);
+        read.Release("new dictation");
+        await arm.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal([s_field], client.TextReads);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Theory]
+    [InlineData("focus")]
+    [InlineData("role")]
+    [InlineData("consent")]
+    public async Task Arm_FocusProof_RechecksBeforeGetTextAfterCharacterCount(string lost)
+    {
+        var settings = new FakeSettingsService(AppSettings.Default with { TargetAppCorrectionLearningEnabled = true });
+        var counted = false;
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            TextToReturn = "new dictation",
+            FocusProvider = _ => !counted || lost != "focus",
+            PasswordProvider = _ => counted && lost == "role",
+            AfterCharacterCount = () =>
+            {
+                counted = true;
+                if (lost == "consent")
+                    settings.Save(AppSettings.Default with { TargetAppCorrectionLearningEnabled = false });
+            },
+        };
+        using var service = CreateService(client, settings);
+
+        await service.ArmAsync("new dictation");
+
+        Assert.Equal(0, client.TextReadCalls);
+        Assert.True(counted);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Theory]
+    [InlineData("42", 1)]
+    [InlineData("99", 0)]
+    public async Task Arm_FocusProof_RecoveryStaysInTheWindowThatReceivedTheDictation(
+        string currentHandle, int expectedReads)
+    {
+        var frames = new FakeWindowFrameLocator { FocusedHandle = "42" };
+        var poke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_otherAppField,
+            FocusProvider = field => field == s_field,
+            PokeGate = poke,
+            BootstrapResult = s_field,
+            TextToReturn = "new dictation",
+        };
+        using var service = CreateService(client, enabled: true, frames);
+        var arm = service.ArmAsync("new dictation");
+        Assert.Equal(1, client.PokeCalls);
+        frames.FocusedHandle = currentHandle;
+        poke.SetResult();
+        await arm.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(expectedReads, client.TextReadCalls);
+        Assert.Equal(expectedReads, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_RapidOptOutAndBackInCannotReviveAPendingArm()
+    {
+        var settings = new FakeSettingsService(AppSettings.Default with { TargetAppCorrectionLearningEnabled = true });
+        var poke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new FakeAtSpiEventClient
+        {
+            PokeGate = poke,
+            BootstrapResult = s_field,
+            TextToReturn = "new dictation",
+        };
+        using var service = CreateService(client, settings);
+        service.Initialize();
+        await service.LastListenTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        var arm = service.ArmAsync("new dictation");
+        Assert.False(arm.IsCompleted);
+
+        settings.Save(settings.Current with { TargetAppCorrectionLearningEnabled = false });
+        settings.Save(settings.Current with { TargetAppCorrectionLearningEnabled = true });
+        await service.LastListenTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        poke.SetResult();
+        await arm.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(0, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
     [Fact]
     public async Task Arm_WithKnownFocusedElement_DoesNotBootstrap()
     {
@@ -2286,7 +2610,8 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         public AtSpiElementRef? CurrentFocusedElement { get; set; }
         public List<AtSpiElementRef> RecentFocusedElements { get; } = [];
         public int EnsureStartedCalls { get; private set; }
-        public int TextReadCalls { get; private set; }
+        public List<AtSpiElementRef> TextReads { get; } = [];
+        public int TextReadCalls => TextReads.Count;
         public int StopCalls { get; private set; }
 
         // When set, EnsureStartedAsync blocks on this until released — lets a test hold a start
@@ -2335,17 +2660,27 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             return [.. RecentFocusedElements];
         }
 
+        public TaskCompletionSource? PokeGate { get; init; }
         public int PokeCalls { get; private set; }
 
         public Task PokeAccessibilityTreesAsync()
         {
             PokeCalls++;
-            return Task.CompletedTask;
+            return PokeGate?.Task ?? Task.CompletedTask;
         }
 
         // What a cold-start bootstrap scan "finds"; null models a scan that located nothing.
         public AtSpiElementRef? BootstrapResult { get; init; }
         public int BootstrapCalls { get; private set; }
+
+        public void DiscardStaleFocus(AtSpiElementRef element)
+        {
+            if (CurrentFocusedElement != element)
+                return;
+
+            CurrentFocusedElement = null;
+            RecentFocusedElements.Remove(element);
+        }
 
         public Task<AtSpiElementRef?> TryBootstrapFocusAsync()
         {
@@ -2374,9 +2709,18 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             AtSpiElementRef element, int contextLength, CancellationToken cancellationToken) =>
             Task.FromResult<DictationInsertionContext?>(null);
 
+        public Action? AfterCharacterCount { get; init; }
+
+        public Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength, Func<Task<bool>>? beforeGetText)
+        {
+            AfterCharacterCount?.Invoke();
+            return AtSpiEventClient.ReadAfterCountAsync(maxLength, maxLength, beforeGetText,
+                end => TryReadTextAsync(element, end));
+        }
+
         public Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength)
         {
-            TextReadCalls++;
+            TextReads.Add(element);
             if (NextReadGate is not { } gate)
             {
                 return Task.FromResult(TextProvider is not null ? TextProvider(element) : TextToReturn);
@@ -2392,7 +2736,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             remove { }
         }
 
-        private static bool? FocusedResult => true;
+        public Func<AtSpiElementRef, bool?>? FocusProvider { get; init; }
         private static bool? EditableResult => true;
         private static bool GrabFocusResult => true;
         private int FocusReadCount { get; set; }
@@ -2403,7 +2747,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         public Task<bool?> IsElementFocusedAsync(AtSpiElementRef element)
         {
             FocusReadCount++;
-            return Task.FromResult(FocusedResult);
+            return Task.FromResult(FocusProvider is null ? true : FocusProvider(element));
         }
 
         public Task<bool?> IsElementEditableAsync(AtSpiElementRef element)

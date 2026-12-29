@@ -71,10 +71,8 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // correction; this read keeps it.
     private static readonly TimeSpan s_defaultTextSnapshotDelay = TimeSpan.FromMilliseconds(200);
 
-    // How long a cold-start arm waits for the first-contact poke sweep before bootstrapping
-    // focus. The sweep normally finishes in milliseconds; this only caps the wait when some
-    // app on the bus is hung (its calls each time out) — proceeding without its unlock is
-    // better than stalling the arm. Not a test seam: fakes complete the sweep synchronously.
+    // Limit the wait for the first-contact poke when focus is missing or stale.
+    // A hung accessibility bridge in another application must not stall recovery.
     private static readonly TimeSpan s_coldStartPokeWait = TimeSpan.FromSeconds(2);
 
     private readonly IAtSpiEventClient _client;
@@ -280,41 +278,40 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             return;
         }
 
-        // Unlock any Chromium/Electron app that joined the a11y bus since the client started
-        // (their tree stays a stub until poked — see PokeAccessibilityTreesAsync). Runs after
-        // the opt-out re-check above so a disable mid-connect stops this cross-app sweep. Not
-        // awaited on the warm path — holding every arm for a rare first-contact case would
-        // delay all of them; the cold-start branch below waits for it, bounded, where the
-        // unlock actually matters.
-        var pokeSweep = _client.PokeAccessibilityTreesAsync();
-
-        // The dictation just landed, so the focused window is the target. Captured now because a
-        // focus-out commit runs after focus has already moved elsewhere.
-        var targetWindowTask = _windowFrames?.TryGetFocusedWindowHandleAsync(CancellationToken.None);
-
+        // Start the window lookup before poking new applications. Only recovery
+        // needs the result now. A warm arm uses it later for toast placement.
+        var targetWindowTask = FocusedWindowAsync();
         var focused = _client.CurrentFocusedElement;
-        if (focused is null)
+        var recover = focused is not { IsValid: true } cached
+            || await _client.IsElementFocusedAsync(cached).ConfigureAwait(false) != true;
+        var recoveryWindow = recover ? await targetWindowTask.ConfigureAwait(false) : null;
+        if (!IsCurrentArm())
         {
-            // Cold start: no focus event has been observed on this connection — the user
-            // focused the field BEFORE the client's listener existed (first dictation after
-            // launch, or after a bus reset) and AT-SPI never replays it, so waiting cannot
-            // recover. Without this branch that first dictation is a silent dud. Give the
-            // first-contact sweep a bounded window to unlock lazily-built trees (Qt/KF6,
-            // Chromium expose stubs until touched), then actively scan for the FOCUSED
-            // element.
+            DisarmIfCurrent(armSequence);
+            return;
+        }
+
+        // Unlock new Chromium/Electron accessibility trees on every dictation.
+        var pokeSweep = _client.PokeAccessibilityTreesAsync();
+        if (recover)
+        {
+            if (focused is { } stale)
+                _client.DiscardStaleFocus(stale);
+
             await Task.WhenAny(pokeSweep, Task.Delay(s_coldStartPokeWait)).ConfigureAwait(false);
-            if (IsOptedOut())
+            if (!IsCurrentArm())
             {
                 DisarmIfCurrent(armSequence);
                 return;
             }
 
             focused = await _client.TryBootstrapFocusAsync().ConfigureAwait(false);
-            if (IsOptedOut())
-            {
-                DisarmIfCurrent(armSequence);
-                return;
-            }
+        }
+
+        if (!IsCurrentArm())
+        {
+            DisarmIfCurrent(armSequence);
+            return;
         }
 
         if (focused is not { IsValid: true } element)
@@ -330,28 +327,8 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             return;
         }
 
-        // The field the dictation actually landed in must be POSITIVELY non-password before
-        // anything else happens — a password focused element aborts the whole arm (no
-        // same-app sibling fallback: the inserted text IS the secret, and apps can mirror
-        // password text into a visible sibling via "show password", which would anchor and
-        // leak it), and an indeterminate role fails closed the same way because it could be
-        // exactly that password field.
-        var focusedPassword = await _client.IsPasswordFieldAsync(element).ConfigureAwait(false);
-        if (focusedPassword != false)
-        {
-            Trace.WriteLine(
-                "[TargetAppLearning] Focused element is a password field or its role is unknown; skipping."
-            );
-            DisarmIfCurrent(armSequence);
-            return;
-        }
-
-        // Some apps (LibreOffice Writer) flap the AT-SPI focused state between the caret's
-        // text widget and a structural pane with no readable text, so the newest focused
-        // element is not always the one the dictation landed in. Try it first, then fall back
-        // through recently focused elements of the same application; the anchoring check
-        // below (the candidate must contain the just-inserted text) is what keeps a stale
-        // sibling from being armed.
+        // Some toolkits report focus on both a structural pane and the text
+        // widget. History supplies candidates, never permission to read them.
         var candidates = new List<AtSpiElementRef> { element };
         foreach (var recent in _client.GetRecentFocusedElements())
         {
@@ -381,11 +358,6 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         // clamp would be invisible to us anyway).
         string? baseline = null;
         AtSpiElementRef? anchored = null;
-        // Fail closed per candidate: only read text from elements positively known to be a
-        // non-password role — null (role unreadable) counts as unsafe. Verdicts are cached so
-        // retry attempts don't re-issue role reads; the focused element's verdict is already
-        // known from the password guard above.
-        var safeToRead = new Dictionary<AtSpiElementRef, bool> { [element] = focusedPassword == false };
         for (var attempt = 0; attempt < 3 && anchored is null; attempt++)
         {
             if (attempt > 0)
@@ -395,29 +367,32 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
             foreach (var candidate in candidates)
             {
-                // Re-check opt-out immediately before every accessibility read: a disable
-                // during a role read or a retry delay must stop us reading the target app.
-                if (IsOptedOut())
+                if (!StillTargeted())
                 {
                     DisarmIfCurrent(armSequence);
                     return;
                 }
 
-                if (!safeToRead.TryGetValue(candidate, out var safe))
+                // The primary field comes first. If it might be a password,
+                // never inspect siblings that could mirror the same secret.
+                var verified = await VerifyAsync(candidate).ConfigureAwait(false);
+                if (!StillTargeted() || (!verified && candidate == element))
                 {
-                    safe =
-                        await _client.IsPasswordFieldAsync(candidate).ConfigureAwait(false)
-                        == false;
-                    safeToRead[candidate] = safe;
+                    DisarmIfCurrent(armSequence);
+                    return;
                 }
 
-                if (!safe)
-                {
+                if (!verified)
                     continue;
+
+                var read = await _client.TryReadTextAsync(candidate, MaxTrackedTextLength,
+                    async () => verified = await VerifyAsync(candidate).ConfigureAwait(false)).ConfigureAwait(false);
+                if (!verified || !StillTargeted())
+                {
+                    DisarmIfCurrent(armSequence);
+                    return;
                 }
 
-                var read = await _client.TryReadTextAsync(candidate, MaxTrackedTextLength)
-                    .ConfigureAwait(false);
                 if (read is null || !ContainsCollapsed(read, insertedText))
                 {
                     continue;
@@ -429,7 +404,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             }
         }
 
-        if (anchored is not { } anchoredElement || baseline is null)
+        if (!StillTargeted() || anchored is not { } anchoredElement || baseline is null)
         {
             Trace.WriteLine(
                 "[TargetAppLearning] No focused element could be anchored to the inserted text; skipping."
@@ -440,9 +415,9 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
         lock (_gate)
         {
-            if (Volatile.Read(ref _armEntrySequence) != armSequence)
+            if (!IsCurrentArm())
             {
-                // A newer dictation's arm entered while this one was reading; its state wins.
+                // Disposal, opt-out or a newer arm may have won while waiting for the gate.
                 return;
             }
 
@@ -477,6 +452,43 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 _trackingWindow,
                 Timeout.InfiniteTimeSpan
             );
+        }
+
+        return;
+
+        bool IsCurrentArm() => !IsOptedOut() && _client.IsRunning
+            && Volatile.Read(ref _armEntrySequence) == armSequence;
+
+        bool StillTargeted() => IsCurrentArm() && _client.CurrentFocusedElement == element;
+
+        async Task<bool> VerifyAsync(AtSpiElementRef candidate)
+        {
+            // A new foreground window can legitimately report a focused editor
+            // while we wait for the poke. It did not receive this dictation.
+            if (!StillTargeted() || (recoveryWindow is not null
+                    && await FocusedWindowAsync().ConfigureAwait(false) != recoveryWindow))
+                return false;
+
+            return StillTargeted()
+                && await _client.IsPasswordFieldAsync(candidate).ConfigureAwait(false) == false
+                && StillTargeted()
+                && await _client.IsElementFocusedAsync(candidate).ConfigureAwait(false) == true
+                && StillTargeted();
+        }
+    }
+
+    private async Task<string?> FocusedWindowAsync()
+    {
+        try
+        {
+            return _windowFrames is null ? null
+                : await _windowFrames.TryGetFocusedWindowHandleAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The compositor may not expose window handles. The accessibility
+            // focus and role checks remain mandatory on every platform.
+            return null;
         }
     }
 
@@ -738,6 +750,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
     private void OnSettingsChanged(AppSettings settings)
     {
+        if (!settings.TargetAppCorrectionLearningEnabled)
+        {
+            // The async reconcile can observe a subsequent enable. A withdrawal
+            // must still invalidate arms that started before it.
+            Interlocked.Increment(ref _armEntrySequence);
+            Disarm();
+        }
         ReconcileListeningInBackground();
     }
 
@@ -1549,7 +1568,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         public bool SentWithCorrection { get; set; }
 
         // Frame-locator handle of the window the dictation landed in, for anchoring feedback when
-        // the element has no global extents. Awaited only at commit so the lookup never delays arming.
+        // the element has no global extents. Also checked during stale-focus recovery.
         public Task<string?>? TargetWindowHandle { get; init; }
 
         // False when ArmAsync fell back to a recently focused sibling of the focused element.
