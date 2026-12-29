@@ -1513,6 +1513,7 @@
   "TextInsertion.ClipboardInstallHint": "Install {0} to enable clipboard insertion.",
   "TextInsertion.CompositorClipboardFallback": "Copied to clipboard. Compositor doesn't support direct typing — set up ydotool from Settings → Text insertion to enable auto-paste.",
   "TextInsertion.FailedNoClipboard": "Text insertion failed. Dictated text could not be copied or pasted.",
+  "TextInsertion.LongTypingClipboardFallback": "Copied to clipboard. This text is too long for direct typing. Paste it manually.",
   "TextInsertion.FailedPartway": "Text insertion failed partway through typing. Some of the dictated text may already be in the target app — check before dictating again.",
   "TextInsertion.FailedWithHint": "Text insertion failed. {0}",
   "TextInsertion.FocusFailedClipboardFallback": "Copied to clipboard. Target window could not be focused for auto-paste — paste with Ctrl+V.",

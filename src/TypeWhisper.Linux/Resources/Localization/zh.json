@@ -1513,6 +1513,7 @@
   "TextInsertion.ClipboardInstallHint": "安装{0}以启用剪贴板插入。",
   "TextInsertion.CompositorClipboardFallback": "已复制到剪贴板。合成器不支持直接输入，请在 设置 → 文本插入 中设置 ydotool 以启用自动粘贴。",
   "TextInsertion.FailedNoClipboard": "文本插入失败。无法复制或粘贴听写文本。",
+  "TextInsertion.LongTypingClipboardFallback": "已复制到剪贴板。文本太长，无法直接输入。请手动粘贴。",
   "TextInsertion.FailedPartway": "文本在输入过程中插入失败。部分听写文本可能已进入目标应用，请检查后再重新听写。",
   "TextInsertion.FailedWithHint": "文本插入失败。{0}",
   "TextInsertion.FocusFailedClipboardFallback": "已复制到剪贴板。无法聚焦目标窗口以自动粘贴，请按 Ctrl+V 粘贴。",

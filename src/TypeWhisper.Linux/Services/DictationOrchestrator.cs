@@ -4667,6 +4667,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                     "TextInsertion.ClipboardFallbackWithHint", _commands.GetSnapshot().PasteToolInstallHint),
             InsertionFailureReason.LockedFieldUnavailable =>
                 Localization.Loc.Instance["Dictation.LockedFieldGone"],
+            InsertionFailureReason.TextTooLongToType =>
+                Localization.Loc.Instance["TextInsertion.LongTypingClipboardFallback"],
             InsertionFailureReason.NonAsciiTypingUnavailable =>
                 Localization.Loc.Instance["TextInsertion.NonAsciiTypingClipboardFallback"],
             InsertionFailureReason.FocusFailed =>
