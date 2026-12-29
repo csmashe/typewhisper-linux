@@ -14,7 +14,7 @@ internal static class UsageText
             Commands:
               status                    Show TypeWhisper status
               models [list]             List available models
-              models load               Load --engine <id> [--model <id>]
+              models load               Load an installed model with --engine <id> [--model <id>]
               models unload             Unload [--engine <id>]
               models delete             Delete --engine <id> --model <id>
               history [search <query>]  List or search transcription history
@@ -73,7 +73,8 @@ internal static class UsageText
               typewhisper-cli history search hello
               typewhisper-cli dictation start
               typewhisper-cli dictation result 7
-              typewhisper-cli models load --engine whisper --model tiny
+              typewhisper-cli transcribe recording.wav --engine whisper-cpp --model tiny --await-download
+              typewhisper-cli models load --engine whisper-cpp --model tiny
               mkdir -p ~/.local/share/bash-completion/completions
               typewhisper-cli completions bash > ~/.local/share/bash-completion/completions/typewhisper-cli
             """

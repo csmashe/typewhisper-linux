@@ -2254,8 +2254,7 @@ public sealed partial class HttpApiService : IDisposable
             return notConfigured;
         }
 
-        // Refuse to block on a model download unless the caller opted in via
-        // await_download=1 — otherwise the CLI's 5-min budget would be consumed.
+        // Downloads require explicit opt-in. Local files use a JSON boolean. Uploads use the URL query string.
         if (!opts.AwaitDownload)
         {
             if (
@@ -2266,7 +2265,12 @@ public sealed partial class HttpApiService : IDisposable
                 return (
                     503,
                     Serialize(
-                        new { error = "Model is not downloaded. Pass await_download=1 to wait for the download." }
+                        new
+                        {
+                            error = isLocalFile
+                                ? "Model is not downloaded. Set \"await_download\": true in the JSON body or pass --await-download to typewhisper-cli."
+                                : "Model is not downloaded. Add await_download=1 to the URL query string to wait for the download.",
+                        }
                     )
                 );
             }

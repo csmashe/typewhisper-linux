@@ -553,6 +553,46 @@ public sealed class HttpApiUnixSocketTests
         }
     }
 
+    [Fact]
+    public async Task UploadMissingModelExplainsTheDownloadQueryParameter()
+    {
+        var engine = new DownloadableTranscriptionEngine { Downloaded = false };
+        using var fixture = CreateDecodingFixture(engine);
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var content = new ByteArrayContent([1, 2, 3]);
+        content.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
+
+        using var response = await client.PostAsync("/v1/transcribe", content);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Contains("await_download=1 to the URL query string", json.RootElement.GetProperty("error").GetString());
+        Assert.Equal(0, engine.LoadCount);
+    }
+
+    [Fact]
+    public async Task LocalFileMissingModelExplainsBothJsonAndCliDownloadOptions()
+    {
+        var engine = new DownloadableTranscriptionEngine { Downloaded = false };
+        using var fixture = CreateDecodingFixture(engine);
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { path = fixture.CreateSupportedAudioFile(), engine = engine.ProviderId }),
+            Encoding.UTF8, "application/json");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var error = json.RootElement.GetProperty("error").GetString();
+        Assert.Contains("\"await_download\": true", error);
+        Assert.Contains("--await-download", error);
+        Assert.DoesNotContain("await_download=1", error);
+        Assert.Equal(0, engine.LoadCount);
+    }
+
     private static ApiFixture CreateDecodingFixture(ITranscriptionEngineRole engine) =>
         new(
             transcriptionEngine: engine,
@@ -1164,6 +1204,9 @@ public sealed class HttpApiUnixSocketTests
         Assert.DoesNotContain("{{", html);
         Assert.DoesNotContain("queue is full", html);
         Assert.Contains("typewhisper-cli models", html);
+        Assert.Contains("translation_unsupported", html);
+        Assert.Contains("deleting a loaded model", html);
+        Assert.Contains("501</td><td>Requested target language", html);
         Assert.Contains("typewhisper-cli transcribe &lt;file&gt;", html);
         Assert.DoesNotContain("typewhisper models", html);
         Assert.Contains("Settings → General → Services", html);
