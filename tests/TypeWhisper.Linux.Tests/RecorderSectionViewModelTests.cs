@@ -711,6 +711,30 @@ public sealed class RecorderSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task MissingMicrophoneShowsStatusAndAllowsRetryAfterReconnect()
+    {
+        var attempts = 0;
+        using var audio = new AudioRecordingService(
+            _ =>
+            {
+                if (++attempts == 1)
+                    throw new PortAudioSharp.PortAudioException(PortAudioSharp.ErrorCode.InvalidDevice, "Error opening PortAudio Stream");
+            },
+            () => 0,
+            () => { });
+        var sut = CreateViewModel(audio, _tempDir, (_, _) => Task.FromResult<string?>(null));
+
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+
+        Assert.Equal(Loc.Instance["Recorder.StatusNoMicrophone"], sut.StatusText);
+        Assert.False(sut.IsSessionActive);
+        Assert.False(sut.IsRecording);
+        await StartRecordingWithFramesAsync(sut, audio);
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+        Assert.False(sut.IsRecording);
+    }
+
+    [Fact]
     public async Task ToggleRecordingCommand_WhenAudioAlreadyOwned_ShowsNoMicrophoneAndDoesNotClaimRecording()
     {
         using var audio = CreateAudioService();
