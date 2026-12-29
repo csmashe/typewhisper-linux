@@ -38,6 +38,9 @@ internal static class UsageText
               --limit <n>               Maximum entries, 0–200 (default 50)
               --offset <n>              Skip entries, non-negative (default 0)
 
+            Transcription has no CLI time limit. Press Ctrl+C to cancel.
+            The app and speech provider can still time out.
+
             Transcribe options:
               --language <code>         Source language (e.g. en, de)
               --language-hint <code>    Repeatable language hint for auto-detection
