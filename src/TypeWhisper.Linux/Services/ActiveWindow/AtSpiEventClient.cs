@@ -1859,7 +1859,6 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     internal static bool? PasswordStatus(uint role) =>
         role is RoleInvalid or RoleUnknown ? null : role == RolePasswordText;
 
-
     internal static bool IsReadableCaretContextRole(uint role) => PasswordStatus(role) == false;
 
     internal static async Task<uint> GetRoleAsync(DBusConnection conn, AtSpiElementRef element, CancellationToken ct = default)

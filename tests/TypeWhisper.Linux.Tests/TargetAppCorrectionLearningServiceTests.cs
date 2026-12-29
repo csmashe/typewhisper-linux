@@ -1223,38 +1223,75 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         Assert.Empty(_dictionary.GetCorrections());
     }
 
-    [Fact]
-    public async Task Arm_PhraseEditWithUnchangedConnector_StaysAtomic_ThenRejectedAsUnsafeMultiWord()
+    [Theory]
+    [InlineData(
+        "The postgress server and the redus cache work",
+        "The Postgres server and the Redis cache work",
+        "postgress=Postgres,redus=Redis"
+    )]
+    [InlineData(
+        "we deploy kubernets in cluster now",
+        "we deploy Kubernetes in clusters now",
+        "kubernets=Kubernetes,cluster=clusters"
+    )]
+    // Punctuation, words that change together, and unrelated edits don't hide a clean fix.
+    [InlineData("postgress, then redus.", "Postgres, then Redis.", "postgress=Postgres,redus=Redis")]
+    [InlineData(
+        "ask type whisper to restart the redus cache",
+        "ask TypeWhisper to restart the Redis cache",
+        "redus=Redis"
+    )]
+    [InlineData(
+        "please restart postgress and the redus cache today",
+        "restart Postgres and also the Redis cache today",
+        "postgress=Postgres,redus=Redis"
+    )]
+    // A correction that repeats its neighbour isn't mistaken for the unchanged neighbour.
+    [InlineData(
+        "kubernets Kubernetes cluster",
+        "Kubernetes Kubernetes clusters",
+        "kubernets=Kubernetes,cluster=clusters"
+    )]
+    public async Task Arm_WordsFixedInOneEdit_LearnsEachSeparately(
+        string dictated,
+        string edited,
+        string expected
+    )
     {
-        // Same as above but with an unchanged connector word ("in") inside the changed span. The
-        // connector must NOT act as a split point (de-fusing keeps the phrase atomic, never per-word
-        // rules like "cluster" -> "clusters"), so the batch carries ONE
-        // "kubernets in cluster" -> "Kubernetes in clusters" pair — which the Core token-safety
-        // filter then rejects as a space-containing multi-word token. Nothing is learned.
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
         using var service = CreateService(client, enabled: true);
 
-        client.TextToReturn = "we deploy kubernets in cluster now";
-        await service.ArmAsync("we deploy kubernets in cluster now");
+        client.TextToReturn = dictated;
+        await service.ArmAsync(dictated);
 
-        client.TextToReturn = "we deploy Kubernetes in clusters now";
+        client.TextToReturn = edited;
         client.RaiseText(s_field);
         client.RaiseFocus(s_otherAppField);
         await AwaitCommit(service);
 
-        Assert.Empty(_dictionary.GetCorrections());
+        Assert.Equal(
+            expected.Split(',').Order(),
+            _dictionary.GetCorrections().Select(c => $"{c.Original}={c.Replacement}").Order()
+        );
     }
 
-    [Fact]
-    public async Task Arm_LearnedWordAdjacentToFreshPhrase_KeepsPhraseAtomic()
+    // Far apart: the span between the words is longer than the largest edit still taken as a fix.
+    [Theory]
+    [InlineData(
+        "postgress is the server that sits behind the redus cache",
+        "Postgres is the server that sits behind the redus cache",
+        "Postgres is the server that sits behind the Redis cache",
+        "postgress=Postgres,redus=Redis"
+    )]
+    // The learned word now reads like the word next to it.
+    [InlineData("a cashe cache results", "a cache cache results", "a cache caches results", "cashe=cache,cache=caches")]
+    public async Task Arm_SecondWordFixedAfterIdleCommit_LearnsBoth(
+        string dictated,
+        string firstEdit,
+        string secondEdit,
+        string expected
+    )
     {
-        // A learned word (kharrington -> Carrington) is de-fused off the span, but the adjacent NEW
-        // edit is itself a phrase with an unchanged connector ("in"). De-fusing must not also split
-        // that phrase into per-word rules ("kubernets" -> "Kubernetes" / "cluster" -> "clusters"):
-        // it stays the single atomic "kubernets in cluster" -> "Kubernetes in clusters" pair, which
-        // the Core token-safety filter then rejects as multi-word. So only kharrington -> Carrington
-        // persists; the fact that no "kubernets"/"cluster" per-word entries appear proves the phrase
-        // was kept atomic (had it been split, both are safe single-word tokens and WOULD be learned).
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
         using var service = CreateService(
             client,
@@ -1264,15 +1301,48 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             idleCommitDelay: TimeSpan.FromMilliseconds(50)
         );
 
-        client.TextToReturn = "the note about kharrington kubernets in cluster is here";
-        await service.ArmAsync("the note about kharrington kubernets in cluster is here");
+        client.TextToReturn = dictated;
+        await service.ArmAsync(dictated);
 
-        client.TextToReturn = "the note about Carrington kubernets in cluster is here";
+        client.TextToReturn = firstEdit;
+        client.RaiseText(s_field);
+        await AwaitScheduledCommit(service);
+        Assert.Single(_dictionary.GetCorrections());
+
+        client.TextToReturn = secondEdit;
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal(
+            expected.Split(',').Order(),
+            _dictionary.GetCorrections().Select(c => $"{c.Original}={c.Replacement}").Order()
+        );
+    }
+
+    [Fact]
+    public async Task Arm_LearnedWordAdjacentToFreshPhrase_KeepsPhraseAtomic()
+    {
+        // The learned word (kharrington -> Carrington) is dropped from the span; the two neighbouring
+        // words changed together afterwards must not become per-word rules.
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            idleCommitDelay: TimeSpan.FromMilliseconds(50)
+        );
+
+        client.TextToReturn = "the note about kharrington kubernets cluster is here";
+        await service.ArmAsync("the note about kharrington kubernets cluster is here");
+
+        client.TextToReturn = "the note about Carrington kubernets cluster is here";
         client.RaiseText(s_field);
         await AwaitScheduledCommit(service);
         Assert.Equal("Carrington", Assert.Single(_dictionary.GetCorrections()).Replacement);
 
-        client.TextToReturn = "the note about Carrington Kubernetes in clusters is here";
+        client.TextToReturn = "the note about Carrington Kubernetes clusters is here";
         client.RaiseText(s_field);
         client.RaiseFocus(s_otherAppField);
         await AwaitCommit(service);

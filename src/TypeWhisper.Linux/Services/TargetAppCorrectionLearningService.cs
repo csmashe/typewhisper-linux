@@ -602,21 +602,20 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         var originals = suggestion.Original.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var replacements = suggestion.Replacement.Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
-        // Drop anchor words from the START/END of the span. Done for ANY token counts (front pairs
+        // Drop settled words from the START/END of the span. Done for ANY token counts (front pairs
         // with front, back with back), so a settled prior edit next to an otherwise unalignable
-        // merge/split fix is removed instead of fusing into it — and any unchanged connector it
-        // exposes at the new edge (e.g. "type whisper in" -> "TypeWhisper in") is trimmed too.
+        // merge/split fix is removed instead of fusing into it.
         var startO = 0;
         var startR = 0;
         var endO = originals.Length - 1;
         var endR = replacements.Length - 1;
-        while (startO <= endO && startR <= endR && IsAnchor(originals[startO], replacements[startR]))
+        while (startO <= endO && startR <= endR && IsSettled(originals[startO], replacements[startR]))
         {
             startO++;
             startR++;
         }
 
-        while (endO >= startO && endR >= startR && IsAnchor(originals[endO], replacements[endR]))
+        while (endO >= startO && endR >= startR && IsSettled(originals[endO], replacements[endR]))
         {
             endO--;
             endR--;
@@ -626,23 +625,17 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         var remReplacements = replacements[startR..(endR + 1)];
 
         // Only an equal-length multi-word remainder can be aligned position-by-position; a word
-        // merge/split (unequal counts) or a single word is returned whole, minus any no-op the edge
-        // trim may have left behind.
+        // merge/split (unequal counts) or a single word is returned whole.
         if (remOriginals.Length < 2 || remOriginals.Length != remReplacements.Length)
         {
             var original = string.Join(' ', remOriginals);
             var replacement = string.Join(' ', remReplacements);
-            return original.Length > 0
-                && replacement.Length > 0
-                && !string.Equals(original, replacement, StringComparison.Ordinal)
-                    ? [(original, replacement)]
-                    : [];
+            return original.Length > 0 && replacement.Length > 0 ? [(original, replacement)] : [];
         }
 
         // Split the remainder into segments at any interior already-learned word. Each segment is
-        // emitted as ONE atomic correction after trimming unchanged connector words off its ends
-        // (interior ones are kept, so "kubernets in cluster" -> "Kubernetes in clusters" stays
-        // whole). With no learned word inside, the remainder is a single segment.
+        // emitted as ONE atomic correction: its words all changed next to each other. With no
+        // learned word inside, the remainder is a single segment.
         var result = new List<(string, string)>();
         var i = 0;
         while (i < remOriginals.Length)
@@ -659,27 +652,9 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 i++;
             }
 
-            var lo = start;
-            var hi = i - 1;
-            while (lo <= hi && IsUnchanged(lo))
-            {
-                lo++;
-            }
-
-            while (hi >= lo && IsUnchanged(hi))
-            {
-                hi--;
-            }
-
-            if (lo <= hi)
-            {
-                result.Add(
-                    (
-                        string.Join(' ', remOriginals[lo..(hi + 1)]),
-                        string.Join(' ', remReplacements[lo..(hi + 1)])
-                    )
-                );
-            }
+            result.Add(
+                (string.Join(' ', remOriginals[start..i]), string.Join(' ', remReplacements[start..i]))
+            );
         }
 
         return result;
@@ -687,16 +662,6 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         bool IsSettled(string original, string replacement) =>
             learned.TryGetValue(original, out var known)
             && string.Equals(known.Replacement, replacement, StringComparison.Ordinal);
-
-        // An edge token that is not part of a new edit: either already learned this session, or a
-        // truly unchanged connector (Ordinal, so a case-only change still counts as an edit).
-        bool IsAnchor(string original, string replacement) =>
-            IsSettled(original, replacement)
-            || string.Equals(original, replacement, StringComparison.Ordinal);
-
-        // A truly unchanged token: a diff anchor, never part of a correction.
-        bool IsUnchanged(int index) =>
-            string.Equals(remOriginals[index], remReplacements[index], StringComparison.Ordinal);
     }
 
     // Whether the suggestion repeats a one-word correction this session already learned, which
@@ -1179,7 +1144,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             if (reverted)
                 return false;
 
-            var suggestions = CorrectionSuggestionService.GenerateSuggestions(
+            var suggestions = CorrectionSuggestionService.GenerateSeparateSuggestions(
                 state.InsertedText,
                 editedSpan
             );
