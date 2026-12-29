@@ -138,6 +138,18 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
         return Task.FromResult(true);
     }
 
+    internal int ClipboardContextReads { get; private set; }
+
+    public Task<string?> TryGetClipboardTextAsync(int maxChars, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            ClipboardContextReads++;
+            return Task.FromResult(_clipboard is { } text && text.Length > maxChars ? text[..maxChars] : _clipboard);
+        }
+    }
+
     public Task<bool> ClipboardHasNonTextFormatsAsync()
     {
         return Task.FromResult(false);
