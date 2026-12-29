@@ -243,6 +243,63 @@ public sealed class MatchProfileCascadeTests : IDisposable
     }
 
     [Theory]
+    [InlineData("www.p3.test", "https://p3.test/")]
+    [InlineData("www.github.io", "https://github.io/")]
+    [InlineData("*.www.example.test", "https://docs.www.example.test/")]
+    [InlineData("https://p4.test", "https://www.p4.test/")]
+    [InlineData("https://p5.test/", "http://sub.p5.test/")]
+    [InlineData("p6.test/", "https://p6.test/other")]
+    [InlineData("p7.test/page", "https://p7.test/")]
+    [InlineData("p8.test:19954", "http://p8.test:8080/")]
+    [InlineData("*.p12.test/*", "https://p12.test/")]
+    [InlineData("*.p12.test/*", "https://sub.p12.test/")]
+    [InlineData("https://www.p13.test/page", "https://p13.test/another")]
+    [InlineData("https://www.bücher.test/path", "https://xn--bcher-kva.test/")]
+    [InlineData("localhost:8080", "http://localhost/")]
+    [InlineData("intranet", "http://intranet/")]
+    [InlineData("https://intranet:8090/page", "http://intranet/")]
+    [InlineData("[::1]:8080", "http://[::1]/")]
+    public void SavedAddressesMatchByDomain(string pattern, string url)
+    {
+        _sut.AddProfile(NewProfile("site", [], [pattern], 0));
+
+        var reloaded = new ProfileService(_filePath);
+        Assert.Equal(MatchKind.Website, reloaded.MatchProfile("firefox", url).Kind);
+    }
+
+    [Theory]
+    [InlineData("www.example.test", "https://notexample.test/")]
+    [InlineData("www.github.io", "https://other.github.io/")]
+    [InlineData("https://www.co.uk/", "https://other.co.uk/")]
+    [InlineData("*.example.test/path", "https://example.test.evil/")]
+    [InlineData("https://docs.example.test/path", "https://example.test/")]
+    [InlineData("https://www.example.test/?redirect=other.test", "https://other.test/")]
+    [InlineData("*.test", "https://other.test/")]
+    [InlineData("www.com", "https://other.com/")]
+    [InlineData("com", "https://other.com/")]
+    [InlineData("intranet", "https://other.intranet/")]
+    [InlineData("www.www.example.test", "https://example.test/")]
+    [InlineData("www.127.0.0.1", "https://127.0.0.1/")]
+    [InlineData("127.0.0.1", "https://other.127.0.0.1/")]
+    [InlineData("https://example.test@evil.test", "https://evil.test/")]
+    [InlineData("*example.test", "https://example.test/")]
+    [InlineData(".example.test", "https://example.test/")]
+    [InlineData("https://", "https://other.test/")]
+    public void InvalidOrUnrelatedWebsiteRulesNeverTurnIntoGlobalMatches(string pattern, string url)
+    {
+        _sut.AddProfile(NewProfile("site", [], [pattern], 0));
+        Assert.Equal(MatchKind.NoMatch, _sut.MatchProfile("firefox", url).Kind);
+        Assert.Equal(MatchKind.NoMatch, _sut.MatchProfile("editor", null).Kind);
+    }
+
+    [Fact]
+    public void MatchedDomainDoesNotEchoPrivatePartsOfAnOldAddress()
+    {
+        _sut.AddProfile(NewProfile("site", [], ["https://example.test:445/private?token=secret"], 0));
+        Assert.Equal("example.test", _sut.MatchProfile(null, "https://example.test/").MatchedDomain);
+    }
+
+    [Theory]
     [InlineData("xn--bcher-kva.test", "https://bücher.test/a")]
     [InlineData("bücher.test", "https://xn--bcher-kva.test/a")]
     [InlineData("BÜCHER.test", "https://xn--bcher-kva.test/a")]

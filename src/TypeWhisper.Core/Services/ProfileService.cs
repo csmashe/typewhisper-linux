@@ -13,7 +13,7 @@ namespace TypeWhisper.Core.Services;
 public sealed class ProfileService : IProfileService
 {
     private static readonly JsonSerializerOptions s_jsonOptions = new() { WriteIndented = true };
-    private static readonly IdnMapping s_idn = new();
+    private static readonly IdnMapping s_idn = new() { UseStd3AsciiRules = true };
 
     private readonly IErrorLogService? _errorLog;
     private readonly IDefaultNameLocalizer _names;
@@ -225,11 +225,14 @@ public sealed class ProfileService : IProfileService
                 );
 
             string? urlMatchPattern = null;
-            if (url is not null && profile.UrlPatterns.Count > 0)
+            if (host is not null && profile.UrlPatterns.Count > 0)
             {
-                urlMatchPattern = profile.UrlPatterns.FirstOrDefault(pattern =>
-                    host is not null && MatchesUrlPattern(host, pattern)
-                );
+                foreach (var pattern in profile.UrlPatterns)
+                {
+                    urlMatchPattern = MatchUrlPattern(host, pattern);
+                    if (urlMatchPattern is not null)
+                        break;
+                }
             }
 
             // Any lets a combined profile compete in the partial tiers once a full hit is ruled out.
@@ -307,52 +310,79 @@ public sealed class ProfileService : IProfileService
         return new MatchResult(winner.Profile, kind, matchedDomain, competing, wonByPriority);
     }
 
-    private static string? ExtractHost(string url)
+    // Accept pasted web addresses as well as host[:port][/path]. Strip only the
+    // leading "*." before URI parsing; a wildcard anywhere else in the host is invalid.
+    internal static string? NormalizeUrlPattern(string? input)
     {
-        try
-        {
-            if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
-            {
-                // Punycode form, so bücher.test and xn--bcher-kva.test compare equal.
-                // IP literals keep Host: IdnHost drops IPv6 brackets.
-                return uri.HostNameType == UriHostNameType.Dns ? uri.IdnHost : uri.Host;
-            }
-        }
-        catch
-        {
-            // Malformed URL → treat as having no host.
-        }
+        var value = input?.Trim();
+        if (string.IsNullOrEmpty(value) || value.Any(char.IsControl))
+            return null;
 
-        return null;
+        if (value.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            value = value[8..];
+        else if (value.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            value = value[7..];
+
+        var end = value.IndexOfAny(['/', '?', '#']);
+        var authority = end < 0 ? value : value[..end];
+        var wildcard = authority.StartsWith("*.", StringComparison.Ordinal);
+        if (wildcard)
+            authority = authority[2..];
+        if (authority.Length == 0 || authority.EndsWith(':') || authority.Any(char.IsWhiteSpace)
+            || authority.IndexOfAny(['*', '@', '\\', '%']) >= 0
+            || !Uri.TryCreate("https://" + authority, UriKind.Absolute, out var uri))
+            return null;
+
+        // URI parsing also accepts short or numeric IPv4 forms such as "123".
+        if (uri.HostNameType == UriHostNameType.IPv4 && authority.Split(':')[0] != uri.Host)
+            return null;
+        var host = NormalizeHost(uri);
+        if (!wildcard)
+            return host;
+        return host is not null && uri.HostNameType == UriHostNameType.Dns && host.Contains('.')
+            ? "*." + host : null;
     }
 
-    private static bool MatchesUrlPattern(string host, string pattern)
-    {
-        // Plain pattern (e.g. "example.com") also matches any subdomain
-        if (!pattern.StartsWith("*."))
-        {
-            var domain = ToAsciiHost(pattern);
-            return host.Equals(domain, StringComparison.OrdinalIgnoreCase)
-                   || host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
-        }
+    private static string? ExtractHost(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+            ? NormalizeHost(uri) : null;
 
-        // *.example.com matches sub.example.com AND example.com (bare apex)
-        var apex = ToAsciiHost(pattern[2..]);
-        return host.EndsWith("." + apex, StringComparison.OrdinalIgnoreCase)
-               || host.Equals(apex, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string ToAsciiHost(string domain)
+    private static string? NormalizeHost(Uri uri)
     {
+        // Keep IPv6 brackets; IdnHost drops them.
+        if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
+            return uri.Host;
+        if (uri.HostNameType != UriHostNameType.Dns)
+            return null;
         try
         {
-            return s_idn.GetAscii(domain);
+            var domain = s_idn.GetAscii(uri.Host).TrimEnd('.').ToLowerInvariant();
+            return domain is "" or "www" ? null : domain;
         }
         catch (ArgumentException)
         {
-            // Not a valid IDN: compare verbatim.
-            return domain;
+            return null;
         }
+    }
+
+    private static string? MatchUrlPattern(string host, string pattern)
+    {
+        // Normalize on read too, so previously saved addresses work without rewriting profiles.
+        var normalized = NormalizeUrlPattern(pattern);
+        if (normalized is null)
+            return null;
+        var domain = normalized.StartsWith("*.", StringComparison.Ordinal) ? normalized[2..] : normalized;
+        // Browsers may hide www. Only the exact bare host is an alias: treating
+        // www.github.io as a suffix rule for github.io would include other tenants.
+        var hiddenWww = domain.StartsWith("www.", StringComparison.Ordinal) && domain[4..] == host
+            && host.Contains('.') && Uri.CheckHostName(host) == UriHostNameType.Dns;
+        var subdomain = domain.Contains('.') && Uri.CheckHostName(domain) == UriHostNameType.Dns
+            && host.EndsWith("." + domain, StringComparison.Ordinal);
+        if (host != domain && !hiddenWww && !subdomain)
+            return null;
+
+        // Preserve the spelling of bare IDNs without echoing a pasted URL's private path or query.
+        return pattern.IndexOfAny(['/', '?', '#', ':']) >= 0 ? normalized : pattern.Trim();
     }
 
     private static ImmutableArray<Profile> Sort(ImmutableArray<Profile> profiles)

@@ -40,6 +40,101 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void WebsiteRules_NormalizeAndDeduplicatePastedAddressesBeforeSaving()
+    {
+        var service = CreateProfileService();
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(service, manager);
+        sut.AddProfileCommand.Execute(null);
+        foreach (var input in new[] { " https://WWW.Example.test:8000/user?q=secret ", "www.example.test/", "*.docs.test/*" })
+        {
+            sut.UrlPatternInput = input;
+            sut.AddUrlPatternChipCommand.Execute(null);
+        }
+
+        Assert.Equal(["www.example.test", "*.docs.test"], sut.UrlPatternChips);
+        sut.UrlPatternInput = "other.test:8080/page";
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.Equal(["www.example.test", "*.docs.test", "other.test"], Assert.Single(service.Profiles).UrlPatterns);
+    }
+
+    [Theory]
+    [InlineData(".example.com")]
+    [InlineData("*example.com")]
+    [InlineData("user@example.com")]
+    [InlineData("https://example.com@evil.com/path")]
+    [InlineData("ftp://example.com")]
+    [InlineData("not a domain")]
+    [InlineData("https://")]
+    [InlineData("example.com:99999")]
+    [InlineData("example.com:")]
+    [InlineData("foo..example.com")]
+    [InlineData("www.")]
+    [InlineData("*.com")]
+    public void WebsiteRules_InvalidInputStaysEditableAndCannotBeSaved(string pattern)
+    {
+        var service = CreateProfileService();
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(service, manager);
+        sut.AddProfileCommand.Execute(null);
+        var before = Assert.Single(service.Profiles);
+        sut.EditName = "Unsaved";
+        sut.UrlPatternInput = pattern;
+
+        sut.AddUrlPatternChipCommand.Execute(null);
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.Equal(pattern, sut.UrlPatternInput);
+        Assert.Empty(sut.UrlPatternChips);
+        Assert.Equal(before, Assert.Single(service.Profiles));
+    }
+
+    [Fact]
+    public void WebsiteRules_LiveContextAddsOnlyTheDomainAndIgnoresFileUrls()
+    {
+        var service = CreateProfileService();
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(service, manager);
+        sut.AddProfileCommand.Execute(null);
+        sut.CurrentUrl = "https://www.example.test:8443/page";
+        Assert.Equal("www.example.test", sut.CurrentUrlPattern);
+        sut.AddCurrentUrlRuleCommand.Execute(null);
+        sut.AddCurrentUrlRuleCommand.Execute(null);
+        Assert.Equal(["www.example.test"], sut.UrlPatternChips);
+        sut.CurrentUrl = "file:///home/test/private.txt";
+        Assert.Empty(sut.CurrentUrlPattern);
+    }
+
+    [Fact]
+    public void WebsiteRules_EditingAnOlderProfileKeepsItScopedUntilInvalidEntriesAreRemoved()
+    {
+        var service = CreateProfileService();
+        var original = new Profile { Id = "site", Name = "Site",
+            UrlPatterns = ["https://www.example.test/page", "www.example.test", "*bad"] };
+        service.AddProfile(original);
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(service, manager);
+        sut.SelectedProfile = original;
+        sut.EditName = "Changed";
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.True(sut.HasInvalidUrlPattern);
+        Assert.Equal(original, Assert.Single(service.Profiles));
+        sut.RemoveUrlPatternChipCommand.Execute("*bad");
+        Assert.False(sut.HasInvalidUrlPattern);
+        sut.SaveProfileCommand.Execute(null);
+        Assert.Equal(["www.example.test"], Assert.Single(service.Profiles).UrlPatterns);
+        Assert.Equal(MatchKind.Website, service.MatchProfile("chrome", "https://example.test/").Kind);
+    }
+
+    private ProfilesSectionViewModel CreateWebsiteEditor(IProfileService profiles, PluginManager manager) =>
+        new(profiles, CreateActiveWindowService().Object, manager,
+            new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")), _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(), new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(), _uiOperations);
+
+    [Fact]
     public void Constructor_SeedsGlobalDefaultModelOption()
     {
         var service = CreateProfileService();
