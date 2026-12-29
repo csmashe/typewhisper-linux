@@ -121,6 +121,7 @@ public sealed partial class DictionaryService : IDictionaryService
     }
 
     public event Action? EntriesChanged;
+    public event Action? UsageChanged;
 
     private static DictionaryEntry SanitizeEntry(DictionaryEntry entry) =>
         entry with
@@ -226,7 +227,14 @@ public sealed partial class DictionaryService : IDictionaryService
                 return false;
             }
 
-            entries[idx] = SanitizeEntry(entry);
+            // A page can keep its copy open through several dictations.
+            var current = entries[idx];
+            entries[idx] = SanitizeEntry(entry) with
+            {
+                UsageCount = current.UsageCount,
+                TimesApplied = current.TimesApplied,
+                LastUsedAt = current.LastUsedAt,
+            };
             return true;
         });
     }
@@ -917,9 +925,9 @@ public sealed partial class DictionaryService : IDictionaryService
     {
         try
         {
-            Commit(
+            var updated = Commit(
                 entries =>
-            {
+                {
                     var now = DateTime.UtcNow;
                     var changed = false;
                     foreach (var (id, delta) in deltas)
@@ -948,6 +956,8 @@ public sealed partial class DictionaryService : IDictionaryService
                 },
                 raiseEvent: false
             );
+            if (updated)
+                UsageChanged?.Invoke();
         }
         catch (Exception ex)
         {

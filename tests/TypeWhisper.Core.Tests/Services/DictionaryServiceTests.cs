@@ -1568,6 +1568,23 @@ public sealed class DictionaryServiceTests : IDisposable
     }
 
     [Fact]
+    public void UpdateEntry_DoesNotResetUsageRecordedSinceThePageOpened()
+    {
+        _sut.UpsertCorrection("bakery", "Bäckerei", caseSensitive: false);
+        var stale = Assert.Single(_sut.Entries);
+        for (var i = 0; i < 3; i++)
+            _sut.ApplyCorrections("bakery");
+        var used = Assert.Single(_sut.Entries);
+        Assert.Equal(3, used.UsageCount);
+        Assert.NotNull(used.LastUsedAt);
+
+        _sut.UpdateEntry(stale with { IsStarred = true, Priority = 5, IsEnabled = false });
+
+        var saved = Assert.Single(new DictionaryService(_filePath).Entries);
+        Assert.Equal(used with { IsStarred = true, Priority = 5, IsEnabled = false }, saved);
+    }
+
+    [Fact]
     public void EntriesChanged_FiresOnModification()
     {
         var fired = 0;

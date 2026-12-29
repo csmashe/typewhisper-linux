@@ -94,6 +94,7 @@ public partial class DictionarySectionViewModel : ObservableObject
                 Refresh();
                 EntriesRefreshed?.Invoke();
             });
+        _dict.UsageChanged += () => Dispatcher.UIThread.Post(RefreshUsage);
         _settings.SettingsChanged += _ =>
             Dispatcher.UIThread.Post(() =>
             {
@@ -585,6 +586,21 @@ public partial class DictionarySectionViewModel : ObservableObject
     {
         var enabledIds = Packs.Where(pack => pack.IsEnabled).Select(pack => pack.Pack.Id).ToArray();
         _settings.Update(current => current with { EnabledPackIds = enabledIds });
+    }
+
+    private void RefreshUsage()
+    {
+        // Read on the UI thread so a delayed notification always sees the latest counts.
+        if (FilteredEntries.Count == 0)
+            return;
+
+        var current = _dict.Entries.DistinctBy(entry => entry.Id).ToDictionary(entry => entry.Id);
+        for (var i = 0; i < FilteredEntries.Count; i++)
+        {
+            var row = FilteredEntries[i];
+            if (current.TryGetValue(row.Id, out var entry) && row.UsageCount != entry.UsageCount)
+                FilteredEntries[i] = entry;
+        }
     }
 
     private void Refresh()
