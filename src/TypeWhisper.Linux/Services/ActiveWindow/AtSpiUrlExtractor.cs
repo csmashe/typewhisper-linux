@@ -103,7 +103,7 @@ public sealed partial class AtSpiUrlExtractor
     private DateTime _missAt;
     private string? _missDescriptorId;
     private int? _missProcessId;
-    private bool _missRejectedAnotherInstance;
+    private bool _missUnverifiedWindow;
     private string? _missTitle;
     private string? _missWindowId;
 
@@ -219,10 +219,10 @@ public sealed partial class AtSpiUrlExtractor
         );
     }
 
-    /// <param name="rejectedAnotherInstance">
-    ///     True when a matching app was skipped because it belongs to another instance, so
-    ///     the focused window's identity wasn't established and no URL should be guessed.
-    /// </param>
+    /// <summary>
+    ///     Reads the address bar and sets <paramref name="unverifiedWindow"/> when
+    ///     ownership or focus could not be established and a title guess would be unsafe.
+    /// </summary>
     internal string? TryGetBrowserUrl(
         string? focusedProcessName,
         string? focusedAppId,
@@ -230,10 +230,10 @@ public sealed partial class AtSpiUrlExtractor
         bool isPolling,
         int? focusedProcessId,
         string? focusedWindowId,
-        out bool rejectedAnotherInstance
+        out bool unverifiedWindow
     )
     {
-        rejectedAnotherInstance = false;
+        unverifiedWindow = false;
         var browser = ResolveBrowserDescriptor(
             focusedProcessName,
             focusedAppId,
@@ -247,7 +247,11 @@ public sealed partial class AtSpiUrlExtractor
 
         // Same-title tabs share a cache key, so only polling uses the cache and miss backoff.
         // Dictation records the URL in history and profile matching, so it always walks.
-        if (isPolling)
+        // Chromium windows in the same process can have identical titles even
+        // across normal and private browsing. A PID alone cannot key those polls.
+        var canCache = browser.EngineFamily != BrowserEngineFamily.Chromium
+            || !string.IsNullOrWhiteSpace(focusedWindowId);
+        if (isPolling && canCache)
         {
             lock (_cacheLock)
             {
@@ -277,7 +281,7 @@ public sealed partial class AtSpiUrlExtractor
                     && now - _missAt < s_missBackoff
                 )
                 {
-                    rejectedAnotherInstance = _missRejectedAnotherInstance;
+                    unverifiedWindow = _missUnverifiedWindow;
                     return null;
                 }
             }
@@ -319,7 +323,9 @@ public sealed partial class AtSpiUrlExtractor
             budgetExhausted = cts.IsCancellationRequested;
         }
 
-        rejectedAnotherInstance = stats.RejectedAnotherInstance;
+        unverifiedWindow = stats.UnverifiedWindow;
+        if (!canCache)
+            return url;
 
         lock (_cacheLock)
         {
@@ -338,7 +344,7 @@ public sealed partial class AtSpiUrlExtractor
                 _missWindowId = null;
                 _missTitle = null;
                 _missAt = default;
-                _missRejectedAnotherInstance = false;
+                _missUnverifiedWindow = false;
             }
             else if (isPolling)
             {
@@ -348,14 +354,22 @@ public sealed partial class AtSpiUrlExtractor
                 _missWindowId = focusedWindowId;
                 _missTitle = focusedTitle;
                 _missAt = DateTime.UtcNow;
-                _missRejectedAnotherInstance = stats.RejectedAnotherInstance;
+                _missUnverifiedWindow = stats.UnverifiedWindow;
+            }
+            else if (stats.UnverifiedWindow
+                && _missDescriptorId == browser.Id && _missProcessId == focusedProcessId
+                && _missWindowId == focusedWindowId && _missTitle == focusedTitle)
+            {
+                // A prior polling miss may still allow a title guess. Do not
+                // resurrect it after a live walk found an ambiguous window.
+                _missUnverifiedWindow = true;
             }
 
             // A walk that could no longer tie the bus app to this window outranks a URL it
             // cached earlier, so polling must not keep serving that URL.
             if (
                 string.IsNullOrWhiteSpace(url)
-                && stats.RejectedAnotherInstance
+                && stats.UnverifiedWindow
                 && string.Equals(_cachedDescriptorId, browser.Id, StringComparison.OrdinalIgnoreCase)
                 && _cachedProcessId == focusedProcessId
                 && string.Equals(_cachedWindowId, focusedWindowId, StringComparison.Ordinal)
@@ -803,9 +817,9 @@ public sealed partial class AtSpiUrlExtractor
     )
     {
         ct.ThrowIfCancellationRequested();
-        var windows = GetAccessibleChildren(address, app);
+        var windows = TryGetAccessibleChildren(address, app);
         // The frame is itself one of the app's windows, so an empty list means the lookup failed.
-        if (windows.Count == 0)
+        if (windows is null || windows.Count == 0)
         {
             return true;
         }
@@ -826,7 +840,7 @@ public sealed partial class AtSpiUrlExtractor
             ct.ThrowIfCancellationRequested();
             // A failed read is null, while an untitled window is "": the unread one could share the title.
             var title = GetAccessibleName(address, window);
-            if (title is null || TitlesRelate(title, recordedTitle))
+            if (title is null || TitlesRelate(title, recordedTitle) || HasPrivateWindowDecoration(title, recordedTitle))
             {
                 return true;
             }
@@ -1063,54 +1077,66 @@ public sealed partial class AtSpiUrlExtractor
         CancellationToken ct
     )
     {
-        foreach (
-            var app in GetAccessibleChildren(
-                address,
-                new AccessibleRef(AtSpiRegistryBusName, AtSpiRootPath)
-            )
-        )
+        // Establish identity across all eligible app roots before reading any
+        // address bar. An incomplete walk cannot establish uniqueness.
+        var apps = TryGetAccessibleChildren(address, new AccessibleRef(AtSpiRegistryBusName, AtSpiRootPath));
+        if (apps is null)
+            return Unverified();
+
+        var frames = new List<(AccessibleRef Node, string Title)>();
+        foreach (var app in apps)
         {
-            if (ct.IsCancellationRequested)
-            {
-                return null;
-            }
+            if (ct.IsCancellationRequested || GetAccessibleName(address, app) is not { } appName)
+                return Unverified();
 
-            var appName = GetAccessibleName(address, app);
-            if (!string.IsNullOrWhiteSpace(appName))
-            {
-                stats.AppsSeen.Add(appName);
-            }
-
+            stats.AppsSeen.Add(appName);
             if (!IsMatchingApp(appName, focusedBrowser))
-            {
                 continue;
-            }
 
             if (IsAppOwnedByAnotherInstance(address, app, focusedProcessName, focusedProcessId))
             {
-                stats.RejectedAnotherInstance = true;
+                stats.UnverifiedWindow = true;
                 continue;
             }
 
             stats.MatchedApp = appName;
-
-            var window = FindFocusedBrowserWindow(address, app, focusedTitle, ct);
-            if (window is null)
-            {
-                continue;
-            }
-
-            stats.WindowFound = true;
-
-            var url = FindUrlInVisibleEntries(address, window.Value, stats, ct)
-                      ?? FindLikelyBrowserUrlInSubtree(address, window.Value, stats, ct);
-            if (url is not null)
-            {
-                return url;
-            }
+            if (!CollectBrowserWindows(address, app, frames, ct))
+                return Unverified();
         }
 
-        return null;
+        if (frames.Count == 0)
+            return stats.MatchedApp is null ? null : Unverified();
+
+        // Chrome can leave ACTIVE set on an unrelated window. A matching
+        // title takes priority, but it must compete with its private twin.
+        var chromium = focusedBrowser.EngineFamily == BrowserEngineFamily.Chromium;
+        var matches = frames.Where(frame => BrowserTitlesRelate(frame.Title, focusedTitle, chromium)).ToList();
+        // Chromium localizes the Incognito suffix. An unknown decoration
+        // might be another matching window, but cannot prove a match itself.
+        if (chromium && frames.Except(matches).Any(frame => HasPrivateWindowDecoration(frame.Title, focusedTitle)))
+            return Unverified();
+
+        var candidates = matches.Count > 0 ? matches : frames;
+        var window = matches.Count == 1 ? matches[0].Node : SingleActiveWindow(address, candidates, ct);
+        if (window is null || ct.IsCancellationRequested)
+            return Unverified();
+
+        stats.WindowFound = true;
+        var url = FindUrlInVisibleEntries(address, window.Value, stats, ct)
+            ?? FindLikelyBrowserUrlInSubtree(address, window.Value, stats, ct);
+
+        // The compositor snapshot cannot always distinguish a same-title switch.
+        if (ct.IsCancellationRequested || (candidates.Count > 1
+            && SingleActiveWindow(address, candidates, ct) != window))
+            return Unverified();
+
+        return url;
+
+        string? Unverified()
+        {
+            stats.UnverifiedWindow = true;
+            return null;
+        }
     }
 
     // Two instances of a browser can share a name and window title while only one is on the a11y
@@ -1360,68 +1386,72 @@ public sealed partial class AtSpiUrlExtractor
         return applicationBrowser?.Id == focusedBrowser.Id;
     }
 
-    // Picks the browser window the compositor reports as focused. The AT-SPI ACTIVE state alone
-    // is unreliable: Chrome under XWayland on KWin can leave it unset on the focused window
-    // (fresh launch, or focus returning from a native Wayland window) and set on a window that
-    // lost focus. The frame named exactly like the focused window title wins; an ACTIVE frame
-    // is the fallback for titles the compositor decorates (e.g. KWin's " <2>" suffix).
-    private AccessibleRef? FindFocusedBrowserWindow(
-        string address,
-        AccessibleRef app,
-        string? focusedTitle,
-        CancellationToken ct
-    )
+    private static bool HasPrivateWindowDecoration(string title, string? focusedTitle)
     {
-        var queue = new Queue<(AccessibleRef Node, int Depth)>();
-        queue.Enqueue((app, 0));
-        AccessibleRef? titleMatch = null;
-        AccessibleRef? activeWindow = null;
+        var frame = title.TrimEnd();
+        var suffix = frame.LastIndexOfAny(['(', '（']);
+        return suffix > 0 && frame[^1] is ')' or '）' && TitlesRelate(frame[..suffix], focusedTitle);
+    }
 
-        while (queue.Count > 0)
+    private static bool BrowserTitlesRelate(string title, string? focusedTitle, bool includeIncognito)
+    {
+        const string suffix = " (Incognito)";
+        return TitlesRelate(title, focusedTitle)
+            || (includeIncognito && title.EndsWith(suffix, StringComparison.Ordinal)
+                && TitlesRelate(title[..^suffix.Length], focusedTitle));
+    }
+
+    private bool CollectBrowserWindows(string address, AccessibleRef root,
+        List<(AccessibleRef Node, string Title)> frames, CancellationToken ct, int depth = 0)
+    {
+        if (ct.IsCancellationRequested || TryGetAccessibleChildren(address, root) is not { } children)
+            return false;
+        if (depth >= 3)
+            return children.Count == 0;
+
+        foreach (var child in children)
         {
             if (ct.IsCancellationRequested)
-            {
-                return null;
-            }
+                return false;
 
-            var (node, depth) = queue.Dequeue();
-            if (depth > 3)
+            switch (GetAccessibleRole(address, child))
             {
-                continue;
-            }
-
-            var role = GetAccessibleRole(address, node);
-            if (role is AtSpiRoleFrame or AtSpiRoleWindow)
-            {
-                var isActive = ActiveWindowService.HasState(
-                    GetAccessibleState(address, node),
-                    AtSpiStateActive
-                );
-                var isTitleMatch =
-                    !string.IsNullOrEmpty(focusedTitle)
-                    && string.Equals(
-                        GetAccessibleName(address, node),
-                        focusedTitle,
-                        StringComparison.Ordinal
-                    );
-                if (isActive && (isTitleMatch || string.IsNullOrEmpty(focusedTitle)))
-                {
-                    return node;
-                }
-
-                titleMatch ??= isTitleMatch ? node : null;
-                activeWindow ??= isActive ? node : null;
-                // A window's subtree is its content, not further top-level windows.
-                continue;
-            }
-
-            foreach (var child in GetAccessibleChildren(address, node))
-            {
-                queue.Enqueue((child, depth + 1));
+                case 0:
+                    return false;
+                case AtSpiRoleFrame or AtSpiRoleWindow:
+                    if (GetAccessibleName(address, child) is not { } title)
+                        return false;
+                    frames.Add((child, title));
+                    break;
+                default:
+                    if (!CollectBrowserWindows(address, child, frames, ct, depth + 1))
+                        return false;
+                    break;
             }
         }
 
-        return titleMatch ?? activeWindow;
+        return true;
+    }
+
+    private AccessibleRef? SingleActiveWindow(string address,
+        List<(AccessibleRef Node, string Title)> candidates, CancellationToken ct)
+    {
+        AccessibleRef? active = null;
+        foreach (var (node, _) in candidates)
+        {
+            if (ct.IsCancellationRequested)
+                return null;
+            var states = GetAccessibleState(address, node);
+            if (states.Length == 0)
+                return null;
+            if (!ActiveWindowService.HasState(states, AtSpiStateActive))
+                continue;
+            if (active is not null)
+                return null;
+            active = node;
+        }
+
+        return ct.IsCancellationRequested ? null : active;
     }
 
     private string? FindLikelyBrowserUrlInSubtree(
@@ -1718,10 +1748,12 @@ public sealed partial class AtSpiUrlExtractor
         return ParseFirstQuotedString(output);
     }
 
-    private List<AccessibleRef> GetAccessibleChildren(
-        string address,
-        AccessibleRef node
-    )
+    private List<AccessibleRef> GetAccessibleChildren(string address, AccessibleRef node) =>
+        TryGetAccessibleChildren(address, node) ?? [];
+
+    // busctl prefixes a(so) with its element count. Do not turn a failed call
+    // or a truncated list into evidence that the first window is the only one.
+    private List<AccessibleRef>? TryGetAccessibleChildren(string address, AccessibleRef node)
     {
         var output = RunBusctlCall(
             address,
@@ -1730,16 +1762,18 @@ public sealed partial class AtSpiUrlExtractor
             "org.a11y.atspi.Accessible",
             "GetChildren"
         );
-        if (string.IsNullOrWhiteSpace(output))
-        {
-            return [];
-        }
+        var parts = output?.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts is not ["a(so)", var countText, ..] || !int.TryParse(countText, out var count)
+            || count < 0 || parts.Length != 2L + count * 2L)
+            return null;
 
-        var values = ParseQuotedStrings(output);
-        var children = new List<AccessibleRef>(values.Count / 2);
-        for (var i = 0; i + 1 < values.Count; i += 2)
+        var children = new List<AccessibleRef>(count);
+        for (var i = 2; i < parts.Length; i += 2)
         {
-            children.Add(new AccessibleRef(values[i], values[i + 1]));
+            // D-Bus names and object paths cannot contain spaces.
+            if (parts[i] is not ['"', _, .., '"'] || parts[i + 1] is not ['"', '/', .., '"'])
+                return null;
+            children.Add(new AccessibleRef(parts[i][1..^1], parts[i + 1][1..^1]));
         }
 
         return children;
@@ -1780,7 +1814,7 @@ public sealed partial class AtSpiUrlExtractor
         return ParseLastInt(output);
     }
 
-    private IReadOnlyList<uint> GetAccessibleState(string address, AccessibleRef node)
+    private uint[] GetAccessibleState(string address, AccessibleRef node)
     {
         var output = RunBusctlCall(
             address,
@@ -1789,21 +1823,19 @@ public sealed partial class AtSpiUrlExtractor
             "org.a11y.atspi.Accessible",
             "GetState"
         );
-        if (string.IsNullOrWhiteSpace(output))
-        {
+        var parts = output?.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts is not ["au", var countText, ..] || !int.TryParse(countText, out var count)
+            || count < 1 || count != parts.Length - 2)
             return [];
-        }
 
-        var ints = new List<uint>();
-        foreach (Match match in DigitRunRegex().Matches(output))
+        var states = new uint[count];
+        for (var i = 0; i < states.Length; i++)
         {
-            if (uint.TryParse(match.Value, out var value))
-            {
-                ints.Add(value);
-            }
+            if (!uint.TryParse(parts[i + 2], out states[i]))
+                return [];
         }
 
-        return ints.Count > 1 ? ints[1..] : [];
+        return states;
     }
 
     private string? GetBusctlStringProperty(
@@ -1912,12 +1944,11 @@ public sealed partial class AtSpiUrlExtractor
                 ),
                 _harvestCallCancellation.Value
             );
-            output = result.Status == ProcessRunStatus.Exited
-                ? result.StandardOutputText
-                : null;
-            return result.Status == ProcessRunStatus.Exited
-                ? result.ExitCode ?? -1
-                : -1;
+            if (result.Status != ProcessRunStatus.Exited || result.OutputStatus != ProcessOutputStatus.Complete)
+                return -1;
+
+            output = result.StandardOutputText;
+            return result.ExitCode ?? -1;
         }
         catch
         {
@@ -2034,7 +2065,7 @@ public sealed partial class AtSpiUrlExtractor
     {
         public List<string> AppsSeen { get; } = [];
         public string? MatchedApp { get; set; }
-        public bool RejectedAnotherInstance { get; set; }
+        public bool UnverifiedWindow { get; set; }
         public bool WindowFound { get; set; }
         public int NodesWalked { get; set; }
         public int BestScore { get; set; } = int.MinValue;
