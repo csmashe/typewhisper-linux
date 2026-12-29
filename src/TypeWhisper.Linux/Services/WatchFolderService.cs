@@ -807,7 +807,8 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
                     ct
                 );
             }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or AudioDecodeException
+            // FileTranscriptionProcessor wraps the decode failure in its user-facing message.
+            catch (Exception ex) when (ex is UnauthorizedAccessException or AudioDecodeException or { InnerException: AudioDecodeException }
                 && IsRunCurrentAndLive(run) && ReadAccessDenied(filePath))
             {
                 // Access changed after the file was found complete. A confirmed input denial can
@@ -1249,8 +1250,11 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         {
             Debug.WriteLine($"Failed to save watch folder history: {ex}");
             // A published primary with an unconfirmed directory sync is already visible.
-            return ex is AtomicFileWriteIndeterminateCommitException published
-                && published.PublishedPath == _historyStore.FilePath;
+            if (ex is not AtomicFileWriteIndeterminateCommitException published
+                || published.PublishedPath != _historyStore.FilePath)
+            {
+                return false;
+            }
         }
 
         if (!added)

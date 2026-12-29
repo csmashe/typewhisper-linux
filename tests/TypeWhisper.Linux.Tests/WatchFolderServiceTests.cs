@@ -5,14 +5,17 @@ using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
+using TypeWhisper.Linux.Services.Vocabulary;
 using TypeWhisper.Tests;
 using Moq;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.PluginSDK.Processes;
 using Xunit;
 
 namespace TypeWhisper.Linux.Tests;
@@ -170,6 +173,25 @@ public sealed class WatchFolderServiceTests : IDisposable
         var denied = new TaskCompletionSource<WatchFolderHistoryItem>(TaskCreationOptions.RunContinuationsAsynchronously);
         var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var attempts = 0;
+        using var plugins = TestPluginManagerFactory.Create();
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { SelectedModelId = "test" });
+        using var models = new ModelManagerService(plugins, settings.Object);
+        var runner = new FakeProcessRunner
+        {
+            SupervisorDefault = new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 1, [], "Permission denied"u8.ToArray(), ProcessOutputStatus.Complete, null),
+        };
+        var commands = new SystemCommandAvailabilityService(runner);
+        commands.RaiseSnapshotChangedForTests(commands.GetSnapshot() with { HasFfmpeg = true });
+        var processor = new FileTranscriptionProcessor(
+            models,
+            settings.Object,
+            new AudioFileService(commands, runner),
+            Mock.Of<IDictionaryService>(),
+            Mock.Of<IVocabularyBoostingService>(),
+            Mock.Of<IVocabularyRescoringService>(),
+            Mock.Of<IPostProcessingPipeline>()
+        );
         service.FileProcessed += (_, item) =>
         {
             if (item.Success)
@@ -179,7 +201,7 @@ public sealed class WatchFolderServiceTests : IDisposable
         };
         try
         {
-            service.Start(CreateOptions(folder, Path.Join(_tempDir, "out")), (request, ct) =>
+            service.Start(CreateOptions(folder, Path.Join(_tempDir, "out")), async (request, ct) =>
             {
                 // Access is lost only once the last readiness check has passed.
                 if (++attempts == 1)
@@ -187,14 +209,14 @@ public sealed class WatchFolderServiceTests : IDisposable
 
                 try
                 {
-                    _ = File.ReadAllBytes(request.FilePath);
+                    _ = await File.ReadAllBytesAsync(request.FilePath, ct);
                 }
                 catch (UnauthorizedAccessException) when (decodeError)
                 {
                     // ffmpeg reports a decoder error for an unreadable input.
-                    throw new AudioDecodeException("decoder could not open input");
+                    await processor.ProcessAsync(request.FilePath, _ => { }, null, ct);
                 }
-                return TranscribeAsync(request, ct);
+                return await TranscribeAsync(request, ct);
             });
 
             var failure = await denied.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -261,6 +283,49 @@ public sealed class WatchFolderServiceTests : IDisposable
         }
         finally
         {
+            File.SetUnixFileMode(path, mode);
+        }
+    }
+
+    [Fact]
+    public async Task FileReadiness_DenialIsAnnouncedWhenOnlyTheHistoryDirectorySyncFails()
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            return;
+
+        var folder = Directory.CreateDirectory(Path.Join(_tempDir, "watch")).FullName;
+        var path = Path.Join(folder, "a-locked.wav");
+        File.WriteAllBytes(path, [1]);
+        var mode = File.GetUnixFileMode(path);
+        var data = Directory.CreateDirectory(Path.Join(_tempDir, "data")).FullName;
+        var dataMode = File.GetUnixFileMode(data);
+        await using var service = new WatchFolderService(data);
+        var processed = new TaskCompletionSource<WatchFolderHistoryItem>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var shown = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.FileProcessed += (_, item) => processed.TrySetResult(item);
+        service.StateChanged += (_, _) =>
+        {
+            // ReSharper disable once AccessToDisposedClosure -- the subscriber only runs while the service is alive.
+            if (service.History.Count > 0)
+                shown.TrySetResult();
+        };
+        try
+        {
+            File.SetUnixFileMode(path, UnixFileMode.None);
+            // Files can still be written here, but the folder cannot be opened to sync it.
+            File.SetUnixFileMode(data, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            service.Start(CreateOptions(folder, Path.Join(_tempDir, "out")), TranscribeAsync);
+
+            var item = await processed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await shown.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.False(item.Success);
+            Assert.Equal("a-locked.wav", item.FileName);
+            Assert.Equal(item.Id, Assert.Single(service.History).Id);
+        }
+        finally
+        {
+            File.SetUnixFileMode(data, dataMode);
             File.SetUnixFileMode(path, mode);
         }
     }

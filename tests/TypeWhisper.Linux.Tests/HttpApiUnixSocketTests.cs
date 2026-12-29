@@ -2071,6 +2071,28 @@ public sealed class HttpApiUnixSocketTests
             Assert.Equal("provider_unavailable", json.RootElement.GetProperty("reason").GetString());
     }
 
+    [Fact]
+    public async Task ShutdownLetsAResponseThatIsBeingWrittenFinish()
+    {
+        // Larger than the socket and Kestrel buffers, so the write waits for the client to read.
+        var term = new string('a', 16 * 1024 * 1024);
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.GetEnabledTerms()).Returns([term]);
+        using var fixture = new ApiFixture(dictionary: dictionary.Object);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var response = await client.GetAsync("/v1/dictionary/terms", HttpCompletionOption.ResponseHeadersRead);
+
+        var discoveryPath = fixture.DiscoveryPath;
+        var quiesce = fixture.Service.QuiesceAsync(TimeSpan.FromSeconds(5));
+        // Quiesce deletes the discovery file once the requests are cancelled.
+        Assert.True(SpinWait.SpinUntil(() => !File.Exists(discoveryPath), TimeSpan.FromSeconds(5)));
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(term, json.RootElement.GetProperty("terms")[0].GetString());
+        Assert.True(await quiesce);
+    }
+
     private sealed class FailingTranscriptionEngine(Exception failure, TaskCompletionSource? waitForShutdown = null) : ITranscriptionEngineRole
     {
         public int Calls { get; private set; }

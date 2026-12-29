@@ -1510,7 +1510,8 @@ public sealed partial class HttpApiService : IDisposable
             };
 
             ct.ThrowIfCancellationRequested();
-            await WriteResponseAsync(response, apiResponse, allowedOrigin, ct);
+            // Shutdown must not cut off a response that is being written.
+            await WriteResponseAsync(response, apiResponse, allowedOrigin, connectionAborted);
         }
         catch (Exception) when (_serviceLifetimeToken.IsCancellationRequested
             && !connectionAborted.IsCancellationRequested && !response.HasStarted)
