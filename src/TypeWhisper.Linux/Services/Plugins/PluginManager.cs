@@ -529,6 +529,16 @@ public sealed class PluginManager : IDisposable
         RebuildCapabilityIndices();
     }
 
+    // The saved switch can still be off while an explicit Enable is in flight.
+    // Keep IsEnabled limited to completed activations for capability consumers.
+    internal bool IsEnabledOrActivating(string pluginId)
+    {
+        lock (_lock)
+        {
+            return _activatedPlugins.Contains(pluginId) || _activationTasks.ContainsKey(pluginId);
+        }
+    }
+
     // The startup pass and an Enable from Settings share one activation. Claim before activating:
     // GetOrAdd stores a factory's task only once it returns, so a second caller would start another.
     private async Task<bool> ActivateSharedAsync(LoadedPlugin plugin, bool atStartup = false)
