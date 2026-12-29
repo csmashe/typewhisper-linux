@@ -168,6 +168,26 @@ public sealed class AboutSectionViewModelTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedBackupOrRestore_StopsShowingProgressAndAllowsRetry(bool restore)
+    {
+        var sut = CreateViewModel(new FakeProcessRunner());
+        var invalid = Path.Join(_tempDir, "invalid");
+        await File.WriteAllTextAsync(invalid, "not a zip");
+
+        if (restore)
+            await Assert.ThrowsAsync<InvalidDataException>(() => sut.RestoreSettingsBackupAsync(invalid));
+        else
+            await Assert.ThrowsAnyAsync<IOException>(() => sut.CreateSettingsBackupAsync(Path.Join(invalid, "backup.zip")));
+
+        Assert.False(sut.IsBackupBusy);
+        Assert.Equal(Loc.Instance[restore ? "About.RestoreFailed" : "About.BackupFailed"], sut.BackupStatusText);
+        await sut.CreateSettingsBackupAsync(Path.Join(_tempDir, "retry.zip"));
+        Assert.False(sut.IsBackupBusy);
+    }
+
     [Fact]
     public async Task ExportAllData_ReportsTheResultAndReleasesTheCard()
     {
