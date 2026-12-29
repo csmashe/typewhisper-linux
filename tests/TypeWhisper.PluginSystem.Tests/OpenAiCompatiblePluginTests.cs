@@ -156,6 +156,7 @@ public sealed class OpenAiCompatiblePluginTests
         await sut.ActivateAsync(host);
         var role = additional ? Assert.Single(sut.AdditionalTranscriptionEngines) : sut;
         Assert.Equal(mode == "batch", role.SupportsTranslation);
+        Assert.Equal(mode == "batch", role.SupportsHostSplitting);
         if (mode == "realtime")
         {
             var error = await Assert.ThrowsAsync<PluginRequestException>(() => role.TranscribeAsync([], "de", true, null, CancellationToken.None));
@@ -1040,7 +1041,8 @@ public sealed class OpenAiCompatiblePluginTests
     // [::ffff:127.0.0.2] reaches this computer but, like a LAN address, isn't a loopback URL, so the key is withheld.
     [Theory]
     [MemberData(nameof(Rejections))]
-    public async Task RejectedRequest_BlamesTheKeyOnlyWhenItWasSent(string request, bool profile, int status, bool withheld)
+    public async Task RejectedRequest_BlamesTheKeyOnlyWhenItWasSent(
+        string request, bool profile, int status, bool withheld, string? key)
     {
         using var server = new System.Net.Sockets.TcpListener(IPAddress.Parse("127.0.0.2"), 0);
         server.Start();
@@ -1054,7 +1056,7 @@ public sealed class OpenAiCompatiblePluginTests
             while (await reader.ReadLineAsync() is { Length: > 0 } header)
                 keySeen |= header.Contains("saved-key", StringComparison.Ordinal);
             await stream.WriteAsync(Encoding.ASCII.GetBytes(
-                $"HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+                $"HTTP/1.1 {status} Refused saved-key\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
             // Closing with an unread request body would reset the connection before the client sees the status.
             await reader.ReadToEndAsync();
         });
@@ -1069,7 +1071,6 @@ public sealed class OpenAiCompatiblePluginTests
                 new() { Id = "openai-compatible-lan", Name = "LAN", BaseUrl = baseUrl, TextApi = textApi,
                     TranscriptionMode = mode, SelectedModelId = "m1", SelectedLlmModelId = "m1" },
             });
-            host.Secrets["api-key.openai-compatible-lan"] = "saved-key";
         }
         else
         {
@@ -1077,14 +1078,15 @@ public sealed class OpenAiCompatiblePluginTests
             host.SetSetting("selectedModel", "m1");
             host.SetSetting("textApi", textApi);
             host.SetSetting("transcriptionMode", mode);
-            host.Secrets["api-key"] = "saved-key";
         }
+        if (key is not null)
+            host.Secrets[profile ? "api-key.openai-compatible-lan" : "api-key"] = key;
         using var sut = new OpenAiCompatiblePlugin();
         await sut.ActivateAsync(host);
         var llm = profile ? Assert.Single(sut.AdditionalLlmProviders) : sut;
         var stt = profile ? Assert.Single(sut.AdditionalTranscriptionEngines) : sut;
 
-        var error = await Assert.ThrowsAnyAsync<Exception>(() => request switch
+        var failure = await Assert.ThrowsAsync<PluginRequestException>(() => request switch
         {
             "batch" or "realtime-recorded" => stt.TranscribeAsync([], null, false, null, CancellationToken.None),
             "realtime-live" => stt.StartStreamingAsync(null, CancellationToken.None),
@@ -1092,29 +1094,56 @@ public sealed class OpenAiCompatiblePluginTests
         });
         await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
 
-        Assert.Equal(!withheld, keySeen);
+        Assert.Equal(!withheld && !string.IsNullOrWhiteSpace(key), keySeen);
+        Assert.Equal(status, failure.HttpStatusCode);
+        Assert.DoesNotContain("saved-key", failure.ToString());
+        Assert.DoesNotContain("status code '101'", failure.ToString());
         if (withheld)
         {
-            Assert.Equal(host.Localization.GetString("Settings.ApiKeyWithheldRejected"), error.Message);
-            var failure = Assert.IsType<PluginRequestException>(error);
-            Assert.Equal(status, failure.HttpStatusCode);
+            Assert.Equal(host.Localization.GetString("Settings.ApiKeyWithheldRejected"), failure.Message);
             Assert.Equal(status == 401 ? PluginRequestFailureKind.Authentication : PluginRequestFailureKind.Permission,
                 failure.FailureKind);
         }
         else if (mode == "realtime")
-            Assert.Contains($"'{status}'", error.Message);
+        {
+            var (kind, reason) = status switch
+            {
+                400 => (PluginRequestFailureKind.InvalidRequest, "API error 400"),
+                401 when string.IsNullOrWhiteSpace(key) => (PluginRequestFailureKind.Authentication, "No API key"),
+                401 => (PluginRequestFailureKind.Authentication, "Invalid API key"),
+                403 => (PluginRequestFailureKind.Permission, "forbidden"),
+                404 => (PluginRequestFailureKind.InvalidRequest, "not found"),
+                408 => (PluginRequestFailureKind.Timeout, "timed out"),
+                413 => (PluginRequestFailureKind.RequestTooLarge, "too large"),
+                429 => (PluginRequestFailureKind.RateLimit, "Rate limit reached"),
+                500 => (PluginRequestFailureKind.ServerError, "API error 500"),
+                503 => (PluginRequestFailureKind.ServerError, "service unavailable"),
+                _ => throw new ArgumentOutOfRangeException(nameof(status)),
+            };
+            Assert.Equal(kind, failure.FailureKind);
+            Assert.Contains(reason, failure.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(status is 408 or 429 or 500 or 503, failure.IsTransient);
+        }
         else
-            Assert.StartsWith(status == 401 ? "Invalid API key" : "API error 403", error.Message);
+            Assert.StartsWith(status == 401 ? "Invalid API key" : "API error 403", failure.Message);
     }
 
-    public static TheoryData<string, bool, int, bool> Rejections()
+    public static TheoryData<string, bool, int, bool, string?> Rejections()
     {
-        var data = new TheoryData<string, bool, int, bool>();
+        var data = new TheoryData<string, bool, int, bool, string?>();
         foreach (var request in new[] { "batch", "realtime-live", "realtime-recorded", "chat", "chat-streaming", "responses" })
             foreach (var profile in new[] { false, true })
                 foreach (var status in new[] { 401, 403 })
                     foreach (var withheld in new[] { true, false })
-                        data.Add(request, profile, status, withheld);
+                        data.Add(request, profile, status, withheld, "saved-key");
+        foreach (var request in new[] { "realtime-live", "realtime-recorded" })
+            foreach (var profile in new[] { false, true })
+            {
+                foreach (var status in new[] { 400, 404, 408, 413, 429, 500, 503 })
+                    data.Add(request, profile, status, false, "saved-key");
+                data.Add(request, profile, 401, false, null);
+                data.Add(request, profile, 401, false, "  ");
+            }
         return data;
     }
 
