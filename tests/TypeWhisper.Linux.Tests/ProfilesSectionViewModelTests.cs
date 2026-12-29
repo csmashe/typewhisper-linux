@@ -1,3 +1,4 @@
+using System.Reflection;
 using Moq;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
@@ -846,6 +847,99 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void SelectingAProfileWithARetiredModelShowsAndSavesTheCurrentModel()
+    {
+        var service = CreateProfileService();
+        using var pluginManager = CreatePluginManager();
+        PluginManagerTestAccess.SetTranscriptionEngines(pluginManager, [new RenamedModelEngine()]);
+        var sut = new ProfilesSectionViewModel(
+            service,
+            CreateActiveWindowService().Object,
+            pluginManager,
+            new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")),
+            _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(),
+            new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(),
+            _uiOperations
+        );
+        var profile = new Profile
+        {
+            Id = "renamed",
+            Name = "Renamed",
+            ProcessNames = ["firefox"],
+            TranscriptionModelOverride = "plugin:test.renamed:model-v1",
+        };
+        service.AddProfile(profile);
+
+        sut.SelectedProfile = profile;
+
+        Assert.Equal("plugin:test.renamed:model-v2", sut.EditModelId);
+        sut.SaveProfileCommand.Execute(null);
+        Assert.Equal(
+            "plugin:test.renamed:model-v2",
+            service.Profiles.Single(saved => saved.Id == "renamed").TranscriptionModelOverride
+        );
+    }
+
+    [Fact]
+    public void ARetiredModelSurvivesTheCatalogArrivingAfterTheProfileWasSelected()
+    {
+        var service = CreateProfileService();
+        using var pluginManager = CreatePluginManager();
+        var sut = new ProfilesSectionViewModel(
+            service,
+            CreateActiveWindowService().Object,
+            pluginManager,
+            new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")),
+            _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(),
+            new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(),
+            _uiOperations
+        );
+        var profile = new Profile
+        {
+            Id = "renamed",
+            Name = "Renamed",
+            ProcessNames = ["firefox"],
+            TranscriptionModelOverride = "plugin:test.renamed:model-v1",
+        };
+        service.AddProfile(profile);
+        sut.SelectedProfile = profile;
+
+        PluginManagerTestAccess.SetTranscriptionEngines(pluginManager, [new RenamedModelEngine()]);
+        typeof(ProfilesSectionViewModel)
+            .GetMethod("RefreshModelOptions", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(sut, null);
+
+        Assert.Equal("plugin:test.renamed:model-v2", sut.EditModelId);
+        sut.SaveProfileCommand.Execute(null);
+        Assert.Equal(
+            "plugin:test.renamed:model-v2",
+            service.Profiles.Single(saved => saved.Id == "renamed").TranscriptionModelOverride
+        );
+    }
+
+    private sealed class RenamedModelEngine : ITranscriptionEngineRole
+    {
+        public string PluginId => "test.renamed";
+        public string ProviderId => "renamed";
+        public string ProviderDisplayName => "Renamed";
+        public bool IsConfigured => true;
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels =>
+            [new("model-v2", "Model v2") { FormerIds = ["model-v1"] }];
+        public string SelectedModelId => "model-v2";
+        public bool SupportsTranslation => false;
+
+        public void SelectModel(string modelId) { }
+
+        public Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct) =>
+            Task.FromResult(new PluginTranscriptionResult("", "en", 0));
+    }
+
+    [Fact]
     public void SaveProfile_PersistsConfiguredOverrides()
     {
         var service = CreateProfileService();
@@ -903,6 +997,51 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
         Assert.Equal(CleanupLevel.Light, profile.CleanupLevelOverride);
         Assert.False(profile.DeveloperFormattingOverride);
         Assert.Equal(ProfileAutoEnterMode.Always, profile.AutoEnterMode);
+    }
+
+    [Fact]
+    public void SaveProfile_PersistsTheTargetApp_AndRefusesAPath()
+    {
+        var service = CreateProfileService();
+        var activeWindow = CreateActiveWindowService();
+        using var pluginManager = CreatePluginManager();
+        var promptActions = new PromptActionService(Path.Join(_tempDir, "prompt-actions.json"));
+        var sut = new ProfilesSectionViewModel(
+            service,
+            activeWindow.Object,
+            pluginManager,
+            promptActions,
+            _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(),
+            new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(),
+            _uiOperations
+        );
+        sut.AddProfileCommand.Execute(null);
+        Assert.False(sut.HasTargetApp);
+
+        sut.EditTargetApp = "/usr/bin/discord";
+        sut.EditTargetAppSubmitWithoutFieldCheck = true;
+        Assert.True(sut.IsTargetAppInvalid);
+        sut.SaveProfileCommand.Execute(null);
+        Assert.Null(Assert.Single(service.Profiles).TargetAppProcessName);
+
+        sut.EditTargetApp = " discord ";
+        Assert.False(sut.IsTargetAppInvalid);
+        sut.SaveProfileCommand.Execute(null);
+        var saved = Assert.Single(service.Profiles);
+        Assert.Equal("discord", saved.TargetAppProcessName);
+        Assert.True(saved.TargetAppSubmitWithoutFieldCheck);
+
+        // Clearing the app drops its Enter opt-in too, so the profile goes back to inserting where you dictate.
+        sut.EditTargetApp = "";
+        sut.SaveProfileCommand.Execute(null);
+        saved = Assert.Single(service.Profiles);
+        Assert.Null(saved.TargetAppProcessName);
+        Assert.False(saved.TargetAppSubmitWithoutFieldCheck);
+
+        sut.SelectedProfile = null;
+        Assert.Equal("", sut.EditTargetApp);
     }
 
     [Fact]

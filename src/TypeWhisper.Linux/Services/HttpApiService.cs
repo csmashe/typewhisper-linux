@@ -17,6 +17,7 @@ using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Ipc;
 using TypeWhisper.Linux.Services.Localization;
@@ -233,6 +234,7 @@ public sealed partial class HttpApiService : IDisposable
     private readonly IDictionaryService _dictionary;
     private readonly ApiDiscoveryFile _discoveryFile;
     private readonly IHistoryService _history;
+    private readonly HistorySearchService? _historySearch;
     private readonly ModelManagerService _models;
     private readonly IPostProcessingPipeline _pipeline;
     private readonly IProfileService _profiles;
@@ -286,6 +288,7 @@ public sealed partial class HttpApiService : IDisposable
         ApiDiscoveryFile discoveryFile,
         IActiveWindowService activeWindow,
         BrowserExtensionContextStore browserContext,
+        HistorySearchService? historySearch = null,
         string? secretProtectionKeyFilePath = null
     )
         : this(
@@ -309,7 +312,8 @@ public sealed partial class HttpApiService : IDisposable
             null,
             null,
             activeWindow,
-            browserContext
+            browserContext,
+            historySearch
         )
     {
     }
@@ -335,10 +339,12 @@ public sealed partial class HttpApiService : IDisposable
         string? apiSocketPath,
         Func<Socket, bool>? validateUnixPeer,
         IActiveWindowService? activeWindow = null,
-        BrowserExtensionContextStore? browserContext = null
+        BrowserExtensionContextStore? browserContext = null,
+        HistorySearchService? historySearch = null
     )
     {
         _activeWindow = activeWindow;
+        _historySearch = historySearch;
         _browserContext = browserContext;
         _models = models;
         _settings = settings;
@@ -1605,6 +1611,7 @@ public sealed partial class HttpApiService : IDisposable
 
     private (int, string) HandleModels()
     {
+        var selectedModelId = _models.ResolveCurrentModelId(_settings.Current.SelectedModelId);
         var models = _models.PluginManager.TranscriptionEngines.SelectMany(engine =>
             engine.TranscriptionModels.Select(model =>
             {
@@ -1620,7 +1627,7 @@ public sealed partial class HttpApiService : IDisposable
                     // Null when the engine declares translation only engine-wide (see /v1/status).
                     supportsTranslation = model.SupportsTranslation,
                     downloaded = _models.IsDownloaded(id),
-                    selected = _settings.Current.SelectedModelId == id,
+                    selected = selectedModelId == id,
                     active = _models.ActiveModelId == id,
                     status = _models.IsDownloaded(id) ? "ready"
                         : engine.SupportsModelDownload ? "not_downloaded"
@@ -1774,7 +1781,7 @@ public sealed partial class HttpApiService : IDisposable
         }
 
         var id = ResolveRequestedModelId(engine, model)!;
-        if (_settings.Current.SelectedModelId == id)
+        if (_models.ResolveCurrentModelId(_settings.Current.SelectedModelId) == id)
         {
             return (409, Serialize(new { error = "The selected model cannot be deleted" }));
         }
@@ -2621,7 +2628,7 @@ public sealed partial class HttpApiService : IDisposable
             ? parsedOffset
             : 0;
 
-        var (matches, fileProblem) = _history.SearchWithStatus(query);
+        var (matches, fileProblem) = _history.SearchWithStatus(_historySearch is null ? query : "");
         if (fileProblem is { IsUnreadable: true })
         {
             return (503, Serialize(new { error = "The History file could not be read" }));
@@ -2629,7 +2636,10 @@ public sealed partial class HttpApiService : IDisposable
 
         // Failed records exist so the History UI can offer a retry; they carry no usable text, so
         // the API sees only successes — the same rule the exports and TotalRecords follow.
-        var records = matches
+        // A search lists ranked full-text matches first; see HistorySearchService. Offset paging over a search is
+        // best-effort: the ranking shifts while the index catches up, even with History unchanged, so pages can
+        // repeat or skip an entry.
+        var records = (string.IsNullOrWhiteSpace(query) ? matches : _historySearch?.Search(matches, query) ?? matches)
             .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
             .ToArray();
 
@@ -3238,14 +3248,14 @@ public sealed partial class HttpApiService : IDisposable
         );
     }
 
-    private string? ResolveRequestedModelId(string? requestedEngine, string? requestedModel)
+    internal string? ResolveRequestedModelId(string? requestedEngine, string? requestedModel)
     {
         if (
             !string.IsNullOrWhiteSpace(requestedModel)
             && ModelManagerService.IsPluginModel(requestedModel)
         )
         {
-            return requestedModel;
+            return _models.ResolveCurrentModelId(requestedModel);
         }
 
         if (!string.IsNullOrWhiteSpace(requestedEngine))
@@ -3270,10 +3280,11 @@ public sealed partial class HttpApiService : IDisposable
             var model = string.IsNullOrWhiteSpace(requestedModel)
                 ? engine.SelectedModelId ?? (engine.TranscriptionModels.Count > 0 ? engine.TranscriptionModels[0] : null)?.Id
                 : requestedModel;
-            if (
-                string.IsNullOrWhiteSpace(model)
-                || engine.TranscriptionModels.All(candidate => candidate.Id != model)
-            )
+            // A retired ID resolves to its current model.
+            var current = string.IsNullOrWhiteSpace(model)
+                ? null
+                : ModelManagerService.FindTranscriptionModel(engine.TranscriptionModels, model);
+            if (current is null)
             {
                 throw new HttpApiRequestException(
                     404,
@@ -3281,22 +3292,19 @@ public sealed partial class HttpApiService : IDisposable
                 );
             }
 
-            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), model);
+            return ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), current.Id);
         }
 
         if (string.IsNullOrWhiteSpace(requestedModel))
         {
-            return _settings.Current.SelectedModelId;
+            return _models.ResolveCurrentModelId(_settings.Current.SelectedModelId);
         }
 
         // A bare model id is no longer globally unique: multiple engines/profiles
         // can advertise the same id. Don't silently route to the first match —
         // require the caller to disambiguate with an explicit engine.
-        var matches = _models
-            .PluginManager.TranscriptionEngines.Where(candidate =>
-                candidate.TranscriptionModels.Any(model => model.Id == requestedModel)
-            )
-            .ToList();
+        var matches = ModelManagerService.FindTranscriptionModels(_models.PluginManager.TranscriptionEngines, requestedModel);
+
         return matches.Count switch
         {
             0 => throw new HttpApiRequestException(404, $"Unknown model: {requestedModel}"),
@@ -3305,7 +3313,7 @@ public sealed partial class HttpApiService : IDisposable
                 $"Ambiguous model '{requestedModel}': provided by multiple engines. "
                     + "Specify the engine explicitly or use the full plugin-qualified model id."
             ),
-            _ => ModelManagerService.GetPluginModelId(matches[0].GetTranscriptionSelectionId(), requestedModel),
+            _ => ModelManagerService.GetPluginModelId(matches[0].Engine.GetTranscriptionSelectionId(), matches[0].Model.Id),
         };
     }
 
@@ -3375,7 +3383,9 @@ public sealed partial class HttpApiService : IDisposable
 
     // The model's declaration wins, so an unconfigured engine reports that, not a refusal.
     private static bool CanTranslate(ITranscriptionEngineRole plugin) =>
-        plugin.TranscriptionModels.FirstOrDefault(model => model.Id == plugin.SelectedModelId)?.SupportsTranslation
+        (plugin.SelectedModelId is { } selected
+            ? ModelManagerService.FindTranscriptionModel(plugin.TranscriptionModels, selected)
+            : null)?.SupportsTranslation
         ?? plugin.SupportsTranslation;
 
     private static string Serialize<T>(T value)

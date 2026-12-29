@@ -12,7 +12,7 @@ namespace TypeWhisper.PluginSystem.Tests;
 
 /// <summary>
 ///     Runs only when <c>TYPEWHISPER_SHERPA_LIVE_DIR</c> names a scratch plugin asset directory.
-///     Both tests fetch the pinned Parakeet Ultra files (~670 MB) into it if missing. The recording
+///     Both tests fetch the pinned Parakeet Ultra files (~900 MB) into it if missing. The recording
 ///     test also needs <c>TYPEWHISPER_SHERPA_PLUGIN_DIR</c> (the staged Plugins directory, loaded
 ///     through the host's loader as in the app), <c>TYPEWHISPER_SHERPA_RECORDINGS</c> (a directory
 ///     of 16 kHz mono WAV files) and <c>TYPEWHISPER_CTC_MODEL_DIR</c> (a prepared CTC model). It

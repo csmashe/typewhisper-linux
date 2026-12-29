@@ -51,7 +51,9 @@ public sealed record TextInsertionRequest(
     string? TargetWindowTitle = null,
     bool AutoEnter = false,
     TextInsertionStrategy Strategy = TextInsertionStrategy.Auto,
-    LockedFocusTarget? LockedFocusTarget = null
+    LockedFocusTarget? LockedFocusTarget = null,
+    // Rechecked right before the keystrokes, before each paste retry and before Enter.
+    Func<Task<bool>>? TargetStillFocused = null
 );
 
 /// <summary>
@@ -336,10 +338,13 @@ public sealed class TextInsertionService
 
         try
         {
-            // The caller verified focus before queueing. Without a window id to re-activate, focus
-            // may have moved to another window while this waited, so only copy the text.
+            // The caller verified focus before queueing. With neither a window id to re-activate nor a focus
+            // check before the keystrokes, focus may have moved while this waited, so only copy the text.
             // ReSharper disable once InvertIf -- inverting would duplicate the single insertion call below.
-            if (queued && string.IsNullOrEmpty(request.TargetWindowId) && (request.AutoPaste || request.AutoEnter))
+            if (queued
+                && string.IsNullOrEmpty(request.TargetWindowId)
+                && request.TargetStillFocused is null
+                && (request.AutoPaste || request.AutoEnter))
             {
                 LogInsertionFallback("Auto paste fell back to clipboard: the insertion waited for another and its target cannot be re-activated.");
                 request = request with { AutoPaste = false, AutoEnter = false };
@@ -377,7 +382,9 @@ public sealed class TextInsertionService
 
         if (string.IsNullOrEmpty(text))
         {
-            return autoEnter ? await SendEnterOnlyAsync(targetWindowId, request.LockedFocusTarget) : InsertionResult.NoText;
+            return autoEnter
+                ? await SendEnterOnlyAsync(targetWindowId, request.LockedFocusTarget, request.TargetStillFocused)
+                : InsertionResult.NoText;
         }
 
         if (strategy is TextInsertionStrategy.CopyOnly)
@@ -432,7 +439,8 @@ public sealed class TextInsertionService
                 targetWindowId,
                 autoEnter,
                 request.LockedFocusTarget,
-                unicodeBackendsOnly
+                unicodeBackendsOnly,
+                request.TargetStillFocused
             );
             if (
                 strategy is TextInsertionStrategy.DirectTyping
@@ -580,6 +588,14 @@ public sealed class TextInsertionService
                 : InsertionResult.CopiedToClipboard;
         }
 
+        // A target the user left keeps the dictation on the clipboard, multiline terminal text included.
+        if (!await IsStillTargetedAsync(request.TargetStillFocused))
+        {
+            LastFailureReason = InsertionFailureReason.FocusFailed;
+            LogInsertionFallback($"Auto paste fell back to clipboard: focus left the target before {pasteShortcut}.");
+            return InsertionResult.CopiedToClipboard;
+        }
+
         if (s_pasteDiagEnabled)
         {
             var focusKnown = _pasteConfirmation?.HasFocusedElement;
@@ -598,13 +614,19 @@ public sealed class TextInsertionService
         var watchHandedOff = false;
         try
         {
-            if (!await TrySendPasteAsync(targetIsTerminal))
+            if (!await TrySendPasteAsync(targetIsTerminal, request.TargetStillFocused))
             {
-                // Prefer the platform's diagnostic (e.g. "compositor unsupported")
-                // over the generic retries-exhausted reason.
-                if (LastFailureReason == InsertionFailureReason.None)
+                // ReSharper disable once SwitchStatementMissingSomeEnumCasesNoDefault -- a platform's specific reason stays as it is.
+                switch (LastFailureReason)
                 {
-                    LastFailureReason = InsertionFailureReason.PasteRetriesExhausted;
+                    case InsertionFailureReason.FocusFailed:
+                        LogInsertionFallback($"Auto paste fell back to clipboard: focus left the target before a {pasteShortcut} retry.");
+                        return InsertionResult.CopiedToClipboard;
+                    // Prefer the platform's diagnostic (e.g. "compositor unsupported")
+                    // over the generic retries-exhausted reason.
+                    case InsertionFailureReason.None:
+                        LastFailureReason = InsertionFailureReason.PasteRetriesExhausted;
+                        break;
                 }
 
                 LogInsertionFallback(
@@ -631,7 +653,11 @@ public sealed class TextInsertionService
                     $"enter gate: {(deliveryConfirmed.Value ? "confirmed" : "floor")} after {stopwatch?.ElapsedMilliseconds ?? 0} ms"
                 );
 
-                if (!await _platform.SendEnterAsync())
+                if (!await IsStillTargetedAsync(request.TargetStillFocused))
+                {
+                    LogInsertionFallback($"Auto paste sent {pasteShortcut}, but Enter was skipped: focus left the target.");
+                }
+                else if (!await _platform.SendEnterAsync())
                 {
                     LogInsertionFallback(
                         $"Auto paste sent {pasteShortcut}, but Enter could not be sent."
@@ -830,6 +856,11 @@ public sealed class TextInsertionService
 
         await _platform.SetClipboardTextAsync(previousClipboard!);
         return string.Equals(afterCopy, sentinel, StringComparison.Ordinal) ? "" : afterCopy;
+    }
+
+    private static async Task<bool> IsStillTargetedAsync(Func<Task<bool>>? targetStillFocused)
+    {
+        return targetStillFocused is null || await targetStillFocused();
     }
 
     private async Task<bool> FocusTargetWindowAsync(string? targetWindowId)
@@ -1146,10 +1177,20 @@ public sealed class TextInsertionService
         return confirmed;
     }
 
-    private async Task<bool> TrySendPasteAsync(bool useTerminalShortcut)
+    private async Task<bool> TrySendPasteAsync(bool useTerminalShortcut, Func<Task<bool>>? targetStillFocused)
     {
         for (var attempt = 1; attempt <= PasteAttemptCount; attempt++)
         {
+            if (attempt > 1)
+            {
+                await _platform.DelayAsync(s_pasteRetryDelay);
+                if (!await IsStillTargetedAsync(targetStillFocused))
+                {
+                    LastFailureReason = InsertionFailureReason.FocusFailed;
+                    return false;
+                }
+            }
+
             if (await _platform.SendPasteAsync(useTerminalShortcut))
             {
                 return true;
@@ -1162,29 +1203,26 @@ public sealed class TextInsertionService
             var platformReason = _platform.LastFailureReason;
             if (
                 platformReason
-                is InsertionFailureReason.WtypeCompositorUnsupported
+                is not (InsertionFailureReason.WtypeCompositorUnsupported
                 or InsertionFailureReason.YdotoolSocketUnreachable
                 or InsertionFailureReason.NoWaylandTypingTool
                 or InsertionFailureReason.WtypeXWaylandTarget
-                or InsertionFailureReason.WtypeGtk3PasteTarget
+                or InsertionFailureReason.WtypeGtk3PasteTarget)
             )
             {
-                // First-failing structural reason within this request wins — a later,
-                // more generic reason from this fallback's own chain walk must not
-                // downgrade an earlier specific one (e.g. "ydotool socket unreachable"
-                // is a more useful hint than the generic "no typing tool").
-                if (LastFailureReason == InsertionFailureReason.None)
-                {
-                    LastFailureReason = platformReason;
-                }
-
-                return false;
+                continue;
             }
 
-            if (attempt < PasteAttemptCount)
+            // First-failing structural reason within this request wins — a later,
+            // more generic reason from this fallback's own chain walk must not
+            // downgrade an earlier specific one (e.g. "ydotool socket unreachable"
+            // is a more useful hint than the generic "no typing tool").
+            if (LastFailureReason == InsertionFailureReason.None)
             {
-                await _platform.DelayAsync(s_pasteRetryDelay);
+                LastFailureReason = platformReason;
             }
+
+            return false;
         }
 
         return false;
@@ -1195,7 +1233,8 @@ public sealed class TextInsertionService
         string? targetWindowId,
         bool autoEnter,
         LockedFocusTarget? lockedTarget,
-        bool unicodeBackendsOnly = false
+        bool unicodeBackendsOnly = false,
+        Func<Task<bool>>? targetStillFocused = null
     )
     {
         if (!await FocusTargetWindowAsync(targetWindowId))
@@ -1221,6 +1260,20 @@ public sealed class TextInsertionService
                 : InsertionResult.Failed;
         }
 
+        if (!await IsStillTargetedAsync(targetStillFocused))
+        {
+            LastFailureReason = InsertionFailureReason.FocusFailed;
+            LogInsertionFallback("Direct typing fell back to clipboard: focus left the target.");
+            if (!_platform.IsClipboardSetAvailable)
+            {
+                return InsertionResult.MissingClipboardTool;
+            }
+
+            return await _platform.SetClipboardTextAsync(text)
+                ? InsertionResult.CopiedToClipboard
+                : InsertionResult.Failed;
+        }
+
         if (!await _platform.TypeTextAsync(text, unicodeBackendsOnly))
         {
             if (_platform.LastFailureReason != InsertionFailureReason.None)
@@ -1233,7 +1286,16 @@ public sealed class TextInsertionService
             return InsertionResult.Failed;
         }
 
-        if (autoEnter && !await _platform.SendEnterAsync())
+        if (!autoEnter)
+        {
+            return InsertionResult.Typed;
+        }
+
+        if (!await IsStillTargetedAsync(targetStillFocused))
+        {
+            LogInsertionFallback("Direct typing succeeded, but Enter was skipped: focus left the target.");
+        }
+        else if (!await _platform.SendEnterAsync())
         {
             LogInsertionFallback("Direct typing succeeded, but Enter could not be sent.");
         }
@@ -1243,7 +1305,8 @@ public sealed class TextInsertionService
 
     private async Task<InsertionResult> SendEnterOnlyAsync(
         string? targetWindowId,
-        LockedFocusTarget? lockedTarget
+        LockedFocusTarget? lockedTarget,
+        Func<Task<bool>>? targetStillFocused
     )
     {
         if (!_platform.IsPasteAvailable)
@@ -1259,9 +1322,15 @@ public sealed class TextInsertionService
 
         if (lockedTarget is null || await RestoreLockedFocusAsync(lockedTarget, targetWindowId) is not false)
         {
-            return await _platform.SendEnterAsync()
-                ? InsertionResult.ActionHandled
-                : InsertionResult.ActionFailed;
+            if (await IsStillTargetedAsync(targetStillFocused))
+            {
+                return await _platform.SendEnterAsync()
+                    ? InsertionResult.ActionHandled
+                    : InsertionResult.ActionFailed;
+            }
+
+            LogInsertionFallback("Enter command failed: focus left the target.");
+            return InsertionResult.ActionFailed;
         }
 
         LastFailureReason = InsertionFailureReason.LockedFieldUnavailable;

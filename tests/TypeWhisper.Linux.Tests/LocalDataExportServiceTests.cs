@@ -58,6 +58,7 @@ public sealed class LocalDataExportServiceTests : IDisposable
         Write("Plugins/com.example/manifest.json", "plugin");
         Write("Cli/typewhisper-cli", "cli");
         Write("Runtime/api.lock", "runtime");
+        Write("HistorySearch/index.sqlite", "history text");
         Write("ManagedArtifacts/journal.json", "journal");
         Write("secret-protection.key", "key");
         Write("retired-provider-secrets.quarantine.json", "quarantine");
@@ -105,6 +106,7 @@ public sealed class LocalDataExportServiceTests : IDisposable
         Assert.Equal("data-export", (string?)manifest["kind"]);
         Assert.Contains("recordings", manifest["included"]!.AsArray().Select(node => (string?)node));
         Assert.Contains("secrets", manifest["excluded"]!.AsArray().Select(node => (string?)node));
+        Assert.Contains("searchIndex", manifest["excluded"]!.AsArray().Select(node => (string?)node));
         Assert.Contains("training/", entries["README.txt"]);
 
         Assert.Equal(

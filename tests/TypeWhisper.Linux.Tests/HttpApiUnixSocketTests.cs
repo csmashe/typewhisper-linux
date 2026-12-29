@@ -11,6 +11,7 @@ using Moq;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Localization;
@@ -622,6 +623,78 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(0, engine.UnloadCount);
     }
 
+    [Fact]
+    public async Task ModelLoadWithAFormerModelIdLoadsTheCurrentModel()
+    {
+        var engine = new DownloadableTranscriptionEngine();
+        using var fixture = new ApiFixture(transcriptionEngine: engine);
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var content = new StringContent("""{"engine":"downloadable","model":"other-retired"}""", Encoding.UTF8, "application/json");
+
+        using var response = await client.PostAsync("/v1/models/load", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("other", json.RootElement.GetProperty("model").GetString());
+        Assert.Equal(ModelManagerService.GetPluginModelId(engine.PluginId, "other"), fixture.Models.ActiveModelId);
+    }
+
+    [Theory]
+    [InlineData(null, "other-retired", "plugin:test.downloadable:other")]
+    [InlineData(null, "plugin:test.downloadable:other-retired", "plugin:test.downloadable:other")]
+    [InlineData("downloadable", "other-retired", "plugin:test.downloadable:other")]
+    // A provider that offers the ID now wins over one that lists it as former.
+    [InlineData(null, "shared-id", "plugin:test-shared:shared-id")]
+    public void RequestedFormerModelIdsResolveToTheCurrentModel(string? engine, string model, string expected)
+    {
+        using var fixture = new ApiFixture(
+            transcriptionEngines: [new DownloadableTranscriptionEngine(), new SharedIdTranscriptionEngine()]);
+
+        Assert.Equal(expected, fixture.Service.ResolveRequestedModelId(engine, model));
+    }
+
+    [Fact]
+    public async Task ARetiredGlobalSelectionCountsAsItsCurrentModel()
+    {
+        var engine = new DownloadableTranscriptionEngine();
+        using var fixture = new ApiFixture(transcriptionEngine: engine);
+        fixture.Settings.Object.Update(settings => settings with
+        {
+            SelectedModelId = ModelManagerService.GetPluginModelId(engine.PluginId, "other-retired"),
+        });
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+
+        Assert.Equal(
+            ModelManagerService.GetPluginModelId(engine.PluginId, "other"),
+            fixture.Service.ResolveRequestedModelId(null, null)
+        );
+        using var list = JsonDocument.Parse(await client.GetStringAsync("/v1/models"));
+        Assert.True(list.RootElement.GetProperty("models").EnumerateArray()
+            .Single(model => model.GetProperty("id").GetString() == "other").GetProperty("selected").GetBoolean());
+        using var response = await client.DeleteAsync("/v1/models?engine=downloadable&model=other");
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Equal(0, engine.DeleteCount);
+    }
+
+    private sealed class SharedIdTranscriptionEngine : ITranscriptionEngineRole
+    {
+        public string PluginId => "test-shared";
+        public string ProviderId => "test-shared";
+        public string ProviderDisplayName => "Test shared";
+        public bool IsConfigured => true;
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("shared-id", "Shared")];
+        public string SelectedModelId => "shared-id";
+        public bool SupportsTranslation => false;
+
+        public void SelectModel(string modelId) { }
+
+        public Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct) =>
+            Task.FromResult(new PluginTranscriptionResult("shared", "en", 1));
+    }
+
     [Theory]
     [InlineData("?engine=downloadable&model=test", true, HttpStatusCode.Conflict, "The selected model cannot be deleted")]
     [InlineData("?engine=downloadable&model=other", false, HttpStatusCode.NotFound, "Downloaded model not found")]
@@ -730,7 +803,8 @@ public sealed class HttpApiUnixSocketTests
         public string ProviderId => "downloadable";
         public string ProviderDisplayName => "Downloadable";
         public bool IsConfigured => true;
-        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new("test", "Test"), new("other", "Other")];
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels =>
+            [new("test", "Test"), new("other", "Other") { FormerIds = ["other-retired", "shared-id"] }];
         public string SelectedModelId => "test";
         public bool SupportsTranslation => false;
         public bool SupportsModelDownload => true;
@@ -3250,6 +3324,57 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal("ok", record.GetProperty("id").GetString());
     }
 
+    [Fact]
+    public async Task HistorySearch_ListsRankedMatchesFirstThenPlainMatches()
+    {
+        TranscriptionRecord[] records =
+        [
+            Record("mention", "The report mentions the budget once among many other words about rain and wind."),
+            Record("app", "nothing here", "Budget Planner"),
+            Record("focus", "Budget, budget, budget."),
+        ];
+        var history = new Mock<IHistoryService>();
+        history.SetupGet(service => service.Records).Returns(records);
+        history.Setup(service => service.SearchWithStatus("")).Returns((records, null));
+        var directory = TestPaths.CreateTempDirectory("TypeWhisper.HistorySearchApi");
+        using var index = new HistorySearchIndex(Path.Join(directory, HistorySearchIndex.DirectoryName));
+        index.Upsert([.. records.Select(HistorySearchRecord.From).OfType<HistorySearchRecord>()]);
+        // On, without a pass during the test: the index above is what it searches.
+        var indexer = new HistorySearchIndexer(history.Object, index, (_, _) => { }, startupDelay: TimeSpan.FromHours(1));
+        indexer.Start();
+        try
+        {
+            using var fixture = new ApiFixture(
+                history: history,
+                historySearch: new HistorySearchService(index, indexer, (_, _) => { })
+            );
+            fixture.Start();
+            using var client = fixture.CreateTcpClient(withBearer: true);
+
+            using var response = await client.GetAsync("/v1/history?q=budget");
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(3, json.RootElement.GetProperty("total").GetInt32());
+            Assert.Equal(
+                ["focus", "mention", "app"],
+                json.RootElement.GetProperty("records").EnumerateArray().Select(record => record.GetProperty("id").GetString())
+            );
+        }
+        finally
+        {
+            await indexer.StopAsync();
+            TestPaths.DeleteDirectory(directory);
+        }
+
+        return;
+
+        static TranscriptionRecord Record(string id, string text, string? app = null) => new()
+        {
+            Id = id, Timestamp = DateTime.UtcNow, RawText = text, FinalText = text, AppName = app,
+        };
+    }
+
     private sealed class ApiFixture : IDisposable
     {
         private readonly string? _originalConfigHome =
@@ -3273,7 +3398,8 @@ public sealed class HttpApiUnixSocketTests
             IReadOnlyList<ITranscriptionEngineRole>? transcriptionEngines = null,
             bool vocabularyBoostingEnabled = false,
             IActiveWindowService? activeWindow = null,
-            BrowserExtensionContextStore? browserContext = null
+            BrowserExtensionContextStore? browserContext = null,
+            HistorySearchService? historySearch = null
         )
         {
             Port = GetFreeTcpPort();
@@ -3363,7 +3489,8 @@ public sealed class HttpApiUnixSocketTests
                 SocketPath,
                 validateUnixPeer,
                 activeWindow,
-                browserContext
+                browserContext,
+                historySearch
             );
         }
 
@@ -3384,7 +3511,7 @@ public sealed class HttpApiUnixSocketTests
 
         internal FakeProcessRunner ProcessRunner { get; }
 
-        private Mock<ISettingsService> Settings { get; }
+        internal Mock<ISettingsService> Settings { get; }
 
         internal HttpApiService Service { get; }
 

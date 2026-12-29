@@ -906,7 +906,7 @@ public partial class DictationSectionViewModel : ObservableObject
         try
         {
             await _models.DeleteModelAsync(modelId);
-            if (_settings.Current.SelectedModelId == modelId)
+            if (_models.ResolveCurrentModelId(_settings.Current.SelectedModelId) == modelId)
             {
                 _settings.Update(current => current with { SelectedModelId = null });
             }
@@ -1050,7 +1050,7 @@ public partial class DictationSectionViewModel : ObservableObject
     /// </summary>
     private void SelectSavedModel()
     {
-        var savedId = _settings.Current.SelectedModelId;
+        var savedId = _models.ResolveCurrentModelId(_settings.Current.SelectedModelId);
         foreach (var stale in ModelOptions.Where(option => option.IsUnlisted && option.ModelId != savedId).ToList())
         {
             ModelOptions.Remove(stale);
@@ -1696,7 +1696,8 @@ public partial class DictationSectionViewModel : ObservableObject
 
     partial void OnSelectedModelChanged(DictationModelOption? value)
     {
-        if (value is null || _isShowingSavedModel || _settings.Current.SelectedModelId == value.ModelId)
+        // Showing a model saved under a former ID is not a new choice, so it must not save or load it.
+        if (value is null || _isShowingSavedModel || _models.ResolveCurrentModelId(_settings.Current.SelectedModelId) == value.ModelId)
         {
             RefreshModelState();
             return;
