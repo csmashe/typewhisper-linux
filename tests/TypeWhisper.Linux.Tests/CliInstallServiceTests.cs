@@ -666,6 +666,38 @@ public sealed class CliInstallServiceTests : IDisposable
         Assert.Equal(ExpectedLauncher(installPath), File.ReadAllText(launcherPath));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Install_repairs_only_the_unmodified_launcher_after_profile_migration(bool customized)
+    {
+        var originalHome = Environment.GetEnvironmentVariable("HOME");
+        try
+        {
+            Environment.SetEnvironmentVariable("HOME", _tempDir);
+            var source = Path.Join(_tempDir, "bundle");
+            var launcherDir = Directory.CreateDirectory(Path.Join(_tempDir, ".local", "bin")).FullName;
+            var launcher = Path.Join(launcherDir, "typewhisper-cli");
+            var installDir = Directory.CreateDirectory(Path.Join(_tempDir, ".local", "share", "TypeWhisper", "Cli")).FullName;
+            var installed = Path.Join(installDir, "typewhisper-cli");
+            File.WriteAllText(installed, "apphost-v1");
+            WriteBundle(source, "v2");
+            var script = ExpectedLegacyLauncher(Path.Join(_tempDir, "TypeWhisper", "Cli", "typewhisper-cli"))
+                         + (customized ? "\n# keep my changes" : "");
+            File.WriteAllText(launcher, script);
+            var service = CreateService(source, installDir, launcherDir);
+
+            Assert.False(service.GetState().Installed);
+            Assert.Equal(!customized, service.Install().Installed);
+            Assert.Equal(customized ? script : ExpectedLauncher(installed), File.ReadAllText(launcher));
+            Assert.Equal(customized ? "apphost-v1" : "apphost-v2", File.ReadAllText(installed));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HOME", originalHome);
+        }
+    }
+
     [Fact]
     public void Install_preserves_legacy_lookalike_with_different_exec_target()
     {
