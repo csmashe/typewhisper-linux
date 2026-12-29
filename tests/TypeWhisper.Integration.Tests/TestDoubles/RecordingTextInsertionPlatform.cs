@@ -22,10 +22,10 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
     public bool IsPasteAvailable => true;
     public bool IsKdePlasma => false;
     public bool PrefersDirectTypingForUnknownTarget => true;
-    // Integration tests set it to model a ydotool chain; the UiTests link never does.
-    // ReSharper disable once AutoPropertyCanBeMadeGetOnly.Global
-    public bool CanTypeNonAscii { get; set; } = true;
-    public bool HasAsciiOnlyTypingBackend => !CanTypeNonAscii;
+    // Exercise the real backend selection with an in-memory process runner and clipboard.
+    internal ITextInsertionPlatform? TypingBackend { get; set; }
+    public bool CanTypeNonAscii { get => TypingBackend?.CanTypeNonAscii ?? field; set; } = true;
+    public bool HasAsciiOnlyTypingBackend => TypingBackend?.HasAsciiOnlyTypingBackend ?? !CanTypeNonAscii;
 
     public InsertionFailureReason LastFailureReason
     {
@@ -204,6 +204,9 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
     // With CanTypeNonAscii false this models a ydotool-only chain, which unicode-only typing skips.
     public Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly)
     {
+        if (TypingBackend is { } backend)
+            return backend.TypeTextAsync(text, unicodeBackendsOnly);
+
         if (!unicodeBackendsOnly || CanTypeNonAscii)
         {
             return TypeTextAsync(text);

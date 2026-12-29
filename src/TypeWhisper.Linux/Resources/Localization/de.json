@@ -1521,7 +1521,7 @@
   "TextInsertion.InstallYdotoolFirst": "Zuerst ydotool installieren",
   "TextInsertion.InstallYdotoolFirstHint": "ydotool ist noch nicht installiert. Installieren Sie es über Ihren Paketmanager und kehren Sie dann hierher zurück, um die Ein-Klick-Einrichtung abzuschließen.",
   "TextInsertion.Installed": "Installiert.",
-  "TextInsertion.NonAsciiTypingClipboardFallback": "In die Zwischenablage kopiert. Direkte Eingabe kann diese Zeichen hier nicht eingeben, da ydotool nur mit dem US-Tastaturlayout tippt. Fügen Sie den Text mit Strg+V ein oder stellen Sie diese App auf Auto oder Aus Zwischenablage einfügen um.",
+  "TextInsertion.NonAsciiTypingClipboardFallback": "In die Zwischenablage kopiert. Bei der direkten Eingabe könnten Zeichen fehlen. Fügen Sie den Text manuell ein oder wählen Sie für diese App „Aus Zwischenablage einfügen“.",
   "TextInsertion.NotInstalled": "Nicht installiert.",
   "TextInsertion.PasteToolAvailable": "{0} verfügbar",
   "TextInsertion.RefreshStatus": "Status aktualisieren",

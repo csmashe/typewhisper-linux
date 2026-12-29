@@ -440,8 +440,8 @@ public sealed class TextInsertionService
 
         if (shouldTypeDirectly)
         {
-            // ydotool exits 0 after dropping non-ASCII, so such text never goes to it, even under an
-            // explicit DirectTyping preference; Auto pastes instead if the other backends fail.
+            // Both xdotool and ydotool can drop characters and still exit successfully.
+            // Restrict the entire request before any prefix or line break can be typed.
             var unicodeBackendsOnly = !IsAsciiSafe(text);
             var directResult = await TypeTextAsync(
                 text,
@@ -460,8 +460,8 @@ public sealed class TextInsertionService
                     is not (InsertionFailureReason.FocusFailed or InsertionFailureReason.LockedFieldUnavailable)
             )
             {
-                // Nothing was typed. The platform's reason varies (None when it only skipped ydotool
-                // for this text), so only this service's focus failures opt out. Copy rather than
+                // Nothing was typed. Skipping an ASCII-only backend may report no failure
+                // reason, so only this service's focus failures opt out. Copy rather than
                 // paste, since the user chose typing over a paste shortcut.
                 if (_platform.HasAsciiOnlyTypingBackend)
                 {
@@ -1588,7 +1588,7 @@ internal interface ITextInsertionPlatform
     /// <summary>True when the platform has a typing backend that can type non-ASCII text.</summary>
     bool CanTypeNonAscii => true;
 
-    /// <summary>True when the chain has a backend that unicode-only typing skips (ydotool).</summary>
+    /// <summary>True when the chain has a backend that Unicode-only typing skips.</summary>
     bool HasAsciiOnlyTypingBackend => false;
 
     InsertionFailureReason LastFailureReason { get; }
@@ -1869,7 +1869,10 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     public bool CanTypeNonAscii =>
         !_snapshot.CompositorRejectsWtype && _chain.Contains(InputBackend.Wtype);
 
-    public bool HasAsciiOnlyTypingBackend => _chain.Contains(InputBackend.Ydotool);
+    public bool HasAsciiOnlyTypingBackend => _chain.Exists(IsAsciiOnly);
+
+    private static bool IsAsciiOnly(InputBackend backend) =>
+        backend is InputBackend.Xdotool or InputBackend.Ydotool;
 
     public InsertionFailureReason LastFailureReason { get; private set; } = InsertionFailureReason.None;
 
@@ -2375,7 +2378,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         // paste path is unaffected (pasted multiline text does not submit).
         return WalkChainAsync(
             backend => TypeWithNewlinesAsync(backend, text, throwIfCanceled),
-            unicodeBackendsOnly ? InputBackend.Ydotool : null
+            unicodeBackendsOnly
         );
     }
 
@@ -2568,7 +2571,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
     private async Task<bool> WalkChainAsync(
         Func<InputBackend, Task<bool>> attempt,
-        InputBackend? skip = null,
+        bool unicodeBackendsOnly = false,
         bool preferYdotool = false,
         bool isPasteChord = false
     )
@@ -2596,7 +2599,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                 continue;
             }
 
-            if (backend == skip)
+            if (unicodeBackendsOnly && IsAsciiOnly(backend))
             {
                 skippedBackendForThisText = true;
                 continue;
@@ -2631,8 +2634,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
             }
         }
 
-        // A working backend left out only for this text (ydotool for non-ASCII) is no
-        // setup gap, so neither setup hint applies.
+        // Skipping a working backend for this text does not indicate a setup problem.
         if (!anyAttempted && !skippedBackendForThisText)
         {
             LastFailureReason = skippedWtypeForXWayland
