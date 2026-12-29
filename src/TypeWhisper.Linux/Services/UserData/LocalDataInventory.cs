@@ -36,6 +36,9 @@ public enum LocalDataCategory
     /// <summary>The per-user copy of the command line tool.</summary>
     CommandLineTool,
 
+    /// <summary>The History search index, which TypeWhisper builds again from History.</summary>
+    SearchIndex,
+
     /// <summary>Sockets, locks, restore staging and other files TypeWhisper only uses while running.</summary>
     Internal,
 
@@ -73,6 +76,7 @@ public static class LocalDataInventory
         ["Runtimes"] = LocalDataCategory.Runtimes,
         ["Plugins"] = LocalDataCategory.InstalledPlugins,
         ["Cli"] = LocalDataCategory.CommandLineTool,
+        ["HistorySearch"] = LocalDataCategory.SearchIndex,
         ["Runtime"] = LocalDataCategory.Internal,
         ["ManagedArtifacts"] = LocalDataCategory.Internal,
     };
@@ -115,7 +119,8 @@ public static class LocalDataInventory
     public static bool IsExportedBelow(LocalDataCategory category, IReadOnlyList<string> segments)
     {
         var name = segments[^1];
-        if (segments.Skip(1).Any(segment => segment.StartsWith('.')) || IsTransient(name))
+        if (segments.Skip(1).Any(segment => segment.StartsWith('.')) || IsTransient(name)
+            || (category == LocalDataCategory.Recordings && SessionAudioFileService.IsPendingEntry(name)))
         {
             return false;
         }

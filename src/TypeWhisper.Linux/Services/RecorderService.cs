@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json.Serialization;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Linux.Services.Localization;
 
 namespace TypeWhisper.Linux.Services;
 
@@ -19,6 +20,16 @@ public sealed class RecorderBusyException(string message) : InvalidOperationExce
 
 public sealed record RecorderStopResult(string SessionId, string FilePath, byte[] Wav, TimeSpan Duration);
 public sealed record RecorderSavedEventArgs(RecorderStopResult Result, object? Initiator);
+
+// The local API marks its starts, since a recording another app began needs announcing.
+public enum RecorderStartSource
+{
+    App,
+    Api,
+}
+
+public sealed record RecorderStartedEventArgs(RecorderStartSource Source);
+
 public sealed record RecorderSessionSnapshot(
     string Id,
     string Status,
@@ -35,6 +46,7 @@ public sealed class RecorderService : IDisposable
     private readonly ISettingsService _settings;
     private readonly string _recordingDirectory;
     private readonly TimeProvider _timeProvider;
+    private readonly IProcessRunner? _notifications;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Lock _snapshotLock = new();
     private readonly List<byte[]> _segments = [];
@@ -49,11 +61,12 @@ public sealed class RecorderService : IDisposable
     private long _segmentStarted;
     private TimeSpan _finalizingSegment;
     private bool _whisperMode;
+    private MicrophoneLoss? _microphoneLoss;
     private bool _disposed;
     private bool _closing;
 
-    public RecorderService(AudioRecordingService audio, ISettingsService settings)
-        : this(audio, settings, TypeWhisperEnvironment.AudioPath)
+    public RecorderService(AudioRecordingService audio, ISettingsService settings, IProcessRunner notifications)
+        : this(audio, settings, TypeWhisperEnvironment.AudioPath, notifications: notifications)
     {
     }
 
@@ -61,13 +74,15 @@ public sealed class RecorderService : IDisposable
         AudioRecordingService audio,
         ISettingsService settings,
         string recordingDirectory,
-        TimeProvider? timeProvider = null
+        TimeProvider? timeProvider = null,
+        IProcessRunner? notifications = null
     )
     {
         _audio = audio;
         _settings = settings;
         _recordingDirectory = recordingDirectory;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _notifications = notifications;
     }
 
     public RecorderState State
@@ -92,6 +107,26 @@ public sealed class RecorderService : IDisposable
         }
     }
 
+    /// <summary>Why the paused recording stopped on its own; null after a normal pause.</summary>
+    public string? MicrophoneLostMessage
+    {
+        get
+        {
+            MicrophoneLoss? loss;
+            lock (_snapshotLock)
+            {
+                loss = _state == RecorderState.Paused ? _microphoneLoss : null;
+            }
+
+            return loss is null ? null : Describe(loss);
+        }
+    }
+
+    private static string Describe(MicrophoneLoss loss) =>
+        loss.Replacement is { } replacement
+            ? Loc.Instance.GetString("Recorder.StatusMicrophoneSwitched", replacement)
+            : Loc.Instance["Recorder.StatusMicrophoneLost"];
+
     public bool IsSessionActive => State is RecorderState.Recording or RecorderState.Paused;
 
     public TimeSpan ActiveDuration
@@ -107,13 +142,14 @@ public sealed class RecorderService : IDisposable
 
     public event Action? Changed;
     public event Action<RecorderSavedEventArgs>? RecordingSaved;
+    public event Action<RecorderStartedEventArgs>? RecordingStarted;
     public event EventHandler<float>? LevelChanged
     {
         add => _audio.LevelChanged += value;
         remove => _audio.LevelChanged -= value;
     }
 
-    public async Task<bool> StartAsync()
+    public async Task<bool> StartAsync(RecorderStartSource source = RecorderStartSource.App)
     {
         if (!await _gate.WaitAsync(0).ConfigureAwait(false))
         {
@@ -152,6 +188,7 @@ public sealed class RecorderService : IDisposable
                     _partialFile = new RecorderPartialFile(_audio, _recordingDirectory);
                     _partialFile.BeginSegment(capture);
                     _segments.Clear();
+                    _microphoneLoss = null;
                     _samples = 0;
                     _segmentStarted = _timeProvider.GetTimestamp();
                     if (_sessions.Count == 100)
@@ -174,7 +211,9 @@ public sealed class RecorderService : IDisposable
                 }
             }
 
+            WatchMicrophone(resumedFrom: null);
             NotifyChanged();
+            NotifyStarted(source);
             return true;
         }
         finally
@@ -189,21 +228,82 @@ public sealed class RecorderService : IDisposable
         try
         {
             RequireState(RecorderState.Recording);
-            try
-            {
-                await FinishSegmentAsync(RecorderState.Paused, "paused").ConfigureAwait(false);
-                _partialFile?.EndSegment();
-            }
-            catch
-            {
-                // The segment is missing in memory; a resumable session could later save without it.
-                CompleteSession("failed", error: "Could not save recording");
-                throw;
-            }
+            await PauseWhileHoldingGateAsync().ConfigureAwait(false);
         }
         finally
         {
             _gate.Release();
+        }
+    }
+
+    private async Task PauseWhileHoldingGateAsync()
+    {
+        try
+        {
+            await FinishSegmentAsync(RecorderState.Paused, "paused").ConfigureAwait(false);
+            _partialFile?.EndSegment();
+        }
+        catch
+        {
+            // The segment is missing in memory; a resumable session could later save without it.
+            CompleteSession("failed", error: "Could not save recording");
+            throw;
+        }
+    }
+
+    private void WatchMicrophone(MicrophoneLoss? resumedFrom)
+    {
+        var capture = _capture!;
+        _audio.WatchMicrophone(
+            capture,
+            loss =>
+            {
+                if (loss is not null)
+                {
+                    _ = PauseAfterMicrophoneLossAsync(capture, loss);
+                }
+            },
+            resumedFrom
+        );
+    }
+
+    private async Task PauseAfterMicrophoneLossAsync(
+        AudioRecordingService.AudioCaptureSession capture,
+        MicrophoneLoss loss
+    )
+    {
+        try
+        {
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                lock (_snapshotLock)
+                {
+                    // The user paused or stopped first.
+                    if (_state != RecorderState.Recording || !ReferenceEquals(_capture, capture))
+                    {
+                        return;
+                    }
+
+                    _microphoneLoss = loss;
+                }
+
+                // Before the pause: writing a long segment can take a while.
+                if (_notifications is not null)
+                {
+                    _ = DesktopNotification.SendAsync(_notifications, "TypeWhisper", Describe(loss), "Recorder");
+                }
+
+                await PauseWhileHoldingGateAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Trace.WriteLine($"[Recorder] Pausing after the microphone was lost failed: {ex.Message}");
         }
     }
 
@@ -220,13 +320,17 @@ public sealed class RecorderService : IDisposable
 
             var capture = _audio.TryStartRecording(_whisperMode, _reservation)
                 ?? throw new InvalidOperationException("Could not resume recording.");
+            MicrophoneLoss? resumedFrom;
             lock (_snapshotLock)
             {
                 _capture = capture;
                 _segmentStarted = _timeProvider.GetTimestamp();
+                resumedFrom = _microphoneLoss;
+                _microphoneLoss = null;
             }
 
             _partialFile?.BeginSegment(capture);
+            WatchMicrophone(resumedFrom);
             SetState(RecorderState.Recording, "recording");
         }
         finally
@@ -531,6 +635,28 @@ public sealed class RecorderService : IDisposable
         _sessions[_activeSessionId!] = new RecorderSessionSnapshot(
             _activeSessionId!, status, outputFile, error, DurationLocked().TotalSeconds
         );
+    }
+
+    // The recording runs; an observer that fails must neither report it as failed nor skip the others.
+    private void NotifyStarted(RecorderStartSource source)
+    {
+        if (RecordingStarted is not { } started)
+        {
+            return;
+        }
+
+        var args = new RecorderStartedEventArgs(source);
+        foreach (var handler in started.GetInvocationList().Cast<Action<RecorderStartedEventArgs>>())
+        {
+            try
+            {
+                handler(args);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.WriteLine($"[Recorder] Start observer failed: {ex}");
+            }
+        }
     }
 
     private void NotifyChanged()

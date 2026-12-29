@@ -1,0 +1,16 @@
+{
+  "Settings.ApiKey": "Ключ API",
+  "Settings.ApiKeyDescription": "Создайте ключ на fish.audio в разделе API Keys. Fish Audio списывает оплату за распознавание с вашего баланса API.",
+  "Settings.TranscriptionMode": "Распознавание",
+  "Settings.TranscriptionModeDescription": "«В реальном времени» передаёт диктовку в Transcribe Stream 2, пока вы говорите, и показывает живой предпросмотр; итоговый текст обычно готов через доли секунды после остановки. Записи, файлы и диктовки без предпросмотра отправляются в Transcribe 2 Pro по завершении. «После записи» отправляет каждую запись в Transcribe 2 Pro после остановки и не передаёт поток в Fish Audio.",
+  "Settings.ModeLive": "В реальном времени",
+  "Settings.ModeBatch": "После записи",
+  "Settings.EnterApiKey": "Сначала введите ключ API.",
+  "Settings.ApiKeyValid": "Ключ API действителен.",
+  "Settings.ApiKeyInvalid": "Fish Audio отклонил ключ API.",
+  "Settings.ApiKeyNoSpeechScope": "Этому ключу API запрещено распознавание речи. Выдайте ему область stt:write на fish.audio.",
+  "Settings.CheckFailed": "Не удалось проверить ключ API: {0}",
+  "Settings.NotConfigured": "Сначала настройте ключ API Fish Audio.",
+  "Manifest.Name": "Fish Audio",
+  "Manifest.Description": "Облачное распознавание речи с Fish Audio: Transcribe 2 Pro для записей и файлов, Transcribe Stream 2 для диктовки в реальном времени, 29 языков и термины словаря. Требуется ключ API Fish Audio."
+}

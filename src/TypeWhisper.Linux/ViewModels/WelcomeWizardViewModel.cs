@@ -188,6 +188,7 @@ public partial class WelcomeWizardViewModel : ObservableObject
         _pluginManager.PluginStateChanged += _pluginStateChangedHandler;
         _models.PropertyChanged += _modelStateChangedHandler;
         _audio.LevelChanged += OnAudioLevelChanged;
+        _audio.InputDevicesRecovered += OnInputDevicesRecovered;
 
         LoadIndustryPresets();
         LoadModels();
@@ -326,6 +327,7 @@ public partial class WelcomeWizardViewModel : ObservableObject
         _pluginManager.PluginStateChanged -= _pluginStateChangedHandler;
         _models.PropertyChanged -= _modelStateChangedHandler;
         _audio.LevelChanged -= OnAudioLevelChanged;
+        _audio.InputDevicesRecovered -= OnInputDevicesRecovered;
         try
         {
             _lifetimeCts.Cancel();
@@ -394,7 +396,8 @@ public partial class WelcomeWizardViewModel : ObservableObject
 
     private void LoadModels()
     {
-        var previousSelectedId = _userSelectedModelId ?? _settings.Current.SelectedModelId;
+        var previousSelectedId = _models.ResolveCurrentModelId(
+            _userSelectedModelId ?? _settings.Current.SelectedModelId);
 
         AvailableModels.Clear();
         var localModelIds = new HashSet<string>(StringComparer.Ordinal);
@@ -487,7 +490,7 @@ public partial class WelcomeWizardViewModel : ObservableObject
     private void LoadMics()
     {
         Mics.Clear();
-        foreach (var d in _availableMics ?? AudioRecordingService.GetInputDevices())
+        foreach (var d in _availableMics ?? _audio.ListInputDevices())
         {
             Mics.Add(d);
         }
@@ -496,7 +499,30 @@ public partial class WelcomeWizardViewModel : ObservableObject
             _settings.Current.SelectedMicrophoneDevice,
             _settings.Current.SelectedMicrophoneDeviceId
         );
+
+        if (_audio.IsSoundServiceNotResponding)
+        {
+            MicTestStatus = Loc.Instance[SoundServiceNotRespondingException.MessageKey];
+        }
     }
+
+    private void OnInputDevicesRecovered() =>
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (IsAbandoned)
+            {
+                return;
+            }
+
+            // Recovering can have renumbered the devices; keep the choice by its stable id.
+            var chosenId = SelectedMic?.PersistentId;
+            LoadMics();
+            SelectedMic = Mics.FirstOrDefault(mic => mic.PersistentId == chosenId) ?? SelectedMic;
+            if (!IsMicTestRunning && !_audio.IsSoundServiceNotResponding)
+            {
+                MicTestStatus = Loc.Instance["Wizard.MicTestIdle"];
+            }
+        });
 
     internal void RefreshPluginState()
     {
@@ -1026,6 +1052,10 @@ public partial class WelcomeWizardViewModel : ObservableObject
                 _firstDictationCaptureSession = _audio.TryStartRecording(
                     _settings.Current.WhisperModeEnabled
                 );
+            }
+            catch (SoundServiceNotRespondingException)
+            {
+                // Reported below; the reason would stay on screen after the service has answered.
             }
             catch (Exception ex)
             {

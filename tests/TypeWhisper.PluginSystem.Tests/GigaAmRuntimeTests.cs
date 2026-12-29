@@ -116,6 +116,46 @@ public sealed class GigaAmRuntimeTests
         Assert.Equal("Первая часть. Вторая часть.", transcript);
     }
 
+    [Fact]
+    public void WordsAreTimedByTheirLettersFromTheStartOfTheRecording()
+    {
+        GigaAmPiece[] pieces =
+        [
+            new("Е", 1, 1.04), new("вропа", 1.2, 1.24), new("", 1.5, 1.54), new("—", 1.5, 1.54), new("«", 2, 2.04), new("мир", 2.1, 2.14), new("».", 3.8, 3.84),
+        ];
+
+        // The first letter was lowercased after a mid-sentence cut.
+        var words = GigaAmChunking.Words("европа — «мир».", pieces, 20);
+
+        Assert.Equal([" европа —", " «мир»."], words.Select(word => word.Text));
+        Assert.Equal([21.0, 22.1], words.Select(word => word.StartSeconds), (a, b) => Math.Abs(a - b) < 1e-6);
+        // The closing punctuation came after a pause and does not stretch the word.
+        Assert.Equal([21.24, 22.14], words.Select(word => word.EndSeconds), (a, b) => Math.Abs(a - b) < 1e-6);
+        Assert.Empty(GigaAmChunking.Words("Европа", pieces, 0));
+        Assert.Empty(GigaAmChunking.Words("другое — «мир».", pieces, 0));
+    }
+
+    [Fact]
+    public void LongRecordingsTimeTheirWordsPerChunk()
+    {
+        var samples = new float[30 * SampleRate];
+        using var recognizer = new PieceRecognizer(new GigaAmTranscript("Да. Нет", [new GigaAmPiece("Да", 1, 1.04), new GigaAmPiece(".", 1.1, 1.14), new GigaAmPiece("Нет", 2, 2.04)]));
+
+        var result = GigaAmPlugin.Transcribe(recognizer, samples, CancellationToken.None);
+
+        Assert.Equal("Да. Нет да. Нет", result.Text);
+        Assert.Equal([" Да.", " Нет", " да.", " Нет"], result.TokenTimings.Select(word => word.Text));
+        Assert.Equal(result.Segments[1].Start + 1, result.TokenTimings[2].StartSeconds, 6);
+    }
+
+    private sealed class PieceRecognizer(GigaAmTranscript transcript) : IGigaAmRecognizer
+    {
+        public GigaAmTranscript Transcribe(float[] samples, CancellationToken cancellationToken) => transcript;
+
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "implements IDisposable")]
+        public void Dispose() { }
+    }
+
     private static float[] Tone(int length)
     {
         var samples = new float[length];

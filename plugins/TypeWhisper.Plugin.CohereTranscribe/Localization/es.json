@@ -1,0 +1,5 @@
+{
+  "Provider.DisplayName": "Cohere Transcribe (local)",
+  "Manifest.Name": "Cohere Transcribe (local)",
+  "Manifest.Description": "Voz a texto sin conexión con Cohere Transcribe 2 en 14 idiomas. Se ejecuta en la CPU, con NVIDIA CUDA o con Vulkan mediante un entorno de ejecución local de CrispASR."
+}
