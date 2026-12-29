@@ -327,7 +327,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             watcher = new FileSystemWatcher(options.WatchPath)
             {
                 NotifyFilter =
-                    NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                    NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.Attributes,
                 IncludeSubdirectories = false,
             };
             run = new WatchFolderRun(
@@ -338,7 +338,12 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             );
             watcher.Created += (_, e) => TryScanEventFolder(run, e.FullPath);
             watcher.Changed += (_, e) => TryScanEventFolder(run, e.FullPath);
-            watcher.Renamed += (_, e) => TryScanEventFolder(run, e.FullPath);
+            watcher.Deleted += (_, e) => run.ForgetDenial(e.FullPath);
+            watcher.Renamed += (_, e) =>
+            {
+                run.ForgetDenial(e.OldFullPath);
+                TryScanEventFolder(run, e.FullPath);
+            };
             watcher.EnableRaisingEvents = true;
         }
         catch
@@ -635,6 +640,15 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
             return false;
         }
 
+        if (ReadAccessDenied(filePath))
+        {
+            // Not marked as failed: a permission change keeps the fingerprint, and the file is queued again.
+            ReportDeniedSource(run, filePath);
+            return true;
+        }
+
+        run.ForgetDenial(filePath);
+
         var writers = CheckWriters(filePath);
         if (writers.State is WatchFolderWriterState.Writing)
         {
@@ -783,12 +797,25 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
                 return;
             }
 
-            var result = await TranscribeWithReadinessRetryAsync(
-                run,
-                filePath,
-                completeFile,
-                ct
-            );
+            WatchFolderTranscriptionResult? result;
+            try
+            {
+                result = await TranscribeWithReadinessRetryAsync(
+                    run,
+                    filePath,
+                    completeFile,
+                    ct
+                );
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or AudioDecodeException
+                && IsRunCurrentAndLive(run) && ReadAccessDenied(filePath))
+            {
+                // Access changed after the file was found complete. A confirmed input denial can
+                // recover without a new fingerprint. Never retry an export failure.
+                ReportDeniedSource(run, filePath);
+                return;
+            }
+
             ct.ThrowIfCancellationRequested();
             if (result is null || !IsRunCurrentAndLive(run))
             {
@@ -1194,7 +1221,7 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         }
     }
 
-    private void AddHistory(WatchFolderRun run, WatchFolderHistoryItem item)
+    private bool AddHistory(WatchFolderRun run, WatchFolderHistoryItem item)
     {
         var added = false;
         try
@@ -1221,12 +1248,14 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         catch (Exception ex) when (IsExpectedPersistenceException(ex))
         {
             Debug.WriteLine($"Failed to save watch folder history: {ex}");
-            return;
+            // A published primary with an unconfirmed directory sync is already visible.
+            return ex is AtomicFileWriteIndeterminateCommitException published
+                && published.PublishedPath == _historyStore.FilePath;
         }
 
         if (!added)
         {
-            return;
+            return false;
         }
 
         if (IsRunCurrentAndLive(run))
@@ -1238,6 +1267,45 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         {
             OnStateChanged();
         }
+
+        return true;
+    }
+
+    // ffmpeg can report a permission denial as a decode failure. Never infer
+    // that from the message, or from failure to acquire an exclusive lock.
+    private static bool ReadAccessDenied(string path)
+    {
+        try
+        {
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return File.Exists(path);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    private void ReportDeniedSource(WatchFolderRun run, string path)
+    {
+        if (!File.Exists(path) || !run.DeniedFiles.TryAdd(path, 0))
+            return;
+
+        var recorded = AddHistory(run, new WatchFolderHistoryItem
+        {
+            Id = Guid.NewGuid().ToString(),
+            FileName = Path.GetFileName(path),
+            ProcessedAtUtc = DateTime.UtcNow,
+            OutputPath = "",
+            Success = false,
+            ErrorMessage = Loc.Instance["FileTranscription.WatchFolderPermissionDenied"],
+        });
+        if (!recorded)
+            run.ForgetDenial(path);
     }
 
     /// <returns>Why the file was kept, or <see langword="null" />.</returns>
@@ -1342,6 +1410,9 @@ public sealed class WatchFolderService : IDisposable, IAsyncDisposable
         internal ConcurrentDictionary<string, PendingFile> QueuedFiles { get; } = new(
             StringComparer.Ordinal
         );
+
+        internal ConcurrentDictionary<string, byte> DeniedFiles { get; } = new(StringComparer.Ordinal);
+        internal void ForgetDenial(string path) => DeniedFiles.TryRemove(path, out _);
 
         internal Lock FailedFingerprintsGate { get; } = new();
         internal HashSet<string> FailedFingerprints { get; } = new(StringComparer.Ordinal);

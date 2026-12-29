@@ -746,6 +746,7 @@
   "FileTranscription.Transcript": "Транскрипт",
   "FileTranscription.UnsupportedFormat": "Неподдерживаемый формат",
   "FileTranscription.WatchFolder": "Наблюдать за папкой",
+  "FileTranscription.WatchFolderPermissionDenied": "У TypeWhisper нет разрешения на чтение этого файла. Попытка будет повторена автоматически.",
   "FileTranscription.WatchFolderStartFailed": "Не удалось запустить наблюдение: {0}",
   "FileTranscription.WatchingForNewFiles": "Наблюдение за новыми файлами",
   "General.ApiExamples": "Примеры API",

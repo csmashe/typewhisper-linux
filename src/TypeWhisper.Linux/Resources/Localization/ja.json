@@ -746,6 +746,7 @@
   "FileTranscription.Transcript": "文字起こし結果",
   "FileTranscription.UnsupportedFormat": "対応していない形式",
   "FileTranscription.WatchFolder": "監視フォルダー",
+  "FileTranscription.WatchFolderPermissionDenied": "TypeWhisper にはこのファイルを読み取る権限がありません。自動的に再試行します。",
   "FileTranscription.WatchFolderStartFailed": "監視を開始できませんでした: {0}",
   "FileTranscription.WatchingForNewFiles": "新しいファイルを監視中",
   "General.ApiExamples": "APIの例",
