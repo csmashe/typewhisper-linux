@@ -657,7 +657,7 @@ public sealed partial class SherpaOnnxPlugin
         await using var lease = await InterProcessFileLock
             .AcquireAsync(Path.Join(Path.GetDirectoryName(dir), $".{modelId}.download.lock"), ct)
             .ConfigureAwait(false);
-        RemoveAbandonedUniquePartials(model, dir);
+        PrepareDownloadPartials(model, dir);
 
         var totalBytes = model.Files.Sum(f => f.SizeBytes);
         long cumulativeBytesRead = 0;
@@ -715,7 +715,8 @@ public sealed partial class SherpaOnnxPlugin
                     },
                     ct,
                     // Leave room for the files after this one as well.
-                    new DownloadSpaceRequirement(spaceDescription, missingBytes, SpaceProbe)
+                    new DownloadSpaceRequirement(spaceDescription, missingBytes, SpaceProbe),
+                    resumePath: DownloadPartialPath(filePath, file)
                 );
 
                 cumulativeBytesRead += fileOnDisk;
@@ -726,7 +727,7 @@ public sealed partial class SherpaOnnxPlugin
             // A dropped connection keeps its partials to resume; a user who cancels gets the
             // space back, since the app offers no delete until a model is complete.
             foreach (var file in model.Files)
-                TryDeleteFile(Path.Join(dir, file.FileName) + ".partial");
+                TryDeleteFile(DownloadPartialPath(Path.Join(dir, file.FileName), file));
             throw;
         }
 
@@ -858,24 +859,51 @@ public sealed partial class SherpaOnnxPlugin
 
     private static long RemainingBytes(ModelFileDefinition file, string filePath)
     {
-        var partial = new FileInfo(filePath + ".partial");
+        var partial = new FileInfo(DownloadPartialPath(filePath, file));
         return Math.Max(0, file.SizeBytes - (partial.Exists ? partial.Length : 0));
     }
 
-    // Before downloads were pinned they could not resume, so each attempt staged into
-    // <file>.<guid>.partial; an interrupted one stays behind forever.
-    private static void RemoveAbandonedUniquePartials(ModelDefinition model, string dir)
+    private const string PinPrefix = "sha256-";
+
+    private static bool IsUltraEncoder(string filePath) =>
+        Path.GetFileName(filePath) == "encoder.int8.onnx"
+        && Path.GetFileName(Path.GetDirectoryName(filePath)) == "parakeet-ultra-0.6b";
+
+    internal static string DownloadPartialPath(string filePath, ModelFileDefinition file) =>
+        IsUltraEncoder(filePath) ? $"{filePath}.{PinPrefix}{file.Sha256}.partial" : filePath + ".partial";
+
+    // Under the model lock, before counting any partial toward available space.
+    private static void PrepareDownloadPartials(ModelDefinition model, string dir)
     {
         foreach (var file in model.Files)
         {
-            var fileDir = Path.GetDirectoryName(Path.Join(dir, file.FileName))!;
+            var filePath = Path.Join(dir, file.FileName);
+            var fileDir = Path.GetDirectoryName(filePath)!;
             if (!Directory.Exists(fileDir))
                 continue;
+            var ultraEncoder = IsUltraEncoder(filePath);
+            var current = DownloadPartialPath(filePath, file);
+            if (ultraEncoder)
+            {
+                // Only v1 used the unmarked encoder name. Keep its progress on the same pin.
+                const string v1 = "b42621d3c0f40fe0236a629fd6c3fad13575e5f9d22ed1a5addba14091931211";
+                var legacy = new FileInfo(filePath + ".partial");
+                if (new FileInfo(current).LinkTarget is not null)
+                    File.Delete(current);
+                if (legacy is { Exists: true, LinkTarget: null } && file.Sha256 == v1 && !File.Exists(current))
+                    File.Move(legacy.FullName, current);
+                else
+                    TryDeleteFile(legacy.FullName);
+            }
+
             var name = Path.GetFileName(file.FileName);
             foreach (var path in Directory.EnumerateFiles(fileDir, name + ".*.partial"))
             {
-                var guid = Path.GetFileName(path)[(name.Length + 1)..^".partial".Length];
-                if (Guid.TryParseExact(guid, "N", out _))
+                // Older non-resumable downloads used <file>.<guid>.partial.
+                var tag = Path.GetFileName(path)[(name.Length + 1)..^".partial".Length];
+                if (Guid.TryParseExact(tag, "N", out _)
+                    || (ultraEncoder && path != current && tag.StartsWith(PinPrefix, StringComparison.Ordinal)
+                        && tag.Length == PinPrefix.Length + 64 && tag[PinPrefix.Length..].All(char.IsAsciiHexDigitLower)))
                     TryDeleteFile(path);
             }
         }

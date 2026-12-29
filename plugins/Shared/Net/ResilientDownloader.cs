@@ -50,7 +50,7 @@ internal static class ResilientDownloader
     /// </summary>
     /// <param name="client">The HTTP client to use (carries the connect/total timeouts).</param>
     /// <param name="url">The artifact URL.</param>
-    /// <param name="destinationPath">Final path; staging happens at this path + <c>.partial</c>.</param>
+    /// <param name="destinationPath">Final path; staging defaults to this path + <c>.partial</c>.</param>
     /// <param name="approxTotalBytes">
     ///     A progress-denominator fallback for callers only; never consulted here and
     ///     never a completeness gate (the server's declared total drives that).
@@ -75,6 +75,7 @@ internal static class ResilientDownloader
     ///     Checked once the body length is declared, before writing. A full disk or
     ///     quota mid-write surfaces as <see cref="InsufficientDownloadSpaceException" />.
     /// </param>
+    /// <param name="resumePath">Optional stable staging path for a pinned revision, used only with resume.</param>
     public static async Task DownloadToFileAsync(
         HttpClient client,
         string url,
@@ -86,7 +87,8 @@ internal static class ResilientDownloader
         Action<long>? onBytesOnDisk,
         Action<string>? verifyComplete,
         CancellationToken ct,
-        DownloadSpaceRequirement? space = null)
+        DownloadSpaceRequirement? space = null,
+        string? resumePath = null)
     {
         // Invariant: resume with no integrity gate is unrepresentable. Without a
         // full-file hash a corrupt/rotated prefix could be re-appended to forever.
@@ -102,7 +104,7 @@ internal static class ResilientDownloader
         // partial — so use a per-call unique name there, matching the GUID-temp isolation
         // the non-resumable callers had before this helper.
         var partialPath = allowResume
-            ? destinationPath + ".partial"
+            ? resumePath ?? destinationPath + ".partial"
             : destinationPath + "." + Guid.NewGuid().ToString("N") + ".partial";
 
         try
