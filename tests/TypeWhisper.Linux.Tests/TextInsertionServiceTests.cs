@@ -5186,6 +5186,183 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
+    public async Task WtypeTarget_LabwcIndeterminateFocusDoesNotSendOrClaimXWayland()
+    {
+        var runner = new FakeProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "labwc", false, false), runner,
+            readXInputFocus: () => Task.FromResult<uint?>(null));
+
+        Assert.False(await platform.TypeTextAsync("hello"));
+        Assert.False(await platform.SendPasteAsync());
+        Assert.False(await platform.SendEnterAsync());
+        Assert.Equal(InsertionFailureReason.WtypeTargetUnverified, platform.LastFailureReason);
+        Assert.Empty(runner.Invocations);
+    }
+
+    [Theory]
+    [InlineData(null, 4194308, false)]
+    [InlineData("broken", 4194308, false)]
+    [InlineData("{}", null, false)]
+    [InlineData("{}", 1, true)]
+    public async Task WtypeTarget_SwayFallsBackToInputFocusWithoutATree(string? tree, int? focus, bool expected)
+    {
+        var runner = tree is null ? CreateTimedOutProcessRunner() : new FakeProcessRunner();
+        if (tree is not null)
+            runner.RespondWith((file, _) => file == "swaymsg", tree);
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "sway", false, false), runner,
+            readXInputFocus: () => Task.FromResult((uint?)focus));
+
+        Assert.Equal(expected, await platform.TypeTextAsync("hello"));
+        Assert.Equal(expected ? 1 : 0, runner.Invocations.Count(call => call.FileName == "wtype"));
+        if (focus > 1)
+            Assert.Equal(InsertionFailureReason.WtypeXWaylandTarget, platform.LastFailureReason);
+    }
+
+    [Fact]
+    public async Task WtypeTarget_LabwcFollowsLiveInputFocusWithoutXdotool()
+    {
+        var runner = new FakeProcessRunner();
+        var focus = new Queue<uint?>([4194308, 1, 0, 4194308, 4194308]);
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "labwc", false, false), runner,
+            readXInputFocus: () => Task.FromResult(focus.Dequeue()));
+
+        Assert.False(await platform.TypeTextAsync("Hello abc def."));
+        Assert.Equal(InsertionFailureReason.WtypeXWaylandTarget, platform.LastFailureReason);
+        Assert.Empty(runner.Invocations);
+        // The old X client still exists. PointerRoot and None indicate it no longer owns input.
+        Assert.True(await platform.SendPasteAsync());
+        Assert.True(await platform.TypeTextAsync("Native"));
+        Assert.False(await platform.SendPasteAsync());
+        Assert.False(await platform.SendEnterAsync());
+        Assert.Equal(InsertionFailureReason.WtypeXWaylandTarget, platform.LastFailureReason);
+        Assert.Equal(["wtype", "wtype"], runner.Invocations.Select(call => call.FileName));
+        Assert.Empty(focus);
+    }
+
+    [Theory]
+    [InlineData(InsertionFailureReason.YdotoolSocketUnreachable)]
+    [InlineData(InsertionFailureReason.SessionLocked)]
+    public async Task WtypeTarget_BlockedDirectAttemptCopiesOnceWithoutEnter(InsertionFailureReason reason)
+    {
+        var platform = new FakeTextInsertionPlatform { TypeSucceeds = false, TypeFailureReason = reason };
+        var service = new TextInsertionService(platform);
+
+        var result = await service.InsertTextAsync(new TextInsertionRequest(
+            "hello", AutoEnter: true, Strategy: TextInsertionStrategy.DirectTyping));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(reason, service.LastFailureReason);
+        Assert.Equal(1, platform.SetClipboardCount);
+        Assert.Equal("hello", platform.Clipboard);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4194308)]
+    public async Task WtypeTarget_LockDuringProbeBlocksBothInputBackends(int focus)
+    {
+        var runner = new FakeProcessRunner();
+        var locked = false;
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "labwc", true, true), runner,
+            readXInputFocus: () =>
+            {
+                locked = true;
+                return Task.FromResult<uint?>((uint)focus);
+            }, inputAllowed: () => !locked);
+
+        Assert.False(await platform.TypeTextAsync("hello"));
+        Assert.Equal(InsertionFailureReason.SessionLocked, platform.LastFailureReason);
+        Assert.Empty(runner.Invocations);
+    }
+
+    [Fact]
+    public async Task WtypeTarget_LabwcUsesYdotoolInsteadOfTypingIntoXWayland()
+    {
+        var runner = new FakeProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", true, true, "labwc", true, true), runner,
+            readXInputFocus: () => Task.FromResult<uint?>(4194308));
+
+        Assert.True(await platform.TypeTextAsync("hello"));
+        Assert.True(await platform.SendPasteAsync());
+        Assert.Equal(["ydotool", "ydotool"], runner.Invocations.Select(call => call.FileName));
+    }
+
+    [Theory]
+    [InlineData("unknown", "labwc:wlroots", null, "labwc")]
+    [InlineData("unknown", "wlroots:Labwc", null, "labwc")]
+    [InlineData("unknown", null, "10", "labwc")]
+    [InlineData("unknown", "not-labwc", null, "unknown")]
+    [InlineData("sway", "labwc", "10", "sway")]
+    public void WtypeTarget_DetectsLabwcForInput(string desktop, string? current, string? pid, string expected) =>
+        Assert.Equal(expected, SystemCommandAvailabilityService.InputCompositor(desktop, current, pid));
+
+    [Fact]
+    public async Task WtypeTarget_SwayXWaylandBlocksTypingAndAllChordsWithoutAnInjector()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((file, args) => file == "swaymsg" && args.SequenceEqual(["-t", "get_tree", "-r"]),
+            """
+            {"nodes":[{"nodes":[{"shell":"xdg_shell","focused":false}],
+                "floating_nodes":[{"shell":"xwayland","focused":true}]}]}
+            """);
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", true, true, "sway", false, false), runner);
+
+        Assert.False(await platform.TypeTextAsync("Hello abc def."));
+        Assert.False(platform.LastTypingDeliveredPartialText);
+        Assert.Equal(InsertionFailureReason.WtypeXWaylandTarget, platform.LastFailureReason);
+        Assert.False(await platform.SendPasteAsync());
+        Assert.Equal(InsertionFailureReason.WtypeXWaylandTarget, platform.LastFailureReason);
+        Assert.False(await platform.SendCopyAsync(false));
+        Assert.False(await platform.SendEnterAsync());
+        Assert.Equal(4, runner.Invocations.Count);
+        Assert.All(runner.Invocations, call =>
+        {
+            Assert.Equal("swaymsg", call.FileName);
+            Assert.Equal(TimeSpan.FromSeconds(1), call.Timeout);
+        });
+    }
+
+    [Fact]
+    public async Task WtypeTarget_SwayRereadsFocusWhenReturningToNativeWayland()
+    {
+        var runner = new FakeProcessRunner();
+        var calls = 0;
+        runner.RespondWith((file, _) => file == "swaymsg" && ++calls == 1,
+            """{"nodes":[{"focused":true,"shell":"xwayland","window":123}]}""");
+        runner.RespondWith((file, _) => file == "swaymsg",
+            """{"nodes":[{"focused":false,"shell":"xwayland"},{"focused":true,"shell":"xdg_shell"}]}""");
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "sway", false, false), runner);
+
+        Assert.False(await platform.TypeTextAsync("X"));
+        Assert.True(await platform.TypeTextAsync("Native"));
+        Assert.True(await platform.SendPasteAsync());
+        Assert.Equal(["swaymsg", "swaymsg", "wtype", "swaymsg", "wtype"],
+            runner.Invocations.Select(call => call.FileName));
+    }
+
+    [Fact]
+    public async Task WtypeTarget_SwayXWaylandUsesYdotoolWhenAvailable()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((file, _) => file == "swaymsg", """{"focused":true,"shell":"xwayland"}""");
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", true, true, "sway", true, true), runner);
+
+        Assert.True(await platform.TypeTextAsync("Hello"));
+        Assert.True(await platform.SendPasteAsync());
+        Assert.Equal(["swaymsg", "ydotool", "ydotool"], runner.Invocations.Select(call => call.FileName));
+    }
+
+    [Fact]
     public async Task LinuxTextInsertionPlatform_SwayGtk3TargetWithOnlyWtype_ReportsPasteFailureButStillTypes()
     {
         var runner = new RecordingProcessRunner();
@@ -5239,7 +5416,7 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
-    public void FindSwayFocusedNativePid_ReturnsFocusedXdgShellPid()
+    public void FindSwayFocus_ReturnsFocusedXdgShellPid()
     {
         const string tree = """
             {"type":"root","focused":false,"nodes":[{"type":"output","focused":false,"nodes":[
@@ -5251,17 +5428,17 @@ public sealed class TextInsertionServiceTests
               ]}]}]}
             """;
 
-        Assert.Equal(13, LinuxTextInsertionPlatform.FindSwayFocusedNativePid(tree));
+        Assert.Equal(13, LinuxTextInsertionPlatform.FindSwayFocus(tree)?.NativePid);
     }
 
     [Theory]
     [InlineData("xwayland", 12)]
     [InlineData("xdg_shell", 0)]
-    public void FindSwayFocusedNativePid_IgnoresXWaylandAndMissingPid(string shell, int pid)
+    public void FindSwayFocus_IgnoresXWaylandAndMissingPid(string shell, int pid)
     {
         var tree = $$"""{"focused":false,"nodes":[{"focused":true,"shell":"{{shell}}","pid":{{pid}}}]}""";
 
-        Assert.Null(LinuxTextInsertionPlatform.FindSwayFocusedNativePid(tree));
+        Assert.Null(LinuxTextInsertionPlatform.FindSwayFocus(tree)?.NativePid);
     }
 
     [Theory]

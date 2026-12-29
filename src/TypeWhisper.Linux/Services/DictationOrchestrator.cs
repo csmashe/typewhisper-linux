@@ -4658,6 +4658,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 Localization.Loc.Instance["TextInsertion.CompositorClipboardFallback"],
             InsertionFailureReason.YdotoolSocketUnreachable =>
                 Localization.Loc.Instance["TextInsertion.YdotoolSocketClipboardFallback"],
+            InsertionFailureReason.WtypeTargetUnverified =>
+                Localization.Loc.Instance["TextInsertion.WtypeTargetUnverifiedClipboardFallback"],
             InsertionFailureReason.WtypeXWaylandTarget =>
                 Localization.Loc.Instance["TextInsertion.WtypeXWaylandClipboardFallback"],
             InsertionFailureReason.WtypeGtk3PasteTarget =>

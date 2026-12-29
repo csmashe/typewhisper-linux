@@ -42,6 +42,8 @@ public enum InsertionFailureReason
     NonAsciiTypingUnavailable,
     WtypeGtk3PasteTarget,
     TextTooLongToType,
+    WtypeTargetUnverified,
+    SessionLocked,
 }
 
 public sealed record TextInsertionRequest(
@@ -155,7 +157,7 @@ public sealed class TextInsertionService
         Func<bool>? preserveClipboard = null
     )
         : this(
-            new LinuxTextInsertionPlatform(commands, processRunner),
+            new LinuxTextInsertionPlatform(commands, processRunner, inputAllowed),
             errorLog,
             pasteConfirmation,
             isAnotherSessionRecording,
@@ -467,24 +469,27 @@ public sealed class TextInsertionService
                 unicodeBackendsOnly,
                 request.TargetStillFocused
             );
+            var copyWithoutPaste = LastFailureReason is InsertionFailureReason.WtypeXWaylandTarget
+                or InsertionFailureReason.WtypeTargetUnverified or InsertionFailureReason.SessionLocked
+                || (strategy is TextInsertionStrategy.DirectTyping
+                    && LastFailureReason is InsertionFailureReason.YdotoolSocketUnreachable);
             if (
-                strategy is TextInsertionStrategy.DirectTyping
-                && unicodeBackendsOnly
+                (copyWithoutPaste || (strategy is TextInsertionStrategy.DirectTyping && unicodeBackendsOnly))
                 && directResult is InsertionResult.Failed
                 && !LastTypingDeliveredPartialText
                 && LastFailureReason
                     is not (InsertionFailureReason.FocusFailed or InsertionFailureReason.LockedFieldUnavailable)
             )
             {
-                // Nothing was typed. Skipping an ASCII-only backend may report no failure
-                // reason, so only this service's focus failures opt out. Copy rather than
-                // paste, since the user chose typing over a paste shortcut.
-                if (_platform.HasAsciiOnlyTypingBackend)
+                // Nothing was typed. Preserve specific diagnostics, including a stale ydotool
+                // socket when wtype was skipped. Copy rather than paste, since the user chose
+                // typing over a paste shortcut.
+                if (!copyWithoutPaste && _platform.HasAsciiOnlyTypingBackend)
                 {
                     LastFailureReason = InsertionFailureReason.NonAsciiTypingUnavailable;
                 }
 
-                LogInsertionFallback("Direct typing fell back to clipboard: no backend typed the non-ASCII text.");
+                LogInsertionFallback("Direct typing fell back to clipboard: no suitable typing backend.");
                 return await CopyInsteadOfTypingAsync(text);
             }
 
@@ -1267,7 +1272,9 @@ public sealed class TextInsertionService
                 or InsertionFailureReason.YdotoolSocketUnreachable
                 or InsertionFailureReason.NoWaylandTypingTool
                 or InsertionFailureReason.WtypeXWaylandTarget
-                or InsertionFailureReason.WtypeGtk3PasteTarget)
+                or InsertionFailureReason.WtypeGtk3PasteTarget
+                or InsertionFailureReason.WtypeTargetUnverified
+                or InsertionFailureReason.SessionLocked)
             )
             {
                 continue;
@@ -1764,8 +1771,8 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         ["/libxul.so", "/icudtl.dat", "/libQt5Core.so", "/libQt6Core.so"];
 
     private readonly IProcessRunner _ioRunner;
-    private readonly Func<Task<bool>> _focusedWindowIsXWayland;
-    private readonly Func<Task<bool>> _focusedWindowIsGtk3;
+    private readonly Func<bool, Task<InsertionFailureReason>> _wtypeRestriction;
+    private readonly Func<bool>? _inputAllowed;
     private readonly bool _isWayland;
     private readonly Func<Task<bool>> _waylandRichRestoreAvailable;
     private readonly TimeSpan _waylandCaptureBudget = s_clipboardOperationTimeout;
@@ -1786,9 +1793,10 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
     public LinuxTextInsertionPlatform(
         SystemCommandAvailabilityService commands,
-        IProcessRunner? processRunner = null
+        IProcessRunner? processRunner = null,
+        Func<bool>? inputAllowed = null
     )
-        : this(commands.GetSnapshot(), processRunner ?? new ProcessRunner())
+        : this(commands.GetSnapshot(), processRunner ?? new ProcessRunner(), inputAllowed: inputAllowed)
     {
         _commands = commands;
         // Rebuild chain in place whenever the snapshot refreshes (e.g. after ydotool setup).
@@ -1845,8 +1853,13 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         _snapshot = snapshot;
         _processRunner = processRunner;
         _processRunnerWithStderr = processRunnerWithStderr;
-        _focusedWindowIsXWayland = focusedWindowIsXWayland ?? (() => Task.FromResult(false));
-        _focusedWindowIsGtk3 = focusedWindowIsGtk3 ?? (() => Task.FromResult(false));
+        _wtypeRestriction = async paste =>
+        {
+            if (focusedWindowIsXWayland is not null && await focusedWindowIsXWayland())
+                return InsertionFailureReason.WtypeXWaylandTarget;
+            return paste && focusedWindowIsGtk3 is not null && await focusedWindowIsGtk3()
+                ? InsertionFailureReason.WtypeGtk3PasteTarget : InsertionFailureReason.None;
+        };
         _waylandRichRestoreAvailable = WaylandDataControlClipboard.IsAvailableAsync;
         _isWayland = snapshot.SessionType == "Wayland";
         _chain = BuildChain(snapshot);
@@ -1857,15 +1870,17 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         IProcessRunner processRunner,
         Func<Task<bool>>? waylandRichRestoreAvailable = null,
         TimeSpan? waylandCaptureBudget = null,
-        TimeProvider? waylandCaptureClock = null
+        TimeProvider? waylandCaptureClock = null,
+        Func<Task<uint?>>? readXInputFocus = null,
+        Func<bool>? inputAllowed = null
     )
     {
         _ioRunner = processRunner;
+        _inputAllowed = inputAllowed;
         _snapshot = snapshot;
         _processRunner = DefaultProcessRunnerWithEnv;
         _processRunnerWithStderr = DefaultProcessRunnerWithStderr;
-        _focusedWindowIsXWayland = IsHyprlandFocusedWindowXWaylandAsync;
-        _focusedWindowIsGtk3 = IsSwayFocusedWindowGtk3Async;
+        _wtypeRestriction = paste => GetWtypeRestrictionAsync(paste, readXInputFocus ?? XWaylandInputFocus.ReadAsync);
         _waylandRichRestoreAvailable = waylandRichRestoreAvailable ?? WaylandDataControlClipboard.IsAvailableAsync;
         _waylandCaptureBudget = waylandCaptureBudget ?? s_clipboardOperationTimeout;
         _waylandCaptureClock = waylandCaptureClock ?? TimeProvider.System;
@@ -2620,8 +2635,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         }
 
         var anyAttempted = false;
-        var skippedWtypeForXWayland = false;
-        var skippedWtypeForGtk3 = false;
+        var wtypeRestriction = InsertionFailureReason.None;
         var skippedBackendForThisText = false;
         // ReSharper disable once ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator -- body awaits and mutates state; the explicit disabled-backend guard is clearer than a LINQ Where
         foreach (var backend in chain)
@@ -2639,19 +2653,19 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
             // XWayland ignores wtype's uploaded keymap: typed text arrives as unrelated
             // keys and chords are dropped, yet wtype still exits 0.
-            // ReSharper disable once ConvertIfStatementToSwitchStatement -- independent awaited guards read clearer than a switch
-            if (backend == InputBackend.Wtype && await _focusedWindowIsXWayland())
+            if (backend == InputBackend.Wtype)
             {
-                skippedWtypeForXWayland = true;
-                continue;
+                wtypeRestriction = await _wtypeRestriction(isPasteChord);
+                if (wtypeRestriction != InsertionFailureReason.None)
+                    continue;
             }
 
-            // GTK3 widgets ignore the modifier on wtype's chord, so nothing is pasted, yet
-            // wtype still exits 0. Typing reaches them, so only the paste chord skips wtype.
-            if (backend == InputBackend.Wtype && isPasteChord && await _focusedWindowIsGtk3())
+            // A compositor or X server probe may have waited through a session lock.
+            // Check again for every backend, including ydotool after skipping wtype.
+            if (_inputAllowed?.Invoke() == false)
             {
-                skippedWtypeForGtk3 = true;
-                continue;
+                LastFailureReason = InsertionFailureReason.SessionLocked;
+                return false;
             }
 
             anyAttempted = true;
@@ -2669,23 +2683,49 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         // Skipping a working backend for this text does not indicate a setup problem.
         if (!anyAttempted && !skippedBackendForThisText)
         {
-            LastFailureReason = skippedWtypeForXWayland
-                ? InsertionFailureReason.WtypeXWaylandTarget
-                : skippedWtypeForGtk3
-                    ? InsertionFailureReason.WtypeGtk3PasteTarget
-                    : InsertionFailureReason.NoWaylandTypingTool;
+            LastFailureReason = wtypeRestriction == InsertionFailureReason.None
+                ? InsertionFailureReason.NoWaylandTypingTool
+                : wtypeRestriction;
         }
 
         return false;
     }
 
-    private async Task<bool> IsSwayFocusedWindowGtk3Async()
+    private async Task<InsertionFailureReason> GetWtypeRestrictionAsync(bool paste, Func<Task<uint?>> readXInputFocus)
     {
-        if (!_isWayland || _snapshot.Compositor != "sway")
+        if (!_isWayland)
+            return InsertionFailureReason.None;
+
+        if (_snapshot.Compositor is not ("labwc" or "sway"))
+            return await IsHyprlandFocusedWindowXWaylandAsync().ConfigureAwait(false)
+                ? InsertionFailureReason.WtypeXWaylandTarget : InsertionFailureReason.None;
+
+        if (_snapshot.Compositor != "sway" || await ReadSwayFocusAsync().ConfigureAwait(false) is not { } focus)
         {
-            return false;
+            // labwc has no Sway tree. Also use this when swaymsg is unavailable.
+            // None and PointerRoot are not focused X clients. A remembered active
+            // window alone cannot establish which surface has keyboard focus now.
+            return await readXInputFocus().ConfigureAwait(false) switch
+            {
+                0 or 1 => InsertionFailureReason.None,
+                null => InsertionFailureReason.WtypeTargetUnverified,
+                _ => InsertionFailureReason.WtypeXWaylandTarget,
+            };
         }
 
+        if (focus.XWayland)
+            return InsertionFailureReason.WtypeXWaylandTarget;
+
+        // A native GTK3 widget only drops wtype's paste chord. Use the
+        // same tree snapshot for both checks, including floating windows.
+        if (paste && focus.NativePid is { } pid
+            && await IsGtk3OrUnverifiableTargetAsync(() => File.ReadAllLinesAsync($"/proc/{pid}/maps")).ConfigureAwait(false))
+            return InsertionFailureReason.WtypeGtk3PasteTarget;
+        return InsertionFailureReason.None;
+    }
+
+    private async Task<(bool XWayland, int? NativePid)?> ReadSwayFocusAsync()
+    {
         try
         {
             var result = await _ioRunner.RunAsync(
@@ -2693,21 +2733,14 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                 ["-t", "get_tree", "-r"],
                 timeout: s_focusedWindowProbeTimeout
             ).ConfigureAwait(false);
-            if (!result.Succeeded || string.IsNullOrWhiteSpace(result.StandardOutput))
-            {
-                return false;
-            }
-
-            return FindSwayFocusedNativePid(result.StandardOutput) is { } pid
-                   && await IsGtk3OrUnverifiableTargetAsync(
-                       () => File.ReadAllLinesAsync($"/proc/{pid}/maps")
-                   ).ConfigureAwait(false);
+            return result.Succeeded && !string.IsNullOrWhiteSpace(result.StandardOutput)
+                ? FindSwayFocus(result.StandardOutput) : null;
         }
         catch (Exception ex)
             when (ex is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException)
         {
-            Trace.WriteLine($"[TextInsertionService] sway focused-window probe failed: {ex.Message}");
-            return false;
+            Trace.WriteLine($"[TextInsertionService] sway focused-window probe failed: {ex.GetType().Name}");
+            return null;
         }
     }
 
@@ -2726,12 +2759,12 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         }
     }
 
-    internal static int? FindSwayFocusedNativePid(string treeJson)
+    internal static (bool XWayland, int? NativePid)? FindSwayFocus(string treeJson)
     {
         using var doc = JsonDocument.Parse(treeJson);
         return FindFocused(doc.RootElement);
 
-        static int? FindFocused(JsonElement node)
+        static (bool XWayland, int? NativePid)? FindFocused(JsonElement node)
         {
             if (node.ValueKind != JsonValueKind.Object)
             {
@@ -2740,14 +2773,15 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
             if (node.TryGetProperty("focused", out var focused) && focused.ValueKind == JsonValueKind.True)
             {
-                return node.TryGetProperty("shell", out var shell)
-                       && shell.ValueKind == JsonValueKind.String
-                       && shell.GetString() == "xdg_shell"
-                       && node.TryGetProperty("pid", out var pid)
-                       && pid.TryGetInt32(out var value)
-                       && value > 0
-                    ? value
-                    : null;
+                if (!node.TryGetProperty("shell", out var shell) || shell.ValueKind != JsonValueKind.String)
+                    return null;
+                if (shell.ValueEquals("xwayland"))
+                    return (true, null);
+                if (shell.ValueEquals("xdg_shell"))
+                    return (false, node.TryGetProperty("pid", out var pid)
+                        && pid.ValueKind == JsonValueKind.Number && pid.TryGetInt32(out var value)
+                        && value > 0 ? value : null);
+                return null;
             }
 
             foreach (var children in (string[])["nodes", "floating_nodes"])
@@ -2858,8 +2892,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
             // xdotool is never added on Wayland: XTEST reaches only XWayland
             // surfaces and can exit 0 even when the native-Wayland target received
-            // nothing — and only Hyprland (see IsHyprlandFocusedWindowXWaylandAsync)
-            // tells us whether the focused surface is XWayland.
+            // nothing. The XWayland probe only excludes unsuitable wtype calls.
         }
         else if (snapshot.HasXdotool)
         {
