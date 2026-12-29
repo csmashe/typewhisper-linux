@@ -68,6 +68,12 @@ public sealed record PipelineOptions
     /// <summary>When set, applies local spoken formatting and replaces both legacy spoken passes.</summary>
     public Func<string, string>? SpokenFormatter { get; init; }
 
+    /// <summary>
+    ///     Takes trailing voice commands off the spoken text before cleanup, AI, snippets and translation run,
+    ///     so words those produce are never read as commands.
+    /// </summary>
+    public Func<string, VoiceCommandParseResult>? VoiceCommandParser { get; init; }
+
     /// <summary>Applies cleanup before prompt actions and snippets.</summary>
     public Func<string, CancellationToken, Task<string>>? CleanupHandler { get; init; }
 
@@ -130,6 +136,9 @@ public sealed record PostProcessingResult
     /// <summary>The fully processed text.</summary>
     public required string Text { get; init; }
 
+    /// <summary>The spoken commands taken off the text, or null when they were not looked for.</summary>
+    public VoiceCommandParseResult? VoiceCommands { get; init; }
+
     /// <summary>Execution details for each pipeline step that ran.</summary>
     public IReadOnlyList<PostProcessingStepResult> Steps { get; init; } = [];
 }
@@ -140,6 +149,7 @@ public static class PostProcessingStepNames
     public const string SpokenFormatting = "SpokenFormatting";
     public const string SpokenCommands = "SpokenCommands";
     public const string SpokenPunctuation = "SpokenPunctuation";
+    public const string VoiceCommands = "VoiceCommands";
     public const string NumberNormalization = "NumberNormalization";
     public const string Formatting = "Formatting";
     public const string Cleanup = "Cleanup";

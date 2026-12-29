@@ -115,6 +115,7 @@ public sealed partial class DictationOrchestrator
                     return _dictionary.PreviewCorrections(text);
                 }
             ),
+            VoiceCommandParser = CreateVoiceCommandParser(context, usedPreviewFallback, skipVocabularyBooster),
             VocabularyBooster = !skipVocabularyBooster && _settings.Current.VocabularyBoostingEnabled
                 ? _vocabularyBoosting.Apply
                 : null,
@@ -165,6 +166,23 @@ public sealed partial class DictationOrchestrator
                 return Task.CompletedTask;
             },
         };
+    }
+
+    private Func<string, VoiceCommandParseResult> CreateVoiceCommandParser(
+        RecordingContext context, bool alreadyCorrected, bool skipVocabularyBooster)
+    {
+        var clean = ResolveCleanupLevel(context, ResolvePromptAction(context)) != CleanupLevel.None;
+        var boost = !skipVocabularyBooster && _settings.Current.VocabularyBoostingEnabled;
+        return text => VoiceCommandParser.ParseSpoken(
+            text,
+            context.Profile?.AutoEnterMode != ProfileAutoEnterMode.Never,
+            words =>
+            {
+                words = boost ? _vocabularyBoosting.Apply(words) : words;
+                return alreadyCorrected ? words : _dictionary.PreviewCorrections(words);
+            },
+            words => clean ? _cleanup.PrepareLiveInput(words) : words,
+            (words, start) => _snippets.IsTriggerAt(words, start, context.Profile?.Id));
     }
 
     private PipelineOptions BuildPreCleanupOptions(RecordingContext context,
@@ -443,7 +461,7 @@ public sealed partial class DictationOrchestrator
                 var processed = await _pipeline.ProcessAsync(rawText,
                     BuildPipelineOptions(context, duration, language, selection.LanguageTag,
                         languageHints, translate, supportsTranslation, false, false, record.EngineUsed, record.ModelUsed), ct);
-                finalText = ApplyProfileStyleFormatting(context, ParseVoiceCommands(context, processed.Text).Text);
+                finalText = ApplyProfileStyleFormatting(context, ReadVoiceCommands(processed).Text);
                 if (string.IsNullOrWhiteSpace(finalText))
                     throw new InvalidOperationException(Loc.Instance["History.RetryEmpty"]);
 

@@ -9,7 +9,7 @@ namespace TypeWhisper.Core.Services;
 /// <summary>
 ///     Priority-based post-processing pipeline. Steps run in ascending priority order:
 ///     ShortUtterancePunctuation=40 (only when disabled),
-///     SpokenFormatting=50 (fallback) or SpokenCommands=50, SpokenPunctuation=60, NumberNormalization=100, Formatting=150,
+///     SpokenFormatting=50 (fallback) or SpokenCommands=50, SpokenPunctuation=60, NumberNormalization=100, VoiceCommands=110, Formatting=150,
 ///     Cleanup=250, LLM=300, Snippets=500, VocabularyBoosting=550, OutputVariant=575,
 ///     Dictionary=600, Translation=900, TranslatedOutputVariant=950.
 ///     Plugin post-processors insert at their own declared priority.
@@ -20,6 +20,8 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
     private const int SpokenCommandsPriority = 50;
     private const int SpokenPunctuationPriority = 60;
     private const int NumberNormalizationPriority = 100;
+    // After the steps that only tidy the spoken words, before any that can write new ones.
+    private const int VoiceCommandsPriority = 110;
     private const int FormattingPriority = 150;
     private const int CleanupPriority = 250;
     private const int LlmPriority = 300;
@@ -52,7 +54,8 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
             );
         }
 
-        var steps = BuildSteps(options);
+        VoiceCommandParseResult? voiceCommands = null;
+        var steps = BuildSteps(options, result => voiceCommands = result);
         var text = rawText;
         var stepResults = new List<PostProcessingStepResult>();
 
@@ -97,9 +100,15 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                 }
                 // Continue on current text so one failing step doesn't break the whole pipeline.
             }
+
+            // Nothing but a command was said, so there is nothing to clean up, answer or translate.
+            if (voiceCommands is not null && string.IsNullOrWhiteSpace(voiceCommands.Text))
+            {
+                break;
+            }
         }
 
-        return new PostProcessingResult { Text = text, Steps = stepResults };
+        return new PostProcessingResult { Text = text, VoiceCommands = voiceCommands, Steps = stepResults };
     }
 
     // A throwing observer must not be mistaken for a failed step (which would record the step twice).
@@ -155,7 +164,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
         int Priority,
         string Name,
         Func<string, CancellationToken, Task<string>> Execute
-        )> BuildSteps(PipelineOptions options)
+        )> BuildSteps(PipelineOptions options, Action<VoiceCommandParseResult> onVoiceCommands)
     {
         var steps = new List<(int, string, Func<string, CancellationToken, Task<string>>)>();
 
@@ -200,6 +209,22 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                     SpokenPunctuationPriority,
                     PostProcessingStepNames.SpokenPunctuation,
                     (text, _) => Task.FromResult(NormalizeSpokenPunctuation(text))
+                )
+            );
+        }
+
+        if (options.VoiceCommandParser is { } voiceCommandParser)
+        {
+            steps.Add(
+                (
+                    VoiceCommandsPriority,
+                    PostProcessingStepNames.VoiceCommands,
+                    (text, _) =>
+                    {
+                        var result = voiceCommandParser(text);
+                        onVoiceCommands(result);
+                        return Task.FromResult(result.Text);
+                    }
                 )
             );
         }
