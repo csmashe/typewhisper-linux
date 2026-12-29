@@ -522,7 +522,8 @@ public sealed class TextInsertionService
         var previousClipboard = await _platform.TryGetClipboardTextAsync();
         var previousClipboardHasNonTextFormats =
             await _platform.ClipboardHasNonTextFormatsAsync();
-        var previousRichFormats = autoPaste && previousClipboard is not null && previousClipboardHasNonTextFormats
+        // An X11 owner can offer an image or HTML without any plain-text target.
+        var previousRichFormats = autoPaste && previousClipboardHasNonTextFormats
             ? await _platform.TryCaptureRichClipboardAsync()
             : null;
         if (!await _platform.SetClipboardTextAsync(text))
@@ -1061,7 +1062,7 @@ public sealed class TextInsertionService
         bool? deliveryConfirmed
     )
     {
-        if (previousClipboard is null)
+        if (previousClipboard is null && previousRichFormats is not { Count: > 0 })
         {
             if (previousClipboardHasNonTextFormats && _preserveClipboard())
             {
@@ -1113,7 +1114,7 @@ public sealed class TextInsertionService
 
             if (previousClipboardHasNonTextFormats)
             {
-                if (previousRichFormats is null)
+                if (previousRichFormats is not { Count: > 0 })
                 {
                     LogInsertionFallback(ClipboardRichRestoreSkippedMessage);
                     return;
@@ -1149,7 +1150,10 @@ public sealed class TextInsertionService
 
             try
             {
-                await _platform.SetClipboardTextAsync(previousClipboard);
+                if (previousClipboard is not null)
+                {
+                    await _platform.SetClipboardTextAsync(previousClipboard);
+                }
             }
             catch
             {
@@ -1631,12 +1635,12 @@ internal interface ITextInsertionPlatform
         Task.FromResult<IReadOnlyList<ClipboardFormatData>?>(null);
 
     /// <summary>
-    ///     Owns the clipboard with <paramref name="text" /> plus every captured format. Where the
+    ///     Owns the clipboard with every captured format and any original plain text. Where the
     ///     write needs setup first (Wayland), <paramref name="stillOwnsClipboard" /> is asked again
     ///     right before it (null: unknown); a newer copy is left alone.
     /// </summary>
     Task<RichClipboardRestoreResult> TryRestoreRichClipboardAsync(
-        string text,
+        string? text,
         IReadOnlyList<ClipboardFormatData> formats,
         Func<Task<bool?>> stillOwnsClipboard
     ) =>
@@ -2115,7 +2119,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
     // The Wayland snapshot already holds the owner's own text encodings, so it is served as captured.
     public async Task<RichClipboardRestoreResult> TryRestoreRichClipboardAsync(
-        string text,
+        string? text,
         IReadOnlyList<ClipboardFormatData> formats,
         Func<Task<bool?>> stillOwnsClipboard
     )
