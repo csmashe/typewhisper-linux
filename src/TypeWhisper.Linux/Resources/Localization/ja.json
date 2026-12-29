@@ -685,6 +685,7 @@
   "Dictionary.VocabularyBoostingHint": "ローカルでの文字起こしで、有効な辞書の用語とパックの認識精度を向上させます",
   "Feedback.CorrectionLearningUndone": "修正の学習を取り消しました。",
   "Feedback.CorrectionUndoFailed": "取り消せませんでした。もう一度お試しください。",
+  "Feedback.CorrectionUndoHint": "通知のアクションから「{0}」を選ぶか、「{1}」で修正を削除してください。",
   "Feedback.LearnedCorrectionFormat": "「{0}」→「{1}」を学習しました",
   "Feedback.LearnedCorrectionsFormat": "{0}件の修正を学習しました",
   "Feedback.Undo": "元に戻す",

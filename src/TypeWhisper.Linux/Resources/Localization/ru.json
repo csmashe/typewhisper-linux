@@ -685,6 +685,7 @@
   "Dictionary.VocabularyBoostingHint": "Улучшает распознавание активных терминов словаря и пакетов для локальных транскрипций",
   "Feedback.CorrectionLearningUndone": "Обучение исправлению отменено.",
   "Feedback.CorrectionUndoFailed": "Не удалось отменить. Попробуйте ещё раз.",
+  "Feedback.CorrectionUndoHint": "Выберите «{0}» в действиях уведомления или удалите исправления в разделе «{1}».",
   "Feedback.LearnedCorrectionFormat": "Запомнено «{0}» → «{1}»",
   "Feedback.LearnedCorrectionsFormat": "Запомнено исправлений: {0}",
   "Feedback.Undo": "Отменить",

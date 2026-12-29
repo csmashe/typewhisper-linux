@@ -685,6 +685,7 @@
   "Dictionary.VocabularyBoostingHint": "Verbessert die Erkennung aktiver Begriffe aus Wörterbuch und Paketen bei lokalen Transkriptionen",
   "Feedback.CorrectionLearningUndone": "Korrekturlernen rückgängig gemacht.",
   "Feedback.CorrectionUndoFailed": "Rückgängig fehlgeschlagen – bitte erneut versuchen.",
+  "Feedback.CorrectionUndoHint": "Wählen Sie in den Benachrichtigungsaktionen „{0}“ oder löschen Sie Korrekturen im {1}.",
   "Feedback.LearnedCorrectionFormat": "„{0}“ → „{1}“ gelernt",
   "Feedback.LearnedCorrectionsFormat": "{0} Korrekturen gelernt",
   "Feedback.Undo": "Rückgängig",
