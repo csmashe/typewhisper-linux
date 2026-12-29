@@ -1,8 +1,11 @@
+extern alias CohereTranscribe;
 extern alias GigaAm;
 extern alias SherpaOnnx;
 
+using System.Text.Json;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.Plugin.AssemblyAi;
 using TypeWhisper.Plugin.CloudflareAsr;
 using TypeWhisper.Plugin.Cohere;
@@ -13,6 +16,8 @@ using TypeWhisper.Plugin.Gemini;
 using TypeWhisper.Plugin.Gladia;
 using TypeWhisper.Plugin.GoogleCloudStt;
 using TypeWhisper.Plugin.Groq;
+using TypeWhisper.Plugin.Meta;
+using TypeWhisper.Plugin.MicrosoftAi;
 using TypeWhisper.Plugin.OpenAi;
 using TypeWhisper.Plugin.OpenAiCompatible;
 using TypeWhisper.Plugin.OpenRouter;
@@ -25,6 +30,7 @@ using TypeWhisper.Plugin.Voxtral;
 using TypeWhisper.Plugin.WhisperCpp;
 using TypeWhisper.Plugin.Xai;
 using TypeWhisper.Plugin.Zoom;
+using CohereTranscribePlugin = CohereTranscribe::TypeWhisper.Plugin.CohereTranscribe.CohereTranscribePlugin;
 using GigaAmPlugin = GigaAm::TypeWhisper.Plugin.GigaAm.GigaAmPlugin;
 using SherpaOnnxPlugin = SherpaOnnx::TypeWhisper.Plugin.SherpaOnnx.SherpaOnnxPlugin;
 
@@ -32,6 +38,7 @@ namespace TypeWhisper.PluginSystem.Tests;
 
 public sealed class BundledTranscriptionLanguageConformanceTests
 {
+    private static readonly JsonSerializerOptions s_jsonOptions = new() { PropertyNameCaseInsensitive = true };
     private static readonly string[] s_automaticInputs = [" auto ", "AUTO", "auto"];
     private static readonly string[] s_invalidInputs = ["zz-QQ-!!", "notalang"];
     private static readonly (string Raw, string Canonical)[] s_explicitInputs =
@@ -47,10 +54,14 @@ public sealed class BundledTranscriptionLanguageConformanceTests
         var roles = CreateBundledRoles();
         try
         {
-            Assert.Equal(24, roles.Count);
-            Assert.Equal(24, roles.Select(role => role.ProviderId).Distinct().Count());
+            // A new transcription plugin must also be added to CreateBundledRoles.
+            Assert.Equal(
+                TranscriptionPluginClasses(),
+                roles.Select(role => role.GetType().FullName!).Order(StringComparer.Ordinal)
+            );
+            Assert.Distinct(roles.Select(role => role.ProviderId));
 
-            // Role-independent, so assert once rather than 24 times inside the loop below.
+            // Role-independent, so assert once, outside the loop below.
             Assert.False(LanguageSelection.TryParse("", out _));
             Assert.False(LanguageSelection.TryParse("   ", out _));
             foreach (var raw in s_invalidInputs)
@@ -238,6 +249,22 @@ public sealed class BundledTranscriptionLanguageConformanceTests
         Assert.Equal(expected, role.ToLegacyLanguage(selection));
     }
 
+    private static string[] TranscriptionPluginClasses() =>
+        PluginCatalogTestData
+            .Catalog.Plugins.Select(entry =>
+                Path.Join(
+                    Path.GetDirectoryName(PluginCatalogTestData.GetFullPath(entry.ProjectPath)),
+                    PluginManifest.FileName
+                )
+            )
+            .Select(path =>
+                JsonSerializer.Deserialize<PluginManifest>(File.ReadAllText(path), s_jsonOptions)!
+            )
+            .Where(manifest => manifest.Categories!.Contains(PluginCategory.Transcription))
+            .Select(manifest => manifest.PluginClass)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+
     private static List<ITranscriptionEngineRole> CreateBundledRoles()
     {
         var roles = new List<ITranscriptionEngineRole>
@@ -245,6 +272,7 @@ public sealed class BundledTranscriptionLanguageConformanceTests
             new AssemblyAiPlugin(),
             new CloudflareAsrPlugin(),
             new CoherePlugin(),
+            new CohereTranscribePlugin(),
             new DeepgramPlugin(),
             new ElevenLabsPlugin(),
             new FishAudioPlugin(),
@@ -253,6 +281,8 @@ public sealed class BundledTranscriptionLanguageConformanceTests
             new GladiaPlugin(),
             new GoogleCloudSttPlugin(),
             new GroqPlugin(),
+            new MetaPlugin(),
+            new MicrosoftAiPlugin(),
             new OpenAiPlugin(),
             new OpenAiCompatiblePlugin(),
             new OpenRouterPlugin(),

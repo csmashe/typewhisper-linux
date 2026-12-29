@@ -19,9 +19,11 @@ public sealed class LocalModelStorageService
             ["com.typewhisper.whisper-cpp"] = ["Models", "Runtimes"],
             ["com.typewhisper.sherpa-onnx"] = ["Models", "Runtimes"],
             ["com.typewhisper.gigaam"] = ["Models"],
+            ["com.typewhisper.cohere-transcribe"] = ["Models", "Runtimes"],
             ["com.typewhisper.gemma-local"] = ["Models"],
             ["com.typewhisper.parakeet-ctc"] = ["model"],
             ["com.typewhisper.supertonic-tts"] = ["Models"],
+            ["com.typewhisper.nemotron-diarization"] = ["Models"],
             ["com.typewhisper.granite-speech"] =
             [
                 "python",

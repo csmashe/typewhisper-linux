@@ -50,7 +50,9 @@ public sealed class LocalDataExportServiceTests : IDisposable
         Write("PluginData/com.example/.ctc-assets.lock", "lock");
         Write("PluginData/com.example/download.partial", "partial");
         Write("PluginData/com.example/store.json.tmp", "temp");
+        Write("Audio/recording-1.wav.partial", "recording in progress");
         Write("Audio/dictation-1.wav", "audio");
+        Write("Audio/dictation-1.wav.pending", "running dictation");
         Write("Logs/settings.log", "log");
         Write("backups/gnome-keybindings-1.txt", "keybindings");
         Write("Models/ggml-base.bin", "model");
@@ -58,6 +60,7 @@ public sealed class LocalDataExportServiceTests : IDisposable
         Write("Plugins/com.example/manifest.json", "plugin");
         Write("Cli/typewhisper-cli", "cli");
         Write("Runtime/api.lock", "runtime");
+        Write("HistorySearch/index.sqlite", "history text");
         Write("ManagedArtifacts/journal.json", "journal");
         Write("secret-protection.key", "key");
         Write("retired-provider-secrets.quarantine.json", "quarantine");
@@ -105,6 +108,7 @@ public sealed class LocalDataExportServiceTests : IDisposable
         Assert.Equal("data-export", (string?)manifest["kind"]);
         Assert.Contains("recordings", manifest["included"]!.AsArray().Select(node => (string?)node));
         Assert.Contains("secrets", manifest["excluded"]!.AsArray().Select(node => (string?)node));
+        Assert.Contains("searchIndex", manifest["excluded"]!.AsArray().Select(node => (string?)node));
         Assert.Contains("training/", entries["README.txt"]);
 
         Assert.Equal(

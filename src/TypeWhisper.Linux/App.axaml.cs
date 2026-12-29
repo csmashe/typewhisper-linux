@@ -12,7 +12,9 @@ using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Cli.Commands;
+using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Hotkey.DeSetup;
 using TypeWhisper.Linux.Services.Ipc;
@@ -29,6 +31,7 @@ namespace TypeWhisper.Linux;
 public class App : Application
 {
     private static readonly TimeSpan s_shutdownQuiesceBudget = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan s_historySearchStopBudget = TimeSpan.FromSeconds(5);
     private static int s_skipProviderDisposal;
 
     // Held so the signal registration is not finalized away.
@@ -77,6 +80,7 @@ public class App : Application
         BootTrace.Stage("App.Initialize begin");
         AvaloniaXamlLoader.Load(this);
         ScrollBarAccessibleNames.Register();
+        DropDownWheel.Register();
         BootTrace.Stage("App.Initialize end");
     }
 
@@ -1379,6 +1383,22 @@ public class App : Application
             Debug.WriteLine($"[App] HTTP API quiesce failed: {ex.Message}");
         }
 
+        try
+        {
+            // After the recorder and HTTP API drains, so the last sweep also removes what an admitted
+            // DELETE /v1/history dropped. A drain that failed still gets it, within its own budget.
+            // A batch in progress finishes first; SQLite waits at most a few seconds for its file.
+            var historySearch = services.GetService<HistorySearchIndexer>();
+            if (historySearch is not null)
+            {
+                await historySearch.StopAsync().WaitAsync(s_historySearchStopBudget).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[App] History search shutdown failed: {ex.GetType().Name}");
+        }
+
         // After the HTTP quiesce: an admitted PUT /v1/profiles/toggle handler calls
         // into HotkeyService, so disposing it (or the control socket) before the
         // drain completes would let a live request touch a disposed service. Still
@@ -1637,13 +1657,25 @@ public class App : Application
                 Required: false
             ),
             new(
+                BootstrapStageNames.HistorySearchIndex,
+                [],
+                () =>
+                {
+                    // Background work after a startup delay; it loads History itself, so it needs no History load stage.
+                    services.GetRequiredService<HistorySearchIndexer>().Start();
+                    return Task.CompletedTask;
+                },
+                Required: false
+            ),
+            new(
                 BootstrapStageNames.SessionCleanup,
                 [],
                 () =>
                 {
-                    services
-                        .GetRequiredService<SessionAudioFileService>()
-                        .ApplyRetention(services.GetRequiredService<ISettingsService>().Current);
+                    var sessionAudio = services.GetRequiredService<SessionAudioFileService>();
+                    var settings = services.GetRequiredService<ISettingsService>().Current;
+                    sessionAudio.RecoverInterrupted(settings);
+                    sessionAudio.ApplyRetention(settings);
                     return Task.CompletedTask;
                 },
                 Required: false
@@ -1659,6 +1691,12 @@ public class App : Application
                     BootTrace.Stage("audio configured");
                     return Task.CompletedTask;
                 },
+                Required: false
+            ),
+            new(
+                BootstrapStageNames.RecorderRecovery,
+                [],
+                () => services.GetRequiredService<RecorderSectionViewModel>().RecoverInterruptedAsync(),
                 Required: false
             ),
             new(
@@ -1869,8 +1907,10 @@ public class App : Application
     internal static class BootstrapStageNames
     {
         public const string HistoryLoad = "History load";
+        public const string HistorySearchIndex = "History search index";
         public const string SessionCleanup = "Session cleanup";
         public const string AudioConfiguration = "Audio configuration";
+        public const string RecorderRecovery = "Recorder recovery";
         public const string BundledPluginDeployment = "Bundled-plugin deployment";
         public const string PluginInitialization = "Plugin initialization";
         public const string RetentionInitialization = "Retention initialization";

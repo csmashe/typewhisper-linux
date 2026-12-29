@@ -2,6 +2,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.WebSockets;
 
 namespace TypeWhisper.Plugin.Reson8;
@@ -25,8 +26,11 @@ internal sealed class Reson8StreamingSession : IStreamingSession, IStreamingSess
 
     // A followed redirect keeps a custom key header (only Authorization is dropped), so a local
     // server could pass the key on to another computer over plain ws://.
-    private static readonly HttpMessageInvoker s_handshakeInvoker =
-        new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
+    private static readonly HttpMessageInvoker s_handshakeInvoker = CreateHandshakeInvoker(useProxy: true);
+    private static readonly HttpMessageInvoker s_localHandshakeInvoker = CreateHandshakeInvoker(useProxy: false);
+
+    private static HttpMessageInvoker CreateHandshakeInvoker(bool useProxy) =>
+        new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = useProxy });
 
     private readonly WebSocketSessionPump _pump;
 
@@ -65,7 +69,8 @@ internal sealed class Reson8StreamingSession : IStreamingSession, IStreamingSess
             foreach (var (name, value) in connection.Headers ?? new Dictionary<string, string>())
                 ws.Options.SetRequestHeader(name, value);
             ws.Options.CollectHttpResponseDetails = true;
-            await ws.ConnectAsync(connection.Uri, s_handshakeInvoker, ct);
+            var loopback = LoopbackEndpoint.IsLoopback(new UriBuilder(connection.Uri) { Scheme = Uri.UriSchemeHttp }.Uri);
+            await ws.ConnectAsync(connection.Uri, loopback ? s_localHandshakeInvoker : s_handshakeInvoker, ct);
         }
         catch (WebSocketException ex) when (RejectionOf((int)ws.HttpStatusCode, ws.HttpResponseHeaders, ex) is { } rejection)
         {

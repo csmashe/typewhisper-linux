@@ -179,7 +179,7 @@ public partial class FileTranscriptionSection : UserControl
 
         var baseName = viewModel.GetExportBaseName(item) ?? "transcription";
 
-        var file = await topLevel.StorageProvider.SaveFilePickerAsync(
+        var path = await topLevel.StorageProvider.PickExportPathAsync(
             new FilePickerSaveOptions
             {
                 Title = Loc.Instance["Dialog.ExportText"],
@@ -189,7 +189,6 @@ public partial class FileTranscriptionSection : UserControl
             }
         );
 
-        var path = file?.TryGetLocalPath();
         if (!string.IsNullOrWhiteSpace(path))
         {
             await File.WriteAllTextAsync(path, content);
@@ -253,7 +252,7 @@ public partial class FileTranscriptionSection : UserControl
         }
 
         var baseName = viewModel.GetExportBaseName(item) ?? "transcription";
-        var file = await topLevel.StorageProvider.SaveFilePickerAsync(
+        var path = await topLevel.StorageProvider.PickExportPathAsync(
             new FilePickerSaveOptions
             {
                 Title = Loc.Instance.GetString("Dialog.ExportSubtitle", label),
@@ -263,7 +262,6 @@ public partial class FileTranscriptionSection : UserControl
             }
         );
 
-        var path = file?.TryGetLocalPath();
         if (!string.IsNullOrWhiteSpace(path))
         {
             await File.WriteAllTextAsync(path, content);
@@ -293,6 +291,7 @@ public partial class FileTranscriptionSection : UserControl
                 }
             }
         );
+        ResumePathEdit(WatchFolderPathBox, viewModel.WatchFolderPath);
     }
 
     // ReSharper disable once AsyncVoidEventHandlerMethod -- Avalonia UI event handler; the void return is required by the RoutedEventHandler delegate signature
@@ -321,6 +320,48 @@ public partial class FileTranscriptionSection : UserControl
                 }
             }
         );
+        ResumePathEdit(WatchFolderOutputPathBox, viewModel.WatchFolderOutputPath);
+    }
+
+    private void OnWatchFolderPathLostFocus(object? sender, FocusChangedEventArgs e)
+    {
+        // Focus that moves to another window or the box's own menu does not finish the edit.
+        if (
+            DataContext is not FileTranscriptionSectionViewModel viewModel
+            || e.NewFocusedElement is not Control target
+            || TopLevel.GetTopLevel(target) != TopLevel.GetTopLevel(this)
+        )
+        {
+            return;
+        }
+
+        // These replace the typed path or stop watching, so clicking them must not apply it.
+        var isWatchPath = ReferenceEquals(sender, WatchFolderPathBox);
+        Button[] ownButtons = isWatchPath
+            ? [ChooseWatchFolderButton, StopWatchFolderButton]
+            : [ChooseWatchFolderOutputButton, ClearWatchFolderOutputButton, StopWatchFolderButton];
+        if (e.NavigationMethod == NavigationMethod.Pointer && ownButtons.Contains(target))
+        {
+            return;
+        }
+
+        if (isWatchPath)
+        {
+            viewModel.ApplyWatchFolderPath();
+        }
+        else
+        {
+            viewModel.ApplyWatchFolderOutputPath();
+        }
+    }
+
+    // Returns to the edit that a canceled folder choice interrupted.
+    private static void ResumePathEdit(TextBox box, string? appliedPath)
+    {
+        if ((box.Text ?? "") != (appliedPath ?? ""))
+        {
+            box.Focus();
+        }
     }
 
     private async Task<string?> PickFolderAsync(string title)

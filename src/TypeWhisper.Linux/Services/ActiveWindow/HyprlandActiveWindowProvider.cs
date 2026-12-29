@@ -12,7 +12,7 @@ namespace TypeWhisper.Linux.Services.ActiveWindow;
 ///     and parses the JSON payload — <c>class</c> maps to ProcessName / AppId,
 ///     <c>title</c> to Title, and <c>address</c> to WindowId.
 /// </summary>
-public sealed class HyprlandActiveWindowProvider : IActiveWindowProvider
+public sealed class HyprlandActiveWindowProvider : IActiveWindowProvider, IAppWindowLocator
 {
     private readonly ProviderProcessRunner _processRunner;
 
@@ -92,6 +92,83 @@ public sealed class HyprlandActiveWindowProvider : IActiveWindowProvider
         {
             return null;
         }
+    }
+
+    async Task<string?> IAppWindowLocator.TryFindAppWindowAsync(TargetAppMatcher app, CancellationToken ct)
+    {
+        var (exit, output) = await _processRunner
+            .RunAsync("hyprctl", ["clients", "-j"], ct)
+            .ConfigureAwait(false);
+        if (exit != 0 || string.IsNullOrWhiteSpace(output))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(output);
+            return FindAppWindow(doc.RootElement, app);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    async Task<bool> IAppWindowLocator.TryActivateAppWindowAsync(string windowId, CancellationToken ct)
+    {
+        var (exit, output) = await _processRunner
+            .RunAsync("hyprctl", ["dispatch", "focuswindow", $"address:{windowId}"], ct)
+            .ConfigureAwait(false);
+        // hyprctl exits 0 and prints the error when a dispatch fails.
+        return exit == 0 && string.Equals(output?.Trim(), "ok", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // The most recently focused mapped window; Hyprland counts focusHistoryID up from 0 for the current one.
+    internal static string? FindAppWindow(JsonElement clients, TargetAppMatcher app)
+    {
+        if (clients.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        string? best = null;
+        var bestHistory = int.MaxValue;
+        foreach (var client in clients.EnumerateArray())
+        {
+            if (client.ValueKind != JsonValueKind.Object
+                || client.TryGetProperty("mapped", out var mapped) && mapped.ValueKind == JsonValueKind.False
+                || TryGetString(client, "address") is not { Length: > 0 } address)
+            {
+                continue;
+            }
+
+            int? pid = client.TryGetProperty("pid", out var pidProp)
+                       && pidProp.ValueKind == JsonValueKind.Number
+                       && pidProp.TryGetInt32(out var pidValue)
+                ? pidValue
+                : null;
+            if (!app.Matches(pid, TryGetString(client, "class"), TryGetString(client, "initialClass")))
+            {
+                continue;
+            }
+
+            var history = client.TryGetProperty("focusHistoryID", out var historyProp)
+                          && historyProp.ValueKind == JsonValueKind.Number
+                          && historyProp.TryGetInt32(out var historyValue)
+                          && historyValue >= 0
+                ? historyValue
+                : int.MaxValue - 1;
+            if (history >= bestHistory)
+            {
+                continue;
+            }
+
+            best = address;
+            bestHistory = history;
+        }
+
+        return best;
     }
 
     private static string? TryGetString(JsonElement element, string property)

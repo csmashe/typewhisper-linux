@@ -76,7 +76,7 @@ public sealed partial class DictationOrchestrator
             throw new InvalidOperationException($"Prompt action '{promptActionId}' for this profile is unavailable.");
 
         var modelId = _models.ResolveCurrentModelId(
-            profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId);
+            DictationLiveTarget.ResolveModelId(profile, _settings.Current));
         var engine = _models.GetTranscriptionPlugin(modelId);
         var engineModelId = modelId is not null && ModelManagerService.IsPluginModel(modelId)
             ? ModelManagerService.ParsePluginModelId(modelId).ModelId

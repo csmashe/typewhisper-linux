@@ -269,6 +269,7 @@ public sealed class GigaAmPlugin
         const double sampleRate = GigaAmRuntime.SampleRate;
         var transcript = "";
         var segments = new List<PluginTranscriptionSegment>();
+        var words = new List<VocabularyTokenTiming>();
         foreach (
             var (offset, count) in GigaAmChunking.ChunkRanges(
                 samples,
@@ -277,10 +278,8 @@ public sealed class GigaAmPlugin
         )
         {
             ct.ThrowIfCancellationRequested();
-            var text = GigaAmChunking.Continuing(
-                transcript,
-                recognizer.Transcribe(samples[offset..(offset + count)], ct).Trim()
-            );
+            var chunk = recognizer.Transcribe(samples[offset..(offset + count)], ct);
+            var text = GigaAmChunking.Continuing(transcript, chunk.Text.Trim());
             ct.ThrowIfCancellationRequested();
             if (text.Length == 0)
             {
@@ -291,11 +290,13 @@ public sealed class GigaAmPlugin
             segments.Add(
                 new PluginTranscriptionSegment(text, offset / sampleRate, (offset + count) / sampleRate)
             );
+            words.AddRange(GigaAmChunking.Words(text, chunk.Pieces, offset / sampleRate));
         }
 
         return new PluginTranscriptionResult(transcript, "ru", samples.Length / sampleRate)
         {
             Segments = segments,
+            TokenTimings = words,
         };
     }
 

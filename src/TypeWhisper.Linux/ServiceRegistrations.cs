@@ -4,6 +4,7 @@ using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Core.Services.SpokenFormatting;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Vocabulary;
@@ -136,6 +137,8 @@ internal static class ServiceRegistrations
         // learning service arms a tracking window after each qualifying insertion.
         services.AddSingleton<AtSpiEventClient>();
         services.AddSingleton<IAtSpiEventClient>(sp => sp.GetRequiredService<AtSpiEventClient>());
+        // Checks a profile's target app for a focused password field; independent of correction learning.
+        services.AddSingleton<IFocusedFieldProbe>(_ => new AtSpiFocusedFieldProbe());
         // Event-driven paste confirmation for TextInsertionService's clipboard restore.
         // Read-only over the AT-SPI client: it never starts the listeners itself, so the
         // insertion path is unchanged unless correction learning already turned them on.
@@ -171,6 +174,12 @@ internal static class ServiceRegistrations
                 sp.GetRequiredService<IErrorLogService>(),
                 deviceWatcher: sp.GetRequiredService<IDefaultDeviceChangeWatcher>()
             )
+            {
+                SourceProbe = new PactlCaptureSourceProbe(
+                    sp.GetRequiredService<SystemCommandAvailabilityService>(),
+                    sp.GetRequiredService<IProcessRunner>()
+                ),
+            }
         );
         services.AddSingleton<AudioFileService>();
         services.AddSingleton<IFileTranscriptionProcessor, FileTranscriptionProcessor>();
@@ -248,6 +257,7 @@ internal static class ServiceRegistrations
         services.AddSingleton<DictionaryAliasSuggestionService>();
         services.AddSingleton<BundledPluginDeployer>();
         services.AddSingleton<HistoryRetentionCoordinator>();
+        RegisterHistorySearch(services);
         services.AddSingleton<LinuxPreferencesService>();
         services.AddSingleton<UpdateCheckService>();
         services.AddSingleton<UpdateNotificationService>();
@@ -339,4 +349,29 @@ internal static class ServiceRegistrations
         return history.RecordsAvailable ? records : null;
     }
 
+    // Derived data at the top of the data folder, outside Data/, so settings backups and exports leave it out.
+    private static void RegisterHistorySearch(IServiceCollection services)
+    {
+        services.AddSingleton(_ => new HistorySearchIndex(
+            Path.Join(TypeWhisperEnvironment.BasePath, HistorySearchIndex.DirectoryName)));
+        services.AddSingleton(sp =>
+        {
+            var diagnostics = sp.GetRequiredService<IDiagnosticsReporter>();
+            return new HistorySearchIndexer(
+                sp.GetRequiredService<IHistoryService>(),
+                sp.GetRequiredService<HistorySearchIndex>(),
+                (stage, ex) => diagnostics.CaptureException(ex, stage),
+                // Resolved per check: the orchestrator is built later than the indexer may be.
+                () => sp.GetRequiredService<DictationOrchestrator>().HasDictationInFlight
+                      || sp.GetRequiredService<AudioRecordingService>().IsRecording);
+        });
+        services.AddSingleton(sp =>
+        {
+            var diagnostics = sp.GetRequiredService<IDiagnosticsReporter>();
+            return new HistorySearchService(
+                sp.GetRequiredService<HistorySearchIndex>(),
+                sp.GetRequiredService<HistorySearchIndexer>(),
+                (stage, ex) => diagnostics.CaptureException(ex, stage));
+        });
+    }
 }

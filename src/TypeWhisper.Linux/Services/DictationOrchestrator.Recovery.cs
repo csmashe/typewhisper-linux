@@ -66,7 +66,8 @@ public sealed partial class DictationOrchestrator
         string engineProviderId,
         string? engineModelId,
         List<(string Name, TimeSpan Elapsed)>? stepTimings = null,
-        bool recordUsage = true
+        bool recordUsage = true,
+        List<Action>? usageOnDelivery = null
     )
     {
         var pipelineContext = new PostProcessingContext
@@ -91,6 +92,8 @@ public sealed partial class DictationOrchestrator
 
         var translationTarget =
             context.Profile?.TranslationTarget ?? _settings.Current.TranslationTargetLanguage;
+        // With usageOnDelivery the counts wait there until the text can no longer be cancelled.
+        var recordUsageNow = recordUsage && usageOnDelivery is null;
         var cleanupLevel = ResolveCleanupLevel(context, promptAction);
         var referenceContext = BuildReferenceContext(context);
 
@@ -106,7 +109,11 @@ public sealed partial class DictationOrchestrator
         {
             DictionaryCorrector = SelectFinalDictionaryCorrector(
                 usedPreviewFallback,
-                recordUsage ? _dictionary.ApplyCorrections : _dictionary.PreviewCorrections
+                recordUsageNow ? _dictionary.ApplyCorrections : text =>
+                {
+                    usageOnDelivery?.Add(() => _dictionary.ApplyCorrections(text));
+                    return _dictionary.PreviewCorrections(text);
+                }
             ),
             VocabularyBooster = !skipVocabularyBooster && _settings.Current.VocabularyBoostingEnabled
                 ? _vocabularyBoosting.Apply
@@ -123,7 +130,10 @@ public sealed partial class DictationOrchestrator
                         }, token, referenceContext, context.ReferenceContextUse.MarkSent,
                         context.CleanupFallback.Mark),
             SnippetExpander = text =>
-                _snippets.ApplySnippets(text, profileId: context.Profile?.Id, recordUsage: recordUsage),
+            {
+                usageOnDelivery?.Add(() => _snippets.ApplySnippets(text, profileId: context.Profile?.Id));
+                return _snippets.ApplySnippets(text, profileId: context.Profile?.Id, recordUsage: recordUsageNow);
+            },
             LlmHandler = promptAction is not null
                 ? (text, token) => RunPromptActionAsync(context, promptAction, text, token)
                 : null,
@@ -234,6 +244,32 @@ public sealed partial class DictationOrchestrator
         }
     }
 
+    private IDisposable? KeepPendingEntry(RecordingContext context, string wavPath, double duration)
+    {
+        try
+        {
+            var settings = _settings.Current;
+            var modelId = context.Profile?.TranscriptionModelOverride ?? settings.SelectedModelId;
+            return SessionAudioFileService.TryKeepPendingEntry(
+                wavPath,
+                BuildHistoryRecord(context, Guid.NewGuid().ToString(),
+                    context.RecordingStart == default ? DateTime.UtcNow : context.RecordingStart,
+                    "", "", duration, null, wavPath,
+                    _models.GetTranscriptionPlugin(modelId)?.ProviderId ?? "unknown", modelId) with
+                {
+                    Status = TranscriptionRecordStatus.TranscriptionFailed,
+                    FailureMessage = Loc.Instance["History.Interrupted"],
+                },
+                settings
+            );
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[Dictation] Failed to keep a pending entry: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
     /// <summary>Saves an entry, or logs the failure and keeps the recording for the user.</summary>
     private bool TrySaveHistoryRecord(TranscriptionRecord record, string? wavPath)
     {
@@ -330,7 +366,7 @@ public sealed partial class DictationOrchestrator
 
         try
         {
-            _hotkey.IsCancelShortcutEnabled = true;
+            _cancellation.SetRetryRunning(true);
             var record = _history.Records.FirstOrDefault(candidate => candidate.Id == recordId);
             var path = _sessionAudioFiles.GetAudioPath(record?.AudioFileName);
             if (record is null || path is null)
@@ -364,7 +400,7 @@ public sealed partial class DictationOrchestrator
                 var languageHints = LanguageSelectionResolver.ResolveHints(profile, _settings.Current);
                 var selection = LanguageSelectionResolver.ResolvePrimary(languageHints);
                 var translate = ResolveTranscriptionTask(context) == "translate";
-                var modelId = profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId;
+                var modelId = DictationLiveTarget.ResolveModelId(profile, _settings.Current);
                 if (translate && _models.GetTranslationRejection(modelId) is { } translationRejection)
                     throw new InvalidOperationException(translationRejection);
                 PluginTranscriptionResult result;
@@ -486,7 +522,7 @@ public sealed partial class DictationOrchestrator
         {
             lock (_recoveryLock)
             {
-                _hotkey.IsCancelShortcutEnabled = false;
+                _cancellation.SetRetryRunning(false);
                 _recoveryCts = null;
                 _recoveryCompletion = null;
                 recoveryCts.Dispose();
