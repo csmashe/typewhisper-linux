@@ -214,6 +214,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         return FindTranscriptionModel(plugin.TranscriptionModels, pluginModelId);
     }
 
+    public bool IsListed(string modelId) => GetTranscriptionModelInfo(modelId) is not null;
+
     /// <summary>
     ///     The model named <paramref name="modelId" /> now, else the one that lists it among its
     ///     <see cref="PluginModelInfo.FormerIds" />, or null.

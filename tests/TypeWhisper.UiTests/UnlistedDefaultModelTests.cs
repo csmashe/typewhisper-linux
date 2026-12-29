@@ -47,6 +47,42 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
         });
 
     [Fact]
+    public async Task ModelReplacedByAnother_NamesTheReplacementOnceDictationUsesIt() =>
+        await WithDictationPage((page, engine) =>
+        {
+            engine.Substitute = "new-model";
+            Assert.Equal("old-model", page.ModelUsedByDictation());
+
+            // As on a shutdown date: the list changes without a plugin notification.
+            engine.ReplaceModels("new-model");
+            Assert.Equal("new-model", page.ModelUsedByDictation());
+            MainWindowRenderTests.Settle();
+
+            AssertNamesTheReplacement(page);
+        });
+
+    [Fact]
+    public async Task ModelReplacedByAnother_NamesTheReplacementWhenThePageIsReopened() =>
+        await WithDictationPage((page, engine) =>
+        {
+            engine.Substitute = "new-model";
+            engine.ReplaceModels("new-model");
+            page.Reopen();
+
+            AssertNamesTheReplacement(page);
+        });
+
+    private static void AssertNamesTheReplacement(DictationPage page)
+    {
+        Assert.Equal(
+            "Test server / " + Loc.Instance.GetString("Dictation.ModelReplacedFormat", "old-model", "New Model"),
+            page.ViewModel.SelectedModel?.DisplayLabel);
+        Assert.Equal(
+            Loc.Instance.GetString("Dictation.StatusReplacedFormat", "New Model"), page.ViewModel.ModelStatusText);
+        Assert.Equal(FakeServerEngine.OldModel, page.SavedDefault);
+    }
+
+    [Fact]
     public async Task ProviderRejectsTheUnlistedModel_ShowsItsError() =>
         await WithDictationPage((page, engine) =>
         {
@@ -196,7 +232,7 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
                 var picker = window.GetVisualDescendants().OfType<SearchableComboBox>()
                     .Single(combo => AutomationProperties.GetName(combo) == Loc.Instance["Dictation.DefaultModel"]);
                 var page = new DictationPage(
-                    dictation, picker, settings, pluginManager, ui.Services.GetRequiredService<ModelManagerService>());
+                    viewModel, dictation, picker, settings, pluginManager, ui.Services.GetRequiredService<ModelManagerService>());
                 page.SetEngines(engine);
                 page.SaveDefault(FakeServerEngine.OldModel);
                 page.NotifyPluginsChanged();
@@ -227,6 +263,7 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
     }
 
     private sealed class DictationPage(
+        MainWindowViewModel window,
         DictationSectionViewModel viewModel,
         SearchableComboBox picker,
         ISettingsService settings,
@@ -249,6 +286,15 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
         public void NotifyPluginsChanged()
         {
             RaisePluginsChanged();
+            MainWindowRenderTests.Settle();
+        }
+
+        public void Reopen()
+        {
+            var dictationItem = window.SelectedItem;
+            window.SelectedItem = window.NavItems.First(item => item.Content is AppearanceSectionViewModel);
+            MainWindowRenderTests.Settle();
+            window.SelectedItem = dictationItem;
             MainWindowRenderTests.Settle();
         }
 
@@ -287,6 +333,7 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
         public bool IsConfigured { get; set; } = true;
         public bool SupportsTranslation => false;
         public bool RejectsUnlistedModels { get; set; }
+        public string? Substitute { get; set; }
         public string? SelectedModelId { get; private set; }
         public IReadOnlyList<string> SupportedLanguages => ["en", "de"];
 
@@ -295,7 +342,7 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
 
         public void ReplaceModels(params string[] ids)
         {
-            TranscriptionModels = [.. ids.Select(id => new PluginModelInfo(id, id))];
+            TranscriptionModels = [.. ids.Select(id => new PluginModelInfo(id, id == Substitute ? "New Model" : id))];
             if (!ids.Contains(SelectedModelId))
                 SelectedModelId = null;
         }
@@ -304,8 +351,12 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
         {
             if (RejectsUnlistedModels && TranscriptionModels.All(model => model.Id != modelId))
                 throw new ArgumentException($"Unknown model: {modelId}");
-            SelectedModelId = modelId;
+            SelectedModelId = Substitute is not null && TranscriptionModels.All(model => model.Id != modelId)
+                ? Substitute
+                : modelId;
         }
+
+        public string? TranscriptionModelForUnlistedSelection(string modelId) => Substitute;
 
         public Task<PluginTranscriptionResult> TranscribeAsync(
             byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct) =>

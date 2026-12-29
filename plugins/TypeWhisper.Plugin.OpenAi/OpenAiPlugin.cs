@@ -281,6 +281,8 @@ public sealed class OpenAiPlugin
 
     public string? SelectedModelId => SelectedModelEntry?.Id;
 
+    public string TranscriptionModelForUnlistedSelection(string modelId) => ResolveTranscriptionModel(modelId).Id;
+
     public bool SupportsTranslation =>
         IsConfigured && SelectedModelEntry is { SupportsTranslation: true };
 
