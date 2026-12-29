@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Dialogs;
 using Avalonia.Headless;
@@ -32,4 +33,9 @@ public sealed class UiTestApp : App
     public override void OnFrameworkInitializationCompleted()
     {
     }
+
+    // Message dialogs need a modal owner. Reuse the headless session's lifetime
+    // so clearing the main window does not discard the lifetime itself.
+    internal static void SetMainWindow(Window? window) =>
+        ((IClassicDesktopStyleApplicationLifetime)Current!.ApplicationLifetime!).MainWindow = window;
 }
