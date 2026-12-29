@@ -75,6 +75,32 @@ public sealed class SelectedProviderRefusalTests : IDisposable
         Assert.Null(processing.TryDescribeSelectedProviderProblem("plugin:com.test.ready:unfetched"));
     }
 
+    [Theory]
+    [InlineData("alias", "alias")]
+    [InlineData("retired", "model-r")]
+    public async Task SelectedModel_MissingFromTheList_SendsTheModelTheProviderNames(string saved, string sent)
+    {
+        var ready = new FakeProvider("com.test.ready", "Ready Provider", "model-r")
+        {
+            Substitute = model => model == "retired" ? "model-r" : model,
+        };
+        using var pluginManager = CreatePluginManager(ready);
+        var selection = $"plugin:com.test.ready:{saved}";
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { DefaultLlmProvider = selection });
+        var processing = new PromptProcessingService(
+            pluginManager, settings.Object, new MemoryService(pluginManager)
+        );
+        var action = new PromptAction { Id = "rewrite", Name = "Rewrite", SystemPrompt = "Rewrite this" };
+
+        Assert.Null(processing.TryDescribeSelectedProviderProblem(selection));
+        Assert.Equal(
+            $"processed:Ready Provider:{sent}:hello",
+            await processing.ProcessAsync(action, "hello", ct: CancellationToken.None, wrapInput: false)
+        );
+        LlmSelectionMigration.Apply(pluginManager.LlmProviders, settings.Object);
+        Assert.Equal(selection, settings.Object.Current.DefaultLlmProvider);
+    }
+
     [Fact]
     public async Task SelectedModel_ThatTheProviderResolvesToAListedModelServesTheRequest()
     {
@@ -488,6 +514,8 @@ public sealed class SelectedProviderRefusalTests : IDisposable
         public Func<string, string?>? Resolver { get; init; }
 
         public string? ResolveSavedModelId(string modelId) => Resolver?.Invoke(modelId);
+        public Func<string, string?>? Substitute { get; init; }
+        public string? ModelForUnlistedSelection(string modelId) => Substitute?.Invoke(modelId);
 
         public Task ActivateAsync(IPluginHostServices host)
         {

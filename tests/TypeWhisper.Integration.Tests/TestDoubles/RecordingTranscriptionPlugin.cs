@@ -20,13 +20,23 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
     private readonly ConcurrentQueue<bool> _receivedTranslate = new();
     private readonly ConcurrentQueue<string?> _receivedPrompts = new();
     private readonly ConcurrentQueue<string?> _streamingPrompts = new();
+    private readonly ConcurrentQueue<string?> _streamedModels = new();
 
     internal IReadOnlyList<string?> ReceivedPrompts => [.. _receivedPrompts];
 
     internal IReadOnlyList<string?> StreamingPrompts => [.. _streamingPrompts];
 
+    /// <summary>The model selected each time a stream opened.</summary>
+    internal IReadOnlyList<string?> StreamedModels => [.. _streamedModels];
+
     /// <summary>The session a stream opens; null keeps streaming unsupported, so it faults.</summary>
     internal ScriptedStreamingSession? StreamingSession { get; set; }
+
+    /// <summary>Runs when a stream opens, before it takes the selected model.</summary>
+    internal Func<Task>? BeforeStreamTakesModel { get; set; }
+
+    /// <summary>Runs with the cancellation token of a stream before it connects.</summary>
+    internal Func<CancellationToken, Task>? BeforeStreamConnects { get; set; }
 
     internal Func<string?, bool>? StreamsPrompt { get; set; }
 
@@ -36,7 +46,7 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
 
     internal IReadOnlyList<string?> ReceivedLanguages => [.. _receivedLanguages];
 
-    public string PluginId => Id;
+    public string PluginId { get; init; } = Id;
     public string PluginName => "Integration scripted transcription";
     public string PluginVersion => "1.0.0";
     public string ProviderId { get; set; } = Id;
@@ -139,7 +149,7 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
         CancellationToken ct
     ) => StartStreamingWithLanguageHintsAndPromptAsync(languageHints, null, ct);
 
-    public Task<IStreamingSession> StartStreamingWithLanguageHintsAndPromptAsync(
+    public async Task<IStreamingSession> StartStreamingWithLanguageHintsAndPromptAsync(
         IReadOnlyList<string> languageHints,
         string? prompt,
         CancellationToken ct
@@ -151,8 +161,19 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
             throw new NotSupportedException();
         }
 
+        if (BeforeStreamTakesModel is { } beforeStreamTakesModel)
+        {
+            await beforeStreamTakesModel();
+        }
+
         _streamingPrompts.Enqueue(prompt);
-        return Task.FromResult<IStreamingSession>(session);
+        _streamedModels.Enqueue(SelectedModelId);
+        if (BeforeStreamConnects is { } beforeStreamConnects)
+        {
+            await beforeStreamConnects(ct);
+        }
+
+        return session;
     }
 
     public void Dispose() { }
@@ -161,6 +182,7 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
 /// <summary>Answers the first audio chunk with one final segment and counts finalize requests.</summary>
 internal sealed class ScriptedStreamingSession(string finalText) : IStreamingSession
 {
+    private readonly ConcurrentQueue<byte[]> _chunks = new();
     private int _finalizeCount;
     private int _sentAudio;
 
@@ -173,8 +195,12 @@ internal sealed class ScriptedStreamingSession(string finalText) : IStreamingSes
 
     internal bool Disposed { get; private set; }
 
+    /// <summary>All PCM16 audio received, in order.</summary>
+    internal byte[] ReceivedAudio => [.. _chunks.SelectMany(static chunk => chunk)];
+
     public Task SendAudioAsync(ReadOnlyMemory<byte> pcm16Audio, CancellationToken ct)
     {
+        _chunks.Enqueue(pcm16Audio.ToArray());
         if (Interlocked.Exchange(ref _sentAudio, 1) != 0)
         {
             return Task.CompletedTask;

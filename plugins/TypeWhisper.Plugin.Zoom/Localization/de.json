@@ -1,0 +1,17 @@
+{
+  "Settings.ApiKey": "API-Schlüssel",
+  "Settings.ApiKeyDescription": "Einen Schlüssel erstellst du auf zoom.ai unter Configure > API Keys. Zoom rechnet die Nutzung in Build Credits ab. Validieren prüft den Schlüssel, ohne Audio zu senden oder Guthaben zu verbrauchen.",
+  "Settings.TranscriptionModel": "Transkriptionsmodell",
+  "Settings.ModelDescription": "Scribe Multilingual versteht Englisch, Deutsch, Spanisch, Französisch, Italienisch, Portugiesisch, Japanisch, Koreanisch, Chinesisch und Arabisch und erkennt die Sprache, wenn keine eingestellt ist; Wörterbuchbegriffe verwendet es nicht. Scribe Single Language nutzt Zooms Modell für die Diktiersprache, mit Wörterbuchbegriffen, in denselben Sprachen außer Koreanisch; ohne Diktiersprache erkennt Scribe Multilingual die Sprache. Scribe English Pro ist Zooms genauestes englisches Modell, mit Wörterbuchbegriffen; andere Sprachen gehen an Scribe Multilingual.",
+  "Settings.TranscriptionMode": "Transkription",
+  "Settings.TranscriptionModeDescription": "Live streamt Diktate an Zoom, während du sprichst, und zeigt Live-Text; der fertige Text ist meist eine halbe Sekunde nach dem Stoppen da. Aufnahmen, Dateien und Diktate ohne Live-Text werden gesendet, wenn sie enden. Nach der Aufnahme sendet jede Aufnahme an Zoom, wenn du stoppst; der Text ist meist nach etwa einer Sekunde da. Live-Text von Zoom gibt es dann nur, wenn die Online-Batch-Vorschau eingeschaltet ist; sie sendet die Aufnahme auch während du sprichst.",
+  "Settings.TranscriptionMode.Live": "Live (streamt, während du sprichst)",
+  "Settings.TranscriptionMode.Batch": "Nach der Aufnahme",
+  "Settings.EnterApiKey": "Gib zuerst einen API-Schlüssel ein.",
+  "Settings.ApiKeyValid": "Verbindung geprüft. Der API-Schlüssel ist gültig.",
+  "Settings.ApiKeyInvalid": "Der API-Schlüssel ist ungültig.",
+  "Settings.CheckFailed": "Der API-Schlüssel konnte nicht geprüft werden: {0}",
+  "Settings.NotConfiguredApiKeyRequired": "Plugin nicht konfiguriert. API-Schlüssel erforderlich.",
+  "Manifest.Name": "Zoom Scribe",
+  "Manifest.Description": "Cloud-Transkription mit Zoom Scribe: ein mehrsprachiges Modell für zehn Sprachen, Einzelsprachmodelle mit Wörterbuchbegriffen, English Pro und Live-Streaming für Diktate. Erfordert einen API-Schlüssel von Zoom AI Services."
+}

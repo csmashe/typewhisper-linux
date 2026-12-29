@@ -6,6 +6,25 @@ internal static class RecorderWavSegments
 {
     internal const int SampleRate = 16000;
     internal const int MaximumSamples = SampleRate * 60 * 60;
+    internal const int HeaderSize = 44;
+
+    internal static byte[] Header(int samples)
+    {
+        var header = new byte[HeaderSize];
+        "RIFF"u8.CopyTo(header);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(4), HeaderSize - 8 + samples * 2);
+        "WAVEfmt "u8.CopyTo(header.AsSpan(8));
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(16), 16);
+        BinaryPrimitives.WriteInt16LittleEndian(header.AsSpan(20), 1);
+        BinaryPrimitives.WriteInt16LittleEndian(header.AsSpan(22), 1);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(24), SampleRate);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(28), SampleRate * 2);
+        BinaryPrimitives.WriteInt16LittleEndian(header.AsSpan(32), 2);
+        BinaryPrimitives.WriteInt16LittleEndian(header.AsSpan(34), 16);
+        "data"u8.CopyTo(header.AsSpan(36));
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(40), samples * 2);
+        return header;
+    }
 
     internal static int SampleCount(byte[] wav)
     {

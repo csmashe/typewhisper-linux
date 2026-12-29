@@ -31,7 +31,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     private string? _activeModelId;
     // The active engine's own selection right after the load. Plugin settings can change it
     // behind the active model, so a reuse checks it is unchanged.
-    private string? _activeModelEngineSelection;
+    // Replaced as a whole, so a reader without the lock never pairs a model with another one's selection.
+    private volatile LoadedEngineModel? _loadedEngineModel;
+    private readonly ConcurrentDictionary<string, int> _engineSelectionChanges = new();
     // Guards _autoUnloadTimer, _autoUnloadGeneration and _disposed. Load/unload/acquire paths
     // already hold _modelLock, but Dispose() runs on an arbitrary thread and must not block on
     // that async lock — without its own gate it can race a lease's re-arm and leave a zombie timer.
@@ -55,6 +57,13 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     // Every download and delete registers here, so two of them never touch one model's files.
     private readonly Lock _fileOperationGate = new();
     private readonly Dictionary<string, ModelFileOperation> _fileOperations = [];
+
+    // Tagged rather than wrapped, so callers keep seeing the plugin's own exception.
+    private static readonly ConditionalWeakTable<Exception, object> s_downloadFailures = [];
+
+    /// <summary>Whether <paramref name="exception" /> came from downloading a model, not from loading it.</summary>
+    public static bool IsDownloadFailure(Exception exception) =>
+        exception is ModelDownloadCanceledException || s_downloadFailures.TryGetValue(exception, out _);
 
     private sealed record ModelFileOperation(
         CancellationTokenSource? Download,
@@ -152,7 +161,26 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     ///     next acquire restores it.
     /// </summary>
     public bool ActiveEngineSelectionIsCurrent =>
-        ActiveTranscriptionPlugin?.SelectedModelId == _activeModelEngineSelection;
+        ActiveModelId is { } modelId && IsActiveAndSelected(modelId, out _);
+
+    /// <summary>Counts the loads that switched this model's engine to another model, back and forth included.</summary>
+    public int GetEngineSelectionChanges(string modelId) =>
+        _engineSelectionChanges.GetValueOrDefault(ParsePluginModelId(modelId).PluginId);
+
+    /// <summary>
+    ///     Whether <paramref name="modelId" /> is loaded and its engine still has it selected, as
+    ///     <paramref name="engineModelId" />. Without the lock, but never true for a model that another
+    ///     load is just replacing.
+    /// </summary>
+    public bool IsActiveAndSelected(string modelId, out string? engineModelId)
+    {
+        var loaded = _loadedEngineModel;
+        engineModelId = loaded?.EngineModelId;
+        return loaded?.ModelId == modelId
+            && ActiveModelId == modelId
+            && GetTranscriptionPlugin(modelId) is { } plugin
+            && plugin.SelectedModelId == engineModelId;
+    }
 
     /// <summary>
     ///     Resolves the transcription plugin that owns <paramref name="modelId" /> (a
@@ -183,7 +211,61 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         }
 
         var (_, pluginModelId) = ParsePluginModelId(modelId!);
-        return plugin.TranscriptionModels.FirstOrDefault(model => model.Id == pluginModelId);
+        return FindTranscriptionModel(plugin.TranscriptionModels, pluginModelId);
+    }
+
+    /// <summary>
+    ///     The model named <paramref name="modelId" /> now, else the one that lists it among its
+    ///     <see cref="PluginModelInfo.FormerIds" />, or null.
+    /// </summary>
+    public static PluginModelInfo? FindTranscriptionModel(IEnumerable<PluginModelInfo> models, string modelId)
+    {
+        var candidates = models as IReadOnlyCollection<PluginModelInfo> ?? [.. models];
+        return candidates.FirstOrDefault(model => model.Id == modelId)
+               ?? candidates.FirstOrDefault(model => model.FormerIds.Contains(modelId, StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    ///     The engines that offer a bare <paramref name="modelId" /> now, each with that model;
+    ///     only when none does, the engines that list it among a model's former IDs.
+    /// </summary>
+    public static List<(ITranscriptionEngineRole Engine, PluginModelInfo Model)> FindTranscriptionModels(
+        IEnumerable<ITranscriptionEngineRole> engines,
+        string modelId
+    )
+    {
+        // One catalog read per engine, so the match and its engine stay together.
+        var catalogs = engines.Select(engine => (Engine: engine, Models: engine.TranscriptionModels)).ToList();
+        var current = Matching(model => model.Id == modelId);
+        return current.Count > 0 ? current : Matching(model => model.FormerIds.Contains(modelId, StringComparer.Ordinal));
+
+        List<(ITranscriptionEngineRole Engine, PluginModelInfo Model)> Matching(Func<PluginModelInfo, bool> names) =>
+            [.. catalogs.SelectMany(catalog => catalog.Models.Where(names).Take(1).Select(model => (catalog.Engine, model)))];
+    }
+
+    /// <summary>
+    ///     <paramref name="modelId" /> under its model's current ID when it names one the provider
+    ///     has retired (<see cref="PluginModelInfo.FormerIds" />), so a saved profile or setting keeps
+    ///     working after a rename. Any other ID comes back unchanged.
+    /// </summary>
+    public string? ResolveCurrentModelId(string? modelId) =>
+        ResolveCurrentModelId(PluginManager.TranscriptionEngines, modelId);
+
+    /// <inheritdoc cref="ResolveCurrentModelId(string?)" />
+    public static string? ResolveCurrentModelId(IEnumerable<ITranscriptionEngineRole> engines, string? modelId)
+    {
+        // A malformed ID is left for the caller's own validation to report.
+        if (modelId is null || !IsPluginModel(modelId) || modelId.IndexOf(':', "plugin:".Length) < 0)
+        {
+            return modelId;
+        }
+
+        var (pluginId, pluginModelId) = ParsePluginModelId(modelId);
+        return engines.FirstOrDefault(engine => engine.GetTranscriptionSelectionId() == pluginId) is { } plugin
+               && FindTranscriptionModel(plugin.TranscriptionModels, pluginModelId) is { } model
+               && model.Id != pluginModelId
+            ? GetPluginModelId(pluginId, model.Id)
+            : modelId;
     }
 
     /// <summary>
@@ -250,7 +332,12 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
     public ModelStatus GetStatus(string modelId)
     {
-        if (_modelStatuses.TryGetValue(modelId, out var tracked))
+        var plugin = GetTranscriptionPlugin(modelId);
+        var cloudPlugin = plugin is { SupportsModelDownload: false } ? plugin : null;
+        // A cloud plugin can lose or gain its key or address after the load that recorded the status.
+        if (_modelStatuses.TryGetValue(modelId, out var tracked)
+            && !(tracked.Type == ModelStatusType.Ready && cloudPlugin is { IsConfigured: false })
+            && !(cloudPlugin is { IsConfigured: true } && tracked.ErrorMessage == NotConfiguredMessage(cloudPlugin)))
         {
             return tracked;
         }
@@ -260,15 +347,10 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             return ModelStatus.NotDownloaded;
         }
 
-        if (_activeModelId == modelId)
+        if (_activeModelId == modelId && cloudPlugin is null)
         {
             return ModelStatus.Ready;
         }
-
-        var (pluginId, pluginModelId) = ParsePluginModelId(modelId);
-        var plugin = PluginManager.TranscriptionEngines.FirstOrDefault(e =>
-            e.GetTranscriptionSelectionId() == pluginId
-        );
 
         if (plugin is null)
         {
@@ -277,13 +359,16 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         if (plugin.SupportsModelDownload)
         {
-            return plugin.IsModelDownloaded(pluginModelId)
+            return plugin.IsModelDownloaded(ParsePluginModelId(modelId).ModelId)
                 ? ModelStatus.Ready
                 : ModelStatus.NotDownloaded;
         }
 
         return plugin.IsConfigured ? ModelStatus.Ready : ModelStatus.NotDownloaded;
     }
+
+    private static string NotConfiguredMessage(ITranscriptionEngineRole plugin) =>
+        $"{plugin.ProviderDisplayName}: not configured (missing API key or model).";
 
     /// <summary>The status an operation recorded, without <see cref="GetStatus" />'s disk check.</summary>
     public ModelStatus? GetTrackedStatus(string modelId) => _modelStatuses.GetValueOrDefault(modelId);
@@ -443,9 +528,10 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 ClearStatus(modelId);
                 throw new ModelDownloadCanceledException(ex);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (Exception) when (cancellationToken.IsCancellationRequested)
             {
-                // Caller-requested cancellation: GetStatus re-derives from the artifact state.
+                // Caller-requested cancellation, whatever the plugin threw: GetStatus re-derives
+                // from the artifact state.
                 ClearStatus(modelId);
                 throw;
             }
@@ -453,6 +539,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             {
                 // Includes an OperationCanceledException nobody requested: per the SDK
                 // cancellation-origin contract that is a dependency fault and records Failed.
+                s_downloadFailures.AddOrUpdate(ex, ex);
                 outcome = new ModelFileOperationOutcome(false, ex);
                 SetStatus(modelId, ModelStatus.Failed(ex.Message));
                 throw;
@@ -934,7 +1021,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        await PrepareModelFilesAsync(modelId ?? _settings.Current.SelectedModelId, cancellationToken);
+        modelId = ResolveCurrentModelId(modelId ?? _settings.Current.SelectedModelId);
+        await PrepareModelFilesAsync(modelId, cancellationToken);
         await _modelLock.WaitAsync(cancellationToken);
         try
         {
@@ -964,7 +1052,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        await PrepareModelFilesAsync(modelId ?? _settings.Current.SelectedModelId, cancellationToken);
+        modelId = ResolveCurrentModelId(modelId ?? _settings.Current.SelectedModelId);
+        await PrepareModelFilesAsync(modelId, cancellationToken);
         await _modelLock.WaitAsync(cancellationToken);
         try
         {
@@ -1013,12 +1102,12 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         try
         {
-            var targetModelId = modelId ?? _settings.Current.SelectedModelId;
+            var targetModelId = ResolveCurrentModelId(modelId ?? _settings.Current.SelectedModelId);
             if (
                 !string.IsNullOrWhiteSpace(targetModelId)
                 && ActiveModelId == targetModelId
                 && ActiveTranscriptionPlugin is { } plugin
-                && plugin.SelectedModelId == _activeModelEngineSelection
+                && ActiveEngineSelectionIsCurrent
             )
             {
                 CancelAutoUnload();
@@ -1062,10 +1151,12 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             {
                 SelectedModelId = MigrateModelId(current.SelectedModelId),
                 FileTranscriptionModelOverride = MigrateOverrideModelId(
-                    current.FileTranscriptionModelOverride
+                    current.FileTranscriptionModelOverride,
+                    current.FileTranscriptionEngineOverride
                 ),
                 WatchFolderModelOverride = MigrateOverrideModelId(
-                    current.WatchFolderModelOverride
+                    current.WatchFolderModelOverride,
+                    current.WatchFolderEngineOverride
                 ),
             }
         );
@@ -1100,8 +1191,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             "plugin:com.typewhisper.voxtral:mistral-whisper"
                 or "plugin:com.typewhisper.voxtral:voxtral-mini-latest" =>
                 GetPluginModelId("com.typewhisper.voxtral", "voxtral-mini-transcribe-3-0"),
-            "plugin:com.typewhisper.assemblyai:universal-3-pro" =>
-                GetPluginModelId("com.typewhisper.assemblyai", "universal-3-5-pro"),
+            "plugin:com.typewhisper.assemblyai:universal-3-pro"
+                or "plugin:com.typewhisper.assemblyai:universal-3-5-pro" =>
+                GetPluginModelId("com.typewhisper.assemblyai", "assemblyai-stt-3-7"),
             _ => modelId,
         };
     }
@@ -1109,19 +1201,77 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     /// <summary>
     ///     Unlike the global selection, overrides are (engine, model) pairs, so only
     ///     fully-qualified legacy IDs are rewritten: a bare "mistral-whisper" may belong
-    ///     to a different engine (e.g. an OpenAI-compatible custom model).
+    ///     to a different engine (e.g. an OpenAI-compatible custom model), unless
+    ///     <paramref name="engineId" /> names the engine it belongs to.
     /// </summary>
-    private static string? MigrateOverrideModelId(string? modelId)
+    private static string? MigrateOverrideModelId(string? modelId, string? engineId = null)
     {
+        var assemblyAi = string.Equals(engineId, "assemblyai", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(engineId, "com.typewhisper.assemblyai", StringComparison.OrdinalIgnoreCase);
         return modelId switch
         {
+            "universal-3-pro" or "universal-3-5-pro" when assemblyAi => "assemblyai-stt-3-7",
             "plugin:com.typewhisper.voxtral:mistral-whisper"
                 or "plugin:com.typewhisper.voxtral:voxtral-mini-latest" =>
                 GetPluginModelId("com.typewhisper.voxtral", "voxtral-mini-transcribe-3-0"),
-            "plugin:com.typewhisper.assemblyai:universal-3-pro" =>
-                GetPluginModelId("com.typewhisper.assemblyai", "universal-3-5-pro"),
+            "plugin:com.typewhisper.assemblyai:universal-3-pro"
+                or "plugin:com.typewhisper.assemblyai:universal-3-5-pro" =>
+                GetPluginModelId("com.typewhisper.assemblyai", "assemblyai-stt-3-7"),
             _ => modelId,
         };
+    }
+
+    private const string CohereTranscribe2Migration = "cohere-transcribe-2";
+    private const string CoherePluginId = "com.typewhisper.cohere";
+    private const string Cohere032026 = "cohere-transcribe-03-2026";
+    private const string CohereTranscribe2 = "cohere-transcribe-2.0";
+
+    /// <summary>
+    ///     Moves saved Cohere Transcribe 03-2026 selections to Cohere Transcribe 2 once. 03-2026
+    ///     stays selectable, so the move is recorded in <see cref="AppSettings.CompletedModelMigrations" />
+    ///     and a later choice of it sticks.
+    /// </summary>
+    public void ApplyOneTimeModelMoves(IProfileService profiles)
+    {
+        if (_settings.Current.CompletedModelMigrations.Contains(CohereTranscribe2Migration, StringComparer.Ordinal))
+            return;
+
+        // Profiles first: the marker is written last, so a failure repeats the move on the next start.
+        foreach (var profile in profiles.Profiles)
+        {
+            var moved = MoveCohere032026(profile.TranscriptionModelOverride, engineId: null);
+            if (!string.Equals(moved, profile.TranscriptionModelOverride, StringComparison.Ordinal))
+                profiles.UpdateProfile(profile with { TranscriptionModelOverride = moved });
+        }
+
+        _settings.Update(current =>
+            current with
+            {
+                SelectedModelId = MoveCohere032026(current.SelectedModelId, engineId: null),
+                FileTranscriptionModelOverride = MoveCohere032026(
+                    current.FileTranscriptionModelOverride,
+                    current.FileTranscriptionEngineOverride
+                ),
+                WatchFolderModelOverride = MoveCohere032026(
+                    current.WatchFolderModelOverride,
+                    current.WatchFolderEngineOverride
+                ),
+                CompletedModelMigrations = [.. current.CompletedModelMigrations, CohereTranscribe2Migration],
+            }
+        );
+    }
+
+    // Overrides may name the model bare, with the engine in a separate field.
+    private static string? MoveCohere032026(string? modelId, string? engineId)
+    {
+        if (modelId == GetPluginModelId(CoherePluginId, Cohere032026))
+            return GetPluginModelId(CoherePluginId, CohereTranscribe2);
+
+        return modelId == Cohere032026
+               && (string.Equals(engineId, CoherePluginId, StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(engineId, "cohere", StringComparison.OrdinalIgnoreCase))
+            ? CohereTranscribe2
+            : modelId;
     }
 
     private static TranscriptionAccelerationPreference GetAccelerationPreference(string? value)
@@ -1256,9 +1406,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
         if (plugin is { IsConfigured: false, SupportsModelDownload: false })
         {
-            throw new InvalidOperationException(
-                $"{plugin.ProviderDisplayName}: not configured (missing API key or model)."
-            );
+            throw new InvalidOperationException(NotConfiguredMessage(plugin));
         }
 
         CancelAutoUnload();
@@ -1349,6 +1497,11 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
+            if (plugin.SelectedModelId != pluginModelId)
+            {
+                _engineSelectionChanges.AddOrUpdate(pluginId, 1, static (_, changes) => changes + 1);
+            }
+
             plugin.SelectModel(pluginModelId);
             var engineSelection = plugin.SelectedModelId;
             // A settings save on another thread can change the selection between the two lines
@@ -1359,7 +1512,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 engineSelection = plugin.SelectedModelId;
             }
 
-            _activeModelEngineSelection = engineSelection;
+            _loadedEngineModel = new LoadedEngineModel(modelId, engineSelection);
             SetStatus(modelId, ModelStatus.Ready);
             ActiveModelId = modelId;
             _activeModelAccelerationPreference = requestedPreference;
@@ -1629,6 +1782,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     }
+
+    private sealed record LoadedEngineModel(string ModelId, string? EngineModelId);
 
     /// <summary>
     ///     Exclusive lease over the transcription engine. While held, no other acquire or

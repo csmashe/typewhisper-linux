@@ -105,7 +105,17 @@ public static partial class AtomicFileWrite
     )
     {
         SyncTemporaryFile(tempPath, syncHooks);
+        PublishSyncedCreateNew(tempPath, path, directoryPath, attemptHardLink, syncHooks);
+    }
 
+    private static void PublishSyncedCreateNew(
+        string tempPath,
+        string path,
+        string directoryPath,
+        bool attemptHardLink,
+        SyncHooks syncHooks
+    )
+    {
         if (OperatingSystem.IsWindows())
         {
             // MoveFileEx without MOVEFILE_REPLACE_EXISTING already fails atomically here.
@@ -241,14 +251,15 @@ public static partial class AtomicFileWrite
     }
 
     /// <summary>
-    ///     Test-only overload whose observer runs once the unique sibling is complete, but
-    ///     before it is published and before the destination's mode is copied onto it.
+    ///     Overload whose observer runs once the unique sibling is complete, but before it is
+    ///     published and before the destination's mode is copied onto it.
     /// </summary>
     internal static void WriteAllText(
         string path,
         string contents,
         Action<string>? stagedWriteObserver,
-        SyncHooks? syncHooks = null
+        SyncHooks? syncHooks = null,
+        bool shortTempName = false
     )
     {
         WriteCore(
@@ -256,7 +267,8 @@ public static partial class AtomicFileWrite
             replaceExisting: true,
             tempPath => File.WriteAllText(tempPath, contents),
             stagedWriteObserver,
-            syncHooks: syncHooks
+            syncHooks: syncHooks,
+            shortTempName: shortTempName
         );
     }
 
@@ -361,13 +373,35 @@ public static partial class AtomicFileWrite
         );
     }
 
+    /// <summary>
+    ///     Flushes <paramref name="source" /> to disk and renames it to <paramref name="path" /> in the
+    ///     same folder, failing if that exists. The file stays open, so its lock covers the rename.
+    ///     Unlike a hard link and a delete, one rename cannot be interrupted with both names in place;
+    ///     a file system without it falls back to the link.
+    /// </summary>
+    internal static void MoveCreateNew(FileStream source, string path)
+    {
+        source.Flush(flushToDisk: true);
+        var directoryPath = Path.GetDirectoryName(path)!;
+        try
+        {
+            PublishSyncedCreateNew(source.Name, path, directoryPath, attemptHardLink: false, s_productionSyncHooks);
+        }
+        catch (IOException ex)
+            when (ex is not AtomicFileWriteIndeterminateCommitException && !File.Exists(path))
+        {
+            PublishSyncedCreateNew(source.Name, path, directoryPath, attemptHardLink: true, s_productionSyncHooks);
+        }
+    }
+
     private static void WriteCore(
         string path,
         bool replaceExisting,
         Action<string> writeTemporaryFile,
         Action<string>? stagedWriteObserver = null,
         bool attemptHardLink = true,
-        SyncHooks? syncHooks = null
+        SyncHooks? syncHooks = null,
+        bool shortTempName = false
     )
     {
         // Preserve the raw parent prefix used by the temp-file and publication syscalls. Lexical
@@ -379,7 +413,9 @@ public static partial class AtomicFileWrite
             directoryPath = ".";
         }
 
-        var tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        // An export can already use the entire filename allowance of its filesystem.
+        var suffix = "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var tempPath = shortTempName ? Path.Join(directoryPath, suffix) : path + suffix;
         syncHooks ??= s_productionSyncHooks;
         try
         {

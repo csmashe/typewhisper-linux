@@ -1,6 +1,8 @@
 using System.Runtime.Serialization;
+using System.Runtime.Versioning;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels.Sections;
@@ -239,6 +241,69 @@ public sealed class HistorySectionViewModelTests : IDisposable
         var exported = sut.BuildExportContent(".txt", sut.SnapshotSelectedIds());
         Assert.Contains("alpha selected", exported);
         Assert.DoesNotContain("beta unselected", exported);
+    }
+
+    [Fact]
+    public void EmptyStateText_DamagedHistory_DoesNotClaimThereWereNoRecordings()
+    {
+        File.WriteAllText(Path.Join(_tempDir, "history.json"), "[{\"Id\":\"cut");
+        var history = CreateHistoryService();
+        // Startup retention replaces the damaged file with an empty list.
+        history.PurgeOldRecords(TimeSpan.FromDays(90));
+        var sut = CreateViewModel(history, CreateDictionaryService());
+
+        Assert.NotEqual(Loc.Instance["History.EmptyState"], sut.EmptyStateText);
+        var copy = Assert.Single(Directory.GetFiles(_tempDir, "history.json.broken-*"));
+        Assert.Equal(Loc.Instance.GetString("History.FileDamaged", copy), sut.FileProblemText);
+
+        // New entries don't bring the old ones back.
+        history.AddRecord(CreateRecord("later entry"));
+        RefreshHistory(sut);
+        Assert.True(sut.HasFileProblem);
+
+        File.Delete(copy);
+        RefreshHistory(sut);
+        Assert.False(sut.HasFileProblem);
+    }
+
+    [Fact]
+    public void EmptyStateText_UnreadableHistory_DoesNotClaimThereWereNoRecordings()
+    {
+        var path = Path.Join(_tempDir, "history.json");
+        File.WriteAllText(path, "[]");
+        using var unreadable = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var history = CreateHistoryService();
+        Assert.Empty(history.Records);
+        var sut = CreateViewModel(history, CreateDictionaryService());
+        RefreshHistory(sut);
+
+        Assert.NotEqual(Loc.Instance["History.EmptyState"], sut.EmptyStateText);
+        Assert.Equal(Loc.Instance.GetString("History.FileUnreadable", path), sut.FileProblemText);
+    }
+
+    [Fact]
+    public void FileProblem_HistoryReadableAgainWhileThePageRefreshes_IsNotShownAsEmpty()
+    {
+        CreateHistoryService().AddRecord(CreateRecord("existing entry"));
+        var unreadable = new FileStream(
+            Path.Join(_tempDir, "history.json"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var sut = CreateViewModel(CreateHistoryService(), CreateDictionaryService());
+        Assert.True(SpinWait.SpinUntil(() => !sut.IsLoading, TimeSpan.FromSeconds(5)));
+        // Raised once the list is built, so the list's reads fail and the later ones succeed.
+        sut.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(sut.SelectedCount))
+                unreadable.Dispose();
+        };
+
+        RefreshHistory(sut);
+
+        Assert.Empty(sut.Groups);
+        Assert.True(sut.HasFileProblem);
+
+        RefreshHistory(sut);
+        Assert.Single(sut.Groups);
+        Assert.False(sut.HasFileProblem);
     }
 
     [Fact]
@@ -793,6 +858,385 @@ public sealed class HistorySectionViewModelTests : IDisposable
         Assert.True(Assert.Single(rows, row => row.Record.Id == target.Id).IsExpanded);
     }
 
+    // The index writes a change only when the test asks for it, which then runs what the page queued meanwhile.
+    private Task WithIndexedSearch(HistoryService history, Func<HistorySectionViewModel, Func<Task>, Task> test) =>
+        WithIndexedSearch(history, (sut, indexWrites, runPosted) => test(sut, async () =>
+        {
+            await indexWrites();
+            runPosted();
+        }));
+
+    private async Task WithIndexedSearch(
+        HistoryService history, Func<HistorySectionViewModel, Func<Task>, Action, Task> test)
+    {
+        using var index = new HistorySearchIndex(Path.Join(_tempDir, HistorySearchIndex.DirectoryName));
+        var indexer = new HistorySearchIndexer(history, index, (_, _) => { }, null, TimeSpan.FromMinutes(5),
+            TimeSpan.FromMilliseconds(20), TimeSpan.Zero);
+        var posted = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+        try
+        {
+            indexer.Start();
+            await indexer.WaitForQueuedWorkAsync();
+            var sut = CreateViewModel(history, CreateDictionaryService(), postToUi: posted.Enqueue,
+                search: new HistorySearchService(index, indexer, (_, _) => { }));
+            await test(sut, () => indexer.WaitForQueuedWorkAsync(), () =>
+            {
+                while (posted.TryDequeue(out var action))
+                {
+                    action();
+                }
+            });
+        }
+        finally
+        {
+            await indexer.StopAsync();
+        }
+    }
+
+    private static string[] ShownIds(HistorySectionViewModel sut) =>
+        sut.Groups.SelectMany(group => group.Entries).Select(row => row.Record.Id).ToArray();
+
+    [Fact]
+    public async Task SaveEdit_KeepsTheEntryInPlaceInASearchUntilTheIndexHasIt()
+    {
+        var history = CreateHistoryService();
+        var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var older = CreateRecord("The walrus sang near the harbour", timestamp: start);
+        // Its raw text never matches, so only the edited text decides.
+        var edited = CreateRecord("The walrus sang near the harbour", raw: "Inaudible", timestamp: start.AddMinutes(1));
+        var newer = CreateRecord("The walrus sang near the harbour", timestamp: start.AddMinutes(2));
+        foreach (var record in new[] { older, edited, newer })
+        {
+            history.AddRecord(record);
+        }
+
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            string[] order = [newer.Id, edited.Id, older.Id];
+            Assert.Equal(order, ShownIds(sut));
+            var row = sut.Groups[0].Entries[1];
+
+            row.StartEditCommand.Execute(null);
+            row.EditText += " today";
+            row.SaveEditCommand.Execute(null);
+
+            Assert.Equal(order, ShownIds(sut));
+            await indexCatchesUp();
+            // The longer text ranks below the others.
+            order = [newer.Id, older.Id, edited.Id];
+            Assert.Equal(order, ShownIds(sut));
+
+            // Text that no longer matches leaves once the index has it.
+            row.StartEditCommand.Execute(null);
+            row.EditText = "Something else";
+            row.SaveEditCommand.Execute(null);
+            Assert.Equal(order, ShownIds(sut));
+            await indexCatchesUp();
+            Assert.Equal([newer.Id, older.Id], ShownIds(sut));
+        });
+    }
+
+    [Fact]
+    public async Task OpenSearch_ShowsANewEntryOnceTheIndexHasIt()
+    {
+        var history = CreateHistoryService();
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var added = CreateRecord("The walrus sang near the harbour");
+            history.AddRecord(added);
+            Assert.Empty(ShownIds(sut));
+
+            await indexCatchesUp();
+
+            Assert.Equal([added.Id], ShownIds(sut));
+        });
+    }
+
+    [Fact]
+    public async Task OpenSearch_WaitsForAnEditToEndBeforeItShowsNewEntries()
+    {
+        var history = CreateHistoryService();
+        var first = CreateRecord("The walrus sang near the harbour");
+        history.AddRecord(first);
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var group = Assert.Single(sut.Groups);
+            var row = Assert.Single(group.Entries);
+            row.StartEditCommand.Execute(null);
+            row.EditText = "Unsaved harbour";
+            var added = CreateRecord("The walrus sang near the harbour again");
+            history.AddRecord(added);
+
+            await indexCatchesUp();
+
+            Assert.Same(group, Assert.Single(sut.Groups));
+            Assert.Equal("Unsaved harbour", row.EditText);
+            row.CancelEditCommand.Execute(null);
+            await indexCatchesUp();
+            Assert.Equal(2, ShownIds(sut).Length);
+            Assert.Contains(added.Id, ShownIds(sut));
+        });
+    }
+
+    [Fact]
+    public async Task OpenSearch_LeavesTheListAloneWhenTheIndexChangesNothingInIt()
+    {
+        var history = CreateHistoryService();
+        history.AddRecord(CreateRecord("The walrus sang near the harbour"));
+        history.AddRecord(CreateRecord("The walrus sang near the harbour"));
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var group = Assert.Single(sut.Groups);
+            Assert.Equal(2, group.Entries.Count);
+
+            history.AddRecord(CreateRecord("Weather report"));
+            await indexCatchesUp();
+
+            Assert.Same(group, Assert.Single(sut.Groups));
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OpenSearch_RanksTheSameEntriesOnceTheIndexHasThemAndNoEditIsOpen(bool editing)
+    {
+        var history = CreateHistoryService();
+        var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var focused = CreateRecord("Budget, budget, budget.", timestamp: start);
+        var mention = CreateRecord(
+            "The report mentions the budget once among many other words about rain and wind.",
+            timestamp: start.AddMinutes(1)
+        );
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            history.AddRecord(focused);
+            history.AddRecord(mention);
+            sut.SearchQuery = "budget";
+            Assert.Equal([mention.Id, focused.Id], ShownIds(sut));
+
+            if (editing)
+            {
+                var row = sut.Groups[0].Entries[0];
+                row.StartEditCommand.Execute(null);
+                await indexCatchesUp();
+                Assert.Equal([mention.Id, focused.Id], ShownIds(sut));
+                row.CancelEditCommand.Execute(null);
+            }
+
+            await indexCatchesUp();
+
+            Assert.Equal([focused.Id, mention.Id], ShownIds(sut));
+        });
+    }
+
+    [Fact]
+    public async Task SaveEdit_KeepsTheEntryWhenAnIndexUpdateFromBeforeTheEditArrivesAfterIt()
+    {
+        var history = CreateHistoryService();
+        var edited = CreateRecord("The walrus sang near the harbour", raw: "Inaudible");
+        history.AddRecord(edited);
+        await WithIndexedSearch(history, async (sut, indexWrites, runPosted) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var row = Assert.Single(Assert.Single(sut.Groups).Entries);
+            history.AddRecord(CreateRecord("Weather report"));
+            await indexWrites();
+
+            row.StartEditCommand.Execute(null);
+            row.EditText += " today";
+            row.SaveEditCommand.Execute(null);
+            runPosted();
+
+            Assert.Equal([edited.Id], ShownIds(sut));
+            await indexWrites();
+            runPosted();
+            Assert.Equal([edited.Id], ShownIds(sut));
+        });
+    }
+
+    private static void EditFirst(HistorySectionViewModel sut, string text)
+    {
+        var row = sut.Groups[0].Entries[0];
+        row.StartEditCommand.Execute(null);
+        row.EditText = text;
+        row.SaveEditCommand.Execute(null);
+    }
+
+    [Fact]
+    public async Task SaveEdit_DropsAFailedEntryThatNoLongerMatchesAtOnce()
+    {
+        var history = CreateHistoryService();
+        history.AddRecord(CreateRecord("The walrus sang", raw: "Inaudible") with
+        {
+            Status = TranscriptionRecordStatus.ProcessingFailed,
+        });
+        await WithIndexedSearch(history, (sut, _) =>
+        {
+            sut.SearchQuery = "walrus";
+            Assert.Single(ShownIds(sut));
+
+            EditFirst(sut, "Something else");
+
+            Assert.Empty(ShownIds(sut));
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    public async Task SaveEdit_KeepsTheEntryInPlaceWhenItsNewTextStillHoldsTheQuery()
+    {
+        var history = CreateHistoryService();
+        var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var older = CreateRecord("The walrus sang", timestamp: start);
+        var edited = CreateRecord("The walrus sang", raw: "Inaudible", timestamp: start.AddMinutes(1));
+        history.AddRecord(older);
+        history.AddRecord(edited);
+        await WithIndexedSearch(history, (sut, _) =>
+        {
+            sut.SearchQuery = "walrus";
+            string[] order = [edited.Id, older.Id];
+            Assert.Equal(order, ShownIds(sut));
+
+            EditFirst(sut, "The walrus sang today");
+
+            Assert.Equal(order, ShownIds(sut));
+            return Task.CompletedTask;
+        });
+    }
+
+    [Fact]
+    [SupportedOSPlatform("linux")]
+    public async Task SaveEdit_KeepsTheEntryWhileTheIndexWaitsToBeDeleted()
+    {
+        // File modes do not stop root.
+        if (Environment.UserName == "root")
+        {
+            return;
+        }
+
+        var history = CreateHistoryService();
+        var edited = CreateRecord("The walrus sang near the harbour", raw: "Inaudible");
+        history.AddRecord(edited);
+        var directory = Path.Join(_tempDir, HistorySearchIndex.DirectoryName);
+        var file = Path.Join(directory, HistorySearchIndex.FileName);
+        await WithIndexedSearch(history, async (sut, indexWrites, runPosted) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var removed = CreateRecord("Weather report");
+            history.AddRecord(removed);
+            await indexWrites();
+            File.SetUnixFileMode(file, UnixFileMode.UserRead);
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            try
+            {
+                history.DeleteRecord(removed.Id);
+                await Assert.ThrowsAsync<InvalidOperationException>(indexWrites);
+
+                EditFirst(sut, "Something else");
+                runPosted();
+
+                Assert.Equal([edited.Id], ShownIds(sut));
+            }
+            finally
+            {
+                // The file first: once the folder is writable, the indexer may delete it.
+                File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+
+            await indexWrites();
+            runPosted();
+            Assert.Empty(ShownIds(sut));
+        });
+    }
+
+    [Fact]
+    public async Task SaveEdit_DropsAnEntryThatNoLongerMatchesAtOnceWhenTheIndexIsOff()
+    {
+        var history = CreateHistoryService();
+        history.AddRecord(CreateRecord("The walrus sang", raw: "Inaudible"));
+        using var index = new HistorySearchIndex(Path.Join(_tempDir, HistorySearchIndex.DirectoryName));
+        // Never started, as when the index could not be opened.
+        var indexer = new HistorySearchIndexer(history, index, (_, _) => { });
+        await history.EnsureLoadedAsync();
+        var sut = CreateViewModel(history, CreateDictionaryService(),
+            search: new HistorySearchService(index, indexer, (_, _) => { }));
+        sut.SearchQuery = "walrus";
+        Assert.Single(ShownIds(sut));
+
+        EditFirst(sut, "Something else");
+
+        Assert.Empty(ShownIds(sut));
+    }
+
+    [Fact]
+    public async Task OpenSearch_ShowsNewEntriesAfterAnotherEntryEndsTheEditByExpanding()
+    {
+        var history = CreateHistoryService();
+        var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        history.AddRecord(CreateRecord("The walrus sang near the harbour", timestamp: start));
+        history.AddRecord(CreateRecord("The walrus sang near the harbour", timestamp: start.AddMinutes(1)));
+        await WithIndexedSearch(history, async (sut, indexCatchesUp) =>
+        {
+            sut.SearchQuery = "harbour walrus";
+            var rows = sut.Groups[0].Entries.ToArray();
+            rows[0].IsExpanded = true;
+            rows[0].StartEditCommand.Execute(null);
+            history.AddRecord(CreateRecord("The walrus sang near the harbour again", timestamp: start.AddMinutes(2)));
+            await indexCatchesUp();
+
+            rows[1].IsExpanded = true;
+            await indexCatchesUp();
+
+            Assert.Equal(3, ShownIds(sut).Length);
+            Assert.True(rows[1].IsExpanded);
+            Assert.False(rows[0].IsEditing);
+        });
+    }
+
+    [Fact]
+    public async Task RevealRecord_ClearsASearchThatRanksTheEntryPastWhatTheTimelineShows()
+    {
+        var history = CreateHistoryService();
+        var start = new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        // Equal matches rank newest first, so the oldest of more than a search ranks is left out.
+        var target = CreateRecord("Köln", timestamp: start);
+        history.AddRecord(target);
+        for (var i = 1; i <= 1000; i++)
+        {
+            history.AddRecord(CreateRecord("Köln", timestamp: start.AddMinutes(i)));
+        }
+
+        using var index = new HistorySearchIndex(Path.Join(_tempDir, HistorySearchIndex.DirectoryName));
+        var indexer = new HistorySearchIndexer(history, index, (_, _) => { }, null, TimeSpan.Zero,
+            TimeSpan.FromMilliseconds(20), TimeSpan.Zero);
+        try
+        {
+            indexer.Start();
+            await indexer.WaitForQueuedWorkAsync();
+            var sut = CreateViewModel(history, CreateDictionaryService(),
+                search: new HistorySearchService(index, indexer, (_, _) => { }));
+            // Only the index finds "Köln" by this spelling.
+            sut.SearchQuery = "koeln";
+            sut.BuildExportContent(".txt", null, out var shown);
+            Assert.Equal(1000, shown);
+
+            Assert.True(sut.RevealRecord(target.Id));
+
+            Assert.Equal("", sut.SearchQuery);
+            Assert.True(Assert.Single(sut.Groups.SelectMany(group => group.Entries), row => row.Record.Id == target.Id).IsExpanded);
+        }
+        finally
+        {
+            await indexer.StopAsync();
+        }
+    }
+
     [Fact]
     public void RevealRecord_KeepsTheOpenEntrysUnsavedEdit()
     {
@@ -888,6 +1332,73 @@ public sealed class HistorySectionViewModelTests : IDisposable
         Assert.Equal("23:30", row.TimeLabel);
     }
 
+    [Fact]
+    public async Task Search_ListsRankedMatchesBestFirstInOneGroupWithTheirDates()
+    {
+        var history = CreateHistoryService();
+        var focused = CreateRecord("Budget, budget, budget.", timestamp: new DateTime(2030, 1, 1, 9, 15, 0, DateTimeKind.Utc));
+        var mention = CreateRecord(
+            "The report mentions the budget once among many other words about rain and wind.",
+            timestamp: new DateTime(2030, 1, 2, 10, 0, 0, DateTimeKind.Utc)
+        );
+        history.AddRecord(focused);
+        history.AddRecord(mention);
+        history.AddRecord(CreateRecord("weather", timestamp: new DateTime(2030, 1, 2, 11, 0, 0, DateTimeKind.Utc)));
+        using var index = new HistorySearchIndex(Path.Join(_tempDir, HistorySearchIndex.DirectoryName));
+        var indexer = new HistorySearchIndexer(history, index, (_, _) => { }, null, TimeSpan.Zero,
+            TimeSpan.FromMilliseconds(20), TimeSpan.Zero);
+        try
+        {
+            indexer.Start();
+            await indexer.WaitForQueuedWorkAsync();
+            var sut = CreateViewModel(
+                history,
+                CreateDictionaryService(),
+                timeZone: TimeZoneInfo.Utc,
+                utcNow: () => new DateTime(2030, 1, 2, 12, 0, 0, DateTimeKind.Utc),
+                search: new HistorySearchService(index, indexer, (_, _) => { })
+            );
+
+            // No entry holds "budget planning" as written, so only the index finds them, the focused entry above the newer one.
+            sut.SearchQuery = "budget planning";
+
+            var group = Assert.Single(sut.Groups);
+            Assert.Equal(Loc.Instance["History.GroupSearchResults"], group.Name);
+            Assert.Equal([focused.Id, mention.Id], group.Entries.Select(row => row.Record.Id));
+            Assert.Equal($"{new DateTime(2030, 1, 1):d} 09:15", group.Entries[0].TimeLabel);
+
+            sut.SearchQuery = "";
+
+            Assert.Equal(
+                [Loc.Instance["History.GroupToday"], Loc.Instance["History.GroupYesterday"]],
+                sut.Groups.Select(dateGroup => dateGroup.Name)
+            );
+            Assert.Equal("09:15", sut.Groups[1].Entries[0].TimeLabel);
+        }
+        finally
+        {
+            await indexer.StopAsync();
+        }
+    }
+
+    [Fact]
+    public void Search_WithoutTheIndexListsPlainMatchesNewestFirst()
+    {
+        var history = CreateHistoryService();
+        var older = CreateRecord("budget older", timestamp: DateTime.UtcNow.AddDays(-10));
+        var newer = CreateRecord("budget newer");
+        history.AddRecord(older);
+        history.AddRecord(newer);
+        history.AddRecord(CreateRecord("weather"));
+        var sut = CreateViewModel(history, CreateDictionaryService());
+
+        sut.SearchQuery = "BUDGET";
+
+        var group = Assert.Single(sut.Groups);
+        Assert.Equal(Loc.Instance["History.GroupSearchResults"], group.Name);
+        Assert.Equal([newer.Id, older.Id], group.Entries.Select(row => row.Record.Id));
+    }
+
     private HistoryService CreateHistoryService()
     {
         return new HistoryService(Path.Join(_tempDir, "history.json"), Path.Join(_tempDir, "audio"));
@@ -924,7 +1435,8 @@ public sealed class HistorySectionViewModelTests : IDisposable
         Func<DateTime>? utcNow = null,
         Func<string, CancellationToken, Task<TranscriptionRecord>>? retry = null,
         SpeechFeedbackService? speech = null,
-        Action<Action>? postToUi = null
+        Action<Action>? postToUi = null,
+        HistorySearchService? search = null
     ) =>
         new(
             history,
@@ -941,7 +1453,8 @@ public sealed class HistorySectionViewModelTests : IDisposable
             utcNow ?? (() => DateTime.UtcNow),
             retry,
             speech,
-            postToUi
+            postToUi,
+            search
         );
 #pragma warning restore SYSLIB0050
 

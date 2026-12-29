@@ -756,6 +756,24 @@ public sealed class PluginManagerWithFakePluginTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task DiarizationProviders_ListsActiveProvidersAndDropsDisabledOnes()
+    {
+        var provider = new Mock<IAudioDiarizationProvider>();
+        provider.Setup(p => p.PluginId).Returns("com.test.diarization");
+        provider.Setup(p => p.PluginName).Returns("Diarization");
+        provider.Setup(p => p.PluginVersion).Returns("1.0.0");
+        provider.Setup(p => p.ActivateAsync(It.IsAny<IPluginHostServices>())).Returns(Task.CompletedTask);
+        provider.Setup(p => p.DeactivateAsync()).Returns(Task.CompletedTask);
+        var manager = await CreateManagerAsync(provider.Object);
+
+        Assert.Same(provider.Object, Assert.Single(manager.DiarizationProviders));
+
+        await manager.DisablePluginAsync("com.test.diarization");
+
+        Assert.Empty(manager.DiarizationProviders);
+    }
+
     private async Task<PluginManager> CreateManagerAsync(
         params ITypeWhisperPlugin[] plugins
     )

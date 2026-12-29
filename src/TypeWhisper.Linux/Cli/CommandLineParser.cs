@@ -46,7 +46,7 @@ internal static class CommandLineParser
         + "  typewhisper record start          Start dictation (idempotent).\n"
         + "  typewhisper record stop           Stop dictation and transcribe (idempotent).\n"
         + "  typewhisper record toggle         Start if idle, stop otherwise.\n"
-        + "  typewhisper record cancel         Drop in-flight audio with no transcription.\n"
+        + "  typewhisper record cancel         Cancel the recording, or the dictation being processed.\n"
         + "  typewhisper status                Print current state as JSON.\n"
         + "  typewhisper --minimized           Launch the GUI minimized (to the tray if available).\n"
         + "  typewhisper --page <page>         Open a settings page, starting the GUI if needed.\n"

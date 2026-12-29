@@ -26,6 +26,10 @@ public sealed class GigaAmLiveModelTests(ITestOutputHelper output)
 
         Assert.Contains(result.Text, character => character is >= 'а' and <= 'я');
         Assert.Equal("ru", result.DetectedLanguage);
+        // Every word is timed, in order and within the recording.
+        Assert.Equal(result.Text, string.Concat(result.TokenTimings.Select(word => word.Text)).TrimStart());
+        Assert.Equal(result.TokenTimings.OrderBy(word => word.StartSeconds), result.TokenTimings);
+        Assert.All(result.TokenTimings, word => Assert.InRange(word.EndSeconds, word.StartSeconds, result.DurationSeconds + 1));
     }
 
     private sealed class GigaAmLiveFactAttribute : FactAttribute
