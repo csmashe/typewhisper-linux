@@ -2040,7 +2040,38 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(expectedAttempts, engine.Calls);
     }
 
-    private sealed class FailingTranscriptionEngine(Exception failure) : ITranscriptionEngineRole
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TranscriptionTimeoutOrShutdownReturnsACompleteServiceUnavailableResponse(bool shutdown)
+    {
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.GetEnabledTerms()).Returns([]);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var engine = new FailingTranscriptionEngine(new TimeoutException("private endpoint"), shutdown ? entered : null);
+        using var fixture = new ApiFixture(
+            transcriptionEngine: engine,
+            dictionary: dictionary.Object,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
+        fixture.Start();
+        var request = PostLocalFileAsync(fixture, engine);
+        if (shutdown)
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(await fixture.Service.QuiesceAsync(TimeSpan.FromSeconds(5)));
+        }
+
+        using var response = await request.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var error = json.RootElement.GetProperty("error").GetString();
+        Assert.Equal(shutdown ? "Service unavailable" : "Transcription provider timed out", error);
+        if (!shutdown)
+            Assert.Equal("provider_unavailable", json.RootElement.GetProperty("reason").GetString());
+    }
+
+    private sealed class FailingTranscriptionEngine(Exception failure, TaskCompletionSource? waitForShutdown = null) : ITranscriptionEngineRole
     {
         public int Calls { get; private set; }
         public string PluginId => "test-failing";
@@ -2052,11 +2083,16 @@ public sealed class HttpApiUnixSocketTests
         public bool SupportsTranslation => false;
 
         public void SelectModel(string modelId) { }
-        public Task<PluginTranscriptionResult> TranscribeAsync(
+        public async Task<PluginTranscriptionResult> TranscribeAsync(
             byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct)
         {
             Calls++;
-            return Task.FromException<PluginTranscriptionResult>(failure);
+            if (waitForShutdown is null)
+                throw failure;
+
+            waitForShutdown.TrySetResult();
+            var pending = new TaskCompletionSource<PluginTranscriptionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            return await pending.Task.WaitAsync(ct);
         }
     }
 
