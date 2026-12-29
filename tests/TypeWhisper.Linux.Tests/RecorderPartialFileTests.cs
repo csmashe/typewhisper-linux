@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.Versioning;
 using TypeWhisper.Linux.Services;
@@ -12,6 +13,7 @@ namespace TypeWhisper.Linux.Tests;
 public sealed class RecorderPartialFileTests : IDisposable
 {
     private const string PartialPattern = "recording-*.wav.partial";
+    private static readonly TimeSpan s_testGuard = TimeSpan.FromSeconds(10);
     private readonly string _directory = TestPaths.CreateTempDirectory("TypeWhisper.RecorderPartialFileTests");
 
     public void Dispose() => TestPaths.DeleteDirectory(_directory);
@@ -179,6 +181,177 @@ public sealed class RecorderPartialFileTests : IDisposable
         Assert.Equal(Loc.Instance["Recorder.StatusRecovered"], sut.StatusText);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RecoveryBeforeALimitStopReportsItsResult_IsAnnouncedAfterIt(bool transcribe, bool afterSave)
+    {
+        var clock = new ManualTimeProvider();
+        using var audio = Audio();
+        using var recorder = Recorder(audio, clock);
+        using var playback = new AudioPlaybackService(() => { }, () => { }, _ => { });
+        var sut = new RecorderSectionViewModel(
+            recorder, playback, _directory, (_, _) => Task.FromResult<string?>("text"), action => action()
+        );
+        await (transcribe ? sut.ToggleRecordingCommand.ExecuteAsync(null) : recorder.StartAsync());
+        audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+        var recovered = !afterSave;
+        if (afterSave)
+        {
+            // The recorder is ready again here, but the stop has not set its status yet.
+            recorder.Changed += () =>
+            {
+                // ReSharper disable once AccessToDisposedClosure -- the recorder only raises this before it is disposed.
+                if (recorder.State == RecorderState.Ready)
+                {
+                    recovered = Task.Run(() => RecoverCutOffRecordingAsync(sut)).Wait(s_testGuard);
+                }
+            };
+        }
+        else
+        {
+            await RecoverCutOffRecordingAsync(sut);
+        }
+
+        clock.Advance(RecorderService.MaximumActiveDuration);
+
+        await WaitForStatusAsync(sut, "Recorder.StatusRecovered");
+        Assert.True(recovered);
+        Assert.Equal(2, sut.Recordings.Count);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RecoveryNotice_NeverHidesALostRecording(bool saveFails, bool recoveryEndsLast)
+    {
+        var expected = saveFails ? "Recorder.StatusSaveFailed" : "Recorder.StatusNoAudio";
+        var clock = new ManualTimeProvider();
+        using var audio = new AudioRecordingService(
+            _ => { }, () => 0, () => { if (saveFails) { throw new IOException("stream stuck"); } }
+        );
+        using var recorder = Recorder(audio, clock);
+        using var playback = new AudioPlaybackService(() => { }, () => { }, _ => { });
+        var sut = new RecorderSectionViewModel(
+            recorder, playback, _directory, (_, _) => Task.FromResult<string?>(null), action => action()
+        );
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+        if (!recoveryEndsLast)
+        {
+            await RecoverCutOffRecordingAsync(sut);
+        }
+
+        clock.Advance(RecorderService.MaximumActiveDuration);
+        await WaitForStatusAsync(sut, expected);
+        if (recoveryEndsLast)
+        {
+            await RecoverCutOffRecordingAsync(sut);
+        }
+
+        Assert.True(await sut.QuiesceAsync(s_testGuard));
+        Assert.Equal(Loc.Instance[expected], sut.StatusText);
+    }
+
+    [Fact]
+    public async Task RecoveryNotice_NeverHidesAFailedTranscription()
+    {
+        using var audio = Audio();
+        using var recorder = Recorder(audio);
+        using var playback = new AudioPlaybackService(() => { }, () => { }, _ => { });
+        var sut = new RecorderSectionViewModel(
+            recorder, playback, _directory, (_, _) => throw new InvalidOperationException("no model"), action => action()
+        );
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+        audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+        var error = sut.StatusText;
+        Assert.Contains("no model", error, StringComparison.Ordinal);
+
+        await RecoverCutOffRecordingAsync(sut);
+
+        Assert.Equal(error, sut.StatusText);
+    }
+
+    [Fact]
+    public async Task RecoveredRecording_IsListedByAge()
+    {
+        string[] newestFirst =
+        [
+            Path.Join(_directory, "recording-2026-05-05-030201.wav"),
+            Path.Join(_directory, "recording-2026-05-04-030201.wav"),
+            Path.Join(_directory, "recording-2026-05-03-030201.wav"),
+        ];
+        await File.WriteAllBytesAsync(newestFirst[0], new byte[244]);
+        await File.WriteAllBytesAsync(newestFirst[2], new byte[244]);
+        using var audio = Audio();
+        using var recorder = Recorder(audio);
+        using var playback = new AudioPlaybackService(() => { }, () => { }, _ => { });
+        var sut = new RecorderSectionViewModel(
+            recorder, playback, _directory, (_, _) => Task.FromResult<string?>(null), action => action()
+        );
+
+        await RecoverCutOffRecordingAsync(sut);
+
+        Assert.Equal(newestFirst, sut.Recordings.Select(item => item.FilePath));
+    }
+
+    [Fact]
+    public void Recovery_WhenTheFolderCannotBeSynced_StillReturnsThePublishedRecording()
+    {
+        var path = CreateCutOffRecording();
+        RecoveredRecording? recovered;
+        using (new UnsyncableFolder(_directory))
+        {
+            recovered = RecorderPartialFile.TryRecover(_directory, path);
+        }
+
+        Assert.NotNull(recovered);
+        Assert.Equal(recovered.FilePath, Assert.Single(Directory.GetFiles(_directory)));
+        Assert.EndsWith(".wav", recovered.FilePath, StringComparison.Ordinal);
+        Assert.Equal(TimeSpan.FromSeconds(100.0 / RecorderWavSegments.SampleRate), recovered.Duration);
+    }
+
+    [Fact]
+    public async Task PartialFile_WhenTheFolderCannotBeSynced_KeepsGrowing()
+    {
+        const int segments = 22;
+        using var audio = Audio();
+        using var recorder = Recorder(audio);
+        await using var output = new StringWriter();
+        using var listener = new TextWriterTraceListener(TextWriter.Synchronized(output));
+        Trace.Listeners.Add(listener);
+        try
+        {
+            using (new UnsyncableFolder(_directory))
+            {
+                await recorder.StartAsync();
+                for (var segment = 1; segment <= segments; segment++)
+                {
+                    // Pausing writes at once, so this passes two disk flushes without waiting for them.
+                    audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+                    await recorder.PauseAsync();
+                    if (segment < segments)
+                    {
+                        await recorder.ResumeAsync();
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Trace.Listeners.Remove(listener);
+        }
+
+        // Tried again at the second disk flush.
+        Assert.Equal(3, output.ToString().Split("Could not sync the folder of a partial recording").Length);
+        var partial = Assert.Single(Directory.GetFiles(_directory, PartialPattern));
+        Assert.Equal(RecorderWavSegments.HeaderSize + segments * 2 * 2, new FileInfo(partial).Length);
+    }
+
     [Fact]
     public async Task Close_RefusesANewRecording()
     {
@@ -192,15 +365,40 @@ public sealed class RecorderPartialFileTests : IDisposable
 
     private static AudioRecordingService Audio() => new(_ => { }, () => 0, () => { });
 
-    private RecorderService Recorder(AudioRecordingService audio) =>
-        new(audio, RecorderServiceTests.Settings(), _directory);
+    private RecorderService Recorder(AudioRecordingService audio, TimeProvider? clock = null) =>
+        new(audio, RecorderServiceTests.Settings(), _directory, clock);
+
+    private string CreateCutOffRecording()
+    {
+        var path = Path.Join(_directory, "recording-cut-off.wav.partial");
+        File.WriteAllBytes(path, new byte[RecorderWavSegments.HeaderSize + 2 * 100]);
+        File.SetLastWriteTime(path, new DateTime(2026, 5, 4, 3, 2, 1, DateTimeKind.Local));
+        return path;
+    }
+
+    private async Task RecoverCutOffRecordingAsync(RecorderSectionViewModel viewModel)
+    {
+        CreateCutOffRecording();
+        await viewModel.RecoverInterruptedAsync();
+    }
+
+    private static async Task WaitForStatusAsync(RecorderSectionViewModel viewModel, string key)
+    {
+        var deadline = DateTime.UtcNow + s_testGuard;
+        while (viewModel.StatusText != Loc.Instance[key] && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.Equal(Loc.Instance[key], viewModel.StatusText);
+    }
 
     private static float[] Tone(int samples) =>
         [.. Enumerable.Range(0, samples).Select(i => 0.4f * MathF.Sin(i * 0.05f) + 0.1f * MathF.Sin(i * 0.31f))];
 
     private async Task<string> WaitForPartialFileAsync()
     {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        var deadline = DateTime.UtcNow + s_testGuard;
         while (DateTime.UtcNow < deadline)
         {
             if (Directory.GetFiles(_directory, PartialPattern) is [var path] && new FileInfo(path).Length > 44)
@@ -212,5 +410,20 @@ public sealed class RecorderPartialFileTests : IDisposable
         }
 
         throw new TimeoutException("The recording was not written to disk.");
+    }
+
+    // Without read permission, files can still be created and renamed, but opening the folder to sync it fails.
+    private sealed class UnsyncableFolder : IDisposable
+    {
+        private readonly string _path;
+
+        public UnsyncableFolder(string path)
+        {
+            _path = path;
+            File.SetUnixFileMode(path, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        public void Dispose() =>
+            File.SetUnixFileMode(_path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 }

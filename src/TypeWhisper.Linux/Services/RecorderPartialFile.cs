@@ -23,6 +23,7 @@ internal sealed class RecorderPartialFile : IDisposable
     private readonly StreamingSampleRateConverter _converter = new(RecorderWavSegments.SampleRate);
     private AudioRecordingService.AudioCaptureSession? _capture;
     private FileStream? _file;
+    private bool _directorySynced;
     private bool _failed;
     private int _nextChunk;
     private int _samples;
@@ -145,7 +146,7 @@ internal sealed class RecorderPartialFile : IDisposable
         return recovered;
     }
 
-    private static RecoveredRecording? TryRecover(string directory, string path)
+    internal static RecoveredRecording? TryRecover(string directory, string path)
     {
         try
         {
@@ -164,8 +165,20 @@ internal sealed class RecorderPartialFile : IDisposable
             Finish(file, samples);
             // The list shows this time, and finishing the file has just changed it.
             File.SetLastWriteTime(path, interruptedAt);
+            string filePath;
+            try
+            {
+                filePath = RecorderFileNamer.CommitPartialFile(directory, interruptedAt, file);
+            }
+            catch (AtomicFileWriteIndeterminateCommitException ex)
+            {
+                // The recording has its final name; only a power loss could still undo that.
+                Trace.WriteLine($"[Recorder] Could not sync the folder of a recovered recording: {ex.GetType().Name}");
+                filePath = ex.PublishedPath;
+            }
+
             return new RecoveredRecording(
-                RecorderFileNamer.CommitPartialFile(directory, interruptedAt, file),
+                filePath,
                 interruptedAt,
                 TimeSpan.FromSeconds((double)samples / RecorderWavSegments.SampleRate)
             );
@@ -233,10 +246,31 @@ internal sealed class RecorderPartialFile : IDisposable
 
             _file.Flush(flushToDisk: true);
             _writesSinceDiskFlush = 0;
+            SyncDirectoryLocked();
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             FailLocked(ex);
+        }
+    }
+
+    // Without this, a power loss can remove the new file's name and with it all of its audio.
+    private void SyncDirectoryLocked()
+    {
+        if (_directorySynced)
+        {
+            return;
+        }
+
+        try
+        {
+            AtomicFileWrite.FlushDirectoryToDisk(_directory);
+            _directorySynced = true;
+        }
+        catch (IOException ex)
+        {
+            // The file itself is still good against a crash of the app. The next disk flush tries again.
+            Trace.WriteLine($"[Recorder] Could not sync the folder of a partial recording: {ex.GetType().Name}");
         }
     }
 

@@ -330,6 +330,14 @@ public partial class RecorderSectionViewModel : ObservableObject
             return;
         }
 
+        // Any other text is an error the user must see, or a stop that has yet to report its result.
+        if (StatusText != Loc.Instance["Recorder.StatusReady"]
+            && StatusText != Loc.Instance["Recorder.StatusDone"]
+            && StatusText != Loc.Instance["Recorder.StatusSavedNoTranscript"])
+        {
+            return;
+        }
+
         _recoveryNoticePending = false;
         StatusText = Loc.Instance["Recorder.StatusRecovered"];
     }
@@ -512,7 +520,11 @@ public partial class RecorderSectionViewModel : ObservableObject
             status = "Recorder.StatusSaveFailed";
         }
 
-        _postToUiThread(() => StatusText = Loc.Instance[status]);
+        _postToUiThread(() =>
+        {
+            StatusText = Loc.Instance[status];
+            ShowRecoveryNoticeWhenIdle();
+        });
     }
 
     private static string FormatDuration(TimeSpan elapsed) => elapsed.TotalHours >= 1
@@ -536,7 +548,15 @@ public partial class RecorderSectionViewModel : ObservableObject
             return existing;
         }
         var item = new RecordingItem(Path.GetFileName(filePath), filePath, createdAt, duration, null);
-        Recordings.Insert(0, item);
+        // The order of LoadExistingRecordings: a recovered recording can be older than listed ones.
+        var index = 0;
+        while (index < Recordings.Count
+               && StringComparer.Ordinal.Compare(Recordings[index].FilePath, filePath) > 0)
+        {
+            index++;
+        }
+
+        Recordings.Insert(index, item);
         OnPropertyChanged(nameof(HasRecordings));
         return item;
     }
@@ -609,6 +629,7 @@ public partial class RecorderSectionViewModel : ObservableObject
         {
             StatusText = Loc.Instance["Recorder.StatusSavedNoTranscript"];
             DurationText = "0:00";
+            ShowRecoveryNoticeWhenIdle();
             return;
         }
 
@@ -683,6 +704,7 @@ public partial class RecorderSectionViewModel : ObservableObject
                 ? Loc.Instance["Recorder.StatusDone"]
                 : Loc.Instance["Recorder.StatusSavedNoTranscript"];
         DurationText = "0:00";
+        ShowRecoveryNoticeWhenIdle();
     }
 
     private static Func<byte[], CancellationToken, Task<string?>> CreateTranscriptionDelegate(
@@ -779,7 +801,7 @@ public partial class RecorderSectionViewModel : ObservableObject
             foreach (
                 var file in Directory
                     .GetFiles(_recordingDirectory, "recording-*.wav")
-                    .OrderByDescending(path => path)
+                    .OrderByDescending(path => path, StringComparer.Ordinal)
             )
             {
                 var info = new FileInfo(file);

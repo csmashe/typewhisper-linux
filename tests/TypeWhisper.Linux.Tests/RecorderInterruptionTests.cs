@@ -59,12 +59,7 @@ public sealed class RecorderInterruptionTests : IDisposable
         await _recorder.PauseAsync();
         await _recorder.ResumeAsync();
         _audio.ProcessAudioBufferForTest([0.2f, -0.2f, 0.3f]);
-        // What a killed process leaves behind: the folder as it is within two seconds of the last audio.
-        await Task.Delay(TimeSpan.FromSeconds(2));
-        foreach (var file in Directory.GetFiles(_directory))
-        {
-            CopyLockedFile(file, Path.Join(_killedDirectory, Path.GetFileName(file)));
-        }
+        await CopyWhatAKilledProcessLeavesAsync(expectedSamples: 5);
 
         var restarted = await RestartAsync();
 
@@ -103,6 +98,28 @@ public sealed class RecorderInterruptionTests : IDisposable
         },
         action => action()
     );
+
+    // The writer runs in the background, so copy until its file holds all the audio.
+    private async Task CopyWhatAKilledProcessLeavesAsync(int expectedSamples)
+    {
+        var deadline = DateTime.UtcNow + s_testGuard;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (Directory.GetFiles(_directory) is [var file])
+            {
+                var copy = Path.Join(_killedDirectory, Path.GetFileName(file));
+                CopyLockedFile(file, copy);
+                if (new FileInfo(copy).Length == RecorderWavSegments.HeaderSize + expectedSamples * 2)
+                {
+                    return;
+                }
+            }
+
+            await Task.Delay(50);
+        }
+
+        throw new TimeoutException("The recording was not written to disk.");
+    }
 
     // The running recorder locks its file; another process could still read it, as cp does.
     private static void CopyLockedFile(string source, string target)
