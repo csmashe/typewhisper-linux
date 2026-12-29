@@ -83,7 +83,7 @@ internal sealed class TranscriptionIsolation
         string pluginId,
         string packageDirectory,
         string pluginDataRoot,
-        IPluginHostServices services,
+        PluginHostServices services,
         Func<string>? settings = null
     )
     {
@@ -114,7 +114,8 @@ internal sealed class TranscriptionIsolation
             services.Log,
             // The host refreshes what it shows about the engine, such as a switch to the CPU.
             services.NotifyCapabilitiesChanged,
-            settings: settings
+            settings: settings,
+            assetDirectory: () => services.ConfiguredAssetDirectory
         );
     }
 }
