@@ -1,7 +1,7 @@
 {
   "id": "com.typewhisper.assemblyai",
   "name": "AssemblyAI",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "minHostVersion": "0.21.0",
   "author": "TypeWhisper",
   "description": "AssemblyAI-STT-3.7 and Universal-2 transcription engine",

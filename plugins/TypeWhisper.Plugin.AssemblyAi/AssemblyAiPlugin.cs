@@ -9,6 +9,7 @@ using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -636,22 +637,14 @@ public sealed class AssemblyAiPlugin
         }
     }
 
-    internal async Task<bool> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
+    internal async Task<bool?> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
     {
         using var request = new HttpRequestMessage(
             HttpMethod.Get,
             $"{BaseUrl}/v2/transcript?limit=1"
         );
         request.Headers.Add("Authorization", apiKey);
-        try
-        {
-            using var response = await _httpClient.SendAsync(request, ct);
-            return response.IsSuccessStatusCode;
-        }
-        catch
-        {
-            return false;
-        }
+        return await ApiKeyValidation.CheckAsync(_httpClient, request, ct);
     }
 
     public void Dispose()
@@ -772,8 +765,8 @@ public sealed class AssemblyAiPlugin
             return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterApiKey"));
 
         var valid = await ValidateApiKeyAsync(ApiKey, ct);
-        return valid
+        return valid == true
             ? new PluginSettingsValidationResult(true, Loc.L("Settings.ApiKeyValid"))
-            : new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
+            : ApiKeyValidation.Failure(Loc, valid);
     }
 }

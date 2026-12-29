@@ -3,6 +3,7 @@
   "Settings.ApiKeyDescription": "Used for Pulse transcription and streaming, and for Lightning text-to-speech.",
   "Settings.EnterApiKey": "Enter an API key first.",
   "Settings.ApiKeyValid": "API key is valid.",
+  "Settings.ApiKeyUnavailable": "Could not verify the API key with Smallest AI. Check your connection and try again later.",
   "Settings.ApiKeyInvalid": "API key is invalid.",
   "Settings.NotConfiguredApiKeyRequired": "Plugin not configured. API key required.",
   "Manifest.Name": "Smallest AI",

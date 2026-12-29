@@ -41,6 +41,7 @@
   "Settings.ForgetChatGptLogin": "忘记ChatGPT登录",
   "Settings.ForgetChatGptLoginDescription": "设置后，下次验证时会移除已存储的ChatGPT登录。",
   "Settings.EnterApiKey": "请先输入API密钥。",
+  "Settings.ApiKeyUnavailable": "暂时无法通过 OpenAI 验证 API 密钥。请检查网络连接，稍后重试。",
   "Settings.ApiKeyInvalid": "API密钥无效。",
   "Settings.ApiKeyValidFetched": "API密钥有效！已加载{0}个语言模型和可用的音频模型。",
   "Settings.ApiKeyValidLanguageModelsOnly": "API密钥有效！已加载{0}个语言模型；音频模型列表未更改。",

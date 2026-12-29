@@ -19,6 +19,7 @@
   "Settings.TextNormalization": "文本规范化",
   "Settings.TextNormalizationDescription": "朗读前规范化数字和符号。",
   "Settings.EnterApiKey": "请先输入API密钥。",
+  "Settings.ApiKeyUnavailable": "暂时无法通过 xAI 验证 API 密钥。请检查网络连接，稍后重试。",
   "Settings.ApiKeyInvalid": "API密钥无效。",
   "Settings.ApiKeyNoTeamAccess": "xAI 已接受该 API 密钥，但其团队尚无法使用 API。新团队需要先购买额度或许可证：请在 console.x.ai 添加后再测试。",
   "Settings.ApiKeyForbidden": "xAI 已接受该 API 密钥，但拒绝了访问。该密钥可能没有列出模型的权限，或者密钥或其团队已被封禁。请在 console.x.ai 检查密钥权限后再测试。",

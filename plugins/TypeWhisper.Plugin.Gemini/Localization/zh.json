@@ -5,6 +5,8 @@
   "Settings.StreamResponsesDescription": "在生成时逐个token显示提示词操作的输出，而不是等待完整回复。",
   "Settings.EnterApiKey": "请先输入API密钥。",
   "Settings.ApiKeyValid": "API密钥有效。",
+  "Settings.ApiKeyUnavailable": "暂时无法通过 Gemini 验证 API 密钥。请检查网络连接，稍后重试。",
+  "Settings.ApiKeyChanged": "验证期间 API 密钥已更改，请重新验证。",
   "Settings.ApiKeyInvalid": "API密钥无效。",
   "Settings.ApiKeyNotConfigured": "未配置API密钥",
   "Manifest.Name": "Google Gemini",

@@ -5,6 +5,8 @@
   "Settings.StreamResponsesDescription": "Отображать вывод действия промпта по токенам по мере генерации, не дожидаясь полного ответа.",
   "Settings.EnterApiKey": "Сначала введите API-ключ.",
   "Settings.ApiKeyValid": "API-ключ действителен.",
+  "Settings.ApiKeyUnavailable": "Не удалось проверить ключ API в Gemini. Проверьте подключение к интернету и повторите попытку позже.",
+  "Settings.ApiKeyChanged": "Ключ API изменился во время проверки. Проверьте его ещё раз.",
   "Settings.ApiKeyInvalid": "API-ключ недействителен.",
   "Settings.ApiKeyNotConfigured": "API-ключ не настроен",
   "Manifest.Name": "Google Gemini",

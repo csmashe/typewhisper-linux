@@ -16,6 +16,7 @@
   "Settings.StreamResponses": "Transmitir respuestas",
   "Settings.StreamResponsesDescription": "Muestra la salida de la acción del prompt token a token a medida que se genera, en lugar de esperar a la respuesta completa.",
   "Settings.EnterApiKey": "Introduce primero una clave de API.",
+  "Settings.ApiKeyUnavailable": "No se pudo verificar la clave de API con OpenRouter. Comprueba tu conexión e inténtalo de nuevo más tarde.",
   "Settings.ApiKeyInvalid": "La clave de API no es válida.",
   "Settings.ApiKeyValid": "La clave de API es válida.",
   "Settings.FetchedLlmModels": "Se obtuvieron {0} modelo(s) de LLM.",

@@ -41,6 +41,7 @@
   "Settings.ForgetChatGptLogin": "Забыть вход ChatGPT",
   "Settings.ForgetChatGptLoginDescription": "Если включено, следующая проверка удалит сохранённый вход ChatGPT.",
   "Settings.EnterApiKey": "Сначала введите API-ключ.",
+  "Settings.ApiKeyUnavailable": "Не удалось проверить ключ API в OpenAI. Проверьте подключение к интернету и повторите попытку позже.",
   "Settings.ApiKeyInvalid": "API-ключ недействителен.",
   "Settings.ApiKeyValidFetched": "Ключ API действителен! Загружено моделей языка: {0}, а также доступные аудиомодели.",
   "Settings.ApiKeyValidLanguageModelsOnly": "Ключ API действителен! Загружено языковых моделей: {0}; список аудиомоделей не изменился.",
