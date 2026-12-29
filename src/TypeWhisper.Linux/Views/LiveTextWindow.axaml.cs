@@ -6,6 +6,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
 using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Hotkey.DeSetup;
 using TypeWhisper.Linux.Services.Localization;
@@ -56,10 +57,9 @@ public partial class LiveTextWindow : Window
         Opened += (_, _) =>
         {
             ApplyBounds();
-            if (Screens is { } screens)
-            {
-                screens.Changed += OnScreensChanged;
-            }
+            var screens = Screens;
+            screens.Changed += OnScreensChanged;
+            Closed += (_, _) => screens.Changed -= OnScreensChanged;
         };
         // A WM close (Alt+F4) would end this singleton for the session; dismiss the preview instead.
         Closing += (_, e) =>
@@ -71,13 +71,6 @@ public partial class LiveTextWindow : Window
 
             e.Cancel = true;
             _viewModel.Dismiss();
-        };
-        Closed += (_, _) =>
-        {
-            if (Screens is { } screens)
-            {
-                screens.Changed -= OnScreensChanged;
-            }
         };
 
         DragHandle.PointerPressed += OnDragHandlePressed;
@@ -100,7 +93,20 @@ public partial class LiveTextWindow : Window
             }
         };
         PositionChanged += (_, _) => OnUserBoundsChanged();
-        SizeChanged += (_, _) => OnUserBoundsChanged();
+        SizeChanged += (_, e) =>
+        {
+            OnUserBoundsChanged();
+            // Openbox can clamp the initial move using the previous width. Park again
+            // once the client has shrunk, unless a new preview has already started.
+            if (!_placementState.IsShown && e.NewSize == new Size(1, 1))
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (IsVisible && !_placementState.IsShown)
+                        Position = _placementState.Hide(CollectScreenBounds(), Position);
+                }, DispatcherPriority.Loaded);
+            }
+        };
     }
 
     private enum Interaction
@@ -217,7 +223,7 @@ public partial class LiveTextWindow : Window
         Opacity = 0.0;
         IsHitTestVisible = false;
         SetClickThrough(true);
-        SetBounds(new PixelRect(_placementState.Hide(CollectScreenBounds(), Position), PixelSize.Empty));
+        ParkWindow();
     }
 
     private void MakeStickyAcrossWorkspaces()
@@ -253,14 +259,13 @@ public partial class LiveTextWindow : Window
 
         if (!_placementState.IsShown)
         {
-            SetBounds(new PixelRect(
-                _placementState.Reposition(Position, CollectScreenBounds(), Position),
-                PixelSize.Empty));
+            ParkWindow();
             return;
         }
 
-        // ReSharper disable once ConditionalAccessQualifierIsNonNullableAccordingToAPIContract -- Screens can be null before the platform window is realized (see DictationOverlayWindow).
-        if (Screens?.Primary is not { } primary)
+        // X11 can report connected screens without designating a primary output.
+        var screens = Screens;
+        if (screens.All.Count == 0)
         {
             return;
         }
@@ -272,10 +277,10 @@ public partial class LiveTextWindow : Window
 
         // Fit to the screen holding most of the saved window, so an edge hanging past a monitor
         // doesn't move it; primary when it's on no screen (unplugged).
-        var screen = primary;
+        var screen = screens.Primary ?? screens.All[0];
         if (saved is { } point)
         {
-            var all = Screens.All.ToList();
+            var all = screens.All;
             var index = LiveTextWindowPlacement.IndexOfMostOverlapped(
                 all.Select(candidate => (candidate.Bounds, candidate.Scaling)).ToList(),
                 point,
@@ -296,18 +301,23 @@ public partial class LiveTextWindow : Window
         SetBounds(LiveTextWindowPlacement.Fit(position, size, screen.WorkingArea), screen.Scaling);
     }
 
-    // An empty size moves the window without resizing it.
+    private void ParkWindow()
+    {
+        // Without a compositor, opacity does nothing and Openbox keeps part of the window on
+        // screen. Use the same tiny size as the initial map, before restoring the user's bounds.
+        var position = _placementState.Hide(CollectScreenBounds(), Position);
+        SetBounds(new PixelRect(position, new PixelSize(1, 1)));
+    }
+
     private void SetBounds(PixelRect bounds, double scaling = 1)
     {
         _applyingBounds = true;
         try
         {
-            if (bounds is { Width: > 0, Height: > 0 })
-            {
-                Width = bounds.Width / scaling;
-                Height = bounds.Height / scaling;
-            }
-
+            MinWidth = _placementState.IsShown ? AppSettings.MinLiveTextWindowWidth : 1;
+            MinHeight = _placementState.IsShown ? AppSettings.MinLiveTextWindowHeight : 1;
+            Width = bounds.Width / scaling;
+            Height = bounds.Height / scaling;
             Position = bounds.Position;
         }
         finally
