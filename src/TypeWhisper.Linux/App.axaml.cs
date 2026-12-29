@@ -16,6 +16,7 @@ using TypeWhisper.Linux.Cli.Commands;
 using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Hotkey.DeSetup;
+using TypeWhisper.Linux.Services.Hotkey.Evdev;
 using TypeWhisper.Linux.Services.Ipc;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
@@ -60,6 +61,9 @@ public class App : Application
     ///     desktop.Shutdown(). Access is UI-thread-only.
     /// </summary>
     private static bool ClosePermitted { get; set; }
+
+    // A manual reopen supersedes a close-time tray probe that is still in flight.
+    private static int s_windowRequest;
 
     /// <summary>Set by <see cref="RequestRestart" />; Program starts the app again once it has exited.</summary>
     internal static bool RestartRequested { get; private set; }
@@ -226,8 +230,7 @@ public class App : Application
 
             BootTrace.Stage("native dictation binding reconciled");
 
-            // Tray must be initialized before MainWindow so IsTrayAvailable is set when
-            // GeneralSection's close-to-tray binding latches (the probe raises no PropertyChanged).
+            // Set the initial availability before General binds to the close-to-tray switch.
             var tray = services.GetRequiredService<TrayIconService>();
             tray.Initialize();
             services.GetRequiredService<RecorderIndicatorService>().Initialize();
@@ -789,17 +792,18 @@ public class App : Application
                 );
             hotkey.TransformSelectionRequested += (_, _) => _ = transformSelection.ToggleAsync();
 
-            if (Program.StartMinimized)
+            // One-shot: restoring a hidden wlroots window raises Opened again.
+            void OnFirstOpen(object? sender, EventArgs e)
             {
-                // One-shot: wlroots restores via Show(), which raises Opened again.
-                void HideOnFirstOpen(object? sender, EventArgs e)
-                {
-                    main.Opened -= HideOnFirstOpen;
-                    FireAndForget(ApplyMinimizedStartupAsync(main, tray));
-                }
-
-                main.Opened += HideOnFirstOpen;
+                main.Opened -= OnFirstOpen;
+                WatchTrayWindow(main, tray, services.GetRequiredService<ISessionActivityMonitor>(),
+                    TrayHideUsesWindowHide(), () => ShuttingDown, token => WaitForHostAsync(tray, token));
+                tray.StartMonitoring();
+                if (Program.StartMinimized)
+                    HideToTray(main);
             }
+
+            main.Opened += OnFirstOpen;
 
             BootTrace.Stage("synchronous init complete; starting BootstrapDeferredAsync");
             var bootstrapTask = BootstrapDeferredAsync(services);
@@ -1023,8 +1027,9 @@ public class App : Application
         IServiceProvider services,
         IClassicDesktopStyleApplicationLifetime desktop)
     {
+        var request = ++s_windowRequest;
         var trayAvailable = await Task.Run(tray.RecheckAvailability);
-        if (ShuttingDown)
+        if (ShuttingDown || request != s_windowRequest)
         {
             return;
         }
@@ -1039,43 +1044,82 @@ public class App : Application
         await ShutdownAndExitAsync(services, desktop);
     }
 
+    // A host can disappear at login, on a panel restart or while GNOME extensions
+    // are suspended at lock. Require a full unlocked grace period for each loss.
+    internal static void WatchTrayWindow(Window window, TrayIconService tray, ISessionActivityMonitor session,
+        bool useHide, Func<bool> shuttingDown, Func<CancellationToken, Task<bool>> waitForHost)
+    {
+        CancellationTokenSource? pending = null;
+        var closed = false;
+        tray.AvailabilityChanged += OnChanged;
+        session.InputAllowedChanged += OnChanged;
+        window.PropertyChanged += OnWindowChanged;
+        window.Closed += (_, _) =>
+        {
+            closed = true;
+            pending?.Cancel();
+            tray.AvailabilityChanged -= OnChanged;
+            session.InputAllowedChanged -= OnChanged;
+            window.PropertyChanged -= OnWindowChanged;
+        };
+        return;
+
+        void OnChanged(object? sender, EventArgs e) => Dispatcher.UIThread.Post(Recheck);
+
+        void OnWindowChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+        {
+            if (e.Property == (useHide ? Visual.IsVisibleProperty : Window.ShowInTaskbarProperty))
+                Recheck();
+        }
+
+        bool NeedsRecovery() => !closed && !shuttingDown() && session.IsInputAllowed
+            && !tray.IsTrayAvailable && (useHide ? !window.IsVisible : !window.ShowInTaskbar);
+
+        void Recheck()
+        {
+            pending?.Cancel();
+            pending = null;
+            if (NeedsRecovery())
+                FireAndForget(RecoverAsync());
+        }
+
+        async Task RecoverAsync()
+        {
+            using var attempt = new CancellationTokenSource();
+            pending = attempt;
+            try
+            {
+                if (await waitForHost(attempt.Token) || attempt.IsCancellationRequested || !NeedsRecovery())
+                    return;
+
+                if (useHide)
+                    ShowMainWindow(window);
+                else
+                    window.ShowInTaskbar = true; // Stay minimized without stealing focus.
+            }
+            finally
+            {
+                if (ReferenceEquals(pending, attempt))
+                    pending = null;
+            }
+        }
+    }
+
     internal static bool IsOnScreen(bool isVisible, WindowState windowState, bool minimizePending)
     {
         return isVisible && windowState != WindowState.Minimized && !minimizePending;
     }
 
-    /// <summary>
-    ///     Hide to the tray; without a tray host, wait briefly for one still starting at login
-    ///     before bringing the window back within reach.
-    /// </summary>
-    private static async Task ApplyMinimizedStartupAsync(MainWindow window, TrayIconService tray)
+    private static async Task<bool> WaitForHostAsync(TrayIconService tray, CancellationToken token)
     {
-        HideToTray(window);
-        if (tray.IsTrayAvailable)
-        {
-            return;
-        }
-
-        using var deadline = new CancellationTokenSource(s_lateTrayHostTimeout);
-        var hostAppeared = await WaitForTrayHostAsync(
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(s_lateTrayHostTimeout);
+        return await WaitForTrayHostAsync(
             () => Task.Run(tray.TryConfirmLateHost, deadline.Token),
             s_lateTrayHostInterval,
             Task.Delay,
             deadline.Token
         );
-        if (hostAppeared || ShuttingDown)
-        {
-            return;
-        }
-
-        if (TrayHideUsesWindowHide())
-        {
-            ShowMainWindow(window);
-            return;
-        }
-
-        // Stay minimized, but with a taskbar entry to reopen it from.
-        window.ShowInTaskbar = true;
     }
 
     private static readonly TimeSpan s_lateTrayHostTimeout = TimeSpan.FromSeconds(10);
@@ -1109,8 +1153,9 @@ public class App : Application
         }
     }
 
-    private static void ShowMainWindow(MainWindow window)
+    private static void ShowMainWindow(Window window)
     {
+        s_windowRequest++;
         // Reverse HideToTray: ShowInTaskbar=true first (Mutter won't un-iconify a skip-taskbar
         // window), then un-minimize or Show() depending on which path was used to hide.
         window.ShowInTaskbar = true;
