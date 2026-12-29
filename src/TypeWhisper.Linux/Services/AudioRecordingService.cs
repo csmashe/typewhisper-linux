@@ -37,6 +37,8 @@ public sealed partial class AudioRecordingService : IDisposable
 
         internal long StreamReadyTimestamp { get; }
 
+        internal int CaptureSampleRate { get; init; }
+
         internal long? FirstFrameTimestamp =>
             Volatile.Read(ref _firstFrameTimestamp) is var timestamp && timestamp != NoFrameYet
                 ? timestamp
@@ -131,6 +133,8 @@ public sealed partial class AudioRecordingService : IDisposable
     private readonly Action<Action> _postToUiThread;
     private readonly List<float[]> _sampleChunks = [];
     private readonly Lock _sampleLock = new();
+    // Whose audio _sampleChunks holds, also after that capture stopped. Guarded by _sampleLock.
+    private AudioCaptureSession? _sampleChunksOwner;
     private readonly Action _stopAndDisposeInputStreamCore;
     // Null in tests that replace the PortAudio streams and never load the native library.
     private readonly PortAudioLifetime? _portAudio;
@@ -539,21 +543,25 @@ public sealed partial class AudioRecordingService : IDisposable
                 throw;
             }
 
+            var session = new AudioCaptureSession(
+                ++_captureSessionGeneration,
+                startRequestedTimestamp,
+                streamReadyTimestamp
+            )
+            {
+                CaptureSampleRate = CaptureSampleRate,
+            };
             lock (_sampleLock)
             {
                 _sampleChunks.Clear();
                 _sampleCount = 0;
+                _sampleChunksOwner = session;
                 // Do NOT reset CaptureSampleRate: the input seam may reuse a preview
                 // stream, whose negotiated rate was assigned when that stream opened.
             }
 
             Volatile.Write(ref _whisperModeEnabled, whisperModeEnabled ? 1 : 0);
             Volatile.Write(ref _liveFrameSink, null);
-            var session = new AudioCaptureSession(
-                ++_captureSessionGeneration,
-                startRequestedTimestamp,
-                streamReadyTimestamp
-            );
             Volatile.Write(ref _activeCaptureSession, session);
             Volatile.Write(ref _isRecording, 1);
             PublishLevelGenerationLocked(acceptsFrameUpdates: true, session);
@@ -631,7 +639,13 @@ public sealed partial class AudioRecordingService : IDisposable
         }
     }
 
-    internal byte[] StopRecording(AudioCaptureSession session)
+    /// <param name="session">The capture to stop.</param>
+    /// <param name="buildWav">
+    ///     False returns an empty array at once instead of the WAV, which takes long for a long
+    ///     capture. The audio stays available to <see cref="ReadCapturedChunks" /> and
+    ///     <see cref="BuildCapturedWav" /> until the next capture starts.
+    /// </param>
+    internal byte[] StopRecording(AudioCaptureSession session, bool buildWav = true)
     {
         byte[] wav;
         bool migrationPending;
@@ -659,7 +673,7 @@ public sealed partial class AudioRecordingService : IDisposable
             // clear or reuse the sample list until this WAV is complete.
             var snapshot = SnapshotRecordedAudio();
             TraceStartLatency(session, snapshot);
-            wav = BuildWavFromRecordedAudio(snapshot);
+            wav = buildWav ? BuildWavFromRecordedAudio(snapshot) : [];
             migrationPending = _preferredDeviceMigrationPending;
         }
 
@@ -676,6 +690,7 @@ public sealed partial class AudioRecordingService : IDisposable
 
     internal async Task<byte[]> StopRecordingAsync(
         AudioCaptureSession session,
+        bool buildWav = true,
         CancellationToken cancellationToken = default
     )
     {
@@ -702,7 +717,30 @@ public sealed partial class AudioRecordingService : IDisposable
 
         // StopRecording validates again so a stale delayed stop cannot affect a
         // newer capture that started while this method was draining.
-        return StopRecording(session);
+        return StopRecording(session, buildWav);
+    }
+
+    /// <summary>
+    ///     The audio a running or just stopped capture has collected from <paramref name="firstChunk" />
+    ///     on, at its own sample rate. Only copies references, so the audio callback barely waits.
+    /// </summary>
+    internal IReadOnlyList<float[]> ReadCapturedChunks(AudioCaptureSession session, int firstChunk)
+    {
+        lock (_sampleLock)
+        {
+            return ReferenceEquals(_sampleChunksOwner, session)
+                ? _sampleChunks.GetRange(firstChunk, _sampleChunks.Count - firstChunk)
+                : [];
+        }
+    }
+
+    /// <summary>The WAV of a capture that was stopped without building one.</summary>
+    internal byte[] BuildCapturedWav(AudioCaptureSession session)
+    {
+        var chunks = ReadCapturedChunks(session, firstChunk: 0);
+        return BuildWavFromRecordedAudio(
+            new RecordedAudioSnapshot([.. chunks], chunks.Sum(chunk => chunk.Length), session.CaptureSampleRate)
+        );
     }
 
     internal byte[]? GetCurrentBuffer(AudioCaptureSession session)

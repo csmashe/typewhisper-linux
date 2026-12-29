@@ -1693,6 +1693,12 @@ public class App : Application
                 Required: false
             ),
             new(
+                BootstrapStageNames.RecorderRecovery,
+                [],
+                () => services.GetRequiredService<RecorderSectionViewModel>().RecoverInterruptedAsync(),
+                Required: false
+            ),
+            new(
                 BootstrapStageNames.BundledPluginDeployment,
                 [],
                 async () =>
@@ -1885,6 +1891,7 @@ public class App : Application
         public const string HistorySearchIndex = "History search index";
         public const string SessionCleanup = "Session cleanup";
         public const string AudioConfiguration = "Audio configuration";
+        public const string RecorderRecovery = "Recorder recovery";
         public const string BundledPluginDeployment = "Bundled-plugin deployment";
         public const string PluginInitialization = "Plugin initialization";
         public const string RetentionInitialization = "Retention initialization";
