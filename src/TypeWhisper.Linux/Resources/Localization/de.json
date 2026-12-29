@@ -759,6 +759,8 @@
   "General.CliStatusBinaryMissing": "Die CLI-Datei fehlt in diesem Build",
   "General.CliStatusInstalled": "Installiert unter {0}",
   "General.CliStatusInstalledNotInPath": "Installiert unter {0}; fügen Sie {1} zu PATH hinzu oder starten Sie Ihre Shell neu",
+  "General.CliUpdate": "Aktualisieren",
+  "General.CliUpdateAvailable": "CLI-Update verfügbar. {0}",
   "General.CliStatusForeignEntry": "{0} wurde nicht verändert – die Datei wird nicht von TypeWhisper verwaltet und nicht überschrieben.",
   "General.CloseToTray": "Schließen-Schaltfläche minimiert in den Tray",
   "General.CloseToTrayHint": "An: Die Schließen-Schaltfläche (X) blendet das Fenster ins Tray-Symbol aus — es verschwindet aus dem Dock und die App läuft weiter, erreichbar über das Tray-Menü. Aus: Die Schließen-Schaltfläche beendet TypeWhisper.",

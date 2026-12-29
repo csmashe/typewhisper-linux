@@ -759,6 +759,8 @@
   "General.CliStatusBinaryMissing": "此版本中未找到CLI可执行文件",
   "General.CliStatusInstalled": "已安装到{0}",
   "General.CliStatusInstalledNotInPath": "已安装到{0}；请将{1}添加到PATH，或重新启动shell",
+  "General.CliUpdate": "更新",
+  "General.CliUpdateAvailable": "CLI 有可用更新。{0}",
   "General.CliStatusForeignEntry": "未改动{0}——它不由TypeWhisper管理，因此不会被覆盖。",
   "General.CloseToTray": "关闭按钮隐藏到托盘",
   "General.CloseToTrayHint": "开启：关闭（X）按钮将窗口隐藏到托盘图标，应用从程序坞中消失但继续运行，可通过托盘菜单访问。关闭：关闭按钮退出TypeWhisper。",
