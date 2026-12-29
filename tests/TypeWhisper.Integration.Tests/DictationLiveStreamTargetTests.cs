@@ -243,9 +243,12 @@ public sealed class DictationLiveStreamTargetTests
         {
             await using var fixture = await CreateAsync(loaded: s_defaultModel);
             var other = AddOtherEngine(fixture, streams: true);
+            const string second = "second-model";
+            other.TranscriptionModels = [new PluginModelInfo(second, "Second")];
             var sessionId = await BoundedTest.WaitAsync(fixture.Orchestrator.StartAsync());
             fixture.FeedNonSilentAudio();
-            await fixture.Provider.GetRequiredService<ModelManagerService>().LoadModelAsync(s_otherModel);
+            await fixture.Provider.GetRequiredService<ModelManagerService>()
+                .LoadModelAsync(ModelManagerService.GetPluginModelId(OtherEngineId, second));
             fixture.FeedNonSilentAudio();
             await BoundedTest.WaitAsync(fixture.Plugin.StreamingSession!.FirstAudio.Task);
 

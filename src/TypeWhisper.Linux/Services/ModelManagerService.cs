@@ -33,7 +33,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     // behind the active model, so a reuse checks it is unchanged.
     // Replaced as a whole, so a reader without the lock never pairs a model with another one's selection.
     private volatile LoadedEngineModel? _loadedEngineModel;
-    private int _engineSelectionChanges;
+    private readonly ConcurrentDictionary<string, int> _engineSelectionChanges = new();
     // Guards _autoUnloadTimer, _autoUnloadGeneration and _disposed. Load/unload/acquire paths
     // already hold _modelLock, but Dispose() runs on an arbitrary thread and must not block on
     // that async lock — without its own gate it can race a lease's re-arm and leave a zombie timer.
@@ -163,8 +163,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     public bool ActiveEngineSelectionIsCurrent =>
         ActiveModelId is { } modelId && IsActiveAndSelected(modelId, out _);
 
-    /// <summary>Counts the loads that switched an engine to another model, back and forth included.</summary>
-    public int EngineSelectionChanges => Volatile.Read(ref _engineSelectionChanges);
+    /// <summary>Counts the loads that switched this model's engine to another model, back and forth included.</summary>
+    public int GetEngineSelectionChanges(string modelId) =>
+        _engineSelectionChanges.GetValueOrDefault(ParsePluginModelId(modelId).PluginId);
 
     /// <summary>
     ///     Whether <paramref name="modelId" /> is loaded and its engine still has it selected, as
@@ -1498,7 +1499,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
             if (plugin.SelectedModelId != pluginModelId)
             {
-                Interlocked.Increment(ref _engineSelectionChanges);
+                _engineSelectionChanges.AddOrUpdate(pluginId, 1, static (_, changes) => changes + 1);
             }
 
             plugin.SelectModel(pluginModelId);

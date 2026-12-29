@@ -88,7 +88,7 @@ public sealed partial class DictationOrchestrator
     )
     {
         var profile = target.Profile;
-        var selectionChanges = _models.EngineSelectionChanges;
+        var selectionChanges = _models.GetEngineSelectionChanges(modelId);
         if (
             DictationLiveTarget.Translates(profile, settings)
             || _models.GetTranscriptionPlugin(modelId) is not { } plugin
@@ -128,7 +128,7 @@ public sealed partial class DictationOrchestrator
             _models.ResolveCurrentModelId(target.ModelId) == modelId
             && !DictationLiveTarget.Translates(target.Profile, _settings.Current)
             && plugin.SelectedModelId == engineModelId
-            && _models.EngineSelectionChanges == selectionChanges;
+            && _models.GetEngineSelectionChanges(modelId) == selectionChanges;
     }
 
     private void AttachLiveFrameSink(
