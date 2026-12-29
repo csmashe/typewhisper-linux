@@ -19,6 +19,7 @@ public sealed class DictationBrowserExtensionContextTests
     private const string PrivateUrl = "https://docs.example.com/private";
     private const string PublicUrl = "https://public.example.org/";
 
+    // The extension named the tab recording started in, so its address holds while a timer changes the title.
     [Theory]
     [Trait("Category", "Integration")]
     [InlineData(PrivateUrl, PrivateUrl, "42", PrivateUrl, false)]
@@ -26,28 +27,73 @@ public sealed class DictationBrowserExtensionContextTests
     [InlineData(PublicUrl, PrivateUrl, "42", null, false)]
     [InlineData(PublicUrl, null, "42", null, false)]
     [InlineData(PublicUrl, PublicUrl, "43", null, false)]
-    public Task ChangingTitleRequiresASecondAddressReadInTheSameWindow(
-        string first, string? second, string windowId, string? expectedUrl, bool clipboardAllowed) =>
+    public Task ChangingTitleOfAReportedTabRequiresASecondAddressReadInTheSameWindow(
+        string reported, string? read, string windowId, string? expectedUrl, bool clipboardAllowed) =>
         BoundedTest.RunAsync(async () =>
         {
             var reads = 0;
             await using var fixture = new OrchestratorCompositionFixture(
                 focusedApp: ("firefox", "Timer 1 — Mozilla Firefox"), focusedWindowId: "42",
-                readAddressBar: window =>
+                readAddressBar: _ =>
                 {
-                    window.Focus("firefox", "Timer 2 — Mozilla Firefox", windowId);
-                    return ++reads == 1 ? first : second;
+                    reads++;
+                    return read;
                 });
             await ConfigureContextAsync(fixture);
+            ReportTab(fixture, reported, "Timer 1");
+            ChangeTitleAfterRecordingStarts(fixture, "Timer 2 — Mozilla Firefox", windowId);
 
             await DictateAsync(fixture, "Draft this message.");
 
             var record = Assert.Single(fixture.History.Records);
             Assert.Equal(expectedUrl, record.AppUrl);
             Assert.Equal(expectedUrl == PrivateUrl ? "Private" : "General", record.ProfileName);
-            Assert.Equal(windowId == "42" ? 2 : 1, reads);
+            Assert.Equal(windowId == "42" ? 1 : 0, reads);
             Assert.Equal(clipboardAllowed ? 1 : 0, fixture.InsertionPlatform.ClipboardContextReads);
             Assert.Equal(clipboardAllowed, record.ClipboardContextApplied);
+        });
+
+    // A tab switch looks the same as a timer here, so neither site's profile may decide.
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData(PrivateUrl)]
+    [InlineData(PublicUrl)]
+    public Task ChangingTitleWithoutAReportNeverUsesTheAddress(string url) =>
+        BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture(
+                focusedApp: ("firefox", "Timer 1 — Mozilla Firefox"), focusedWindowId: "42",
+                readAddressBar: window =>
+                {
+                    window.Focus("firefox", "Other — Mozilla Firefox", "42");
+                    return url;
+                });
+            await ConfigureContextAsync(fixture);
+
+            await DictateAsync(fixture, "Draft this message.");
+
+            var record = Assert.Single(fixture.History.Records);
+            Assert.Null(record.AppUrl);
+            Assert.Equal("General", record.ProfileName);
+            Assert.Equal(0, fixture.InsertionPlatform.ClipboardContextReads);
+        });
+
+    // The report belongs to the tab switched to, not the one recording started in.
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task ChangingTitleWithAnotherTabsReportNeverUsesTheAddress() =>
+        BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture(
+                focusedApp: ("firefox", "Private — Mozilla Firefox"), focusedWindowId: "42", readAddressBar: _ => PublicUrl);
+            await ConfigureContextAsync(fixture);
+            ReportTab(fixture, PublicUrl, "Public");
+            ChangeTitleAfterRecordingStarts(fixture, "Public — Mozilla Firefox", "42");
+
+            await DictateAsync(fixture, "Draft this message.");
+
+            Assert.Null(Assert.Single(fixture.History.Records).AppUrl);
+            Assert.Equal(0, fixture.InsertionPlatform.ClipboardContextReads);
         });
 
     [Theory]
@@ -131,23 +177,22 @@ public sealed class DictationBrowserExtensionContextTests
             await using var fixture = new OrchestratorCompositionFixture(
                 focusedApp: ("firefox", "Timer 1"), focusedWindowId: "42", readAddressBar: window =>
                 {
-                    if (++reads == 1)
-                        window.Focus("firefox", "Timer 2", "42");
-                    else
-                        window.Focus("firefox", finalTitle, finalId);
-                    return reads <= 2 ? PublicUrl : null;
+                    window.Focus("firefox", finalTitle, finalId);
+                    return ++reads == 1 ? PublicUrl : null;
                 });
             await ConfigureContextAsync(fixture);
+            ReportTab(fixture, PublicUrl, "Timer 1");
+            ChangeTitleAfterRecordingStarts(fixture, "Timer 2", "42");
 
             await DictateAsync(fixture, "Draft this message.");
 
-            Assert.Equal(2, reads);
+            Assert.Equal(1, reads);
             Assert.Null(Assert.Single(fixture.History.Records).AppUrl);
             Assert.Equal(0, fixture.InsertionPlatform.ClipboardContextReads);
             var service = fixture.Provider.GetRequiredService<ActiveWindowService>();
             var snapshot = new ActiveWindowSnapshot("firefox", "Timer 2", "42", null, "integration-scripted");
-            Assert.Null(service.GetBrowserUrlForSnapshot(snapshot, isPolling: true));
-            Assert.Equal(3, reads);
+            Assert.Null(service.ReadAddressBarUrl(snapshot, isPolling: true).Url);
+            Assert.Equal(2, reads);
         });
 
     [Fact]
@@ -209,6 +254,20 @@ public sealed class DictationBrowserExtensionContextTests
             Assert.Null(second.AppUrl);
             Assert.False(second.ClipboardContextApplied);
         });
+
+    private static void ReportTab(OrchestratorCompositionFixture fixture, string url, string title) =>
+        Assert.NotNull(fixture.Provider.GetRequiredService<BrowserExtensionContextStore>().Report("extension", true, url, title,
+            new ActiveWindowSnapshot("firefox", title, "42", null, "integration-scripted")));
+
+    private static void ChangeTitleAfterRecordingStarts(OrchestratorCompositionFixture fixture, string title, string windowId)
+    {
+        var queries = 0;
+        fixture.ActiveWindow!.OnQuery = () =>
+        {
+            if (++queries == 2)
+                fixture.ActiveWindow.Focus("firefox", title, windowId);
+        };
+    }
 
     private static async Task ConfigureContextAsync(
         OrchestratorCompositionFixture fixture, bool enabled = true, bool? clipboardOverride = false)

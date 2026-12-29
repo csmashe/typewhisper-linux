@@ -263,6 +263,21 @@ public sealed class TextInsertionService
     private async Task<bool> CanContinueInputAsync(LockedFocusTarget? lockedTarget, string? targetWindowId) =>
         lockedTarget is null || await RestoreLockedFocusAsync(lockedTarget, targetWindowId, allowGrab: false) is not false;
 
+    // The window check comes last because the user can switch windows during the field reads. It can wait too,
+    // so the focused field is compared once more after it.
+    private async Task<bool> CanSendEnterAsync(
+        LockedFocusTarget? lockedTarget, string? targetWindowId, Func<Task<bool>>? targetStillFocused)
+    {
+        var focused = _atSpiClient?.CurrentFocusedElement;
+        if (!await CanContinueInputAsync(lockedTarget, targetWindowId))
+        {
+            return false;
+        }
+
+        return await IsStillTargetedAsync(targetStillFocused)
+               && (lockedTarget is null || !_learningConsent() || _atSpiClient?.CurrentFocusedElement == focused);
+    }
+
     // No field was found at recording start, so its window stands in for one: a field focused in it
     // since must be positively not a password field, and the window must hold focus once it has been restored.
     private async Task<bool?> IsWindowFallbackSafeAsync(LockedFocusTarget lockedTarget, string? targetWindowId)
@@ -680,8 +695,7 @@ public sealed class TextInsertionService
                     $"enter gate: {(deliveryConfirmed.Value ? "confirmed" : "floor")} after {stopwatch?.ElapsedMilliseconds ?? 0} ms"
                 );
 
-                if (!await IsStillTargetedAsync(request.TargetStillFocused)
-                    || !await CanContinueInputAsync(request.LockedFocusTarget, targetWindowId))
+                if (!await CanSendEnterAsync(request.LockedFocusTarget, targetWindowId, request.TargetStillFocused))
                 {
                     LogInsertionFallback($"Auto paste sent {pasteShortcut}, but Enter was skipped: focus left the target.");
                 }
@@ -1394,8 +1408,7 @@ public sealed class TextInsertionService
             return InsertionResult.Typed;
         }
 
-        if (!await IsStillTargetedAsync(targetStillFocused)
-            || !await CanContinueInputAsync(lockedTarget, targetWindowId))
+        if (!await CanSendEnterAsync(lockedTarget, targetWindowId, targetStillFocused))
         {
             LogInsertionFallback("Direct typing succeeded, but Enter was skipped: focus left the target.");
         }
@@ -2383,7 +2396,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     {
         // ydotool goes first for the chord: GTK3 native-Wayland windows drop wtype's
         // Ctrl+V (its uploaded keymap misses GTK3's key bindings) while wtype exits 0.
-        return await WalkChainAsync(async backend => await maySend() &&
+        return await WalkChainAsync(async backend => await maySend() && IsSessionInputAllowed() &&
             backend switch
             {
                 InputBackend.Wtype => useTerminalShortcut
@@ -2662,9 +2675,8 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
             // A compositor or X server probe may have waited through a session lock.
             // Check again for every backend, including ydotool after skipping wtype.
-            if (_inputAllowed?.Invoke() == false)
+            if (!IsSessionInputAllowed())
             {
-                LastFailureReason = InsertionFailureReason.SessionLocked;
                 return false;
             }
 
@@ -2688,6 +2700,19 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                 : wtypeRestriction;
         }
 
+        return false;
+    }
+
+    private bool IsSessionInputAllowed()
+    {
+        if (_inputAllowed?.Invoke() != false)
+        {
+            return true;
+        }
+
+        LastFailureReason = InsertionFailureReason.SessionLocked;
+        // An unlock before the next backend must not let this input go on.
+        _abortChainAfterAttempt = true;
         return false;
     }
 

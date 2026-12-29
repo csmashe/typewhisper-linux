@@ -5329,21 +5329,21 @@ public sealed partial class DictationOrchestrator : IDisposable
             // Extension reports are stored per window. A different tab may already have
             // taken focus before both snapshots, while its report is still on the way.
             var missingTitle = string.IsNullOrWhiteSpace(initial.Title) || string.IsNullOrWhiteSpace(report?.Title);
-            if (IsSameWindowAndTab(initial, check, allowUntitled: report is not null)
-                && (report is null || missingTitle || MatchesTabTitle(initial, report.Title!)))
+            var titlesAgree = report is null || missingTitle || MatchesTabTitle(initial, report.Title!);
+            // The extension store permits partial identity for profile matching. It
+            // cannot establish consent when only one side knows the owner or window.
+            var uncertain = report is not null && (missingTitle
+                || report.ProcessId != initial.ProcessId || report.WindowId != initial.WindowId);
+            if (IsSameWindowAndTab(initial, check, allowUntitled: report is not null) && titlesAgree)
             {
                 accepted = true;
-                // The extension store permits partial identity for profile matching. It
-                // cannot establish consent when only one side knows the owner or window.
-                var uncertain = report is not null && (missingTitle
-                    || report.ProcessId != initial.ProcessId || report.WindowId != initial.WindowId);
                 return (url, inferred || uncertain);
             }
 
-            // A timer can change the title in the same window. Confirm the exact address
-            // with a fresh non-polling walk, never the stored report or a guess from the title.
-            if (inferred || string.IsNullOrWhiteSpace(initial.WindowId)
-                || string.IsNullOrWhiteSpace(initial.Title) || string.IsNullOrWhiteSpace(check.Title))
+            // A timer or a tab switch may have changed the title. Only an extension report naming the tab
+            // recording started in can tell whose address this is.
+            if (report is null || !titlesAgree || uncertain
+                || string.IsNullOrWhiteSpace(initial.WindowId) || string.IsNullOrWhiteSpace(check.Title))
                 return default;
 
             var second = await Task.Run(() => _activeWindow.ReadAddressBarUrl(check), ct).ConfigureAwait(false);

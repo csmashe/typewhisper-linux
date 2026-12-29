@@ -37,8 +37,8 @@ public sealed class TextInsertionServiceTests
             FocusedResult = initiallyFocused,
             PasswordResult = password,
             EditableResult = editable,
+            CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other"),
         };
-        client.CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other");
         client.OnGrabFocus = () =>
         {
             client.FocusedResult = true;
@@ -69,8 +69,11 @@ public sealed class TextInsertionServiceTests
         TextInsertionStrategy strategy, bool initiallyFocused)
     {
         var target = new AtSpiElementRef("app", "/field");
-        var client = new FakeAtSpiEventClient { FocusedResult = initiallyFocused };
-        client.CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other");
+        var client = new FakeAtSpiEventClient
+        {
+            FocusedResult = initiallyFocused,
+            CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other"),
+        };
         client.OnGrabFocus = () =>
         {
             client.FocusedResult = true;
@@ -672,8 +675,11 @@ public sealed class TextInsertionServiceTests
     {
         var order = new List<string>();
         var target = new AtSpiElementRef("app", "/field");
-        var client = new FakeAtSpiEventClient { FocusedResult = initiallyFocused };
-        client.CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other");
+        var client = new FakeAtSpiEventClient
+        {
+            FocusedResult = initiallyFocused,
+            CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other"),
+        };
         client.OnGrabFocus = () =>
         {
             order.Add("grab");
@@ -744,8 +750,8 @@ public sealed class TextInsertionServiceTests
         {
             FocusedResult = initiallyFocused,
             OnFocusRead = () => events.Add("focus-read"),
+            CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other"),
         };
-        client.CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other");
         client.OnGrabFocus = () =>
         {
             events.Add("grab-focus");
@@ -6386,6 +6392,85 @@ public sealed class TextInsertionServiceTests
         Assert.Equal("user", pasting.Clipboard);
     }
 
+    // Tracked focus still names the locked field, so only the window check can see the switch.
+    [Theory]
+    [InlineData(TextInsertionStrategy.DirectTyping)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste)]
+    public async Task InsertTextAsync_WindowSwitchDuringTheFieldReads_SkipsEnter(TextInsertionStrategy strategy)
+    {
+        var focused = true;
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = new AtSpiElementRef("app", "/field") };
+        var platform = new FakeTextInsertionPlatform();
+        client.OnEditableRead = () => focused = platform is { PasteSent: false, TypedPieces.Count: 0 };
+
+        await new TextInsertionService(platform, atSpiClient: client).InsertTextAsync(
+            new TextInsertionRequest("short", AutoEnter: true, Strategy: strategy,
+                LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field")),
+                TargetStillFocused: () => Task.FromResult(focused))
+        );
+
+        Assert.True(platform.PasteSent || platform.TypedPieces.Count == 1);
+        Assert.False(focused);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Theory]
+    [InlineData(TextInsertionStrategy.DirectTyping, false)]
+    [InlineData(TextInsertionStrategy.DirectTyping, true)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, false)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, true)]
+    public async Task InsertTextAsync_FieldSwitchDuringTheWindowCheck_SkipsEnter(TextInsertionStrategy strategy, bool windowOnly)
+    {
+        var field = new AtSpiElementRef("app", "/field");
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = field };
+        var platform = new FakeTextInsertionPlatform();
+
+        await new TextInsertionService(platform, atSpiClient: client).InsertTextAsync(
+            new TextInsertionRequest("short", AutoEnter: true, Strategy: strategy,
+                LockedFocusTarget: windowOnly ? LockedFocusTarget.Window : new LockedFocusTarget(field),
+                TargetStillFocused: () =>
+                {
+                    if (platform.PasteSent || platform.TypedPieces.Count > 0)
+                        client.CurrentFocusedElement = new AtSpiElementRef("app", "/other");
+                    return Task.FromResult(true);
+                })
+        );
+
+        Assert.True(platform.PasteSent || platform.TypedPieces.Count == 1);
+        Assert.False(platform.EnterSent);
+    }
+
+    // The session can lock while the window check waits, and unlock before the next backend.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PasteChord_IsNotSentIfTheSessionLocksDuringTheFocusCheck(bool unlocksAtOnce)
+    {
+        var locked = false;
+        var checks = 0;
+        var runner = new FakeProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "labwc", true, true), runner,
+            readXInputFocus: () => Task.FromResult<uint?>(0),
+            inputAllowed: () =>
+            {
+                var allowed = !locked;
+                locked = locked && !unlocksAtOnce;
+                return allowed;
+            });
+
+        var sent = await platform.SendPasteAsync(false, () =>
+        {
+            locked = ++checks == 1;
+            return Task.FromResult(true);
+        });
+
+        Assert.False(sent);
+        Assert.Equal(1, checks);
+        Assert.Equal(InsertionFailureReason.SessionLocked, platform.LastFailureReason);
+        Assert.Empty(runner.Invocations);
+    }
+
     // Hyprland is asked about XWayland before wtype may send the chord; the user can switch meanwhile.
     [Theory]
     [InlineData(true)]
@@ -6430,7 +6515,7 @@ public sealed class TextInsertionServiceTests
         var checks = 0;
 
         var result = await new TextInsertionService(platform).InsertTextAsync(
-            new TextInsertionRequest("text", TargetStillFocused: () => Task.FromResult(++checks != 1))
+            new TextInsertionRequest("text", TargetStillFocused: () => Task.FromResult(++checks != 2))
         );
 
         Assert.Equal(InsertionResult.CopiedToClipboard, result);
@@ -6442,16 +6527,25 @@ public sealed class TextInsertionServiceTests
     [Fact]
     public async Task InsertTextAsync_SwitchLeavesNoPasteBackend_KeepsMultilineTerminalTextOnTheClipboard()
     {
+        var focused = true;
+        var selections = 0;
         var platform = new FakeTextInsertionPlatform
         {
             Clipboard = "user", PasteBackends = 0, PasteFailureReason = InsertionFailureReason.WtypeXWaylandTarget,
+            OnSelectPasteBackend = () =>
+            {
+                selections++;
+                focused = false;
+            },
         };
         var sut = new TextInsertionService(platform);
 
         var result = await sut.InsertTextAsync(
-            new TextInsertionRequest("one\ntwo", TargetProcessName: "konsole", TargetStillFocused: () => Task.FromResult(false))
+            new TextInsertionRequest("one\ntwo", TargetProcessName: "konsole", TargetStillFocused: () => Task.FromResult(focused))
         );
 
+        Assert.Equal(1, selections);
+        Assert.False(platform.PasteSent);
         Assert.Equal(InsertionResult.CopiedToClipboard, result);
         Assert.Equal(InsertionFailureReason.FocusFailed, sut.LastFailureReason);
         Assert.Equal("one\ntwo", platform.Clipboard);
@@ -6682,8 +6776,11 @@ public sealed class TextInsertionServiceTests
         // Backends that ask before sending the chord; 0 models a platform that skips every one.
         public int PasteBackends { get; init; } = 1;
 
+        public Action? OnSelectPasteBackend { get; init; }
+
         public async Task<bool> SendPasteAsync(bool useTerminalShortcut, Func<Task<bool>> maySend)
         {
+            OnSelectPasteBackend?.Invoke();
             for (var backend = 0; backend < PasteBackends; backend++)
             {
                 if (await maySend())
