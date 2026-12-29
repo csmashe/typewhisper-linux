@@ -173,14 +173,7 @@ public partial class PluginsSectionViewModel : ObservableObject
                 && ReferenceEquals(existingRow.LoadedPlugin, plugin)
             )
             {
-                var isEnabled = _pluginManager.IsEnabled(plugin.Manifest.Id);
-                if (isEnabled && (existingRow.ShowsUnsavedWhileOffHint || existingRow.StatusFailedWhileOff))
-                {
-                    // An earlier "Settings saved." would reappear next to values that are not saved.
-                    existingRow.Status = DefaultSettingsStatus(existingRow);
-                }
-
-                existingRow.IsEnabled = isEnabled;
+                SetEnabledState(existingRow, _pluginManager.IsEnabled(plugin.Manifest.Id));
                 if (!keepStatus)
                 {
                     // The draft keeps its values; only the text around them follows the new language.
@@ -585,7 +578,7 @@ public partial class PluginsSectionViewModel : ObservableObject
         finally
         {
             var actual = _pluginManager.IsEnabled(row.Id);
-            row.IsEnabled = actual;
+            SetEnabledState(row, actual);
             row.SetToggleFeedback(ToggleMessageKey(result, enable, actual), false);
             ToggleEnabledCommand.NotifyCanExecuteChanged();
             // The manager can announce a move before this continuation. An
@@ -1460,6 +1453,17 @@ public partial class PluginsSectionViewModel : ObservableObject
         }
 
         row.CaptureSettingsBaseline();
+    }
+
+    private static void SetEnabledState(PluginRow row, bool isEnabled)
+    {
+        if (isEnabled && (row.ShowsUnsavedWhileOffHint || row.StatusFailedWhileOff))
+        {
+            // An earlier "Settings saved." would reappear next to values that are not saved.
+            row.Status = DefaultSettingsStatus(row);
+        }
+
+        row.IsEnabled = isEnabled;
     }
 
     private static string DefaultSettingsStatus(PluginRow row) =>

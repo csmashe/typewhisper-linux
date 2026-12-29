@@ -334,7 +334,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
 
             var message = ProfilesSectionViewModel.FormatBrowserSetupResult(result);
 
-            Assert.StartsWith("Browser-Barrierefreiheit aktiviert. Starten Sie", message, StringComparison.Ordinal);
+            Assert.StartsWith("Browser-Barrierefreiheit aktiviert. Starte deine Browser neu", message, StringComparison.Ordinal);
             Assert.DoesNotContain("enabled", message, StringComparison.Ordinal);
         }
         finally
@@ -367,7 +367,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
                 + "Entfernte Starter: firefox.desktop, chromium.desktop. "
                 + "Bereinigte Firefox-Profile: qa.default. "
                 + "user.js konnte in diesen Firefox-Profilen nicht aktualisiert werden: work. "
-                + "Starten Sie Ihre Browser neu, damit die Änderung wirksam wird.",
+                + "Starte deine Browser neu, damit die Änderung wirksam wird.",
                 ProfilesSectionViewModel.FormatBrowserRevertResult(result)
             );
         }
