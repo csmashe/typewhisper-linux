@@ -147,8 +147,13 @@ public partial class DictionarySectionViewModel : ObservableObject
             : Loc.Instance.GetString("Dictionary.ActiveBoostingTerms", ActiveBoostingTermCount);
 
     public string AcousticBoostingStatusText =>
-        _models.PluginManager.VocabularyRescorer is not { IsReady: true }
+        _models.PluginManager.VocabularyRescorer is not { } rescorer
             ? Loc.Instance["Dictionary.AcousticBoostingStatusNoPlugin"]
+        : !rescorer.IsReady
+            ? Loc.Instance.GetString(
+                "Dictionary.AcousticBoostingStatusNotReady",
+                rescorer.PluginName
+            )
         : _rescoring.ActiveEngineBlocker is not null
             ? Loc.Instance.GetString(
                 "Dictionary.AcousticBoostingStatusEngine",
