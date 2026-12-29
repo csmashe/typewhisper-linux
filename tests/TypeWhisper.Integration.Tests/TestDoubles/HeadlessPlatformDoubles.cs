@@ -154,7 +154,17 @@ internal sealed class HeadlessDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
 
 internal sealed class HeadlessSessionActivityMonitor : ISessionActivityMonitor
 {
-    public bool IsInputAllowed { get; private set; } = true;
+    public bool IsInputAllowed
+    {
+        get
+        {
+            OnInputAllowedRead?.Invoke();
+            return field;
+        }
+        private set;
+    } = true;
+
+    internal Action? OnInputAllowedRead { get; set; }
     public int InitializeCount { get; private set; }
     public bool Disposed { get; private set; }
 

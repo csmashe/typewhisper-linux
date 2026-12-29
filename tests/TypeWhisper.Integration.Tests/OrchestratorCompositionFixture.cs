@@ -166,6 +166,8 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         Orchestrator.SessionCompleted += OnSessionCompleted;
         Orchestrator.TranscriptionCompleted += OnTranscriptionCompleted;
         Orchestrator.Initialize();
+        // Otherwise a slow startup reconcile can still see a test turn learning on and start the listener.
+        Provider.GetRequiredService<TargetAppCorrectionLearningService>().LastListenTask?.GetAwaiter().GetResult();
         ProcessRunner.Reset();
 
         Audio = Provider.GetRequiredService<AudioRecordingService>();
