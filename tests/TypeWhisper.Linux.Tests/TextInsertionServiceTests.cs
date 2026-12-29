@@ -580,6 +580,7 @@ public sealed class TextInsertionServiceTests
         client.OnGrabFocus = () =>
         {
             client.FocusedResult = true;
+            client.CurrentFocusedElement = new AtSpiElementRef("app", "/field");
             focused = false;
         };
         var platform = new FakeTextInsertionPlatform();
@@ -630,6 +631,7 @@ public sealed class TextInsertionServiceTests
         client.OnGrabFocus = () =>
         {
             client.FocusedResult = true;
+            client.CurrentFocusedElement = new AtSpiElementRef("app", "/field");
             focused = grabBringsWindowBack;
         };
         var platform = new FakeTextInsertionPlatform();
@@ -6410,7 +6412,7 @@ public sealed class TextInsertionServiceTests
         );
         var sent = await (Task<bool>)typeof(TextInsertionService)
             .GetMethod("TrySendPasteAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(sut, [false, (Func<Task<bool>>)Check])!;
+            .Invoke(sut, [false, (Func<Task<bool>>)Check, null, null])!;
 
         Assert.Equal(staysFocused, sent);
         Assert.Equal(staysFocused, runner.Invocations.Any(invocation => invocation.FileName == "wtype"));
