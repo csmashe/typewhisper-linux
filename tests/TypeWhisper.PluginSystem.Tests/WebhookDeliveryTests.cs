@@ -560,6 +560,29 @@ public sealed class WebhookDeliveryTests : IDisposable
         Assert.Single(host.Logs);
     }
 
+    [Theory]
+    [InlineData("X Api Key", "secret")]
+    [InlineData("Content-Type", "secret")]
+    [InlineData("X-Note", "secret Büro")]
+    [InlineData("X-Note", "secret\r\nsecond line")]
+    public async Task InvalidSavedHeaderStopsBothTestAndNormalDelivery(string name, string value)
+    {
+        var host = new FakeHost(_tempDir) { Secrets = { ["ref"] = value } };
+        var handler = new ScriptedHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        var plugin = await ActivatePluginAsync(host, handler);
+        var hook = Config("Hook") with { HeaderSecretReferences = new Dictionary<string, string> { [name] = "ref" } };
+        plugin.Service!.ReplaceAll([hook]);
+
+        var test = await plugin.ExecuteSettingsActionAsync("test:" + hook.Id.ToString("N"), CancellationToken.None);
+        await plugin.Service.SendWebhooksAsync(Event());
+
+        Assert.False(test.IsSuccess);
+        Assert.Contains("header", test.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("secret", test.Message);
+        Assert.Equal(0, handler.CallCount);
+        Assert.All(plugin.Service.SnapshotDeliveryLog(), entry => Assert.False(entry.Success));
+    }
+
     [Fact]
     public async Task MissingHeaderSecret_IsReportedWithoutSending()
     {
