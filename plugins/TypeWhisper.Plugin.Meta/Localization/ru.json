@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "Не удалось загрузить список моделей. Проверьте соединение и повторите попытку.",
   "Settings.ApiKey": "Ключ API",
   "Settings.ApiKeyHint": "Надёжно хранится и используется для запросов Muse Voice Transcribe и Muse Spark.",
   "Settings.EnterApiKey": "Сначала введите ключ API.",

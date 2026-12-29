@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "无法加载模型列表。请检查连接后重试。",
   "Settings.ApiKey": "API密钥",
   "Settings.ApiKeyDescription": "Gemini转录和LLM请求所必需。",
   "Settings.StreamResponses": "流式响应",

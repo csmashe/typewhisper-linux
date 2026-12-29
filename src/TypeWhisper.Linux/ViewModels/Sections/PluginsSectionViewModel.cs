@@ -576,25 +576,9 @@ public partial class PluginsSectionViewModel : ObservableObject
             return;
         }
 
-        // A plugin can implement both interfaces (e.g. OpenAiCompatiblePlugin), so check each
-        // independently rather than via a mutually-exclusive switch — otherwise only the first
-        // matching kind of settings would ever persist.
-        // ReSharper disable once ConvertIfStatementToSwitchStatement — see above; the checks are independent.
-        if (loaded.Instance is IPluginSettingsProvider provider)
-        {
-            if (!await TrySaveFlatSettingsAsync(row, loaded, provider, FlatFieldValues(row)))
-            {
-                return;
-            }
-        }
-
-        if (loaded.Instance is IPluginCollectionSettingsProvider collectionProvider)
-        {
-            if (!await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, CollectionItems(row)))
-            {
-                return;
-            }
-        }
+        var catalogNotices = new List<string>();
+        if (!await TrySubmitSettingsAsync(row, loaded, catalogNotices))
+            return;
 
         // Switched off during the save, so some values may not be stored.
         if (!CanStoreSettings(row.Id))
@@ -602,23 +586,52 @@ public partial class PluginsSectionViewModel : ObservableObject
             return;
         }
 
-        row.Status = Loc.Instance["Plugins.SettingsSaved"];
+        row.Status = catalogNotices.Count == 0
+            ? Loc.Instance["Plugins.SettingsSaved"]
+            : string.Join(Environment.NewLine, catalogNotices);
         await ReloadCurrentVisibleRowAsync(row, loaded, true);
     }
 
-    private static IEnumerable<(string Key, List<PluginCollectionItem> Items)> CollectionItems(PluginRow row) =>
-        row
-            .Collections.ToList()
-            .Select(collection => (
-                collection.Key,
-                Items: collection.Items.Select(item => item.ToDraft()).ToList()
-            ));
+    private async Task<bool> TrySubmitSettingsAsync(
+        PluginRow row,
+        LoadedPlugin loaded,
+        List<string>? catalogNotices = null,
+        bool includeCollections = true
+    )
+    {
+        // Take both payloads before the first await. A later keystroke belongs
+        // to the next submission, even if the current one is still saving.
+        var submitted = row.CaptureSettingsDraft();
+        var fields = FlatFieldValues(row).ToList();
+        var collections = row.Collections.Select(collection => (
+            collection.Key,
+            Items: collection.Items.Select(item => item.ToDraft()).ToList()
+        )).ToList();
+
+        if (loaded.Instance is IPluginSettingsProvider provider
+            && !await TrySaveFlatSettingsAsync(row, loaded, provider, fields))
+            return false;
+
+        if (!includeCollections)
+        {
+            row.SetFlatSettingsBaseline(submitted);
+            return true;
+        }
+
+        if (loaded.Instance is IPluginCollectionSettingsProvider collectionProvider
+            && !await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, collections, catalogNotices))
+            return false;
+
+        row.SetSettingsBaseline(submitted);
+        return true;
+    }
 
     private async Task<bool> TrySaveCollectionSettingsAsync(
         PluginRow row,
         LoadedPlugin loaded,
         IPluginCollectionSettingsProvider collectionProvider,
-        IEnumerable<(string Key, List<PluginCollectionItem> Items)> collections
+        IEnumerable<(string Key, List<PluginCollectionItem> Items)> collections,
+        List<string>? catalogNotices = null
     )
     {
         foreach (var (key, items) in collections)
@@ -648,6 +661,10 @@ public partial class PluginsSectionViewModel : ObservableObject
 
             if (setResult.Value.IsSuccess)
             {
+                // A persisted endpoint can still fail to load its models. Keep the
+                // provider's explanation while adopting the newly saved baseline.
+                if (collectionProvider is IModelCatalogProvider && !string.IsNullOrWhiteSpace(setResult.Value.Message))
+                    catalogNotices?.Add(setResult.Value.Message);
                 continue;
             }
 
@@ -671,7 +688,10 @@ public partial class PluginsSectionViewModel : ObservableObject
             return;
         }
 
-        if (!await TrySaveFlatSettingsAsync(row, loaded, provider, FlatFieldValues(row)))
+        // Catalog validation checks the edited profiles too. Keep unrelated
+        // plugins' collection drafts untouched by their flat-field validation.
+        if (!await TrySubmitSettingsAsync(row, loaded,
+            includeCollections: provider is IModelCatalogProvider && row.HasUnsavedSettings))
         {
             return;
         }
@@ -729,27 +749,8 @@ public partial class PluginsSectionViewModel : ObservableObject
         row.IsRefreshingModels = true;
         try
         {
-            if (row.HasUnsavedSettings)
-            {
-                // Baseline only what is submitted: edits typed while a save awaits stay unsaved.
-                var submittedDraft = row.CaptureSettingsDraft();
-                var submittedFields = FlatFieldValues(row).ToList();
-                var submittedCollections = CollectionItems(row).ToList();
-                // ReSharper disable once ConvertIfStatementToSwitchStatement -- the provider checks are independent; a plugin can implement both.
-                if (loaded.Instance is IPluginSettingsProvider settingsProvider
-                    && !await TrySaveFlatSettingsAsync(row, loaded, settingsProvider, submittedFields))
-                {
-                    return;
-                }
-
-                if (loaded.Instance is IPluginCollectionSettingsProvider collectionProvider
-                    && !await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, submittedCollections))
-                {
-                    return;
-                }
-
-                row.SetSettingsBaseline(submittedDraft);
-            }
+            if (row.HasUnsavedSettings && !await TrySubmitSettingsAsync(row, loaded))
+                return;
 
             // The saves awaited; the plugin may have been disabled or replaced meanwhile.
             if (
@@ -874,16 +875,17 @@ public partial class PluginsSectionViewModel : ObservableObject
         try
         {
             // The action acts on saved state, e.g. a license box ticked just before Download.
+            var submitted = row.CaptureSettingsDraft();
             if (
                 loaded.Instance is IPluginSettingsProvider settingsProvider
-                && !await TrySaveFlatSettingsAsync(row, loaded, settingsProvider, FlatFieldValues(row))
+                && !await TrySaveFlatSettingsAsync(row, loaded, settingsProvider, FlatFieldValues(row).ToList())
             )
             {
                 return;
             }
 
             // Only flat values were saved; collection edits stay unsaved.
-            row.CaptureFlatSettingsBaseline();
+            row.SetFlatSettingsBaseline(submitted);
             // The refresh that would cancel a disabled or replaced plugin is posted; ask the manager now.
             if (
                 !_pluginManager.IsEnabled(row.Id)
@@ -1061,9 +1063,6 @@ public partial class PluginsSectionViewModel : ObservableObject
         row.IsRefreshingModels = IsRefreshingModels(pluginId, loaded);
     }
 
-    // Deferred over a snapshot of the rows: Save and Validate submit each value as it is read and
-    // reload anyway, and a reload clearing the collection meanwhile must not break the enumeration.
-    // Refresh materialises both payloads before its first await so they match the draft it baselines.
     private static IEnumerable<(string Key, string? Value)> FlatFieldValues(PluginRow row) =>
         row.SettingFields.ToList().Select<PluginSettingFieldRow, (string Key, string? Value)>(field => (field.Key, field.Value));
 
@@ -1125,7 +1124,7 @@ public partial class PluginsSectionViewModel : ObservableObject
 
         await LoadPluginSettingsAsync(
             currentRow,
-            SettingsReloadKind.ResetBaseline,
+            SettingsReloadKind.PreserveDraft,
             preserveStatus
         );
     }
@@ -1965,9 +1964,8 @@ public partial class PluginRow : ObservableObject
     }
 
     /// <summary>Re-baselines the flat fields only, keeping collection edits unsaved.</summary>
-    internal void CaptureFlatSettingsBaseline()
+    internal void SetFlatSettingsBaseline(PluginSettingsDraftEntry[] draft)
     {
-        var draft = CaptureSettingsDraft();
         SettingsBaseline = SettingsBaseline is null
             ? draft
             :

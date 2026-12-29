@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "モデル一覧を読み込めませんでした。接続を確認して再試行してください。",
   "Settings.ApiKey": "APIキー",
   "Settings.ApiKeyHint": "安全に保存され、Muse Voice TranscribeとMuse Sparkのリクエストに使用されます。",
   "Settings.EnterApiKey": "先にAPIキーを入力してください。",

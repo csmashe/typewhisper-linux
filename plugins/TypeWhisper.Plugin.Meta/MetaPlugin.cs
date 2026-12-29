@@ -937,8 +937,16 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
         (saved is null || !string.Equals(value, inUse, StringComparison.OrdinalIgnoreCase))
         && models.Any(model => string.Equals(model.Id, value, StringComparison.OrdinalIgnoreCase));
 
-    public async Task RefreshModelCatalogAsync(CancellationToken ct = default) =>
-        await RefreshAvailableModelsAsync(ct);
+    public async Task RefreshModelCatalogAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var revision = Interlocked.Read(ref _connectionRevision);
+        var result = await RefreshAvailableModelsAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        // A newer credential owns the catalog and supersedes this request.
+        if (result is null && revision == Interlocked.Read(ref _connectionRevision))
+            throw new InvalidOperationException(Loc.L("Settings.CatalogRefreshFailed"));
+    }
 
     public async Task<PluginSettingsValidationResult?> ValidateAsync(CancellationToken ct = default)
     {

@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "Die Modellliste konnte nicht geladen werden. Prüfen Sie die Verbindung und versuchen Sie es erneut.",
   "Settings.ChatGptPlanNotAuthorized": "Die Nutzung des ChatGPT-Abos wurde nicht autorisiert. Verbinden Sie ChatGPT erneut und erlauben Sie die Abo-Nutzung.",
   "Settings.ChatGptUsageLimit": "Das Nutzungslimit für das ChatGPT-Abo ist erreicht. Pausieren Sie Abo-Anfragen und prüfen Sie ChatGPT Einstellungen > Nutzung unter https://chatgpt.com/settings/usage.",
   "Settings.ChatGptNotEligible": "Die ChatGPT-Abo-Nutzung ist für diesen Benutzer, Arbeitsbereich oder diese Richtlinie nicht verfügbar. Prüfen Sie Ihre Konto- und Arbeitsbereichseinstellungen.",

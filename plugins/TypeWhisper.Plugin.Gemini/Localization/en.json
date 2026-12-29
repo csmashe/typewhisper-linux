@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "Could not load the model list. Check the connection and try again.",
   "Settings.ApiKey": "API key",
   "Settings.ApiKeyDescription": "Required for Gemini transcription and LLM requests.",
   "Settings.StreamResponses": "Stream responses",

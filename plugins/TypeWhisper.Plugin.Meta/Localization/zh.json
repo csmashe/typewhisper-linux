@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "无法加载模型列表。请检查连接后重试。",
   "Settings.ApiKey": "API密钥",
   "Settings.ApiKeyHint": "安全存储，用于Muse Voice Transcribe和Muse Spark请求。",
   "Settings.EnterApiKey": "请先输入API密钥。",

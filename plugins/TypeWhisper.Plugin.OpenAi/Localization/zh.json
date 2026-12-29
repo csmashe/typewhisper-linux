@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "无法加载模型列表。请检查连接后重试。",
   "Settings.ChatGptPlanNotAuthorized": "未授权使用ChatGPT套餐。请重新连接ChatGPT并启用套餐用量。",
   "Settings.ChatGptUsageLimit": "已达到ChatGPT套餐用量上限。请暂停套餐请求，并在https://chatgpt.com/settings/usage查看ChatGPT设置 > 用量。",
   "Settings.ChatGptNotEligible": "此用户、工作区或策略无法使用ChatGPT套餐用量。请检查你的账户和工作区设置。",

@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "Die Modellliste konnte nicht geladen werden. Prüfen Sie die Verbindung und versuchen Sie es erneut.",
   "Settings.ApiKey": "API-Schlüssel",
   "Settings.ApiKeyDescription": "Erforderlich für Gemini-Transkription und LLM-Anfragen.",
   "Settings.StreamResponses": "Antworten streamen",
