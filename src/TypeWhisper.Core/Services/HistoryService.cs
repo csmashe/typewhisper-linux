@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services.HistorySearch;
 
 namespace TypeWhisper.Core.Services;
 
@@ -16,6 +17,7 @@ public sealed partial class HistoryService : IHistoryService
 
     private readonly string? _audioDirectory;
     private readonly AtomicJsonStore<ImmutableArray<TranscriptionRecord>> _store;
+    private long _clearCount;
 
     private readonly IErrorLogService? _errorLog;
     private bool _damageChecked;
@@ -87,6 +89,8 @@ public sealed partial class HistoryService : IHistoryService
     }
 
     public event Action? RecordsChanged;
+
+    public long ClearCount => Interlocked.Read(ref _clearCount);
 
     public int TotalRecords => ReadRecords().Count(r => r.Status == TranscriptionRecordStatus.Succeeded);
     public int TotalWords => ReadRecords().Where(r => r.Status == TranscriptionRecordStatus.Succeeded).Sum(r => r.WordCount);
@@ -287,6 +291,7 @@ public sealed partial class HistoryService : IHistoryService
     {
         List<string?> audioFiles = [];
         var changed = false;
+        var emptied = false;
         _store.Update(
             current =>
             {
@@ -307,6 +312,7 @@ public sealed partial class HistoryService : IHistoryService
                     .Where(name => !string.IsNullOrWhiteSpace(name) && !references.Contains(name))
                     .ToList();
                 changed = true;
+                emptied = remaining.IsEmpty;
                 return remaining;
             }
         );
@@ -314,6 +320,11 @@ public sealed partial class HistoryService : IHistoryService
         if (!changed)
         {
             return;
+        }
+
+        if (emptied)
+        {
+            Interlocked.Increment(ref _clearCount);
         }
 
         DeleteAudioFiles(audioFiles);
@@ -332,13 +343,7 @@ public sealed partial class HistoryService : IHistoryService
             return records.ToArray();
         }
 
-        return records
-            .Where(r =>
-                r.FinalText.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || r.RawText.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || (r.AppName?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)
-            )
-            .ToList();
+        return records.Where(r => HistorySearchService.MatchesText(r, query)).ToList();
     }
 
     public void PurgeOldRecords(TimeSpan? retention)

@@ -17,6 +17,7 @@ using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Ipc;
 using TypeWhisper.Linux.Services.Localization;
@@ -233,6 +234,7 @@ public sealed partial class HttpApiService : IDisposable
     private readonly IDictionaryService _dictionary;
     private readonly ApiDiscoveryFile _discoveryFile;
     private readonly IHistoryService _history;
+    private readonly HistorySearchService? _historySearch;
     private readonly ModelManagerService _models;
     private readonly IPostProcessingPipeline _pipeline;
     private readonly IProfileService _profiles;
@@ -286,6 +288,7 @@ public sealed partial class HttpApiService : IDisposable
         ApiDiscoveryFile discoveryFile,
         IActiveWindowService activeWindow,
         BrowserExtensionContextStore browserContext,
+        HistorySearchService? historySearch = null,
         string? secretProtectionKeyFilePath = null
     )
         : this(
@@ -309,7 +312,8 @@ public sealed partial class HttpApiService : IDisposable
             null,
             null,
             activeWindow,
-            browserContext
+            browserContext,
+            historySearch
         )
     {
     }
@@ -335,10 +339,12 @@ public sealed partial class HttpApiService : IDisposable
         string? apiSocketPath,
         Func<Socket, bool>? validateUnixPeer,
         IActiveWindowService? activeWindow = null,
-        BrowserExtensionContextStore? browserContext = null
+        BrowserExtensionContextStore? browserContext = null,
+        HistorySearchService? historySearch = null
     )
     {
         _activeWindow = activeWindow;
+        _historySearch = historySearch;
         _browserContext = browserContext;
         _models = models;
         _settings = settings;
@@ -2622,7 +2628,7 @@ public sealed partial class HttpApiService : IDisposable
             ? parsedOffset
             : 0;
 
-        var (matches, fileProblem) = _history.SearchWithStatus(query);
+        var (matches, fileProblem) = _history.SearchWithStatus(_historySearch is null ? query : "");
         if (fileProblem is { IsUnreadable: true })
         {
             return (503, Serialize(new { error = "The History file could not be read" }));
@@ -2630,7 +2636,10 @@ public sealed partial class HttpApiService : IDisposable
 
         // Failed records exist so the History UI can offer a retry; they carry no usable text, so
         // the API sees only successes — the same rule the exports and TotalRecords follow.
-        var records = matches
+        // A search lists ranked full-text matches first; see HistorySearchService. Offset paging over a search is
+        // best-effort: the ranking shifts while the index catches up, even with History unchanged, so pages can
+        // repeat or skip an entry.
+        var records = (string.IsNullOrWhiteSpace(query) ? matches : _historySearch?.Search(matches, query) ?? matches)
             .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
             .ToArray();
 
