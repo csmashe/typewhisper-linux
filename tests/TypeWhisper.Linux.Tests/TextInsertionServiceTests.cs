@@ -6440,6 +6440,31 @@ public sealed class TextInsertionServiceTests
         Assert.False(platform.EnterSent);
     }
 
+    // No field has focus, so the unchanged focus can't reveal that the listener stopped.
+    [Theory]
+    [InlineData(TextInsertionStrategy.DirectTyping)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste)]
+    public async Task InsertTextAsync_ListenerStopsDuringTheWindowCheck_SkipsEnter(TextInsertionStrategy strategy)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = null };
+        var platform = new FakeTextInsertionPlatform();
+
+        await new TextInsertionService(platform, atSpiClient: client).InsertTextAsync(
+            new TextInsertionRequest("short", AutoEnter: true, Strategy: strategy,
+                LockedFocusTarget: LockedFocusTarget.Window,
+                TargetStillFocused: () =>
+                {
+                    if (platform.PasteSent || platform.TypedPieces.Count > 0)
+                        client.IsRunning = false;
+                    return Task.FromResult(true);
+                })
+        );
+
+        Assert.True(platform.PasteSent || platform.TypedPieces.Count == 1);
+        Assert.False(client.IsRunning);
+        Assert.False(platform.EnterSent);
+    }
+
     // The session can lock while the window check waits, and unlock before the next backend.
     [Theory]
     [InlineData(false)]

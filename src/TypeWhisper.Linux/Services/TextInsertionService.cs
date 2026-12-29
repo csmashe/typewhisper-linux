@@ -264,7 +264,7 @@ public sealed class TextInsertionService
         lockedTarget is null || await RestoreLockedFocusAsync(lockedTarget, targetWindowId, allowGrab: false) is not false;
 
     // The window check comes last because the user can switch windows during the field reads. It can wait too,
-    // so the focused field is compared once more after it.
+    // so the listener must still be running and the focused field unchanged after it.
     private async Task<bool> CanSendEnterAsync(
         LockedFocusTarget? lockedTarget, string? targetWindowId, Func<Task<bool>>? targetStillFocused)
     {
@@ -275,7 +275,8 @@ public sealed class TextInsertionService
         }
 
         return await IsStillTargetedAsync(targetStillFocused)
-               && (lockedTarget is null || !_learningConsent() || _atSpiClient?.CurrentFocusedElement == focused);
+               && (lockedTarget is null || !_learningConsent()
+                   || (_atSpiClient?.IsRunning == true && _atSpiClient.CurrentFocusedElement == focused));
     }
 
     // No field was found at recording start, so its window stands in for one: a field focused in it
