@@ -300,7 +300,7 @@ internal sealed class HeadlessAtSpiClient : IAtSpiEventClient
     internal void EditAndLeave(string text)
     {
         FieldText = text;
-        TextChanged?.Invoke(CurrentFocusedElement!.Value);
+        TextChanged?.Invoke(CurrentFocusedElement!.Value, null);
         FocusChanged?.Invoke(new AtSpiElementRef("other-app", "/field"));
     }
 

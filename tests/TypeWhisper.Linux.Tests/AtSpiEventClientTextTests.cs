@@ -19,7 +19,7 @@ public sealed class AtSpiEventClientTextTests
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Exited { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public void OnTextChanged(AtSpiElementRef _)
+        public void OnTextChanged(AtSpiElementRef _, AtSpiTextEdit? __)
         {
             Interlocked.Increment(ref _deliveries);
             Entered.TrySetResult();
@@ -71,7 +71,12 @@ public sealed class AtSpiEventClientTextTests
         using var client = new AtSpiEventClient(Mock.Of<IErrorLogService>(), bus.Address);
         var edits = Channel.CreateUnbounded<AtSpiElementRef>();
         var focus = Channel.CreateUnbounded<AtSpiElementRef>();
-        client.TextChanged += element => edits.Writer.TryWrite(element);
+        AtSpiTextEdit? lastEdit = null;
+        client.TextChanged += (element, edit) =>
+        {
+            lastEdit = edit;
+            edits.Writer.TryWrite(element);
+        };
         client.FocusChanged += element => focus.Writer.TryWrite(element);
 
         Assert.True(await client.EnsureStartedAsync());
@@ -86,8 +91,9 @@ public sealed class AtSpiEventClientTextTests
                 var listener = await registry.NextTextAsync();
                 paste.Dispose();
                 paste.Dispose();
-                registry.Emit(path, "TextChanged", "insert");
+                registry.Emit(path, "TextChanged", "insert", "typed");
                 Assert.Equal(path, (await NextAsync(edits)).ObjectPath);
+                Assert.Equal(new AtSpiTextEdit(IsInsertion: true, Offset: 1, "typed"), lastEdit);
                 Assert.NotEqual(permanent, listener);
             }
 
@@ -241,12 +247,18 @@ public sealed class AtSpiEventClientTextTests
             return ValueTask.CompletedTask;
         }
 
-        public void Emit(string path, string member, string detail)
+        public void Emit(string path, string member, string detail, string? text = null)
         {
             using var writer = connection.GetMessageWriter();
-            writer.WriteSignalHeader(null, path, "org.a11y.atspi.Event.Object", member, "si");
+            writer.WriteSignalHeader(null, path, "org.a11y.atspi.Event.Object", member, text is null ? "si" : "siiv");
             writer.WriteString(detail);
             writer.WriteInt32(1);
+            if (text is not null)
+            {
+                writer.WriteInt32(text.Length);
+                writer.WriteVariantString(text);
+            }
+
             connection.TrySendMessage(writer.CreateMessage());
         }
 
