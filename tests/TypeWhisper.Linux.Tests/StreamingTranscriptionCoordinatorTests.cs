@@ -232,68 +232,40 @@ public sealed class StreamingTranscriptionCoordinatorTests
         Assert.Equal(expectedPcm16, actualPcm16);
     }
 
+    // Twenty seconds of 512-sample frames at 48 kHz, more than any slow connect or profile match.
     [Fact]
-    public async Task PendingBuffer_AtCapacity_DropsOldest()
+    public async Task AudioQueuedBeforeTheConnect_IsSentCompleteAndInOrder()
     {
         var session = new FakeStreamingSession();
-        var connectTcs = new TaskCompletionSource<IStreamingSession>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        var plugin = new FakePlugin { OnStartStreaming = _ => connectTcs.Task };
-
+        var connect = new TaskCompletionSource<IStreamingSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var plugin = new FakePlugin { OnStartStreaming = _ => connect.Task };
         await using var coord = new StreamingTranscriptionCoordinator(
             plugin, LanguageSelection.Automatic, [], 1, (_, _) => { }, _ => { });
-
         var startTask = coord.StartAsync(CancellationToken.None);
 
-        // 200 frames × ~8 KB each = ~1.6 MB total; pending cap is 1 MB.
-        const int sampleCount = 4096; // 8192 bytes PCM16
-        for (var i = 0; i < 200; i++)
+        for (var i = 0; i < 900; i++)
         {
-            coord.AcceptAudioFrame(MakeMarkedFrame(i, sampleCount), 16000);
+            coord.AcceptAudioFrame(MakeMarkedFrame(i, 341), 16000);
         }
 
-        connectTcs.SetResult(session);
+        connect.SetResult(session);
         await startTask;
+        coord.AcceptAudioFrame(MakeMarkedFrame(900, 341), 16000);
+        await coord.FinalizeAsync(CancellationToken.None);
 
-        // Give sender time to drain the flushed channel.
-        await WaitForAsync(() => session.SentChunks.Count >= 100, TimeSpan.FromSeconds(2));
-        await Task.Delay(100); // settle
-
-        // At most ~128 chunks fit in 1 MB; channel cap is also 128. Allow some
-        // margin for the exact size math.
-        Assert.True(session.SentChunks.Count <= 130,
-            $"Expected ≤130 chunks (pending cap enforced), got {session.SentChunks.Count}");
-        Assert.True(session.SentChunks.Count >= 100,
-            $"Expected ≥100 chunks delivered, got {session.SentChunks.Count}");
-
-        var markers = session.SentChunks.Select(ReadMarker).ToList();
-
-        // Most recent (199) must survive.
-        Assert.Contains(199, markers);
-        // Oldest (0..50) must be dropped.
-        Assert.DoesNotContain(0, markers);
-        Assert.DoesNotContain(50, markers);
+        Assert.False(coord.Faulted);
+        Assert.Equal(Enumerable.Range(0, 901), session.SentChunks.Select(ReadMarker));
     }
 
     [Fact]
-    public async Task Channel_AtCapacity_DropsOldest()
+    public async Task SlowSender_LosesNoAudio()
     {
         var session = new FakeStreamingSession();
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        // Block the first SendAudioAsync call until released so the channel fills.
-        var blockOnce = 0;
-        session.OnSendAudio = async _ =>
-        {
-            if (Interlocked.Exchange(ref blockOnce, 1) == 0)
-            {
-                await gate.Task;
-            }
-        };
+        session.OnSendAudio = _ => gate.Task;
         var plugin = new FakePlugin { OnStartStreaming = _ => Task.FromResult<IStreamingSession>(session) };
-
         await using var coord = new StreamingTranscriptionCoordinator(
             plugin, LanguageSelection.Automatic, [], 1, (_, _) => { }, _ => { });
-
         await coord.StartAsync(CancellationToken.None);
 
         for (var i = 0; i < 200; i++)
@@ -301,26 +273,191 @@ public sealed class StreamingTranscriptionCoordinatorTests
             coord.AcceptAudioFrame(MakeMarkedFrame(i, 16), 16000);
         }
 
-        // Give the channel a moment to settle the dropping behavior.
-        await Task.Delay(50);
         gate.SetResult();
-
-        // FinalizeAsync drains the sender. Use it to wait for completion.
         await coord.FinalizeAsync(CancellationToken.None);
 
-        // Channel capacity is 128; one chunk is already in flight at gate.
-        // Expected count: roughly 128–129 chunks. Loose bound for CI stability.
-        Assert.True(session.SentChunks.Count <= 130,
-            $"Expected ≤130 chunks (channel cap enforced), got {session.SentChunks.Count}");
-        Assert.True(session.SentChunks.Count >= 100,
-            $"Expected ≥100 chunks delivered, got {session.SentChunks.Count}");
+        Assert.Equal(Enumerable.Range(0, 200), session.SentChunks.Select(ReadMarker));
+    }
 
-        var markers = session.SentChunks.Select(ReadMarker).ToList();
-        Assert.Contains(199, markers);
-        // Some early markers must be dropped (most chunks 5-50 should not be present).
-        var earlyPresent = markers.Count(m => m is >= 5 and <= 50);
-        Assert.True(earlyPresent < 10,
-            $"Expected most early markers (5-50) dropped, got {earlyPresent} present");
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FullQueue_FaultsInsteadOfDroppingAudio(bool connected)
+    {
+        var session = new FakeStreamingSession();
+        session.OnSendAudioWithCancellation = (_, ct) => Task.Delay(Timeout.Infinite, ct);
+        var plugin = new FakePlugin
+        {
+            OnStartStreaming = async ct =>
+            {
+                if (!connected)
+                {
+                    await Task.Delay(Timeout.Infinite, ct);
+                }
+
+                return session;
+            },
+        };
+        var faults = new List<Exception>();
+        await using var coord = new StreamingTranscriptionCoordinator(
+            plugin, LanguageSelection.Automatic, [], 1, (_, _) => { }, faults.Add);
+        var startTask = coord.StartAsync(CancellationToken.None);
+        if (connected)
+        {
+            await startTask;
+        }
+
+        // 200 frames of 8 KB pass the 1 MB cap.
+        for (var i = 0; i < 200; i++)
+        {
+            coord.AcceptAudioFrame(MakeMarkedFrame(i, 4096), 16000);
+        }
+
+        Assert.True(coord.Faulted);
+        await startTask.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Single(faults);
+        Assert.Equal(0, session.FinalizeCallCount);
+        await WaitForAsync(() => session.Disposed == connected, TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public async Task WithdrawnBeforeTheConnect_NeverContactsTheService()
+    {
+        var connects = 0;
+        var plugin = new FakePlugin
+        {
+            OnStartStreaming = _ =>
+            {
+                connects++;
+                return Task.FromResult<IStreamingSession>(new FakeStreamingSession());
+            },
+        };
+        await using var coord = new StreamingTranscriptionCoordinator(
+            plugin, LanguageSelection.Automatic, [], 1, (_, _) => { }, _ => { }, mayStream: () => false);
+        coord.AcceptAudioFrame(MakeMarkedFrame(0), 16000);
+
+        await coord.StartAsync(CancellationToken.None);
+
+        Assert.True(coord.Faulted);
+        Assert.Equal(0, connects);
+    }
+
+    // The text heard so far belongs to a model that no longer transcribes the dictation, so the
+    // stream stays unusable even when the setting changes back.
+    [Fact]
+    public async Task WithdrawnWhileStreaming_SendsNothingMoreAndStaysFaulted()
+    {
+        var session = new FakeStreamingSession();
+        var plugin = new FakePlugin { OnStartStreaming = _ => Task.FromResult<IStreamingSession>(session) };
+        var allowed = true;
+        await using var coord = new StreamingTranscriptionCoordinator(
+            plugin, LanguageSelection.Automatic, [], 1, (_, _) => { }, _ => { },
+            // ReSharper disable once AccessToModifiedClosure -- the test withdraws the permission later.
+            mayStream: () => Volatile.Read(ref allowed));
+        await coord.StartAsync(CancellationToken.None);
+        coord.AcceptAudioFrame(MakeMarkedFrame(0), 16000);
+        await WaitForAsync(() => session.SentChunks.Count == 1, TimeSpan.FromSeconds(2));
+
+        Volatile.Write(ref allowed, false);
+        coord.AcceptAudioFrame(MakeMarkedFrame(1), 16000);
+        await WaitForAsync(() => coord.Faulted && session.Disposed, TimeSpan.FromSeconds(2));
+        Volatile.Write(ref allowed, true);
+        coord.AcceptAudioFrame(MakeMarkedFrame(2), 16000);
+        await coord.FinalizeAsync(CancellationToken.None);
+
+        Assert.Equal([0], session.SentChunks.Select(ReadMarker));
+        Assert.Equal(0, session.FinalizeCallCount);
+        Assert.True(coord.Faulted);
+    }
+
+    // Some providers upload their last buffered audio when the session is finalized.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WithdrawnAfterTheLastChunk_IsNotFinalized(bool finalize)
+    {
+        var session = new FakeStreamingSession();
+        var plugin = new FakePlugin { OnStartStreaming = _ => Task.FromResult<IStreamingSession>(session) };
+        var allowed = true;
+        var coord = new StreamingTranscriptionCoordinator(
+            plugin, LanguageSelection.Automatic, [], 1, (_, _) => { }, _ => { },
+            // ReSharper disable once AccessToModifiedClosure -- the test withdraws the permission later.
+            mayStream: () => Volatile.Read(ref allowed));
+        await coord.StartAsync(CancellationToken.None);
+        coord.AcceptAudioFrame(MakeMarkedFrame(0), 16000);
+        await WaitForAsync(() => session.SentChunks.Count == 1, TimeSpan.FromSeconds(2));
+
+        Volatile.Write(ref allowed, false);
+        if (finalize)
+        {
+            await coord.FinalizeAsync(CancellationToken.None);
+            Assert.True(coord.Faulted);
+        }
+
+        await coord.DisposeAsync();
+        await WaitForAsync(() => session.Disposed, TimeSpan.FromSeconds(2));
+
+        Assert.Equal(0, session.FinalizeCallCount);
+    }
+
+    [Fact]
+    public async Task WithdrawnDuringASend_CancelsIt()
+    {
+        var canceled = false;
+        var session = new FakeStreamingSession
+        {
+            OnSendAudioWithCancellation = async (_, ct) =>
+            {
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, ct);
+                }
+                finally
+                {
+                    Volatile.Write(ref canceled, true);
+                }
+            },
+        };
+        var plugin = new FakePlugin { OnStartStreaming = _ => Task.FromResult<IStreamingSession>(session) };
+        var allowed = true;
+        await using var coord = new StreamingTranscriptionCoordinator(
+            plugin, LanguageSelection.Automatic, [], 1, (_, _) => { }, _ => { },
+            // ReSharper disable once AccessToModifiedClosure -- the test withdraws the permission later.
+            mayStream: () => Volatile.Read(ref allowed));
+        await coord.StartAsync(CancellationToken.None);
+        coord.AcceptAudioFrame(MakeMarkedFrame(0), 16000);
+        await WaitForAsync(() => session.SentChunks.Count == 1, TimeSpan.FromSeconds(2));
+
+        Volatile.Write(ref allowed, false);
+        coord.AcceptAudioFrame(MakeMarkedFrame(1), 16000);
+
+        await WaitForAsync(() => Volatile.Read(ref canceled) && session.Disposed, TimeSpan.FromSeconds(2));
+        Assert.True(coord.Faulted);
+        Assert.Equal(0, session.FinalizeCallCount);
+    }
+
+    [Fact]
+    public async Task WithdrawnDuringTheConnect_DisposesTheLateSessionWithoutFinalizing()
+    {
+        var session = new FakeStreamingSession();
+        var connected = new TaskCompletionSource<IStreamingSession>();
+        var plugin = new FakePlugin { OnStartStreaming = _ => connected.Task };
+        var allowed = true;
+        await using var coord = new StreamingTranscriptionCoordinator(
+            plugin, LanguageSelection.Automatic, [], 1, (_, _) => { }, _ => { },
+            // ReSharper disable once AccessToModifiedClosure -- the test withdraws the permission later.
+            mayStream: () => Volatile.Read(ref allowed));
+        var start = coord.StartAsync(CancellationToken.None);
+
+        Volatile.Write(ref allowed, false);
+        coord.AcceptAudioFrame(MakeMarkedFrame(0), 16000);
+        Assert.True(coord.Faulted);
+        connected.SetResult(session);
+        await start;
+
+        Assert.True(session.Disposed);
+        Assert.Empty(session.SentChunks);
+        Assert.Equal(0, session.FinalizeCallCount);
     }
 
     [Fact]

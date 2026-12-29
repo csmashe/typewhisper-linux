@@ -173,7 +173,10 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
             plugin.PluginId,
             plugin
         );
-        var manager = TestPluginManagerFactory.Create(loadedPlugins: [loaded]);
+        var manager = TestPluginManagerFactory.Create(
+            loadedPlugins: [loaded],
+            activatedPluginIds: [plugin.PluginId]
+        );
         var vm = new PluginsSectionViewModel(manager);
         var row = AllGroups(vm).SelectMany(group => group.Plugins).Single();
         await vm.ToggleExpandedCommand.ExecuteAsync(row);
@@ -236,7 +239,10 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
             PluginNetworkAccess.Mixed,
             [PluginCategory.Tts, PluginCategory.Integration]
         );
-        var manager = TestPluginManagerFactory.Create(loadedPlugins: [loaded]);
+        var manager = TestPluginManagerFactory.Create(
+            loadedPlugins: [loaded],
+            activatedPluginIds: [plugin.PluginId]
+        );
 
         var vm = new PluginsSectionViewModel(manager);
 
@@ -268,7 +274,10 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
             PluginNetworkAccess.Local,
             [PluginCategory.Tts]
         );
-        var manager = TestPluginManagerFactory.Create(loadedPlugins: [loaded]);
+        var manager = TestPluginManagerFactory.Create(
+            loadedPlugins: [loaded],
+            activatedPluginIds: [plugin.PluginId]
+        );
 
         var vm = new PluginsSectionViewModel(manager);
 
@@ -620,7 +629,10 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
             plugin.PluginId,
             plugin
         );
-        var manager = TestPluginManagerFactory.Create(loadedPlugins: [loaded]);
+        var manager = TestPluginManagerFactory.Create(
+            loadedPlugins: [loaded],
+            activatedPluginIds: [plugin.PluginId]
+        );
         var vm = new PluginsSectionViewModel(manager);
         var row = AllGroups(vm).SelectMany(group => group.Plugins).Single();
         await vm.ToggleExpandedCommand.ExecuteAsync(row);
@@ -692,7 +704,10 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
             plugin.PluginId,
             plugin
         );
-        var manager = TestPluginManagerFactory.Create(loadedPlugins: [loaded]);
+        var manager = TestPluginManagerFactory.Create(
+            loadedPlugins: [loaded],
+            activatedPluginIds: [plugin.PluginId]
+        );
         var vm = new PluginsSectionViewModel(manager);
         var row = AllGroups(vm).SelectMany(group => group.Plugins).Single();
         await vm.ToggleExpandedCommand.ExecuteAsync(row);
@@ -753,7 +768,10 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
             plugin.PluginId,
             plugin
         );
-        var manager = TestPluginManagerFactory.Create(loadedPlugins: [loaded]);
+        var manager = TestPluginManagerFactory.Create(
+            loadedPlugins: [loaded],
+            activatedPluginIds: [plugin.PluginId]
+        );
         var vm = new PluginsSectionViewModel(manager);
         var commandRow = AllGroups(vm).SelectMany(group => group.Plugins).Single();
         await vm.ToggleExpandedCommand.ExecuteAsync(commandRow);
@@ -779,6 +797,41 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         );
         Assert.Equal("initial-saved", visibleRow.SettingFields.Single().Value);
         Assert.True(plugin.GetSettingValueCallCount >= 3);
+    }
+
+    [Fact]
+    public async Task SaveSettings_PluginSwitchedOffMidSave_DoesNotReportSavedAndKeepsTheEdit()
+    {
+        var plugin = new FakeEditablePlugin("com.test.off-during-save")
+        {
+            SetSettingStarted = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            ),
+            ContinueSetSetting = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            ),
+        };
+        var loaded = TestPluginManagerFactory.CreateLoadedPlugin(_tempDir, plugin.PluginId, plugin);
+        var manager = TestPluginManagerFactory.Create(
+            loadedPlugins: [loaded],
+            activatedPluginIds: [plugin.PluginId]
+        );
+        var vm = new PluginsSectionViewModel(manager);
+        var row = AllGroups(vm).SelectMany(group => group.Plugins).Single();
+        await vm.ToggleExpandedCommand.ExecuteAsync(row);
+        row.SettingFields.Single().Value = "edited";
+
+        var saveTask = vm.SaveSettingsCommand.ExecuteAsync(row);
+        await plugin.SetSettingStarted.Task.WaitAsync(s_settleTimeout);
+        await manager.DisablePluginAsync(plugin.PluginId);
+        InvokeRefresh(vm);
+        plugin.ContinueSetSetting.TrySetResult();
+        await saveTask;
+
+        Assert.NotEqual("Settings saved.", row.Status);
+        Assert.Same(row, AllGroups(vm).SelectMany(group => group.Plugins).Single());
+        Assert.Equal("edited", row.SettingFields.Single().Value);
+        Assert.True(row.HasUnsavedSettings);
     }
 
     // ---- PluginSettingFieldRow direct unit tests --------------------------
@@ -1184,7 +1237,10 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
     {
         var plugin = new FakeCollectionPlugin();
         var loaded = TestPluginManagerFactory.CreateLoadedPlugin(_tempDir, plugin.PluginId, plugin);
-        var manager = TestPluginManagerFactory.Create(loadedPlugins: [loaded]);
+        var manager = TestPluginManagerFactory.Create(
+            loadedPlugins: [loaded],
+            activatedPluginIds: [plugin.PluginId]
+        );
         var vm = new PluginsSectionViewModel(manager);
         var row = vm.EnabledGroups.Concat(vm.DisabledGroups)
             .SelectMany(g => g.Plugins)
@@ -1208,7 +1264,10 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
                 )
             )
             .ToList();
-        var manager = TestPluginManagerFactory.Create(loadedPlugins: loadedPlugins);
+        var manager = TestPluginManagerFactory.Create(
+            loadedPlugins: loadedPlugins,
+            activatedPluginIds: plugins.Select(plugin => plugin.PluginId)
+        );
         return new PluginsSectionViewModel(
             manager,
             errorLog,

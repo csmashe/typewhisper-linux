@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Cryptography;
 
 namespace TypeWhisper.ProcessTestChild;
@@ -34,8 +35,18 @@ internal static class Program
                 int.Parse(args[2])
             ),
             "fake-transcription-worker" => await FakeTranscriptionWorker.RunAsync(args),
+            "invoke" => await InvokeAsync(args[1], args[2], args[3], args[4..]),
             _ => 2,
         };
+    }
+
+    // Runs a test's own static method in this process, for state such as the proxy that .NET keeps process-wide.
+    private static async Task<int> InvokeAsync(string assembly, string type, string method, string[] arguments)
+    {
+        var target = Assembly.LoadFrom(assembly).GetType(type, throwOnError: true)!
+            .GetMethod(method, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!;
+        await (Task)target.Invoke(null, [.. arguments])!;
+        return 0;
     }
 
     private static async Task<int> PressureAsync(int bytes)

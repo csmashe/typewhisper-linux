@@ -6,13 +6,16 @@ using Avalonia.Data;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.ViewModels.Sections;
+using TypeWhisper.Linux.Views.Sections;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 using Xunit;
@@ -84,6 +87,68 @@ public sealed class PromptProviderSelectionTests(UiSession ui)
                 vm.SaveActionCommand.Execute(null);
                 var saved = new PromptActionService(path);
                 Assert.Equal(targetValue, saved.Actions.Single(a => a.Id == missing.Id).ProviderOverride);
+            }
+            finally
+            {
+                window.Close();
+                llmProviders.SetValue(pluginManager, originalProviders);
+                Dispatcher.UIThread.RunJobs();
+            }
+        }, CancellationToken.None);
+    }
+
+    // Opening another prompt drops the previous prompt's "unavailable" row while the picker still
+    // has it selected, so the picker reports an empty selection for the prompt being opened.
+    [Theory]
+    [InlineData("plugin:compatible:gemma4-e2b-it-q4", false)]
+    [InlineData("plugin:compatible:gemma4-e2b-it-q4", true)]
+    [InlineData("plugin:other.disabled:other", false)]
+    public async Task OpeningAnotherPromptAfterAMissingProvider_KeepsItsOwnProvider(string nextOverride, bool saveMissingFirst)
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            var pluginManager = ui.Services.GetRequiredService<PluginManager>();
+            var llmProviders = typeof(PluginManager).GetField("_llmProviders", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var originalProviders = llmProviders.GetValue(pluginManager);
+            llmProviders.SetValue(pluginManager, new List<ILlmProviderRole> { new CompatibleProvider() });
+            var path = Path.Join(UiEnvironment.Root, $"prompts-{Guid.NewGuid():N}.json");
+            var prompts = new PromptActionService(path);
+            prompts.AddAction(new PromptAction
+            {
+                Id = "missing", Name = "Missing", SystemPrompt = "x", ProviderOverride = "plugin:disabled.gemma:gemma",
+            });
+            prompts.AddAction(new PromptAction
+            {
+                Id = "next", Name = "Next", SystemPrompt = "x", ProviderOverride = nextOverride,
+            });
+            var vm = new PromptsSectionViewModel(prompts,
+                ui.Services.GetRequiredService<IProfileService>(),
+                ui.Services.GetRequiredService<HotkeyService>(),
+                pluginManager,
+                ui.Services.GetRequiredService<ISettingsService>());
+            var window = new Window { Width = 1200, Height = 900, Content = new PromptsSection { DataContext = vm } };
+            window.Show();
+            try
+            {
+                vm.EditActionCommand.Execute(vm.Actions.Single(a => a.Id == "missing"));
+                Dispatcher.UIThread.RunJobs();
+                var picker = window.GetVisualDescendants().OfType<SearchableComboBox>()
+                    .Single(combo => ReferenceEquals(combo.ItemsSource, vm.AvailableProviders));
+                Assert.Equal("plugin:disabled.gemma:gemma", Assert.IsType<ProviderOption>(picker.SelectedItem).Value);
+                if (saveMissingFirst)
+                {
+                    vm.SaveActionCommand.Execute(null);
+                    Dispatcher.UIThread.RunJobs();
+                }
+
+                vm.EditActionCommand.Execute(vm.Actions.Single(a => a.Id == "next"));
+                Dispatcher.UIThread.RunJobs();
+
+                Assert.Equal(nextOverride, Assert.IsType<ProviderOption>(picker.SelectedItem).Value);
+                vm.SaveActionCommand.Execute(null);
+                var saved = new PromptActionService(path);
+                Assert.Equal(nextOverride, saved.Actions.Single(a => a.Id == "next").ProviderOverride);
+                Assert.Equal("plugin:disabled.gemma:gemma", saved.Actions.Single(a => a.Id == "missing").ProviderOverride);
             }
             finally
             {

@@ -96,6 +96,15 @@ public record AppSettings
 
     // Model
     public string? SelectedModelId { get; init; }
+
+    // One-time model moves already applied, so a later choice of the old model sticks.
+    public string[] CompletedModelMigrations
+    {
+        get;
+        // JsonSerializer passes null for a null JSON value.
+        // ReSharper disable once NullCoalescingConditionIsAlwaysNotNullAccordingToAPIContract
+        init => field = value ?? [];
+    } = [];
     public string LocalModelAcceleration { get; init; } = LocalModelAccelerationAuto;
 
     // Custom on-disk location for large local model assets. Null = default app-data path.
@@ -104,6 +113,9 @@ public record AppSettings
     // Manual file transcription
     public string? FileTranscriptionEngineOverride { get; init; }
     public string? FileTranscriptionModelOverride { get; init; }
+
+    // Labels who spoke when in file and watch-folder transcripts through a diarization plugin.
+    public bool FileTranscriptionLabelSpeakers { get; init; }
 
     // Cloud Provider API Keys
     public string? GroqApiKey { get; init; }
