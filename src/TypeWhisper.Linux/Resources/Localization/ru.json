@@ -723,6 +723,8 @@
   "FileTranscription.Result": "Результат",
   "FileTranscription.SameAsWatchFolder": "Как папка наблюдения",
   "FileTranscription.SelectFiles": "Выбрать файлы...",
+  "FileTranscription.SourceKeptChanged": "Транскрипция готова. Исходный файл сохранён, потому что другая программа изменила его или всё ещё держала открытым для записи.",
+  "FileTranscription.SourceKeptUnknownWriter": "Транскрипция готова. Исходный файл сохранён, потому что TypeWhisper не может определить, записывает ли в него ещё другая программа. Так бывает на сетевых дисках и с файлами другого пользователя.",
   "FileTranscription.SeveralSpeakers": "[Несколько говорящих]",
   "FileTranscription.SpeakerLabel": "Говорящий {0}",
   "FileTranscription.SpeakerLabelsFailed": "Говорящие не помечены: {0}",
