@@ -1132,6 +1132,7 @@
   "Profiles.Model": "モデル",
   "Profiles.ModelHint": "このプロファイルでは、全体の文字起こしモデルの代わりにこのモデルを使用します。",
   "Profiles.Name": "名前",
+  "Profiles.NameRequired": "保存するにはプロファイル名を入力してください。",
   "Profiles.NewProfile": "+ 新しいプロファイル",
   "Profiles.NoActiveMatch": "一致するものはありません",
   "Profiles.NoMatchersHint": "条件がありません。このプロファイルは、他のどのプロファイルにも一致しないすべてのアプリに適用されます。",

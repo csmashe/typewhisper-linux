@@ -97,7 +97,19 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private string? _editHotkeyData;
 
     [ObservableProperty]
-    private string? _hotkeyValidationMessage;
+    [NotifyPropertyChangedFor(nameof(HotkeyValidationMessage), nameof(SaveValidationMessage))]
+    private HotkeyCandidateValidationStatus? _hotkeyValidationError;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SaveValidationMessage))]
+    private bool _nameRequired;
+
+    public string? HotkeyValidationMessage =>
+        HotkeyValidationError is { } status ? GetHotkeyValidationMessage(status) : null;
+
+    public string? SaveValidationMessage =>
+        NameRequired ? Loc.Instance["Profiles.NameRequired"]
+        : HotkeyValidationMessage ?? (HasInvalidUrlPattern ? Loc.Instance["Profiles.InvalidUrlPattern"] : null);
 
     [ObservableProperty]
     private bool _editIsEnabled = true;
@@ -155,7 +167,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private string _urlPatternInput = "";
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasInvalidUrlPattern))]
+    [NotifyPropertyChangedFor(nameof(HasInvalidUrlPattern), nameof(SaveValidationMessage))]
     private bool _invalidUrlPatternInput;
 
     public bool HasInvalidUrlPattern =>
@@ -201,6 +213,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
         {
             OnPropertyChanged(nameof(WebsiteRules));
             OnPropertyChanged(nameof(HasInvalidUrlPattern));
+            OnPropertyChanged(nameof(SaveValidationMessage));
             OnPropertyChanged(nameof(IsContextMatchModeVisible));
             OnPropertyChanged(nameof(IsGlobalFallbackProfile));
         };
@@ -672,7 +685,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
         if (_isRelabelingSelectedProfile)
             return;
 
-        HotkeyValidationMessage = null;
+        NameRequired = false;
+        HotkeyValidationError = null;
         ProcessNameChips.Clear();
         UrlPatternChips.Clear();
         ProcessNameInput = "";
@@ -754,6 +768,14 @@ public partial class ProfilesSectionViewModel : ObservableObject
         NotifyStateChanged();
     }
 
+    partial void OnEditNameChanged(string value)
+    {
+        if (!string.IsNullOrWhiteSpace(value))
+            NameRequired = false;
+    }
+
+    partial void OnEditIsEnabledChanged(bool value) => HotkeyValidationError = null;
+
     partial void OnEditLanguageChanged(string? value)
     {
         // A saved code outside the built-in list stays selectable instead of blanking the box.
@@ -789,7 +811,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     partial void OnEditPromptActionIdChanged(string? value)
     {
-        HotkeyValidationMessage = null;
+        HotkeyValidationError = null;
         OnPropertyChanged(nameof(SelectedPromptActionOption));
     }
 
@@ -817,13 +839,13 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     partial void OnEditHotkeyBehaviorChanged(ProfileHotkeyBehavior value)
     {
-        HotkeyValidationMessage = null;
+        HotkeyValidationError = null;
         OnPropertyChanged(nameof(SelectedHotkeyBehaviorOption));
     }
 
     partial void OnEditHotkeyDataChanged(string? value)
     {
-        HotkeyValidationMessage = null;
+        HotkeyValidationError = null;
         // A hotkey turns an empty-matcher profile into a hotkey-only profile,
         // which is no longer the global fallback — refresh the editor hint.
         OnPropertyChanged(nameof(IsGlobalFallbackProfile));
@@ -890,10 +912,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
     [RelayCommand]
     private void SaveProfile()
     {
-        if (SelectedProfile is null || string.IsNullOrWhiteSpace(EditName) || IsTargetAppInvalid)
-        {
+        if (SelectedProfile is null || IsTargetAppInvalid)
             return;
-        }
+
+        NameRequired = string.IsNullOrWhiteSpace(EditName);
+        if (NameRequired)
+            return;
 
         var targetApp = HasTargetApp ? EditTargetApp.Trim() : null;
         var promptActionId = string.IsNullOrWhiteSpace(EditPromptActionId)
@@ -919,7 +943,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
             );
             if (!hotkeyValidation.IsValid)
             {
-                HotkeyValidationMessage = GetHotkeyValidationMessage(hotkeyValidation.Status);
+                HotkeyValidationError = hotkeyValidation.Status;
                 return;
             }
 
@@ -931,7 +955,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
             return;
 
         EditHotkeyData = hotkeyData;
-        HotkeyValidationMessage = null;
+        HotkeyValidationError = null;
 
         // Text not confirmed with Enter; a refused save above leaves it in the field.
         AddProcessNameChip();
@@ -1057,7 +1081,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
             if (!hotkeyValidation.IsValid)
             {
                 SelectById(profile.Id);
-                HotkeyValidationMessage = GetHotkeyValidationMessage(hotkeyValidation.Status);
+                HotkeyValidationError = hotkeyValidation.Status;
                 return;
             }
         }
@@ -1276,6 +1300,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
         var promptActionId = EditPromptActionId;
         var stylePreset = EditStylePreset;
         var hotkeyBehavior = EditHotkeyBehavior;
+        var hotkeyValidationError = HotkeyValidationError;
         var contextMatchMode = EditContextMatchMode;
         var cleanupLevelOverride = EditCleanupLevelOverride;
         var whisperModeOverride = EditWhisperModeOverride;
@@ -1315,7 +1340,10 @@ public partial class ProfilesSectionViewModel : ObservableObject
         EditLanguage = language;
         EditTask = task;
         EditTranslationTarget = translationTarget;
+        HotkeyValidationError = hotkeyValidationError;
 
+        OnPropertyChanged(nameof(HotkeyValidationMessage));
+        OnPropertyChanged(nameof(SaveValidationMessage));
         OnPropertyChanged(nameof(SelectedModelOption));
         OnPropertyChanged(nameof(SelectedTranslationTargetOption));
         OnPropertyChanged(nameof(SelectedPromptActionOption));

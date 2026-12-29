@@ -677,6 +677,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
         profiles.Verify(service => service.ToggleProfileEnabled(profile.Id), Times.Never);
         Assert.Equal(profile, sut.SelectedProfile);
         Assert.False(string.IsNullOrWhiteSpace(sut.HotkeyValidationMessage));
+        Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
     }
 
     [Fact]
@@ -1250,6 +1251,73 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void SaveReasonTracksInvalidDraftLanguageAndSelection()
+    {
+        var previous = Loc.Instance.CurrentLanguage;
+        try
+        {
+            Loc.Instance.CurrentLanguage = "en";
+            var service = CreateProfileService();
+            service.AddProfile(CreateEditableProfile());
+            service.AddProfile(new Profile { Id = "taken", Name = "Other", HotkeyData = "Alt+F8" });
+            using var manager = CreatePluginManager();
+            var sut = new ProfilesSectionViewModel(
+                service, CreateActiveWindowService().Object, manager,
+                new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")), _hotkeys,
+                Mock.Of<IDetectionFailureTracker>(), new GnomeWindowCallsSetupHelper(),
+                new BrowserAccessibilitySetupHelper(), _uiOperations)
+            {
+                SelectedProfile = service.Profiles.Single(profile => profile.Id == "profile"),
+                EditName = "",
+                EditPriority = 8,
+            };
+
+            Assert.Null(sut.SaveValidationMessage);
+            sut.SaveProfileCommand.Execute(null);
+            Assert.Equal(Loc.Instance["Profiles.NameRequired"], sut.SaveValidationMessage);
+            Assert.Null(sut.HotkeyValidationMessage);
+            sut.EditName = "  ";
+            Assert.NotNull(sut.SaveValidationMessage);
+            sut.EditName = "Draft";
+            Assert.Null(sut.SaveValidationMessage);
+            sut.EditHotkeyData = "Alt+F8";
+            sut.SaveProfileCommand.Execute(null);
+            Assert.Equal(Loc.Instance["Profiles.HotkeyCollision"], sut.SaveValidationMessage);
+            Assert.Equal("Draft", sut.EditName);
+            Assert.Equal(8, sut.EditPriority);
+            Assert.Equal("Profile", service.Profiles.Single(profile => profile.Id == "profile").Name);
+
+            var notified = false;
+            sut.PropertyChanged += (_, args) => notified |= args.PropertyName == nameof(sut.SaveValidationMessage);
+            Loc.Instance.CurrentLanguage = "de";
+            Assert.True(notified);
+            Assert.Equal(Loc.Instance["Profiles.HotkeyCollision"], sut.SaveValidationMessage);
+            Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
+
+            sut.EditHotkeyData = "Meta+F9";
+            sut.EditHotkeyBehavior = ProfileHotkeyBehavior.ProcessSelectedText;
+            sut.EditPromptActionId = null;
+            sut.SaveProfileCommand.Execute(null);
+            Assert.Equal(Loc.Instance["Profiles.HotkeyPromptActionRequired"], sut.SaveValidationMessage);
+            // A bound picker clears its selection while the translated list is rebuilt.
+            sut.HotkeyBehaviorOptions.CollectionChanged += (_, _) => sut.SelectedHotkeyBehaviorOption = null;
+            Loc.Instance.CurrentLanguage = "en";
+            Assert.Equal(Loc.Instance["Profiles.HotkeyPromptActionRequired"], sut.SaveValidationMessage);
+            sut.EditIsEnabled = false;
+            Assert.Null(sut.SaveValidationMessage);
+            sut.EditName = "";
+            sut.SaveProfileCommand.Execute(null);
+            Assert.Equal(Loc.Instance["Profiles.NameRequired"], sut.SaveValidationMessage);
+            sut.SelectedProfile = service.Profiles.Single(profile => profile.Id == "taken");
+            Assert.Null(sut.SaveValidationMessage);
+        }
+        finally
+        {
+            Loc.Instance.CurrentLanguage = previous;
+        }
+    }
+
+    [Fact]
     public void SaveProfile_MalformedBindingDoesNotUpdateAndShowsFeedback()
     {
         var existing = CreateEditableProfile(hotkeyData: "Alt+F8");
@@ -1278,6 +1346,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
         Assert.Equal("Alt+F8", Assert.Single(profiles.Object.Profiles).HotkeyData);
         Assert.Equal("Ctrl+NoSuchKey", sut.EditHotkeyData);
         Assert.False(string.IsNullOrWhiteSpace(sut.HotkeyValidationMessage));
+        Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
     }
 
     [Fact]
@@ -1362,6 +1431,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
 
         profiles.Verify(service => service.UpdateProfile(It.IsAny<Profile>()), Times.Never);
         Assert.False(string.IsNullOrWhiteSpace(sut.HotkeyValidationMessage));
+        Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
     }
 
     [Fact]
@@ -1401,6 +1471,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
         profiles.Verify(service => service.UpdateProfile(It.IsAny<Profile>()), Times.Never);
         Assert.Null(existing.HotkeyData);
         Assert.False(string.IsNullOrWhiteSpace(sut.HotkeyValidationMessage));
+        Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
     }
 
     [Theory]
@@ -1451,6 +1522,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
 
         profiles.Verify(service => service.UpdateProfile(It.IsAny<Profile>()), Times.Never);
         Assert.False(string.IsNullOrWhiteSpace(sut.HotkeyValidationMessage));
+        Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
     }
 
     [Fact]
