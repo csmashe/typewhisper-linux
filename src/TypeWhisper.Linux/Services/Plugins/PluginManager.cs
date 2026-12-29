@@ -24,6 +24,9 @@ public sealed class PluginManager : IDisposable
     private static readonly TimeSpan s_minimumPluginShutdownGrace = TimeSpan.FromMilliseconds(250);
 
     private readonly HashSet<string> _activatedPlugins = [];
+    // A successful deactivation is visible to capability listeners before the
+    // saved switch changes. Keep it distinct from a plugin that failed to start.
+    private readonly HashSet<string> _deactivatedPlugins = [];
     private readonly ConcurrentDictionary<string, Task<bool>> _activationTasks = new();
     private readonly IActiveWindowService _activeWindow;
 
@@ -142,6 +145,19 @@ public sealed class PluginManager : IDisposable
             {
                 return [.. _allPlugins];
             }
+        }
+    }
+
+    internal InactiveLlmProvider? FindInactiveLlmProvider(string selectionId) =>
+        InactiveLlmProvider.Find(this, selectionId, _loader.PluginDataRoot);
+
+    internal bool IsSwitchedOff(LoadedPlugin plugin)
+    {
+        var id = plugin.Manifest.Id;
+        var requested = _settings.Current.PluginEnabledState.GetValueOrDefault(id, IsEnabledByDefault(plugin));
+        lock (_lock)
+        {
+            return !IsEnabledOrActivating(id) && (!requested || _deactivatedPlugins.Contains(id));
         }
     }
 
@@ -529,6 +545,16 @@ public sealed class PluginManager : IDisposable
         RebuildCapabilityIndices();
     }
 
+    // The saved switch can still be off while an explicit Enable is in flight.
+    // Keep IsEnabled limited to completed activations for capability consumers.
+    internal bool IsEnabledOrActivating(string pluginId)
+    {
+        lock (_lock)
+        {
+            return _activatedPlugins.Contains(pluginId) || _activationTasks.ContainsKey(pluginId);
+        }
+    }
+
     // The startup pass and an Enable from Settings share one activation. Claim before activating:
     // GetOrAdd stores a factory's task only once it returns, so a second caller would start another.
     private async Task<bool> ActivateSharedAsync(LoadedPlugin plugin, bool atStartup = false)
@@ -690,6 +716,7 @@ public sealed class PluginManager : IDisposable
         {
             _hostServices.Remove(pluginId);
             _activatedPlugins.Remove(pluginId);
+            _deactivatedPlugins.Remove(pluginId);
         }
 
         // Always unload even if Dispose throws — otherwise the collectible ALC stays rooted
@@ -893,6 +920,7 @@ public sealed class PluginManager : IDisposable
             {
                 _hostServices[plugin.Manifest.Id] = hostServices;
                 _activatedPlugins.Add(plugin.Manifest.Id);
+                _deactivatedPlugins.Remove(plugin.Manifest.Id);
             }
 
             Trace.WriteLine($"[PluginManager] Activated plugin: {plugin.Manifest.Id}");
@@ -975,6 +1003,7 @@ public sealed class PluginManager : IDisposable
             {
                 _hostServices.Remove(plugin.Manifest.Id);
                 _activatedPlugins.Remove(plugin.Manifest.Id);
+                _deactivatedPlugins.Add(plugin.Manifest.Id);
             }
 
             deactivated = true;
