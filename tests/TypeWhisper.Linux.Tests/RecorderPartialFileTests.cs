@@ -197,29 +197,58 @@ public sealed class RecorderPartialFileTests : IDisposable
         );
         await (transcribe ? sut.ToggleRecordingCommand.ExecuteAsync(null) : recorder.StartAsync());
         audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
-        var recovered = !afterSave;
-        if (afterSave)
-        {
-            // The recorder is ready again here, but the stop has not set its status yet.
-            recorder.Changed += () =>
-            {
-                // ReSharper disable once AccessToDisposedClosure -- the recorder only raises this before it is disposed.
-                if (recorder.State == RecorderState.Ready)
-                {
-                    recovered = Task.Run(() => RecoverCutOffRecordingAsync(sut)).Wait(s_testGuard);
-                }
-            };
-        }
-        else
-        {
-            await RecoverCutOffRecordingAsync(sut);
-        }
+        var recovered = await RecoverBeforeTheStopReportsAsync(recorder, sut, afterSave);
 
         clock.Advance(RecorderService.MaximumActiveDuration);
 
         await WaitForStatusAsync(sut, "Recorder.StatusRecovered");
-        Assert.True(recovered);
+        Assert.True(recovered());
         Assert.Equal(2, sut.Recordings.Count);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(null, true)]
+    [InlineData("text", false)]
+    [InlineData("text", true)]
+    public async Task RecoveryBeforeANormalStopReportsItsResult_IsAnnouncedAfterIt(string? transcript, bool afterSave)
+    {
+        using var audio = Audio();
+        using var recorder = Recorder(audio);
+        using var playback = new AudioPlaybackService(() => { }, () => { }, _ => { });
+        var sut = new RecorderSectionViewModel(
+            recorder, playback, _directory, (_, _) => Task.FromResult(transcript), action => action()
+        );
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+        audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+        var recovered = await RecoverBeforeTheStopReportsAsync(recorder, sut, afterSave);
+
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+
+        Assert.Equal(Loc.Instance["Recorder.StatusRecovered"], sut.StatusText);
+        Assert.True(recovered());
+        Assert.Equal(2, sut.Recordings.Count);
+    }
+
+    [Fact]
+    public async Task RecoveryNotice_AfterAFailedNormalStop_WaitsForTheNextRecording()
+    {
+        using var audio = Audio();
+        using var recorder = Recorder(audio);
+        using var playback = new AudioPlaybackService(() => { }, () => { }, _ => { });
+        var sut = new RecorderSectionViewModel(
+            recorder, playback, _directory, (_, _) => Task.FromResult<string?>(null), action => action()
+        );
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+        await RecoverCutOffRecordingAsync(sut);
+        await sut.ToggleRecordingCommand.ExecuteAsync(null);
+        Assert.Equal(Loc.Instance["Recorder.StatusNoAudio"], sut.StatusText);
+
+        await recorder.StartAsync();
+        audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+        await recorder.StopAsync();
+
+        Assert.Equal(Loc.Instance["Recorder.StatusRecovered"], sut.StatusText);
     }
 
     [Theory]
@@ -380,6 +409,30 @@ public sealed class RecorderPartialFileTests : IDisposable
     {
         CreateCutOffRecording();
         await viewModel.RecoverInterruptedAsync();
+    }
+
+    private async Task<Func<bool>> RecoverBeforeTheStopReportsAsync(
+        RecorderService recorder,
+        RecorderSectionViewModel viewModel,
+        bool afterSave
+    )
+    {
+        if (!afterSave)
+        {
+            await RecoverCutOffRecordingAsync(viewModel);
+            return () => true;
+        }
+
+        var recovered = false;
+        // The recorder is ready again here, but the stop has not set its status yet.
+        recorder.Changed += () =>
+        {
+            if (recorder.State == RecorderState.Ready)
+            {
+                recovered = Task.Run(() => RecoverCutOffRecordingAsync(viewModel)).Wait(s_testGuard);
+            }
+        };
+        return () => recovered;
     }
 
     private static async Task WaitForStatusAsync(RecorderSectionViewModel viewModel, string key)

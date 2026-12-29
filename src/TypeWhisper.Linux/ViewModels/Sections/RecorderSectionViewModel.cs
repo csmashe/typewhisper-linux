@@ -46,6 +46,7 @@ public partial class RecorderSectionViewModel : ObservableObject
     private bool _commandIngressClosed;
     private bool _uiInitiatedSession;
     private bool _recoveryNoticePending;
+    private bool _stopResultPending;
     private Task _publishedWorkflow = Task.CompletedTask;
     private Task _fallbackStop = Task.CompletedTask;
 
@@ -206,7 +207,17 @@ public partial class RecorderSectionViewModel : ObservableObject
         {
             if (stopRecording)
             {
-                await StopRecordingAsync(transcribeOnStop, transcriptionCancellationToken);
+                _stopResultPending = true;
+                try
+                {
+                    await StopRecordingAsync(transcribeOnStop, transcriptionCancellationToken);
+                }
+                finally
+                {
+                    _stopResultPending = false;
+                }
+
+                ShowRecoveryNoticeWhenIdle();
             }
             else
             {
@@ -325,7 +336,7 @@ public partial class RecorderSectionViewModel : ObservableObject
 
     private void ShowRecoveryNoticeWhenIdle()
     {
-        if (!_recoveryNoticePending || _recorder.State != RecorderState.Ready || IsTranscribing)
+        if (!_recoveryNoticePending || _stopResultPending || _recorder.State != RecorderState.Ready || IsTranscribing)
         {
             return;
         }
@@ -629,7 +640,6 @@ public partial class RecorderSectionViewModel : ObservableObject
         {
             StatusText = Loc.Instance["Recorder.StatusSavedNoTranscript"];
             DurationText = "0:00";
-            ShowRecoveryNoticeWhenIdle();
             return;
         }
 
@@ -704,7 +714,6 @@ public partial class RecorderSectionViewModel : ObservableObject
                 ? Loc.Instance["Recorder.StatusDone"]
                 : Loc.Instance["Recorder.StatusSavedNoTranscript"];
         DurationText = "0:00";
-        ShowRecoveryNoticeWhenIdle();
     }
 
     private static Func<byte[], CancellationToken, Task<string?>> CreateTranscriptionDelegate(
