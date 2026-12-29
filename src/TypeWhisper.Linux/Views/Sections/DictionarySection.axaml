@@ -116,6 +116,19 @@
                         Padding="12,7" />
             </Grid>
 
+            <Border Background="{DynamicResource TwWarningSubtleBrush}"
+                    BorderBrush="{DynamicResource TwWarningBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12,9"
+                    Margin="0,0,0,12"
+                    IsVisible="{Binding HasFileProblem}">
+                <SelectableTextBlock Text="{Binding FileProblemText}"
+                                     TextWrapping="Wrap"
+                                     FontSize="12"
+                                     Foreground="{DynamicResource TwWarningTextBrush}" />
+            </Border>
+
             <Panel DataContext="{Binding AliasSuggestions}">
                 <Border x:Name="AliasPanel"
                         Classes="panel"
@@ -267,6 +280,7 @@
                         <TextBlock Text="{Binding AcousticBoostingStatusText}"
                                    FontSize="12"
                                    Foreground="{DynamicResource TwTextSecondaryBrush}"
+                                   TextWrapping="Wrap"
                                    Margin="0,8,0,0" />
                     </StackPanel>
 
@@ -358,10 +372,25 @@
                                    Margin="0,6,0,0" />
                     </StackPanel>
 
-                    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                    <ScrollViewer x:Name="EntriesScroll"
+                                  VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled"
                                   IsVisible="{Binding ShowEntriesList}">
-                        <ItemsControl ItemsSource="{Binding FilteredEntries}">
+                        <ItemsControl x:Name="EntriesList"
+                                      ItemsSource="{Binding FilteredEntries}"
+                                      KeyboardNavigation.TabNavigation="Local"
+                                      AttachedToVisualTree="OnEntriesListAttached"
+                                      DetachedFromVisualTree="OnEntriesListDetached"
+                                      ContainerPrepared="OnEntryRowPrepared"
+                                      GettingFocus="OnEntryGettingFocus"
+                                      GotFocus="OnEntryGotFocus"
+                                      LostFocus="OnEntryLostFocus"
+                                      KeyDown="OnEntryKeyDown">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <VirtualizingStackPanel />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="models:DictionaryEntry">
                                     <Border Classes="entry-card"

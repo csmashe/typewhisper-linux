@@ -24,7 +24,7 @@ public partial class AdvancedSection : UserControl
 
         try
         {
-            var file = await storage.SaveFilePickerAsync(
+            var path = await storage.PickExportPathAsync(
                 new FilePickerSaveOptions
                 {
                     Title = Loc.Instance["Dialog.ExportDiagnosticLog"],
@@ -34,7 +34,6 @@ public partial class AdvancedSection : UserControl
                 }
             );
 
-            var path = file?.TryGetLocalPath();
             if (!string.IsNullOrWhiteSpace(path))
             {
                 await viewModel.ExportDiagnosticLogAsync(path);

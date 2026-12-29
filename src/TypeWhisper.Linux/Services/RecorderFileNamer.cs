@@ -33,6 +33,26 @@ internal static class RecorderFileNamer
         AtomicFileWrite.SyncHooks? syncHooks
     )
     {
+        return Commit(
+            directory,
+            timestamp,
+            wavPath => AtomicFileWrite.WriteAllBytesCreateNew(
+                wavPath,
+                wav,
+                attemptHardLink: true,
+                syncHooks: syncHooks
+            )
+        );
+    }
+
+    /// <summary>Gives a complete, still open WAV file in <paramref name="directory" /> its recording name.</summary>
+    public static string CommitPartialFile(string directory, DateTime timestamp, FileStream partial)
+    {
+        return Commit(directory, timestamp, wavPath => AtomicFileWrite.MoveCreateNew(partial, wavPath));
+    }
+
+    private static string Commit(string directory, DateTime timestamp, Action<string> publish)
+    {
         var baseStem = $"recording-{timestamp:yyyy-MM-dd-HHmmss}";
 
         for (var attempt = 0; attempt < MaxPathAttempts; attempt++)
@@ -47,12 +67,7 @@ internal static class RecorderFileNamer
 
             try
             {
-                AtomicFileWrite.WriteAllBytesCreateNew(
-                    wavPath,
-                    wav,
-                    attemptHardLink: true,
-                    syncHooks: syncHooks
-                );
+                publish(wavPath);
                 return wavPath;
             }
             catch (IOException ex)

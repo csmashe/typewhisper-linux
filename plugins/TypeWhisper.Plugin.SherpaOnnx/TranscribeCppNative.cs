@@ -509,7 +509,7 @@ internal sealed class TranscribeCppSession : IParakeetGpuSession
         ObjectDisposedException.ThrowIf(_session == IntPtr.Zero, this);
         var parameters = new TranscribeCppNative.RunParams();
         TranscribeCppNative.transcribe_run_params_init(ref parameters);
-        parameters.Timestamps = TranscribeCppNative.TimestampsToken;
+        SetRunOptions(ref parameters);
         _abortRequested = false;
         try
         {
@@ -530,6 +530,13 @@ internal sealed class TranscribeCppSession : IParakeetGpuSession
         {
             GC.KeepAlive(_abort);
         }
+    }
+
+    internal static void SetRunOptions(ref TranscribeCppNative.RunParams parameters)
+    {
+        parameters.Timestamps = TranscribeCppNative.TimestampsToken;
+        // Otherwise transcribe.cpp drops <unk>, and UnknownTokens can't restore the "&" or "ς" it stands for.
+        parameters.KeepSpecialTags = 1;
     }
 
     // Token text is session-owned and replaced by the next run, so it is copied here.

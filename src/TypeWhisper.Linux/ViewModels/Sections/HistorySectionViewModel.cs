@@ -3,9 +3,11 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Globalization;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.HistorySearch;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 
@@ -38,7 +40,11 @@ public partial class HistorySectionViewModel : ObservableObject
     private readonly List<TranscriptionRecord> _filtered = [];
     private readonly IHistoryService _history;
     private readonly Func<string, CancellationToken, Task<TranscriptionRecord>>? _retry;
+    private readonly HistorySearchService? _search;
     private readonly Dictionary<string, HistoryRecordRow> _rows = [];
+
+    // Edited while a search showed them: the index can't match their new text yet, so they keep their place until it can.
+    private readonly HashSet<string> _editedInSearch = new(StringComparer.Ordinal);
     private readonly HashSet<string> _selectedIds = new(StringComparer.Ordinal);
     private readonly SessionAudioFileService _sessionAudioFiles;
     private readonly Action<Action> _postToUi;
@@ -55,6 +61,10 @@ public partial class HistorySectionViewModel : ObservableObject
 
     [ObservableProperty]
     private string _notice = "";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasFileProblem))]
+    private string _fileProblemText = "";
 
     [ObservableProperty]
     private bool _isLoading;
@@ -74,6 +84,9 @@ public partial class HistorySectionViewModel : ObservableObject
     // correction suggestions must be updated before rows are rebuilt.
     private bool _suppressRefresh;
 
+    // The index caught up while an entry was being edited.
+    private bool _refreshAfterEdit;
+
     public HistorySectionViewModel(
         IHistoryService history,
         IDictionaryService dictionary,
@@ -81,7 +94,8 @@ public partial class HistorySectionViewModel : ObservableObject
         SessionAudioFileService sessionAudioFiles,
         AudioPlaybackService audioPlayback,
         SpeechFeedbackService speech,
-        DictationOrchestrator? recovery = null
+        DictationOrchestrator? recovery = null,
+        HistorySearchService? search = null
     )
         : this(
             history,
@@ -92,7 +106,8 @@ public partial class HistorySectionViewModel : ObservableObject
             TimeZoneInfo.Local,
             () => DateTime.UtcNow,
             recovery is null ? null : recovery.RetryFromHistoryAsync,
-            speech
+            speech,
+            search: search
         ) { }
 
     internal HistorySectionViewModel(
@@ -105,10 +120,12 @@ public partial class HistorySectionViewModel : ObservableObject
         Func<DateTime> utcNow,
         Func<string, CancellationToken, Task<TranscriptionRecord>>? retry = null,
         SpeechFeedbackService? speech = null,
-        Action<Action>? postToUi = null
+        Action<Action>? postToUi = null,
+        HistorySearchService? search = null
     )
     {
         _history = history;
+        _search = search;
         _speech = speech;
         _postToUi = postToUi ?? (action => Dispatcher.UIThread.Post(action));
         _retry = retry;
@@ -126,6 +143,11 @@ public partial class HistorySectionViewModel : ObservableObject
                 Dispatcher.UIThread.Post(Refresh);
             }
         };
+        if (_search is not null)
+        {
+            _search.IndexUpdated += () => _postToUi(OnSearchIndexUpdated);
+        }
+
         _audioPlayback.PlaybackStateChanged += () => Dispatcher.UIThread.Post(RefreshPlaybackState);
         // "All apps" and the date-group headers are computed text; the app filter also compares
         // against "All apps", so a stale label would stop matching after a language change.
@@ -144,7 +166,10 @@ public partial class HistorySectionViewModel : ObservableObject
 
     // The search or app filter can hide every record, which is not the same as having none.
     public string EmptyStateText =>
-        Loc.Instance[_history.Records.Count > 0 ? "History.NoMatches" : "History.EmptyState"];
+        Loc.Instance[_history.Records.Count > 0 ? "History.NoMatches"
+            : HasFileProblem ? "History.EntriesNotLoaded" : "History.EmptyState"];
+
+    public bool HasFileProblem => FileProblemText.Length > 0;
 
     // Exposed to entry rows so the Inspect panel can explain an empty prompt list as
     // "capture is off" (and point at the setting) rather than implying the LLM simply
@@ -338,14 +363,15 @@ public partial class HistorySectionViewModel : ObservableObject
             return false;
         }
 
-        if (!MatchesSearch(record))
-        {
-            SearchQuery = "";
-        }
-
         if (!MatchesAppFilter(record))
         {
             SelectedAppFilter = Loc.Instance["History.AllApps"];
+        }
+
+        // A search ranks a limited number of entries, so one that matches on its own can still be missing.
+        if (IsSearching && GetVisibleRecords().All(candidate => candidate.Id != id))
+        {
+            SearchQuery = "";
         }
 
         var index = _filtered.FindIndex(candidate => candidate.Id == id);
@@ -385,10 +411,16 @@ public partial class HistorySectionViewModel : ObservableObject
     {
         var originalText = record.Record.FinalText;
 
+        if (_search is not null && IsSearching && HistorySearchRecord.Indexes(record.Record))
+        {
+            _editedInSearch.Add(record.Record.Id);
+        }
+
         _suppressRefresh = true;
         try
         {
             _history.UpdateRecord(record.Record.Id, newText);
+            ReleaseIndexedEdits();
 
             var suggestions = CorrectionSuggestionService.GenerateSuggestions(originalText, newText);
             if (_settings.Current.AutoAddDictionaryCorrections)
@@ -551,6 +583,7 @@ public partial class HistorySectionViewModel : ObservableObject
 
     partial void OnSearchQueryChanged(string value)
     {
+        _editedInSearch.Clear();
         Refresh();
     }
 
@@ -663,34 +696,122 @@ public partial class HistorySectionViewModel : ObservableObject
         }
     }
 
-    private IEnumerable<TranscriptionRecord> GetVisibleRecords() => _history.Records
-        .Where(record => MatchesAppFilter(record) && MatchesSearch(record))
-        .OrderByDescending(record => record.Timestamp);
+    /// <summary>A search lists its matches best first, in one group, instead of newest first by date.</summary>
+    internal bool IsSearching => !string.IsNullOrWhiteSpace(SearchQuery);
+
+    private IEnumerable<TranscriptionRecord> GetVisibleRecords()
+    {
+        var records = _history.Records
+            .Where(MatchesAppFilter)
+            .OrderByDescending(record => record.Timestamp)
+            .ToList();
+        return IsSearching ? KeepEdited(Search(records), records) : records;
+    }
+
+    private IEnumerable<TranscriptionRecord> KeepEdited(
+        IReadOnlyList<TranscriptionRecord> found, List<TranscriptionRecord> records)
+    {
+        if (_editedInSearch.Count == 0)
+        {
+            return found;
+        }
+
+        // An edited entry the plain search still finds comes after the ranked ones, so it moves back too.
+        var moved = _filtered.Select(record => record.Id).Where(_editedInSearch.Contains).ToHashSet(StringComparer.Ordinal);
+        var kept = found.Where(record => !moved.Contains(record.Id)).ToList();
+        for (var i = 0; i < _filtered.Count; i++)
+        {
+            var id = _filtered[i].Id;
+            if (moved.Remove(id)
+                && records.Find(record => record.Id == id) is { } edited)
+            {
+                kept.Insert(Math.Min(i, kept.Count), edited);
+            }
+        }
+
+        return kept;
+    }
+
+    private void OnSearchIndexUpdated()
+    {
+        ReleaseIndexedEdits();
+        RefreshSearchResults();
+    }
+
+    // An index update from before an edit was saved doesn't cover it, so that entry keeps its place, as do all while
+    // the index can't tell.
+    private void ReleaseIndexedEdits()
+    {
+        if (_editedInSearch.Count > 0
+            && _search?.AwaitingIndex(_history.Records.Where(record => _editedInSearch.Contains(record.Id))) is { } waiting)
+        {
+            _editedInSearch.IntersectWith(waiting);
+        }
+    }
+
+    // Rebuilding the list takes the focus from an entry, so it only happens when entries came, went or changed
+    // order, and not during an edit, whose end runs this again.
+    private void RefreshSearchResults()
+    {
+        _refreshAfterEdit = false;
+        if (!IsSearching)
+        {
+            return;
+        }
+
+        if (Groups.Any(group => group.Entries.Any(row => row.IsEditing)))
+        {
+            _refreshAfterEdit = true;
+            return;
+        }
+
+        if (GetVisibleRecords().Select(record => record.Id).SequenceEqual(_filtered.Select(record => record.Id)))
+        {
+            return;
+        }
+
+        var shown = _shownCount;
+        Refresh();
+        while (_shownCount < shown && HasMore)
+        {
+            AppendNextPage();
+        }
+
+        OnPropertyChanged(nameof(HasMore));
+    }
+
+    // Posted, because an edit also ends while the entries are walked to collapse them.
+    internal void OnEditEnded()
+    {
+        if (!_refreshAfterEdit)
+        {
+            return;
+        }
+
+        _refreshAfterEdit = false;
+        _postToUi(RefreshSearchResults);
+    }
+
+    private IReadOnlyList<TranscriptionRecord> Search(IReadOnlyList<TranscriptionRecord> records) =>
+        _search?.Search(records, SearchQuery)
+        ?? records.Where(record => HistorySearchService.MatchesText(record, SearchQuery)).ToList();
 
     private bool MatchesAppFilter(TranscriptionRecord record) =>
         string.IsNullOrWhiteSpace(SelectedAppFilter)
         || string.Equals(SelectedAppFilter, Loc.Instance["History.AllApps"], StringComparison.Ordinal)
         || string.Equals(record.AppProcessName, SelectedAppFilter, StringComparison.OrdinalIgnoreCase);
 
-    private bool MatchesSearch(TranscriptionRecord record)
-    {
-        if (string.IsNullOrWhiteSpace(SearchQuery))
-        {
-            return true;
-        }
-
-        var query = SearchQuery;
-        return record.FinalText.Contains(query, StringComparison.OrdinalIgnoreCase)
-               || record.RawText.Contains(query, StringComparison.OrdinalIgnoreCase)
-               || (record.AppName?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false);
-    }
-
     private void Refresh()
     {
+        // Checked before the records: a read that succeeds is cached, so they cannot fail after it.
+        FileProblemText = _history.FileProblem is { } problem
+            ? Loc.Instance.GetString(problem.IsUnreadable ? "History.FileUnreadable" : "History.FileDamaged", problem.Path)
+            : "";
         RebuildAppFilter();
 
+        var visible = GetVisibleRecords().ToList();
         _filtered.Clear();
-        _filtered.AddRange(GetVisibleRecords());
+        _filtered.AddRange(visible);
         var ids = _history.Records.Select(record => record.Id).ToHashSet(StringComparer.Ordinal);
         _selectedIds.IntersectWith(ids);
         foreach (var id in _rows.Keys.Where(id => !ids.Contains(id)).ToList())
@@ -746,9 +867,13 @@ public partial class HistorySectionViewModel : ObservableObject
             {
                 row.Record = record;
             }
-            var groupName = ComputeDateGroup(row.LocalTimestamp, today);
 
-            // Records are newest-first; each record either extends the last group or starts a new one.
+            row.NotifyTimeLabelChanged();
+            var groupName = IsSearching
+                ? Loc.Instance["History.GroupSearchResults"]
+                : ComputeDateGroup(row.LocalTimestamp, today);
+
+            // Records are newest-first, or a search's single group; each record either extends the last group or starts a new one.
             var group =
                 Groups.Count > 0 && Groups[^1].Name == groupName ? Groups[^1] : null;
             if (group is null)
@@ -809,7 +934,7 @@ public partial class HistorySectionViewModel : ObservableObject
 
         var lastMonday = thisMonday.AddDays(-7);
         return date >= lastMonday ? Loc.Instance["History.GroupLastWeek"] 
-            : timestamp.ToString("MMMM yyyy");
+            : timestamp.ToString("MMMM yyyy", CultureInfo.CurrentCulture);
     }
 }
 
@@ -928,7 +1053,10 @@ public partial class HistoryRecordRow : ObservableObject
     public ObservableCollection<CorrectionSuggestionRow> CorrectionSuggestions { get; } = [];
 
     public DateTime LocalTimestamp { get; private set; }
-    public string TimeLabel => LocalTimestamp.ToString("HH:mm");
+    // Search results are not grouped by date, so they carry the date as well.
+    public string TimeLabel => _owner.IsSearching
+        ? $"{LocalTimestamp:d} {LocalTimestamp:HH:mm}"
+        : LocalTimestamp.ToString("HH:mm", CultureInfo.CurrentCulture);
     public string DurationLabel => $"{Record.DurationSeconds:F1}s";
     public bool HasProfileName => !string.IsNullOrWhiteSpace(Record.ProfileName);
     public bool HasAppProcessName => !string.IsNullOrWhiteSpace(Record.AppProcessName);
@@ -1055,6 +1183,8 @@ public partial class HistoryRecordRow : ObservableObject
 
     public bool IsSelecting => _owner.IsSelecting;
 
+    internal void NotifyTimeLabelChanged() => OnPropertyChanged(nameof(TimeLabel));
+
     internal void NotifySelectionChanged()
     {
         OnPropertyChanged(nameof(IsSelected));
@@ -1096,6 +1226,10 @@ public partial class HistoryRecordRow : ObservableObject
     partial void OnIsEditingChanged(bool value)
     {
         NotifyExpansionStateChanged();
+        if (!value)
+        {
+            _owner.OnEditEnded();
+        }
     }
 
     partial void OnIsInspectorVisibleChanged(bool value)

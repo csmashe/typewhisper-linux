@@ -29,8 +29,18 @@ public sealed class UiSession : IDisposable
 
     public void Dispose()
     {
-        Session.Dispatch(() => Services.Dispose(), CancellationToken.None).GetAwaiter().GetResult();
-        Session.Dispose();
+        try
+        {
+            Session.Dispatch(() =>
+            {
+                using var lifetime = Application.Current?.ApplicationLifetime as IDisposable;
+                Services.Dispose();
+            }, CancellationToken.None).GetAwaiter().GetResult();
+        }
+        finally
+        {
+            Session.Dispose();
+        }
     }
 }
 

@@ -11,13 +11,16 @@ namespace TypeWhisper.PluginSystem.Tests;
 public sealed class CoherePluginTests
 {
     private const string TranscriptionUrl = "https://api.cohere.com/v2/audio/transcriptions";
+    private const string Transcribe2 = "cohere-transcribe-2.0";
+    private const string Transcribe2Nano = "cohere-transcribe-2.0-nano";
+    private const string Transcribe032026 = "cohere-transcribe-03-2026";
 
     [Fact]
     public Task RequestFailures_AreClassified() =>
         ProviderFailureAssertions.VerifyAsync<CoherePlugin>();
 
     [Fact]
-    public async Task TranscriptionRole_AdvertisesExplicitOnlyLanguagesAndOneModel()
+    public async Task TranscriptionRole_OffersThreeModelsAndDefaultsToTranscribe2()
     {
         using var sut = await CreateConfiguredPluginAsync(new StubHttpMessageHandler(Unexpected));
 
@@ -26,30 +29,50 @@ public sealed class CoherePluginTests
         Assert.False(sut.SupportsTranslation);
         Assert.False(((ITranscriptionEngineRole)sut).SupportsStreaming);
         Assert.False(((ITranscriptionEngineRole)sut).SupportsStructuredDictionaryTerms);
-        Assert.Equal(LanguageSelectionSupport.Unsupported, sut.AutomaticDetectionSupport);
+        Assert.Equal(LanguageSelectionSupport.Supported, sut.AutomaticDetectionSupport);
         Assert.Equal(LanguageSelectionSupport.Supported, sut.ExplicitSelectionSupport);
         Assert.Equal(
             ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"],
             sut.SupportedLanguages
         );
-        var model = Assert.Single(sut.TranscriptionModels);
-        Assert.Equal("cohere-transcribe-03-2026", model.Id);
-        Assert.Equal(model.Id, sut.SelectedModelId);
+        Assert.Equal([Transcribe2, Transcribe2Nano, Transcribe032026], sut.TranscriptionModels.Select(model => model.Id));
+        Assert.Equal(Transcribe2, Assert.Single(sut.TranscriptionModels, model => model.IsRecommended).Id);
+        Assert.All(sut.TranscriptionModels, model => Assert.Equal(14, model.LanguageCount));
+        Assert.Equal(Transcribe2, sut.SelectedModelId);
     }
 
-    [Fact]
-    public void SelectModel_AcceptsOnlyTheTranscriptionModel()
+    [Theory]
+    [InlineData(Transcribe2, LanguageSelectionSupport.Supported)]
+    [InlineData(Transcribe2Nano, LanguageSelectionSupport.Supported)]
+    [InlineData(Transcribe032026, LanguageSelectionSupport.Unsupported)]
+    public void AutomaticDetectionSupport_FollowsTheSelectedModel(string model, LanguageSelectionSupport expected)
     {
         using var sut = new CoherePlugin();
 
-        sut.SelectModel("cohere-transcribe-03-2026");
-        var exception = Assert.Throws<ArgumentException>(() => sut.SelectModel("command-a-03-2025"));
+        sut.SelectModel(model);
 
-        Assert.Equal("Unknown model: command-a-03-2025", exception.Message);
+        Assert.Equal(expected, sut.AutomaticDetectionSupport);
+        Assert.Equal(LanguageSelectionSupport.Supported, sut.ExplicitSelectionSupport);
     }
 
     [Fact]
-    public async Task TranscribeAsync_SendsFieldsBeforeTheFileAndParsesText()
+    public async Task SelectModel_SwitchesTheModelAndReportsTheCapabilityChange()
+    {
+        var host = new TestPluginHostServices { Secrets = { ["apiKey"] = "test-key" } };
+        using var sut = new CoherePlugin(new HttpClient(new StubHttpMessageHandler(Unexpected)));
+        await sut.ActivateAsync(host);
+
+        sut.SelectModel(Transcribe032026);
+        sut.SelectModel(Transcribe032026);
+        var exception = Assert.Throws<ArgumentException>(() => sut.SelectModel("command-a-03-2025"));
+
+        Assert.Equal("Unknown model: command-a-03-2025", exception.Message);
+        Assert.Equal(Transcribe032026, sut.SelectedModelId);
+        Assert.Equal(1, host.CapabilityChangeCount);
+    }
+
+    [Fact]
+    public async Task TranscribeAsync_On032026_SendsOnlyModelAndLanguageBeforeTheFileAndParsesText()
     {
         var wav = CreateWav(TimeSpan.FromSeconds(1.5));
         var handler = new StubHttpMessageHandler(async (request, ct) =>
@@ -61,7 +84,7 @@ public sealed class CoherePluginTests
             var form = Assert.IsType<MultipartFormDataContent>(request.Content);
             var parts = form.ToList();
             Assert.Equal(["model", "language", "file"], parts.Select(PartName));
-            Assert.Equal("cohere-transcribe-03-2026", await parts[0].ReadAsStringAsync(ct));
+            Assert.Equal(Transcribe032026, await parts[0].ReadAsStringAsync(ct));
             Assert.Equal("de", await parts[1].ReadAsStringAsync(ct));
             Assert.Equal("audio/wav", parts[2].Headers.ContentType?.MediaType);
             Assert.Equal("audio.wav", parts[2].Headers.ContentDisposition?.FileName?.Trim('"'));
@@ -69,7 +92,7 @@ public sealed class CoherePluginTests
 
             return JsonResponse("""{ "text": " Hallo Welt " }""");
         });
-        using var sut = await CreateConfiguredPluginAsync(handler);
+        using var sut = await CreateConfiguredPluginAsync(handler, Transcribe032026);
 
         var result = await sut.TranscribeAsync(wav, "de", translate: false, prompt: "ignored", CancellationToken.None);
 
@@ -103,23 +126,124 @@ public sealed class CoherePluginTests
     }
 
     [Theory]
+    [InlineData(Transcribe2)]
+    [InlineData(Transcribe2Nano)]
+    public async Task TranscribeAsync_OnTranscribe2_SendsCleanVerboseWordRequestBeforeTheFile(string model)
+    {
+        var handler = new StubHttpMessageHandler(async (request, ct) =>
+        {
+            var parts = Assert.IsType<MultipartFormDataContent>(request.Content).ToList();
+            Assert.Equal(
+                ["model", "language", "transcript_mode", "response_format", "timestamp_granularities[]", "file"],
+                parts.Select(PartName));
+            Assert.Equal(
+                [model, "de", "clean", "verbose_json", "word"],
+                await Task.WhenAll(parts.Take(5).Select(part => part.ReadAsStringAsync(ct))));
+            return JsonResponse("""{ "text": "Hallo" }""");
+        });
+        using var sut = await CreateConfiguredPluginAsync(handler, model);
+
+        var result = await sut.TranscribeAsync(CreateWav(TimeSpan.FromSeconds(1)), "de-DE", false, null, CancellationToken.None);
+
+        Assert.Equal("Hallo", result.Text);
+        Assert.Equal(1, handler.CallCount);
+    }
+
+    [Theory]
+    [InlineData(Transcribe2, null)]
+    [InlineData(Transcribe2, "")]
+    [InlineData(Transcribe2Nano, "auto")]
+    [InlineData(Transcribe2Nano, " AUTO ")]
+    public async Task TranscribeAsync_OnTranscribe2_SendsAutoForAutomaticLanguage(string model, string? language)
+    {
+        string? sent = null;
+        var handler = new StubHttpMessageHandler(async (request, ct) =>
+        {
+            var form = Assert.IsType<MultipartFormDataContent>(request.Content);
+            sent = await form.Single(part => PartName(part) == "language").ReadAsStringAsync(ct);
+            return JsonResponse("""{ "text": "ok", "language": "de" }""");
+        });
+        using var sut = await CreateConfiguredPluginAsync(handler, model);
+
+        var result = await sut.TranscribeAsync(CreateWav(TimeSpan.FromSeconds(0.1)), language, false, null, CancellationToken.None);
+
+        Assert.Equal("auto", sent);
+        Assert.Null(result.DetectedLanguage);
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("")]
     [InlineData(" ")]
     [InlineData("auto")]
     [InlineData(" AUTO ")]
-    public async Task TranscribeAsync_RejectsAutomaticSelectionBeforeSendingHttpRequest(string? language)
+    public async Task TranscribeAsync_On032026_RejectsAutomaticSelectionBeforeSendingHttpRequest(string? language)
     {
         var handler = new StubHttpMessageHandler(Unexpected);
-        using var sut = await CreateConfiguredPluginAsync(handler);
+        using var sut = await CreateConfiguredPluginAsync(handler, Transcribe032026);
 
         var exception = await Assert.ThrowsAsync<LanguageSelectionNotSupportedException>(() =>
             sut.TranscribeAsync([1], language, false, null, CancellationToken.None));
 
         Assert.True(exception.Selection.IsAutomatic);
         Assert.Equal("cohere", exception.ProviderId);
-        Assert.Equal("cohere-transcribe-03-2026", exception.ModelId);
+        Assert.Equal(Transcribe032026, exception.ModelId);
         Assert.Equal(0, handler.CallCount);
+    }
+
+    [Fact]
+    public async Task TranscribeAsync_ReadsVerboseJsonWordsSegmentsAndDuration()
+    {
+        const string body = """
+            {
+              "text": " Hello world ",
+              "duration": "3.779",
+              "words": [
+                { "word": " Hello", "start": 0.1, "end": 0.5 },
+                { "word": "", "start": 0.5, "end": 0.6 },
+                { "word": "skipped", "start": 0.9, "end": 0.7 },
+                { "word": "skipped", "start": "x", "end": 1.0 },
+                { "word": "skipped", "start": -1, "end": 1.0 },
+                { "start": 1.0, "end": 1.1 },
+                42,
+                { "word": "world", "start": "0.6", "end": 1.2 }
+              ],
+              "segments": [
+                { "text": " Hello world", "start": 0.1, "end": 1.2 },
+                { "text": "skipped", "start": 2.0 }
+              ]
+            }
+            """;
+        var handler = new StubHttpMessageHandler((_, _) => Task.FromResult(JsonResponse(body)));
+        using var sut = await CreateConfiguredPluginAsync(handler);
+
+        var result = await sut.TranscribeAsync(CreateWav(TimeSpan.FromSeconds(1)), "en", false, null, CancellationToken.None);
+
+        Assert.Equal("Hello world", result.Text);
+        Assert.Equal(3.779, result.DurationSeconds, precision: 6);
+        Assert.Equal(
+            [new VocabularyTokenTiming("Hello", 0.1, 0.5), new VocabularyTokenTiming("world", 0.6, 1.2)],
+            result.TokenTimings);
+        Assert.Equal([new PluginTranscriptionSegment("Hello world", 0.1, 1.2)], result.Segments);
+        Assert.Null(result.DetectedLanguage);
+    }
+
+    [Theory]
+    [InlineData("4.5", 4.5)]
+    [InlineData("\"4.5\"", 4.5)]
+    [InlineData("\"nope\"", 2.0)]
+    [InlineData("-1", 2.0)]
+    [InlineData("null", 2.0)]
+    public async Task TranscribeAsync_FallsBackToTheWavDurationWhenTheReportedOneIsUnusable(string duration, double expected)
+    {
+        var handler = new StubHttpMessageHandler((_, _) =>
+            Task.FromResult(JsonResponse($$"""{ "text": "ok", "duration": {{duration}}, "words": "none" }""")));
+        using var sut = await CreateConfiguredPluginAsync(handler);
+
+        var result = await sut.TranscribeAsync(CreateWav(TimeSpan.FromSeconds(2)), "en", false, null, CancellationToken.None);
+
+        Assert.Equal(expected, result.DurationSeconds, precision: 6);
+        Assert.Empty(result.TokenTimings);
     }
 
     [Theory]
@@ -311,11 +435,15 @@ public sealed class CoherePluginTests
         Assert.Equal(2.0, CoherePlugin.CalculateWavDurationSeconds(wav), precision: 6);
     }
 
-    private static async Task<CoherePlugin> CreateConfiguredPluginAsync(StubHttpMessageHandler handler)
+    private static async Task<CoherePlugin> CreateConfiguredPluginAsync(
+        StubHttpMessageHandler handler,
+        string model = Transcribe2
+    )
     {
         var host = new TestPluginHostServices { Secrets = { ["apiKey"] = "test-key" } };
         var sut = new CoherePlugin(new HttpClient(handler));
         await sut.ActivateAsync(host);
+        sut.SelectModel(model);
         return sut;
     }
 
@@ -407,9 +535,9 @@ public sealed class CoherePluginTests
         {
         }
 
-        public void NotifyCapabilitiesChanged()
-        {
-        }
+        public int CapabilityChangeCount { get; private set; }
+
+        public void NotifyCapabilitiesChanged() => CapabilityChangeCount++;
     }
 
     private sealed class KeyEchoLocalization : IPluginLocalization

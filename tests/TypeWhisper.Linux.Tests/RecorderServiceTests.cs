@@ -55,6 +55,24 @@ public sealed class RecorderServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Start_ReportsItsSourceToStartObservers()
+    {
+        using var audio = Audio();
+        using var recorder = new RecorderService(audio, Settings(), _directory);
+        var sources = new List<RecorderStartSource>();
+        recorder.RecordingStarted += _ => throw new InvalidOperationException("observer failed");
+        recorder.RecordingStarted += args => sources.Add(args.Source);
+
+        Assert.True(await recorder.StartAsync());
+        Assert.Equal(RecorderState.Recording, recorder.State);
+        audio.ProcessAudioBufferForTest([0.1f, -0.1f]);
+        Assert.NotNull(await recorder.StopAsync());
+        Assert.True(await recorder.StartAsync(RecorderStartSource.Api));
+
+        Assert.Equal([RecorderStartSource.App, RecorderStartSource.Api], sources);
+    }
+
+    [Fact]
     public async Task Stop_MovesPreviewToDefaultChangedDuringRecording()
     {
         var table = new StaleWhileOpenDeviceTable();
@@ -146,6 +164,7 @@ public sealed class RecorderServiceTests : IDisposable
         Assert.True(recorder.TryGetSession(recorder.ActiveSessionId!, out var snapshot));
         Assert.Equal("failed", snapshot.Status);
         Assert.Equal("No audio captured", snapshot.Error);
+        Assert.Empty(Directory.GetFiles(_directory));
     }
 
     [Fact]
@@ -196,7 +215,7 @@ public sealed class RecorderServiceTests : IDisposable
         await recorder.StartAsync();
         audio.ProcessAudioBufferForTest([0.1f]);
         await Assert.ThrowsAnyAsync<IOException>(() => recorder.StopAsync());
-        Assert.Equal(RecorderState.Ready, recorder.State);
+        Assert.Equal(RecorderState.Unsaved, recorder.State);
         Assert.False(audio.IsCaptureReserved);
         Assert.True(recorder.TryGetSession(recorder.ActiveSessionId!, out var snapshot));
         Assert.Equal("Could not save recording", snapshot.Error);
@@ -251,7 +270,7 @@ public sealed class RecorderServiceTests : IDisposable
 
         await Assert.ThrowsAsync<IOException>(recorder.PauseAsync);
 
-        // The second segment is lost; the first must not later be saved alone as complete.
+        // The second segment is missing in memory; the first must not later be saved alone as complete.
         Assert.Equal(RecorderState.Ready, recorder.State);
         Assert.False(audio.IsCaptureReserved);
         Assert.True(recorder.TryGetSession(id, out var snapshot));
@@ -259,7 +278,9 @@ public sealed class RecorderServiceTests : IDisposable
         Assert.Equal("Could not save recording", snapshot.Error);
         await Assert.ThrowsAsync<RecorderBusyException>(recorder.ResumeAsync);
         await Assert.ThrowsAsync<RecorderBusyException>(() => recorder.StopAsync());
-        Assert.Empty(Directory.GetFiles(_directory));
+        Assert.Empty(Directory.GetFiles(_directory, "recording-*.wav"));
+        var recovered = Assert.Single(recorder.RecoverInterrupted());
+        Assert.Equal(2, RecorderWavSegments.SampleCount(await File.ReadAllBytesAsync(recovered.FilePath)));
 
         Assert.True(await recorder.StartAsync());
         audio.ProcessAudioBufferForTest([0.3f]);
@@ -275,7 +296,7 @@ public sealed class RecorderServiceTests : IDisposable
         audio.ProcessAudioBufferForTest([0.1f]);
 
         var stop = recorder.StopAsync();
-        await Assert.ThrowsAsync<RecorderBusyException>(recorder.StartAsync);
+        await Assert.ThrowsAsync<RecorderBusyException>(() => recorder.StartAsync());
 
         Assert.NotNull(await stop);
     }
@@ -285,7 +306,7 @@ public sealed class RecorderServiceTests : IDisposable
     {
         using var audio = new AudioRecordingService(_ => throw new IOException("busy"), () => 0, () => { });
         using var recorder = new RecorderService(audio, Settings(), _directory);
-        await Assert.ThrowsAsync<IOException>(recorder.StartAsync);
+        await Assert.ThrowsAsync<IOException>(() => recorder.StartAsync());
         Assert.Equal(RecorderState.Ready, recorder.State);
         Assert.Null(recorder.ActiveSessionId);
         Assert.False(audio.IsCaptureReserved);

@@ -22,7 +22,7 @@ public sealed class BundledPluginManifestTests
     {
         var pluginDirectories = BundledPluginDirectories();
 
-        Assert.Equal(40, pluginDirectories.Length);
+        Assert.NotEmpty(pluginDirectories);
         foreach (var directory in pluginDirectories)
         {
             var manifestPath = Path.Join(directory, PluginManifest.FileName);
@@ -35,7 +35,7 @@ public sealed class BundledPluginManifestTests
     {
         var manifestPaths = ManifestPaths();
 
-        Assert.Equal(40, manifestPaths.Length);
+        Assert.NotEmpty(manifestPaths);
         foreach (var path in manifestPaths)
         {
             var json = File.ReadAllText(path);

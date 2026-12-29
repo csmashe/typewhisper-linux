@@ -60,7 +60,7 @@ internal sealed class RecordingSystemAudio : IAudioDuckingService, IMediaPauseSe
     public void ResumeMediaForShutdown(TimeSpan settleTimeout) => ResumeMedia();
 }
 
-internal sealed class RecordingAudioBoundary
+internal sealed class RecordingAudioBoundary(TimeSpan? microphoneCheckInterval = null)
 {
     private int _activeStreams;
     private int _maxActiveStreams;
@@ -106,7 +106,10 @@ internal sealed class RecordingAudioBoundary
             },
             errorLog: errorLog,
             postToUiThread: static action => action()
-        );
+        )
+        {
+            MicrophoneCheckInterval = microphoneCheckInterval ?? TimeSpan.FromSeconds(1),
+        };
     }
 }
 
@@ -154,7 +157,17 @@ internal sealed class HeadlessDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
 
 internal sealed class HeadlessSessionActivityMonitor : ISessionActivityMonitor
 {
-    public bool IsInputAllowed { get; private set; } = true;
+    public bool IsInputAllowed
+    {
+        get
+        {
+            OnInputAllowedRead?.Invoke();
+            return field;
+        }
+        private set;
+    } = true;
+
+    internal Action? OnInputAllowedRead { get; set; }
     public int InitializeCount { get; private set; }
     public bool Disposed { get; private set; }
 

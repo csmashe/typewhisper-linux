@@ -19,7 +19,12 @@ public sealed record WebhookConfig
 {
     public Guid Id { get; init; } = Guid.NewGuid();
     public string Name { get; init; } = "";
+    /// <summary>
+    /// Held in memory only once <see cref="UrlSecretReference"/> is set: destination URLs often carry
+    /// their own access token, so they live in the secret store and webhooks.json keeps them empty.
+    /// </summary>
     public string Url { get; init; } = "";
+    public string? UrlSecretReference { get; init; }
     public string HttpMethod { get; init; } = "POST";
     public Dictionary<string, string> HeaderSecretReferences { get; init; } = [];
     [JsonIgnore]
@@ -37,6 +42,7 @@ public sealed record WebhookConfig
         AllProfiles || (profileName is not null && ProfileFilter.Contains(profileName));
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<DeliveryOutcome>))]
 public enum DeliveryOutcome
 {
     Delivered,
@@ -45,6 +51,10 @@ public enum DeliveryOutcome
     ConnectionFailed,
     HeaderSecretUnavailable,
     Failed,
+    /// <summary>Dropped because the webhook's queue was full.</summary>
+    QueueFull,
+    /// <summary>Waiting or being sent when the plugin stopped.</summary>
+    NotDelivered,
 }
 
 /// <summary>
@@ -53,11 +63,16 @@ public enum DeliveryOutcome
 /// </summary>
 public sealed record DeliveryLogEntry
 {
-    public DateTime Timestamp { get; } = DateTime.Now;
+    // ReSharper disable once AutoPropertyCanBeMadeGetOnly.Global -- set by System.Text.Json deserialization of the saved log.
+    public DateTime Timestamp { get; init; } = DateTime.Now;
+    public Guid WebhookId { get; init; }
     public string WebhookName { get; init; } = "";
     public DeliveryOutcome Outcome { get; init; }
     public int? StatusCode { get; init; }
     public bool IsTest { get; init; }
+    /// <summary>Texts covered by a <see cref="DeliveryOutcome.NotDelivered"/> entry.</summary>
+    public int TextCount { get; init; } = 1;
+    [JsonIgnore]
     public bool Success => Outcome == DeliveryOutcome.Delivered;
 }
 
@@ -75,6 +90,8 @@ internal sealed class WebhookStore
         public Guid Id { get; init; } = Guid.NewGuid();
         public string Name { get; init; } = "";
         public string Url { get; init; } = "";
+        // ReSharper disable once UnusedAutoPropertyAccessor.Local -- set by System.Text.Json deserialization via reflection.
+        public string? UrlSecretReference { get; init; }
         public string HttpMethod { get; init; } = "POST";
         public Dictionary<string, string> HeaderSecretReferences { get; init; } = [];
         public Dictionary<string, string> Headers { get; init; } = [];
@@ -90,6 +107,7 @@ internal sealed class WebhookStore
                 Id = Id,
                 Name = Name,
                 Url = Url,
+                UrlSecretReference = UrlSecretReference,
                 HttpMethod = HttpMethod,
                 HeaderSecretReferences = new Dictionary<string, string>(
                     HeaderSecretReferences,
@@ -149,7 +167,8 @@ internal sealed class WebhookStore
     }
 
     /// <summary>
-    /// Persists the supplied configs, creating the data directory if needed.
+    /// Persists the supplied configs, creating the data directory if needed. A URL
+    /// kept in the secret store is written empty.
     /// Writes through a sibling temp file and renames it over the target so a
     /// crash or kill mid-write can't truncate webhooks.json. The temp file is
     /// created with 0600 permissions before the rename.
@@ -159,7 +178,10 @@ internal sealed class WebhookStore
         var dir = Path.GetDirectoryName(_configPath)!;
         Directory.CreateDirectory(dir);
 
-        var json = JsonSerializer.Serialize(configs.ToList(), s_jsonOptions);
+        var json = JsonSerializer.Serialize(
+            configs.Select(config => config.UrlSecretReference is null ? config : config with { Url = "" }).ToList(),
+            s_jsonOptions
+        );
         var tempPath = _configPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
         try
@@ -213,17 +235,23 @@ internal sealed class WebhookStore
 /// Delivers completed transcriptions to the configured webhooks.
 /// </summary>
 /// <remarks>
-/// Destinations are sent in parallel within one shared budget per event. A
-/// destination is retried once, only when the request was not processed
-/// (no connection, or HTTP 429/503); other failures may already have been acted
-/// on, so they are not retried. An endpoint that answers 429/503 after acting
-/// can still receive an event twice. Redirects are not followed, so header
-/// secrets only reach the saved URL. Deactivation cancels in-flight deliveries.
+/// Each webhook has its own queue, sent in order with one budget per text, so a
+/// slow webhook delays only itself. A destination is retried once, only when the
+/// request was not processed (no connection, or HTTP 429/503); other failures may
+/// already have been acted on, so they are not retried. An endpoint that answers
+/// 429/503 after acting can still receive an event twice. Redirects are not
+/// followed, so header secrets only reach the saved URL. Deactivation gives the
+/// queues a short limit to empty, then cancels and records what is left.
 /// </remarks>
 public sealed class WebhookService : IDisposable
 {
     private const int MaxLogEntries = 20;
+    private const int MaxWaitingPerWebhook = 50;
+    private const string DeliveryLogSettingKey = "recentDeliveries";
     private static readonly TimeSpan s_defaultDeliveryBudget = TimeSpan.FromSeconds(10);
+    // Together below the 5 seconds the host allows for shutting down all plugins.
+    private static readonly TimeSpan s_stopLimit = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan s_cancelLimit = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan s_testTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan s_defaultRetryDelay = TimeSpan.FromSeconds(1);
     private static readonly JsonSerializerOptions s_jsonOptions = new()
@@ -242,6 +270,10 @@ public sealed class WebhookService : IDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _logLock = new();
     private readonly List<DeliveryLogEntry> _deliveryLog = [];
+    // Guards _queues, their contents and _stopTask.
+    private readonly Lock _queueLock = new();
+    private readonly Dictionary<Guid, DeliveryQueue> _queues = [];
+    private Task? _stopTask;
     // Guards every mutation and enumeration of Webhooks so the
     // ObservableCollection isn't torn between the UI / settings-save thread
     // and the EventBus delivery thread. SendWebhooksAsync only holds this
@@ -254,6 +286,9 @@ public sealed class WebhookService : IDisposable
     // thread A would write its older snapshot last and clobber B's state on
     // disk while memory still reflects B's mutation.
     private readonly Lock _saveLock = new();
+    // URL secret references whose failed read was already logged, so a locked
+    // secret store doesn't log on every delivery.
+    private readonly HashSet<string> _unreadableUrlReferences = new(StringComparer.Ordinal);
     private bool _loadSucceeded;
 
     public ObservableCollection<WebhookConfig> Webhooks { get; } = [];
@@ -281,6 +316,7 @@ public sealed class WebhookService : IDisposable
         _deliveryBudget = deliveryBudget ?? s_defaultDeliveryBudget;
         _retryDelay = retryDelay ?? s_defaultRetryDelay;
         Load(protectExistingFile: true);
+        LoadDeliveryLog();
     }
 
     public void AddWebhook(WebhookConfig config)
@@ -398,7 +434,11 @@ public sealed class WebhookService : IDisposable
             return _deliveryLog.ToList();
     }
 
-    public async Task SendWebhooksAsync(
+    /// <summary>
+    /// Queues the text for every matching webhook before returning. The task
+    /// completes once each of them has been tried.
+    /// </summary>
+    public Task SendWebhooksAsync(
         TranscriptionCompletedEvent evt,
         CancellationToken cancellationToken = default
     )
@@ -407,7 +447,7 @@ public sealed class WebhookService : IDisposable
             .Where(webhook => webhook.IsEnabled && webhook.MatchesProfile(evt.ProfileName))
             .ToList();
         if (targets.Count == 0)
-            return;
+            return Task.CompletedTask;
 
         var json = SerializePayload(
             evt.Text,
@@ -418,30 +458,215 @@ public sealed class WebhookService : IDisposable
             evt.Timestamp
         );
 
+        List<Task?> deliveries;
+        lock (_queueLock)
+        {
+            if (_stopTask is not null)
+                return Task.CompletedTask;
+
+            deliveries = targets
+                .Select(webhook => TryEnqueue(webhook, new QueuedDelivery(json, evt.ProfileName, cancellationToken)))
+                .ToList();
+        }
+
+        if (deliveries.Contains(null))
+            _host.Log(PluginLogLevel.Warning, "Webhook delivery dropped: too many texts are waiting.");
+        return Task.WhenAll(deliveries.OfType<Task>());
+    }
+
+    // Called under _queueLock. Returns null when the queue is full.
+    private Task? TryEnqueue(WebhookConfig webhook, QueuedDelivery delivery)
+    {
+        if (!_queues.TryGetValue(webhook.Id, out var queue))
+            _queues[webhook.Id] = queue = new DeliveryQueue();
+
+        if (queue.Waiting.Count >= MaxWaitingPerWebhook)
+        {
+            AddLogEntry(
+                new DeliveryLogEntry
+                {
+                    WebhookId = webhook.Id,
+                    WebhookName = webhook.Name,
+                    Outcome = DeliveryOutcome.QueueFull,
+                }
+            );
+            return null;
+        }
+
+        queue.Waiting.Enqueue(delivery);
+        queue.Worker ??= Task.Run(() => RunQueueAsync(webhook.Id, queue), CancellationToken.None);
+        return delivery.Done.Task;
+    }
+
+    private async Task RunQueueAsync(Guid webhookId, DeliveryQueue queue)
+    {
+        while (true)
+        {
+            QueuedDelivery? delivery;
+            lock (_queueLock)
+            {
+                queue.Waiting.TryDequeue(out delivery);
+                queue.InFlight = delivery;
+                if (delivery is null)
+                {
+                    _queues.Remove(webhookId);
+                    return;
+                }
+            }
+
+            try
+            {
+                await DeliverQueuedAsync(webhookId, queue, delivery);
+            }
+            catch (Exception ex)
+            {
+                _host.Log(PluginLogLevel.Warning, $"Webhook delivery failed: {ex.GetType().Name}.");
+            }
+            finally
+            {
+                delivery.Done.TrySetResult();
+            }
+        }
+    }
+
+    private async Task DeliverQueuedAsync(Guid webhookId, DeliveryQueue queue, QueuedDelivery delivery)
+    {
+        // The current settings, not those from when the text was queued.
+        var webhook = SnapshotWebhooks().FirstOrDefault(candidate => candidate.Id == webhookId);
+        if (webhook is null || !delivery.IsWantedBy(webhook) || _lifetime.IsCancellationRequested)
+            return;
+
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(
             _lifetime.Token,
-            cancellationToken
+            delivery.CallerToken
         );
         budget.CancelAfter(_deliveryBudget);
 
-        await Task.WhenAll(
-            targets.Select(webhook =>
-                DeliverAsync(
-                    webhook,
-                    json,
-                    // Re-checked before each attempt, so a retry skips a removed, disabled or redirected webhook.
-                    current =>
-                        current.IsEnabled
-                        && current.MatchesProfile(evt.ProfileName)
-                        && IsSameDestination(current, webhook),
-                    maxAttempts: 2,
-                    isTest: false,
-                    // ReSharper disable once AccessToDisposedClosure -- the lambda runs inside Task.WhenAll, which is awaited before budget is disposed.
-                    budget.Token,
-                    cancellationToken
-                )
-            )
+        await DeliverAsync(
+            webhook,
+            delivery.Json,
+            // Re-checked before each attempt, so a retry skips a removed, disabled or redirected webhook.
+            current => delivery.IsWantedBy(current) && IsSameDestination(current, webhook),
+            maxAttempts: 2,
+            isTest: false,
+            budget.Token,
+            delivery.CallerToken,
+            queue
         );
+    }
+
+    /// <summary>
+    /// Accepts no more texts, gives the queued ones a short limit to be sent,
+    /// then cancels the rest and records them in the saved delivery log.
+    /// </summary>
+    public Task StopAsync()
+    {
+        lock (_queueLock)
+            return _stopTask ??= StopCoreAsync(new Dictionary<Guid, DeliveryQueue>(_queues));
+    }
+
+    private async Task StopCoreAsync(Dictionary<Guid, DeliveryQueue> queues)
+    {
+        // Leaves StopAsync's lock before the work below.
+        await Task.Yield();
+
+        var workers = Task.WhenAll(queues.Values.Select(queue => queue.Worker).OfType<Task>());
+        await Task.WhenAny(workers, Task.Delay(s_stopLimit));
+
+        // Recorded before cancelling, so a send that ignores cancellation cannot lose the record.
+        RecordNotDelivered(queues);
+        var cancelling = _lifetime.CancelAsync();
+        SaveDeliveryLog();
+        await Task.WhenAny(Task.WhenAll(workers, cancelling), Task.Delay(s_cancelLimit));
+    }
+
+    private void RecordNotDelivered(Dictionary<Guid, DeliveryQueue> queues)
+    {
+        var webhooks = SnapshotWebhooks();
+        foreach (var (webhookId, queue) in queues)
+        {
+            List<QueuedDelivery> unfinished;
+            lock (_queueLock)
+            {
+                unfinished = [.. queue.Waiting];
+                if (queue.InFlight is { } inFlight)
+                    unfinished.Add(inFlight);
+                queue.Waiting.Clear();
+                queue.InFlight = null;
+            }
+
+            foreach (var delivery in unfinished)
+                delivery.Done.TrySetResult();
+
+            var webhook = webhooks.FirstOrDefault(candidate => candidate.Id == webhookId);
+            if (webhook is null || unfinished.Count(delivery => delivery.IsWantedBy(webhook)) is not (> 0 and var count))
+                continue;
+
+            AddLogEntry(
+                new DeliveryLogEntry
+                {
+                    WebhookId = webhook.Id,
+                    WebhookName = webhook.Name,
+                    Outcome = DeliveryOutcome.NotDelivered,
+                    TextCount = count,
+                }
+            );
+            _host.Log(PluginLogLevel.Warning, $"Webhook stopped with {count} undelivered text(s).");
+        }
+    }
+
+    // Stored as text: the host's serializer must not hold on to this unloadable plugin's types.
+    private void SaveDeliveryLog()
+    {
+        try
+        {
+            var entries = SnapshotDeliveryLog();
+            if (entries.Count == 0)
+                return;
+
+            // A removed webhook leaves nothing behind on disk.
+            var ids = SnapshotWebhooks().Select(webhook => webhook.Id).ToHashSet();
+            _host.SetSetting(
+                DeliveryLogSettingKey,
+                JsonSerializer.Serialize(entries.Where(entry => ids.Contains(entry.WebhookId)), s_jsonOptions)
+            );
+        }
+        catch (Exception ex)
+        {
+            _host.Log(PluginLogLevel.Warning, $"Failed to save recent webhook deliveries: {ex.GetType().Name}.");
+        }
+    }
+
+    private void LoadDeliveryLog()
+    {
+        try
+        {
+            if (_host.GetSetting<string>(DeliveryLogSettingKey) is not { Length: > 0 } json)
+                return;
+
+            var saved = JsonSerializer.Deserialize<List<DeliveryLogEntry>>(json, s_jsonOptions) ?? [];
+            // A webhook can be removed while the plugin is off.
+            _deliveryLog.AddRange(saved.Where(entry => Webhooks.Any(webhook => webhook.Id == entry.WebhookId)));
+        }
+        catch (Exception ex)
+        {
+            _host.Log(PluginLogLevel.Warning, $"Failed to load recent webhook deliveries: {ex.GetType().Name}.");
+        }
+    }
+
+    private sealed class DeliveryQueue
+    {
+        public Queue<QueuedDelivery> Waiting { get; } = new();
+        public Task? Worker { get; set; }
+        public QueuedDelivery? InFlight { get; set; }
+    }
+
+    private sealed record QueuedDelivery(string Json, string? ProfileName, CancellationToken CallerToken)
+    {
+        public TaskCompletionSource Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool IsWantedBy(WebhookConfig webhook) =>
+            webhook.IsEnabled && webhook.MatchesProfile(ProfileName);
     }
 
     /// <summary>
@@ -499,7 +724,9 @@ public sealed class WebhookService : IDisposable
         );
 
     private static bool IsSameDestination(WebhookConfig current, WebhookConfig original) =>
-        current.Url == original.Url
+        // A URL read again from the secret store keeps its reference.
+        (current.Url == original.Url
+            || (current.UrlSecretReference is not null && current.UrlSecretReference == original.UrlSecretReference))
         && current.HttpMethod == original.HttpMethod
         && current.HeaderSecretReferences.Count == original.HeaderSecretReferences.Count
         && current.HeaderSecretReferences.All(pair =>
@@ -520,7 +747,8 @@ public sealed class WebhookService : IDisposable
         int maxAttempts,
         bool isTest,
         CancellationToken deadline,
-        CancellationToken callerToken
+        CancellationToken callerToken,
+        DeliveryQueue? queue = null
     )
     {
         var outcome = DeliveryOutcome.Failed;
@@ -535,6 +763,16 @@ public sealed class WebhookService : IDisposable
             bool retryable;
             try
             {
+                // The URL could not be read from the secret store at activation.
+                if (current is { Url.Length: 0, UrlSecretReference: { } urlReference })
+                {
+                    await RecoverUrlAsync(current.Id, urlReference, deadline);
+                    // Settings may have changed while the secret was read.
+                    current = SnapshotWebhooks().FirstOrDefault(candidate => candidate.Id == webhook.Id);
+                    if (current is null || !stillWanted(current))
+                        return null;
+                }
+
                 (outcome, statusCode, retryable) = await SendOnceAsync(current, json, deadline);
             }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested)
@@ -565,12 +803,22 @@ public sealed class WebhookService : IDisposable
 
         var entry = new DeliveryLogEntry
         {
+            WebhookId = webhook.Id,
             WebhookName = webhook.Name,
             Outcome = outcome,
             StatusCode = statusCode,
             IsTest = isTest,
         };
-        AddLogEntry(entry);
+        lock (_queueLock)
+        {
+            // Stopping already recorded this text as not delivered.
+            if (queue is { InFlight: null })
+                return null;
+
+            AddLogEntry(entry);
+            queue?.InFlight = null;
+        }
+
         if (!entry.Success && !isTest)
         {
             _host.Log(
@@ -591,6 +839,10 @@ public sealed class WebhookService : IDisposable
         var method = webhook.HttpMethod.Equals("PUT", StringComparison.OrdinalIgnoreCase)
             ? HttpMethod.Put
             : HttpMethod.Post;
+
+        // The URL could not be read from the secret store at activation.
+        if (webhook.Url.Length == 0)
+            return (DeliveryOutcome.Failed, null, false);
 
         try
         {
@@ -741,6 +993,153 @@ public sealed class WebhookService : IDisposable
         }
     }
 
+    internal async Task LoadStoredUrlsAsync()
+    {
+        List<WebhookConfig> stored;
+        lock (_webhooksLock)
+            stored = Webhooks.ToList();
+
+        if (stored.All(config => config.UrlSecretReference is null))
+            return;
+
+        var resolved = new List<WebhookConfig>(stored.Count);
+        foreach (var config in stored)
+        {
+            resolved.Add(
+                config.UrlSecretReference is { } reference
+                    ? config with { Url = await LoadUrlAsync(reference, CancellationToken.None) }
+                    : config
+            );
+        }
+
+        lock (_webhooksLock)
+        {
+            Webhooks.Clear();
+            foreach (var config in resolved)
+                Webhooks.Add(config);
+        }
+    }
+
+    /// <summary>
+    /// Reads a URL that could not be read at activation and keeps it for
+    /// later deliveries.
+    /// </summary>
+    private async Task RecoverUrlAsync(Guid id, string reference, CancellationToken ct)
+    {
+        var url = await LoadUrlAsync(reference, ct);
+        if (url.Length == 0)
+            return;
+
+        lock (_webhooksLock)
+        {
+            for (var i = 0; i < Webhooks.Count; i++)
+            {
+                if (Webhooks[i] is not { Url.Length: 0 } current || current.Id != id || current.UrlSecretReference != reference)
+                    continue;
+
+                Webhooks[i] = current with { Url = url };
+                break;
+            }
+        }
+    }
+
+    private async Task<string> LoadUrlAsync(string reference, CancellationToken ct)
+    {
+        string problem;
+        try
+        {
+            if (await _host.LoadSecretAsync(reference).WaitAsync(ct) is { Length: > 0 } url)
+            {
+                lock (_unreadableUrlReferences)
+                    _unreadableUrlReferences.Remove(reference);
+                return url;
+            }
+
+            problem = "A webhook destination URL is missing from the secret store. Enter it again.";
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            problem = $"A webhook destination URL could not be read from the secret store: {ex.Message}";
+        }
+
+        bool firstFailure;
+        lock (_unreadableUrlReferences)
+            firstFailure = _unreadableUrlReferences.Add(reference);
+        if (firstFailure)
+            _host.Log(PluginLogLevel.Warning, problem);
+
+        return "";
+    }
+
+    /// <summary>
+    /// Moves URLs saved before they went to the secret store. The settings write
+    /// that drops them is the commit point; when the secret store is unavailable
+    /// they stay in webhooks.json and the move is retried on the next activation.
+    /// </summary>
+    internal async Task EncryptPlaintextUrlsAsync()
+    {
+        List<WebhookConfig> previous;
+        lock (_webhooksLock)
+            previous = Webhooks.ToList();
+
+        if (!previous.Any(IsPlaintextUrl))
+            return;
+
+        var staged = new List<string>();
+        try
+        {
+            var migrated = new List<WebhookConfig>(previous.Count);
+            foreach (var config in previous)
+            {
+                if (!IsPlaintextUrl(config))
+                {
+                    migrated.Add(config);
+                    continue;
+                }
+
+                var reference = WebhookPlugin.NewUrlSecretReference(config.Id);
+                await _host.StoreSecretAsync(reference, config.Url);
+                staged.Add(reference);
+                migrated.Add(config with { UrlSecretReference = reference });
+            }
+
+            Save(migrated);
+            lock (_webhooksLock)
+            {
+                Webhooks.Clear();
+                foreach (var config in migrated)
+                    Webhooks.Add(config);
+            }
+        }
+        catch (Exception ex)
+        {
+            foreach (var reference in staged)
+                await TryDeleteSecretAsync(_host, reference);
+            _host.Log(
+                PluginLogLevel.Warning,
+                $"Webhook URLs could not be moved to the secret store and stay in webhooks.json until the next start: {ex.Message}"
+            );
+        }
+    }
+
+    private static bool IsPlaintextUrl(WebhookConfig config) =>
+        config.UrlSecretReference is null && config.Url.Length > 0;
+
+    internal static async Task TryDeleteSecretAsync(IPluginHostServices host, string reference)
+    {
+        try
+        {
+            await host.DeleteSecretAsync(reference);
+        }
+        catch (Exception ex)
+        {
+            host.Log(
+                PluginLogLevel.Warning,
+                $"Failed to delete obsolete webhook secret: {ex.Message}"
+            );
+        }
+    }
+
     private void Load(bool protectExistingFile)
     {
         List<WebhookConfig> loaded;
@@ -810,6 +1209,7 @@ public sealed class WebhookPlugin
         IPluginLocalizationAware
 {
     internal const string StoredHeaderPlaceholder = "<stored securely>";
+    internal const string StoredSecretPlaceholder = StoredHeaderPlaceholder;
     internal const string AllProfilesMode = "all";
     internal const string ListedProfilesMode = "listed";
     private const string TestActionPrefix = "test:";
@@ -837,40 +1237,58 @@ public sealed class WebhookPlugin
 
     public async Task ActivateAsync(IPluginHostServices host)
     {
-        Host = host;
-        // Single canonical data dir: prefer the one set via SetDataDirectory
-        // (called by the loader before ActivateAsync); fall back to the host's
-        // value for hosts that don't drive IPluginDataLocationAware. Threading
-        // the same string through WebhookService and ResolveDataDir() keeps
-        // the live service and any on-disk fallback path reading/writing the
-        // same webhooks.json.
-        _dataDirectory ??= host.PluginDataDirectory;
-        var service = _createService(host, _dataDirectory);
+        // The migrations below rewrite the whole webhook list after awaiting the
+        // secret store, so a settings save must wait until they are done.
+        await _settingsSaveLock.WaitAsync();
         try
         {
-            await service.MigrateLegacyHeadersAsync();
-            Service = service;
-            _subscription = host.EventBus.Subscribe<TranscriptionCompletedEvent>(
-                OnTranscriptionCompleted
-            );
+            Host = host;
+            // Single canonical data dir: prefer the one set via SetDataDirectory
+            // (called by the loader before ActivateAsync); fall back to the host's
+            // value for hosts that don't drive IPluginDataLocationAware. Threading
+            // the same string through WebhookService and ResolveDataDir() keeps
+            // the live service and any on-disk fallback path reading/writing the
+            // same webhooks.json.
+            _dataDirectory ??= host.PluginDataDirectory;
+            var service = _createService(host, _dataDirectory);
+            try
+            {
+                await service.MigrateLegacyHeadersAsync();
+                await service.LoadStoredUrlsAsync();
+                await service.EncryptPlaintextUrlsAsync();
+                Service = service;
+                _subscription = host.EventBus.Subscribe<TranscriptionCompletedEvent>(
+                    OnTranscriptionCompleted
+                );
+            }
+            catch
+            {
+                service.Dispose();
+                Host = null;
+                throw;
+            }
         }
-        catch
+        finally
         {
-            service.Dispose();
-            Host = null;
-            throw;
+            _settingsSaveLock.Release();
         }
     }
 
-    public Task DeactivateAsync()
+    public async Task DeactivateAsync()
     {
         _subscription?.Dispose();
         _subscription = null;
+        // Service stays set while it stops, so a webhook edited or removed meanwhile is respected.
+        var service = Service;
+        if (service is null)
+            return;
+
+        await service.StopAsync();
         // Dispose the service so its HttpClient is released; otherwise a
         // reactivation would observe stale state and leak the previous client.
-        Service?.Dispose();
-        Service = null;
-        return Task.CompletedTask;
+        service.Dispose();
+        if (ReferenceEquals(Service, service))
+            Service = null;
     }
 
     public IPluginHostServices? Host { get; private set; }
@@ -885,8 +1303,12 @@ public sealed class WebhookPlugin
     // plugin is disabled (never activated, so _host is null).
     internal IPluginLocalization? Loc => Host?.Localization ?? _injectedLocalization;
 
-    private Task OnTranscriptionCompleted(TranscriptionCompletedEvent evt) =>
-        Service?.SendWebhooksAsync(evt) ?? Task.CompletedTask;
+    // Returns once the text is queued: the event bus would hold back the next one until then.
+    private Task OnTranscriptionCompleted(TranscriptionCompletedEvent evt)
+    {
+        _ = Service?.SendWebhooksAsync(evt);
+        return Task.CompletedTask;
+    }
 
     public void Dispose()
     {
@@ -995,7 +1417,10 @@ public sealed class WebhookPlugin
                 new Dictionary<string, string?>
                 {
                     ["name"] = c.Name,
-                    ["url"] = c.Url,
+                    // Unresolved when the plugin is inactive or the secret store could not be read.
+                    ["url"] = c.Url.Length == 0 && c.UrlSecretReference is not null
+                        ? StoredSecretPlaceholder
+                        : c.Url,
                     ["method"] = c.HttpMethod,
                     ["headers"] = SerializeStoredHeaders(c),
                     ["profileMode"] = c.AllProfiles ? AllProfilesMode : ListedProfilesMode,
@@ -1032,15 +1457,19 @@ public sealed class WebhookPlugin
                 return Fail(label, Loc.L("Settings.NameRequired"));
 
             var url = (Get(item, "url") ?? "").Trim();
-            if (
-                !Uri.TryCreate(url, UriKind.Absolute, out var parsedUrl)
-                || (parsedUrl.Scheme != Uri.UriSchemeHttp && parsedUrl.Scheme != Uri.UriSchemeHttps)
-                || string.IsNullOrEmpty(parsedUrl.Host)
-            )
-                return Fail(label, Loc.L("Settings.UrlInvalid"));
-            // HttpClient ignores URL credentials, and webhooks.json would hold them in plain text.
-            if (parsedUrl.UserInfo.Length > 0)
-                return Fail(label, Loc.L("Settings.UrlCredentials"));
+            // The placeholder is resolved against the saved webhook below.
+            if (url != StoredSecretPlaceholder)
+            {
+                if (
+                    !Uri.TryCreate(url, UriKind.Absolute, out var parsedUrl)
+                    || (parsedUrl.Scheme != Uri.UriSchemeHttp && parsedUrl.Scheme != Uri.UriSchemeHttps)
+                    || string.IsNullOrEmpty(parsedUrl.Host)
+                )
+                    return Fail(label, Loc.L("Settings.UrlInvalid"));
+                // HttpClient ignores URL credentials.
+                if (parsedUrl.UserInfo.Length > 0)
+                    return Fail(label, Loc.L("Settings.UrlCredentials"));
+            }
 
             var rawMethod = (Get(item, "method") ?? "").Trim();
             if (
@@ -1051,7 +1480,7 @@ public sealed class WebhookPlugin
             var method = rawMethod.ToUpperInvariant();
 
             var headersText = Get(item, "headers") ?? "";
-            if (!TryParseHeaders(headersText, out var headers, out var headerError, Loc))
+            if (!TryParseHeaders(headersText, out var headers, out var headerLines, out var headerError, Loc))
                 return Fail(label, headerError);
 
             var enabled = !TryGetBool(item, "enabled", out var parsed) || parsed;
@@ -1096,7 +1525,8 @@ public sealed class WebhookPlugin
                         ProfileFilter = profiles,
                         IsEnabled = enabled,
                     },
-                    headers
+                    headers,
+                    headerLines
                 )
             );
         }
@@ -1130,10 +1560,34 @@ public sealed class WebhookPlugin
 
             var configs = new List<WebhookConfig>(parsedItems.Count);
             var pendingSecretWrites = new List<(string Reference, string Value)>();
+            var pendingUrlWrites = new List<PendingUrlWrite>();
 
             foreach (var parsedItem in parsedItems)
             {
                 existingById.TryGetValue(parsedItem.Config.Id, out var existingConfig);
+                var url = parsedItem.Config.Url;
+                string? urlReference;
+                if (url == StoredSecretPlaceholder)
+                {
+                    if (existingConfig?.UrlSecretReference is null)
+                        return Fail(parsedItem.Config.Name, Loc.L("Settings.UrlInvalid"));
+
+                    url = existingConfig.Url;
+                    urlReference = existingConfig.UrlSecretReference;
+                }
+                else if (existingConfig is { UrlSecretReference: { } savedReference } && existingConfig.Url == url)
+                {
+                    urlReference = savedReference;
+                }
+                else
+                {
+                    // A fresh name per write, so a failed save never changes the saved URL's secret.
+                    urlReference = NewUrlSecretReference(parsedItem.Config.Id);
+                    pendingUrlWrites.Add(
+                        new PendingUrlWrite(configs.Count, urlReference, url, KeepsPlaintext: existingConfig?.Url == url)
+                    );
+                }
+
                 var references = new Dictionary<string, string>(
                     StringComparer.OrdinalIgnoreCase
                 );
@@ -1159,7 +1613,10 @@ public sealed class WebhookPlugin
                         {
                             return Fail(
                                 parsedItem.Config.Name,
-                                Loc.L("Settings.HeaderPlaceholderWithoutStoredValue", header.Key)
+                                Loc.L(
+                                    "Settings.HeaderPlaceholderWithoutStoredValue",
+                                    parsedItem.HeaderLines[header.Key]
+                                )
                             );
                         }
 
@@ -1167,10 +1624,8 @@ public sealed class WebhookPlugin
                     }
                     else
                     {
-                        reference = GetHeaderSecretReference(
-                            parsedItem.Config.Id,
-                            header.Key
-                        );
+                        // A fresh name per write, so a failed save never changes a saved header's secret.
+                        reference = NewHeaderSecretReference(parsedItem.Config.Id, header.Key);
                         pendingSecretWrites.Add((reference, header.Value));
                     }
 
@@ -1180,23 +1635,29 @@ public sealed class WebhookPlugin
                 configs.Add(
                     parsedItem.Config with
                     {
+                        Url = url,
+                        UrlSecretReference = urlReference,
                         HeaderSecretReferences = references,
                     }
                 );
             }
 
-            var newReferences = configs
-                .SelectMany(config => config.HeaderSecretReferences.Values)
-                .ToHashSet(StringComparer.Ordinal);
-            var obsoleteReferences = existing
-                .SelectMany(config => config.HeaderSecretReferences.Values)
-                .Where(reference => !newReferences.Contains(reference))
-                .Distinct(StringComparer.Ordinal)
+            var host = Host;
+            var obsoleteReferences = SecretReferences(existing)
+                .Except(SecretReferences(configs), StringComparer.Ordinal)
                 .ToList();
-
+            var storedUrlReferences = existing
+                .Select(config => config.UrlSecretReference)
+                .OfType<string>()
+                .ToHashSet(StringComparer.Ordinal);
+            // Without a host a replaced URL's secret stays behind in the encrypted store, so a
+            // disabled plugin's webhooks can still be changed or removed.
             if (
-                Host is null
-                && (pendingSecretWrites.Count > 0 || obsoleteReferences.Count > 0)
+                host is null
+                && (
+                    pendingSecretWrites.Count > 0
+                    || obsoleteReferences.Any(reference => !storedUrlReferences.Contains(reference))
+                )
             )
             {
                 throw new InvalidOperationException(
@@ -1204,27 +1665,48 @@ public sealed class WebhookPlugin
                 );
             }
 
-            foreach (var (reference, value) in pendingSecretWrites)
-                await Host!.StoreSecretAsync(reference, value);
-
-            if (Service is not null)
-                Service.ReplaceAll(configs);
-            else
-                new WebhookStore(ResolveDataDir()).Save(configs);
-
-            foreach (var reference in obsoleteReferences)
+            var staged = new List<string>();
+            try
             {
-                try
+                foreach (var (reference, value) in pendingSecretWrites)
                 {
-                    await Host!.DeleteSecretAsync(reference);
+                    await host!.StoreSecretAsync(reference, value);
+                    staged.Add(reference);
                 }
-                catch (Exception ex)
+
+                foreach (var write in pendingUrlWrites)
                 {
-                    Host!.Log(
-                        PluginLogLevel.Warning,
-                        $"Failed to delete obsolete webhook header secret: {ex.Message}"
-                    );
+                    try
+                    {
+                        if (host is null)
+                            throw new InvalidOperationException("The secret store is unavailable.");
+                        await host.StoreSecretAsync(write.Reference, write.Url);
+                        staged.Add(write.Reference);
+                    }
+                    catch (Exception ex) when ((write.KeepsPlaintext || host is null) && ex is not OperationCanceledException)
+                    {
+                        // A pre-move URL, or one saved while inactive, stays in webhooks.json until
+                        // activation moves it; an active plugin never writes a new URL in plain text.
+                        configs[write.Index] = configs[write.Index] with { UrlSecretReference = null };
+                    }
                 }
+
+                if (Service is not null)
+                    Service.ReplaceAll(configs);
+                else
+                    new WebhookStore(ResolveDataDir()).Save(configs);
+            }
+            catch
+            {
+                foreach (var reference in staged)
+                    await WebhookService.TryDeleteSecretAsync(host!, reference);
+                throw;
+            }
+
+            if (host is not null)
+            {
+                foreach (var reference in obsoleteReferences)
+                    await WebhookService.TryDeleteSecretAsync(host, reference);
             }
         }
         catch (Exception ex)
@@ -1342,7 +1824,10 @@ public sealed class WebhookPlugin
             entries.Select(entry =>
                 Loc.L(
                     entry.IsTest ? "Actions.DeliveryLogTestLine" : "Actions.DeliveryLogLine",
-                    entry.Timestamp.ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+                    entry.Timestamp.ToString(
+                        entry.Timestamp.Date == DateTime.Today ? "HH:mm:ss" : "yyyy-MM-dd HH:mm:ss",
+                        CultureInfo.InvariantCulture
+                    ),
                     entry.WebhookName,
                     DescribeOutcome(entry)
                 )
@@ -1358,13 +1843,28 @@ public sealed class WebhookPlugin
             DeliveryOutcome.TimedOut => Loc.L("Outcome.TimedOut"),
             DeliveryOutcome.ConnectionFailed => Loc.L("Outcome.ConnectionFailed"),
             DeliveryOutcome.HeaderSecretUnavailable => Loc.L("Outcome.HeaderSecretUnavailable"),
+            DeliveryOutcome.QueueFull => Loc.L("Outcome.QueueFull"),
+            DeliveryOutcome.NotDelivered => Loc.L("Outcome.NotDelivered", entry.TextCount),
             _ => Loc.L("Outcome.Failed"),
         };
 
     private sealed record ParsedWebhookItem(
         WebhookConfig Config,
-        Dictionary<string, string> HeaderValues
+        Dictionary<string, string> HeaderValues,
+        Dictionary<string, int> HeaderLines
     );
+
+    private sealed record PendingUrlWrite(int Index, string Reference, string Url, bool KeepsPlaintext);
+
+    private static IEnumerable<string> SecretReferences(IEnumerable<WebhookConfig> configs) =>
+        configs.SelectMany(config =>
+            config.UrlSecretReference is { } url
+                ? config.HeaderSecretReferences.Values.Append(url)
+                : config.HeaderSecretReferences.Values
+        );
+
+    internal static string NewUrlSecretReference(Guid webhookId) =>
+        $"webhook-url:{webhookId:N}:{Guid.NewGuid():N}";
 
     private static string? Get(PluginCollectionItem item, string key) =>
         item.Values.GetValueOrDefault(key);
@@ -1380,6 +1880,9 @@ public sealed class WebhookPlugin
 
     internal static string GetHeaderSecretReference(Guid webhookId, string headerName) =>
         $"webhook-header:{webhookId:N}:{NormalizeHeaderName(headerName)}";
+
+    internal static string NewHeaderSecretReference(Guid webhookId, string headerName) =>
+        $"{GetHeaderSecretReference(webhookId, headerName)}:{Guid.NewGuid():N}";
 
     private static string NormalizeHeaderName(string headerName) =>
         headerName.Trim().ToLowerInvariant();
@@ -1418,23 +1921,28 @@ public sealed class WebhookPlugin
 
     /// <summary>
     /// Parses multiline header text. Each non-blank line is split on the first
-    /// <c>:</c> only. Returns false with an error message when a line is malformed.
+    /// <c>:</c> only. Returns false with an error message when a line is malformed;
+    /// the message must not contain the line, which may hold a secret.
     /// </summary>
     internal static bool TryParseHeaders(
         string? text,
         out Dictionary<string, string> headers,
+        out Dictionary<string, int> headerLines,
         out string error,
         IPluginLocalization? loc = null
     )
     {
         headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        headerLines = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         error = "";
 
         if (string.IsNullOrWhiteSpace(text))
             return true;
 
+        var lineNumber = 0;
         foreach (var rawLine in text.Split('\n'))
         {
+            lineNumber++;
             var line = rawLine.Trim();
             if (line.Length == 0)
                 continue;
@@ -1442,18 +1950,19 @@ public sealed class WebhookPlugin
             var colon = line.IndexOf(':');
             if (colon < 0)
             {
-                error = loc.L("Settings.HeaderMissingSeparator", line);
+                error = loc.L("Settings.HeaderMissingSeparator", lineNumber);
                 return false;
             }
 
             var key = line[..colon].Trim();
             if (key.Length == 0)
             {
-                error = loc.L("Settings.HeaderEmptyName", line);
+                error = loc.L("Settings.HeaderEmptyName", lineNumber);
                 return false;
             }
 
             headers[key] = line[(colon + 1)..].Trim();
+            headerLines[key] = lineNumber;
         }
 
         return true;
