@@ -1540,7 +1540,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     {
         try
         {
-            var address = await ResolveA11yBusAddressAsync(LogOnce).ConfigureAwait(false);
+            var address = _busAddress ?? await ResolveA11yBusAddressAsync(LogOnce).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(address))
             {
                 LogOnce("AT-SPI event client: a11y bus address unavailable.");
@@ -1845,7 +1845,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     {
         // Standard override honored by libatspi and Qt; takes precedence over the
         // org.a11y.Bus lookup (test rigs, nested/remote sessions).
-        var overrideAddress = _busAddress ?? Environment.GetEnvironmentVariable("AT_SPI_BUS_ADDRESS");
+        var overrideAddress = Environment.GetEnvironmentVariable("AT_SPI_BUS_ADDRESS");
         if (!string.IsNullOrWhiteSpace(overrideAddress))
         {
             return overrideAddress;
