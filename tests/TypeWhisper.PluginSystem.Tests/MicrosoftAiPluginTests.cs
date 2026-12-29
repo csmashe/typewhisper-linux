@@ -25,43 +25,38 @@ public sealed class MicrosoftAiPluginTests
         Assert.Equal("transcription", manifest.RootElement.GetProperty("categories")[0].GetString());
         Assert.True(manifest.RootElement.GetProperty("requiresApiKey").GetBoolean());
         Assert.Equal(
-            [MicrosoftAiPlugin.DefaultModelId, MicrosoftAiPlugin.LegacyModelId],
+            ["MAI-Transcribe-2.5", "MAI-Transcribe-2"],
             sut.TranscriptionModels.Select(model => model.Id).ToArray());
-        Assert.Equal([60, 43], sut.TranscriptionModels.Select(model => model.LanguageCount).ToArray());
+        Assert.Equal(["MAI Transcribe 2.5", "MAI Transcribe 2"],
+            sut.TranscriptionModels.Select(model => model.DisplayName).ToArray());
+        Assert.Equal([true, false], sut.TranscriptionModels.Select(model => model.IsRecommended).ToArray());
+        Assert.Equal([65, 60], sut.TranscriptionModels.Select(model => model.LanguageCount).ToArray());
+        Assert.Equal("MAI-Transcribe-2.5", sut.SelectedModelId);
         Assert.False(sut.SupportsStreaming);
         Assert.False(sut.SupportsTranslation);
-        Assert.False(sut.SupportsLanguageHints);
-        Assert.Equal(60, sut.SupportedLanguages.Count);
+        Assert.True(sut.SupportsLanguageHints);
+        Assert.True(sut.SupportsStructuredDictionaryTerms);
+        Assert.Equal(new DictionaryTermsBudget(MaxTerms: 500, MaxTotalChars: 20_000), sut.DictionaryTermsBudget);
+        Assert.Equal(65, sut.SupportedLanguages.Count);
         Assert.Contains("de", sut.SupportedLanguages);
         Assert.Contains("yue", sut.SupportedLanguages);
+        Assert.Contains("cy", sut.SupportedLanguages);
     }
 
     [Fact]
-    public void SupportedLanguages_SwitchesWithSelectedModelAndMatchesCatalogCounts()
+    public void SupportedLanguagesAndBudget_SwitchWithSelectedModel()
     {
         using var sut = new MicrosoftAiPlugin();
-        var currentLanguages = sut.SupportedLanguages.ToArray();
-        string[] legacyLanguages =
-        [
-            "ar", "as", "bg", "bn", "ca", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "gu",
-            "hi", "hu", "id", "it", "ja", "kn", "ko", "lt", "ml", "mr", "nb", "nl", "or", "pa", "pl",
-            "pt", "ro", "ru", "sk", "sl", "sv", "ta", "te", "th", "tr", "uk", "vi", "zh",
-        ];
+        var mai25Languages = sut.SupportedLanguages.ToArray();
 
-        sut.SelectModel(MicrosoftAiPlugin.LegacyModelId);
-        Assert.Equal(legacyLanguages, sut.SupportedLanguages);
-        Assert.Equal(43, sut.SupportedLanguages.Count);
-        Assert.Equal(sut.SupportedLanguages.Count,
-            sut.TranscriptionModels.Single(model => model.Id == sut.SelectedModelId).LanguageCount);
-        Assert.Equal(
-            ["af", "az", "bs", "fa", "fil", "gl", "he", "hy", "is", "kk", "lv", "mk", "ms", "ne", "sw", "ur", "yue"],
-            currentLanguages.Except(sut.SupportedLanguages).ToArray());
+        sut.SelectModel("mai-transcribe-2");
 
-        sut.SelectModel(MicrosoftAiPlugin.DefaultModelId);
-        Assert.Equal(currentLanguages, sut.SupportedLanguages);
+        Assert.Equal("MAI-Transcribe-2", sut.SelectedModelId);
         Assert.Equal(60, sut.SupportedLanguages.Count);
-        Assert.Equal(sut.SupportedLanguages.Count,
-            sut.TranscriptionModels.Single(model => model.Id == sut.SelectedModelId).LanguageCount);
+        Assert.Equal(["cy", "hr", "jv", "my", "sr"], mai25Languages.Except(sut.SupportedLanguages).ToArray());
+        Assert.Empty(sut.SupportedLanguages.Except(mai25Languages));
+        Assert.Equal(new DictionaryTermsBudget(MaxTerms: 200, MaxTotalChars: 20_000), sut.DictionaryTermsBudget);
+        Assert.Throws<ArgumentException>(() => sut.SelectModel("MAI-Transcribe-1.5"));
     }
 
     [Theory]
@@ -96,15 +91,16 @@ public sealed class MicrosoftAiPluginTests
     [Fact]
     public void RegionalEndpointAvailability_IdentifiesUnsupportedRegions()
     {
+        var ukSouth = MicrosoftAiPlugin.NormalizeEndpoint(
+            "https://uksouth.api.cognitive.microsoft.com")!;
         var westEurope = MicrosoftAiPlugin.NormalizeEndpoint(
             "https://westeurope.api.cognitive.microsoft.com")!;
-        var northEurope = MicrosoftAiPlugin.NormalizeEndpoint(
-            "https://northeurope.api.cognitive.microsoft.com")!;
         var resource = MicrosoftAiPlugin.NormalizeEndpoint("speech-demo")!;
 
+        Assert.Equal("uksouth", MicrosoftAiPlugin.GetRegionalEndpointRegion(ukSouth));
+        Assert.Equal("uksouth", MicrosoftAiPlugin.GetUnsupportedMaiRegion(ukSouth));
         Assert.Equal("westeurope", MicrosoftAiPlugin.GetRegionalEndpointRegion(westEurope));
-        Assert.Equal("westeurope", MicrosoftAiPlugin.GetUnsupportedMaiRegion(westEurope));
-        Assert.Null(MicrosoftAiPlugin.GetUnsupportedMaiRegion(northEurope));
+        Assert.Null(MicrosoftAiPlugin.GetUnsupportedMaiRegion(westEurope));
         Assert.Null(MicrosoftAiPlugin.GetRegionalEndpointRegion(resource));
     }
 
@@ -119,23 +115,32 @@ public sealed class MicrosoftAiPluginTests
         await sut.SetApiKeyAsync(" azure-key ");
         sut.SetTranscriptStyle(MicrosoftAiTranscriptStyle.Verbatim);
         sut.SetSpeakerDiarizationEnabled(true);
-        sut.SelectModel(MicrosoftAiPlugin.LegacyModelId);
+        sut.SelectModel("MAI-Transcribe-2");
+        await sut.SetBackupApiKeyAsync(" backup-key ");
+        await sut.SetBackupEndpointAsync("https://swedencentral.api.cognitive.microsoft.com/");
 
         Assert.True(sut.IsConfigured);
         Assert.Equal("azure-key", host.Secrets["api-key"]);
+        Assert.Equal("backup-key", host.Secrets["backup-api-key"]);
         Assert.Equal(
             "https://speech-demo.cognitiveservices.azure.com",
             host.GetSetting<string>("endpoint"));
+        Assert.Equal(
+            "https://swedencentral.api.cognitive.microsoft.com",
+            host.GetSetting<string>("backupEndpoint"));
         Assert.Equal("verbatim", host.GetSetting<string>("transcriptStyle"));
-        Assert.False(host.GetSetting<bool>("speakerDiarizationEnabled"));
-        Assert.Equal(MicrosoftAiPlugin.LegacyModelId, host.GetSetting<string>("selectedModel"));
+        Assert.True(host.GetSetting<bool>("speakerDiarizationEnabled"));
+        Assert.Equal("MAI-Transcribe-2", host.GetSetting<string>("selectedModel"));
 
         using var reloaded = new MicrosoftAiPlugin();
         await reloaded.ActivateAsync(host);
         Assert.True(reloaded.IsConfigured);
-        Assert.Equal(MicrosoftAiPlugin.LegacyModelId, reloaded.SelectedModelId);
+        Assert.Equal("MAI-Transcribe-2", reloaded.SelectedModelId);
         Assert.Equal(MicrosoftAiTranscriptStyle.Verbatim, reloaded.TranscriptStyle);
-        Assert.False(reloaded.SelectedModelSupportsDiarization);
+        Assert.Equal("true", await reloaded.GetSettingValueAsync("speakerDiarizationEnabled"));
+        Assert.Equal("backup-key", await reloaded.GetSettingValueAsync("backup-api-key"));
+        Assert.Equal("https://swedencentral.api.cognitive.microsoft.com",
+            await reloaded.GetSettingValueAsync("backupEndpoint"));
 
         reloaded.SetEndpoint("");
         await reloaded.SetApiKeyAsync("");
@@ -164,7 +169,7 @@ public sealed class MicrosoftAiPluginTests
             using var definition = ReadDefinition(request);
             var root = definition.RootElement;
             AssertCurrentEnhancedMode(root, "verbatim");
-            Assert.Equal("de-DE", Assert.Single(root.GetProperty("locales").EnumerateArray()).GetString());
+            Assert.Equal("de", Assert.Single(root.GetProperty("locales").EnumerateArray()).GetString());
             Assert.True(root.GetProperty("diarization").GetProperty("enabled").GetBoolean());
             Assert.Equal(["TypeWhisper", "Azure"], root.GetProperty("phraseList").GetProperty("phrases")
                 .EnumerateArray().Select(phrase => phrase.GetString()!).ToArray());
@@ -196,55 +201,27 @@ public sealed class MicrosoftAiPluginTests
     }
 
     [Theory]
-    [InlineData("clean")]
-    [InlineData("verbatim")]
-    public async Task TranscribeAsync_UsesLegacyStyleContractAndOmitsUnsupportedDiarization(string style)
-    {
-        using var sut = new MicrosoftAiPlugin(new HttpClient(new CapturingHandler((request, body) =>
-        {
-            using var definition = ReadDefinition(request);
-            var root = definition.RootElement;
-            var enhanced = root.GetProperty("enhancedMode");
-            Assert.True(enhanced.GetProperty("enabled").GetBoolean());
-            Assert.Equal(MicrosoftAiPlugin.LegacyModelId, enhanced.GetProperty("model").GetString());
-            Assert.False(enhanced.TryGetProperty("modelOptions", out _));
-            Assert.False(enhanced.TryGetProperty("timestamps", out _));
-            if (style == "verbatim")
-                Assert.Equal("verbatim", enhanced.GetProperty("transcribeStyle").GetString());
-            else
-                Assert.False(enhanced.TryGetProperty("transcribeStyle", out _));
-            Assert.False(root.TryGetProperty("transcribeStyle", out _));
-            Assert.False(root.TryGetProperty("diarization", out _));
-            Assert.False(root.TryGetProperty("locales", out _));
-            Assert.False(root.TryGetProperty("phraseList", out _));
-            Assert.Equal("None", root.GetProperty("profanityFilterMode").GetString());
-            return JsonResponse(SuccessResponse);
-        })));
-        var host = ConfiguredHost();
-        host.SetSetting("selectedModel", MicrosoftAiPlugin.LegacyModelId);
-        host.SetSetting("transcriptStyle", style);
-        host.SetSetting("speakerDiarizationEnabled", true);
-        await sut.ActivateAsync(host);
-
-        await sut.TranscribeAsync([1], null, false, null, CancellationToken.None);
-    }
-
-    [Theory]
-    [InlineData(MicrosoftAiPlugin.LegacyModelId, "yue", null)]
-    [InlineData(MicrosoftAiPlugin.DefaultModelId, "yue", "yue")]
-    [InlineData(MicrosoftAiPlugin.LegacyModelId, "YUE_HK", null)]
-    [InlineData(MicrosoftAiPlugin.LegacyModelId, "de_DE", "de-DE")]
-    [InlineData(MicrosoftAiPlugin.LegacyModelId, "EN", "EN")]
-    [InlineData(MicrosoftAiPlugin.LegacyModelId, "auto", null)]
-    public async Task TranscribeAsync_UsesOnlySupportedLegacyLocalesAndTracesFallback(
+    [InlineData("MAI-Transcribe-2.5", "cy", "cy")]
+    [InlineData("MAI-Transcribe-2", "cy", null)]
+    [InlineData("MAI-Transcribe-2", "yue", "yue")]
+    [InlineData("MAI-Transcribe-2", "de_DE", "de")]
+    [InlineData("MAI-Transcribe-2", "EN", "en")]
+    [InlineData("MAI-Transcribe-2", "no", "nb")]
+    [InlineData("MAI-Transcribe-2", "nn-NO", "nb")]
+    [InlineData("MAI-Transcribe-2", "tl", "fil")]
+    [InlineData("MAI-Transcribe-2", "iw", "he")]
+    [InlineData("MAI-Transcribe-2", "zh-Hans", "zh")]
+    [InlineData("MAI-Transcribe-2", "zh_CN", "zh")]
+    [InlineData("MAI-Transcribe-2", "zh-HK", null)]
+    [InlineData("MAI-Transcribe-2", "zh-Hant", null)]
+    [InlineData("MAI-Transcribe-2", "xx", null)]
+    [InlineData("MAI-Transcribe-2", "auto", null)]
+    public async Task TranscribeAsync_MapsLanguagesToMaiCodesAndTracesFallback(
         string modelId, string language, string? expectedLocale)
     {
         var handler = new CapturingHandler((request, body) =>
         {
-            var form = Assert.IsType<MultipartFormDataContent>(request.Content);
-            var definition = form.Single(part =>
-                part.Headers.ContentDisposition?.Name?.Trim('"') == "definition");
-            using var json = JsonDocument.Parse(definition.ReadAsStringAsync().GetAwaiter().GetResult());
+            using var json = ReadDefinition(request);
             if (expectedLocale is null)
                 Assert.False(json.RootElement.TryGetProperty("locales", out _));
             else
@@ -271,74 +248,34 @@ public sealed class MicrosoftAiPluginTests
             Assert.Empty(fallbackLogs);
     }
 
-    [Fact]
-    public async Task MultipleLanguageHints_UseFirstHintViaSdkDefault()
+    [Theory]
+    [InlineData(new[] { "de" }, null)]
+    [InlineData(new[] { "de-DE", "de_AT" }, "de")]
+    [InlineData(new[] { "de", "en" }, null)]
+    [InlineData(new[] { "de", "xx" }, "de")]
+    [InlineData(new[] { "", " " }, null)]
+    public async Task LanguageHints_SendOneUsableHintAndOtherwiseDetect(string[] hints, string? expectedLocale)
     {
-        var handler = new CapturingHandler((request, _) =>
+        var handler = new CapturingHandler((request, body) =>
         {
             using var definition = ReadDefinition(request);
-            Assert.Equal("de", Assert.Single(definition.RootElement.GetProperty("locales").EnumerateArray()).GetString());
+            if (expectedLocale is null)
+                Assert.False(definition.RootElement.TryGetProperty("locales", out _));
+            else
+                Assert.Equal(expectedLocale,
+                    Assert.Single(definition.RootElement.GetProperty("locales").EnumerateArray()).GetString());
             return JsonResponse("""{"combinedPhrases":[{"text":"Hello"}],"phrases":[]}""");
         });
         using var client = new HttpClient(handler);
         using var sut = new MicrosoftAiPlugin(client);
         await sut.ActivateAsync(ConfiguredHost());
 
-        await ((ITranscriptionEngineRole)sut).TranscribeWithLanguageHintsAsync(
+        await sut.TranscribeWithLanguageHintsAsync(
             [1],
-            ["de", "en"],
+            hints,
             false,
             null,
             CancellationToken.None);
-    }
-
-    [Fact]
-    public async Task RefreshModelCatalog_FiltersPersistsAndMergesMaiModels()
-    {
-        var handler = new CapturingHandler((request, _) =>
-        {
-            Assert.Equal(
-                "https://speech-demo.cognitiveservices.azure.com/openai/v1/models",
-                request.RequestUri?.AbsoluteUri);
-            Assert.True(request.Headers.TryGetValues("api-key", out var keys));
-            Assert.Equal("azure-key", Assert.Single(keys));
-            return JsonResponse("""
-                {"data":[
-                  {"id":"gpt-5"},
-                  {"id":"mai-transcribe-2-preview"},
-                  {"id":"mai-transcribe-2"}
-                ]}
-                """);
-        });
-        var host = ConfiguredHost();
-        using var client = new HttpClient(handler);
-        using var sut = new MicrosoftAiPlugin(client);
-        await sut.ActivateAsync(host);
-
-        Assert.True(await sut.RefreshModelCatalogAsync());
-        Assert.Equal(
-            ["MAI-Transcribe-2", "mai-transcribe-2-preview", "MAI-Transcribe-1.5"],
-            sut.TranscriptionModels.Select(model => model.Id).ToArray());
-        Assert.Equal(
-            ["mai-transcribe-2", "mai-transcribe-2-preview"],
-            host.GetSetting<IReadOnlyList<string>>("cachedModels"));
-    }
-
-    [Fact]
-    public async Task UnavailableModelCatalog_KeepsStaticFallbacks()
-    {
-        var handler = new CapturingHandler((_, _) => new HttpResponseMessage(HttpStatusCode.NotFound)
-        {
-            Content = new StringContent("""{"error":{"message":"Not found"}}"""),
-        });
-        using var client = new HttpClient(handler);
-        using var sut = new MicrosoftAiPlugin(client);
-        await sut.ActivateAsync(ConfiguredHost());
-
-        Assert.False(await sut.RefreshModelCatalogAsync());
-        Assert.Equal(
-            [MicrosoftAiPlugin.DefaultModelId, MicrosoftAiPlugin.LegacyModelId],
-            sut.TranscriptionModels.Select(model => model.Id).ToArray());
     }
 
     [Theory]
@@ -405,15 +342,15 @@ public sealed class MicrosoftAiPluginTests
             Content = new StringContent(
                 "{\"code\":\"InvalidRequest\",\"message\":\"Enhanced mode with model is currently not supported yet.\"}"),
         });
-        var host = ConfiguredHost("https://westeurope.api.cognitive.microsoft.com");
+        var host = ConfiguredHost("https://uksouth.api.cognitive.microsoft.com");
         using var client = new HttpClient(handler);
         using var sut = new MicrosoftAiPlugin(client);
         await sut.ActivateAsync(host);
 
         var error = await Assert.ThrowsAsync<PluginRequestException>(() => sut.TranscribeAsync(
             [1], "de", false, null, CancellationToken.None));
-        Assert.Equal(host.Localization.GetString("Settings.RegionUnsupported", "westeurope",
-            "centralindia, eastus, northeurope, southeastasia, westus, westus2"), error.Message);
+        Assert.Equal(host.Localization.GetString("Settings.RegionUnsupported", "uksouth", SupportedRegions),
+            error.Message);
         Assert.DoesNotContain("azure-key", error.Message);
     }
 
@@ -464,12 +401,12 @@ public sealed class MicrosoftAiPluginTests
         await sut.SetSettingValueAsync("speakerDiarizationEnabled", "true");
         Assert.Equal("verbatim", await sut.GetSettingValueAsync("transcriptStyle"));
         Assert.Equal("true", await sut.GetSettingValueAsync("speakerDiarizationEnabled"));
-        await sut.SetSettingValueAsync("selectedModel", MicrosoftAiPlugin.LegacyModelId);
-        await sut.SetSettingValueAsync("speakerDiarizationEnabled", "true");
-        Assert.Equal("false", await sut.GetSettingValueAsync("speakerDiarizationEnabled"));
-        Assert.False(host.GetSetting<bool>("speakerDiarizationEnabled"));
+        await sut.SetSettingValueAsync("selectedModel", "MAI-Transcribe-2");
+        Assert.Equal("true", await sut.GetSettingValueAsync("speakerDiarizationEnabled"));
+        Assert.True(host.GetSetting<bool>("speakerDiarizationEnabled"));
         await sut.SetSettingValueAsync("selectedModel", "unknown");
-        Assert.Equal(MicrosoftAiPlugin.LegacyModelId, await sut.GetSettingValueAsync("selectedModel"));
+        await sut.SetSettingValueAsync("selectedModel", "MAI-Transcribe-1.5");
+        Assert.Equal("MAI-Transcribe-2", await sut.GetSettingValueAsync("selectedModel"));
         Assert.Throws<ArgumentException>(() => sut.SelectModel("unknown"));
         await sut.SetSettingValueAsync("transcriptStyle", null);
         Assert.Equal("clean", await sut.GetSettingValueAsync("transcriptStyle"));
@@ -482,40 +419,66 @@ public sealed class MicrosoftAiPluginTests
     }
 
     [Theory]
-    [InlineData("", "", true, "Settings.Removed")]
-    [InlineData("bad endpoint", "key", false, "Settings.InvalidEndpoint")]
-    [InlineData("", "key", false, "Settings.InvalidEndpoint")]
-    [InlineData("speech-demo", "", false, "Settings.ApiKeyRequired")]
-    [InlineData("https://westeurope.api.cognitive.microsoft.com", "key", false, "Settings.RegionUnsupported")]
+    [InlineData("", "", "", "", true, "Settings.Removed")]
+    [InlineData("bad endpoint", "key", "", "", false, "Settings.InvalidEndpoint")]
+    [InlineData("", "key", "", "", false, "Settings.InvalidEndpoint")]
+    [InlineData("", "", "backup-speech", "backup-key", false, "Settings.InvalidEndpoint")]
+    [InlineData("speech-demo", "", "", "", false, "Settings.ApiKeyRequired")]
+    [InlineData("https://uksouth.api.cognitive.microsoft.com", "key", "", "", false, "Settings.RegionUnsupported")]
+    [InlineData("speech-demo", "key", "bad endpoint", "backup-key", false, "Settings.InvalidBackupEndpoint")]
+    [InlineData("speech-demo", "key", "backup-speech", "", false, "Settings.BackupApiKeyRequired")]
+    [InlineData("speech-demo", "key", "https://uksouth.api.cognitive.microsoft.com", "backup-key", false, "Settings.BackupCheckFailed")]
     public async Task ValidateAsync_ValidatesConnectionBeforeNetworking(
-        string endpoint, string key, bool success, string messageKey)
+        string endpoint, string key, string backupEndpoint, string backupKey, bool success, string messageKey)
     {
         var host = new TestPluginHostServices();
         using var sut = new MicrosoftAiPlugin(new HttpClient(new FailIfCalledHandler()));
         await sut.ActivateAsync(host);
-        await sut.SetSettingValueAsync("endpoint", endpoint);
+        // Saved in definition order, as the host does: each key before its endpoint.
         await sut.SetSettingValueAsync("api-key", key);
+        await sut.SetSettingValueAsync("endpoint", endpoint);
+        await sut.SetSettingValueAsync("backup-api-key", backupKey);
+        await sut.SetSettingValueAsync("backupEndpoint", backupEndpoint);
         var result = await sut.ValidateAsync();
         Assert.NotNull(result);
         Assert.Equal(success, result.IsSuccess);
-        var expected = messageKey == "Settings.RegionUnsupported"
-            ? host.Localization.GetString(messageKey, "westeurope", "centralindia, eastus, northeurope, southeastasia, westus, westus2")
-            : host.Localization.GetString(messageKey);
+        var regionMessage = host.Localization.GetString("Settings.RegionUnsupported", "uksouth", SupportedRegions);
+        var expected = messageKey switch
+        {
+            "Settings.RegionUnsupported" => regionMessage,
+            "Settings.BackupCheckFailed" => host.Localization.GetString(messageKey, regionMessage),
+            _ => host.Localization.GetString(messageKey),
+        };
         Assert.Equal(expected, result.Message);
     }
 
     [Theory]
     [InlineData("centralindia")]
+    [InlineData("centralus")]
     [InlineData("eastus")]
     [InlineData("northeurope")]
     [InlineData("southeastasia")]
+    [InlineData("swedencentral")]
+    [InlineData("westeurope")]
     [InlineData("westus")]
     [InlineData("westus2")]
-    public async Task ValidateAsync_AcceptsSupportedMaiRegions(string region)
+    public async Task ValidateAsync_SendsSilenceToSupportedMaiRegions(string region)
     {
         var endpoint = $"https://{region}.api.cognitive.microsoft.com";
         Assert.Null(MicrosoftAiPlugin.GetUnsupportedMaiRegion(new Uri(endpoint)));
-        var handler = new CapturingHandler((_, _) => JsonResponse("""{"data":[{"id":"MAI-Transcribe-2"}]}"""));
+        var requests = new List<string>();
+        var handler = new CapturingHandler((request, body) =>
+        {
+            requests.Add(request.RequestUri!.Host);
+            using var definition = ReadDefinition(request);
+            AssertCurrentEnhancedMode(definition.RootElement, "clean");
+            Assert.False(definition.RootElement.TryGetProperty("locales", out _));
+            Assert.False(definition.RootElement.TryGetProperty("phraseList", out _));
+            var form = Assert.IsType<MultipartFormDataContent>(request.Content);
+            var audio = Assert.Single(form, part => part.Headers.ContentDisposition?.Name?.Trim('"') == "audio");
+            Assert.Equal(MicrosoftAiPlugin.Silence, audio.ReadAsByteArrayAsync().GetAwaiter().GetResult());
+            return JsonResponse("""{"durationMilliseconds":500,"combinedPhrases":[],"phrases":[]}""");
+        });
         using var sut = new MicrosoftAiPlugin(new HttpClient(handler));
         var host = ConfiguredHost(endpoint);
         await sut.ActivateAsync(host);
@@ -524,113 +487,46 @@ public sealed class MicrosoftAiPluginTests
 
         Assert.NotNull(result);
         Assert.True(result.IsSuccess);
-        Assert.Equal(host.Localization.GetString("Settings.ModelsRefreshed"), result.Message);
+        Assert.Equal(host.Localization.GetString("Settings.ConnectionVerified", "MAI Transcribe 2.5"), result.Message);
+        Assert.Equal($"{region}.api.cognitive.microsoft.com", Assert.Single(requests));
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task ValidateAsync_ReportsCatalogAvailability(bool available)
+    [InlineData(false, false, "Settings.BothConnectionsVerified")]
+    [InlineData(true, false, "primary")]
+    [InlineData(false, true, "Settings.BackupCheckFailed")]
+    public async Task ValidateAsync_ChecksTheBackupEndpointToo(bool primaryFails, bool backupFails, string outcome)
     {
-        var host = ConfiguredHost();
-        using var sut = new MicrosoftAiPlugin(new HttpClient(new CapturingHandler((_, _) =>
-            available ? JsonResponse("""{"data":[{"id":"mai-transcribe-preview"}]}""")
-                : new HttpResponseMessage(HttpStatusCode.NotFound))));
-        await sut.ActivateAsync(host);
-        var result = await sut.ValidateAsync();
-        Assert.NotNull(result);
-        Assert.True(result.IsSuccess);
-        Assert.Equal(host.Localization.GetString(available ? "Settings.ModelsRefreshed" : "Settings.ModelsUnavailable"), result.Message);
-        Assert.Contains(sut.TranscriptionModels, model => model.Id == MicrosoftAiPlugin.DefaultModelId);
-    }
-
-    [Theory]
-    [InlineData("not json")]
-    [InlineData("{}")]
-    [InlineData("{\"data\":[]}")]
-    [InlineData("{\"data\":[{\"id\":\"gpt-5\"}]}")]
-    [InlineData("{\"data\":[{\"id\":123}]}")]
-    public async Task CatalogFailure_PreservesCacheAndSelection(string response)
-    {
-        var host = ConfiguredHost();
-        host.SetSetting("cachedModels", (string[])["mai-transcribe-preview"]);
-        host.SetSetting("selectedModel", "mai-transcribe-preview");
-        using var sut = new MicrosoftAiPlugin(new HttpClient(new CapturingHandler((_, _) => JsonResponse(response))));
-        await sut.ActivateAsync(host);
-        var modelsBefore = sut.TranscriptionModels.Select(model => model.Id).ToArray();
-        var optionsBefore = sut.GetSettingDefinitions().Single(setting => setting.Key == "selectedModel").Options!.ToArray();
-        await ((IModelCatalogProvider)sut).RefreshModelCatalogAsync();
-        Assert.Equal("mai-transcribe-preview", sut.SelectedModelId);
-        Assert.Equal(["mai-transcribe-preview"], host.GetSetting<IReadOnlyList<string>>("cachedModels"));
-        Assert.Equal(0, host.NotifyCapabilitiesChangedCount);
-        Assert.Equal(modelsBefore, sut.TranscriptionModels.Select(model => model.Id).ToArray());
-        Assert.Equal(optionsBefore,
-            sut.GetSettingDefinitions().Single(setting => setting.Key == "selectedModel").Options!.ToArray());
-        Assert.Equal("mai-transcribe-preview", host.GetSetting<string>("selectedModel"));
-    }
-
-    [Theory]
-    [InlineData("api-key", "new-key", false)]
-    [InlineData("endpoint", "other-resource", false)]
-    [InlineData("api-key", "new-key", true)]
-    [InlineData("endpoint", "other-resource", true)]
-    [InlineData("api-key", " azure-key ", false)]
-    [InlineData("endpoint", "speech-demo", false)]
-    public async Task CatalogResponse_AppliesOnlyForUnchangedConnection(
-        string setting, string value, bool restoreOriginal)
-    {
-        var host = ConfiguredHost();
-        host.SetSetting("cachedModels", (string[])["mai-transcribe-preview"]);
-        host.SetSetting("selectedModel", "mai-transcribe-preview");
-        using var handler = new DelayedCatalogHandler();
+        var hosts = new List<string>();
+        var handler = new CapturingHandler((request, _) =>
+        {
+            var requestHost = request.RequestUri!.Host;
+            hosts.Add(requestHost);
+            var backup = requestHost.StartsWith("swedencentral", StringComparison.Ordinal);
+            Assert.Equal(backup ? "backup-key" : "azure-key",
+                Assert.Single(request.Headers.GetValues("Ocp-Apim-Subscription-Key")));
+            return (backup ? backupFails : primaryFails)
+                ? new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                : JsonResponse("""{"phrases":[]}""");
+        });
+        var host = ConfiguredHost(backupEndpoint: "https://swedencentral.api.cognitive.microsoft.com");
+        host.SetSetting("selectedModel", "MAI-Transcribe-2");
         using var sut = new MicrosoftAiPlugin(new HttpClient(handler));
         await sut.ActivateAsync(host);
-        var original = await sut.GetSettingValueAsync(setting);
-        var modelsBefore = sut.TranscriptionModels.Select(model => model.Id).ToArray();
-        var optionsBefore = sut.GetSettingDefinitions()[2].Options!.ToArray();
-        var refresh = sut.RefreshModelCatalogAsync();
-        await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
-        await sut.SetSettingValueAsync(setting, value);
-        if (restoreOriginal)
-            await sut.SetSettingValueAsync(setting, original);
-        var notificationsBefore = host.NotifyCapabilitiesChangedCount;
-        handler.Response.SetResult(JsonResponse("""{"data":[{"id":"mai-transcribe-new"}]}"""));
+        var result = await sut.ValidateAsync();
 
-        var unchanged = value is " azure-key " or "speech-demo";
-        Assert.Equal(unchanged, await refresh.WaitAsync(TimeSpan.FromSeconds(10)));
-        if (unchanged)
+        Assert.NotNull(result);
+        var authentication = host.Localization.GetString("Error.Authentication");
+        var (success, message, calls) = outcome switch
         {
-            Assert.Equal(["mai-transcribe-new"], host.GetSetting<IReadOnlyList<string>>("cachedModels"));
-            Assert.Equal(MicrosoftAiPlugin.DefaultModelId, sut.SelectedModelId);
-            Assert.Equal(notificationsBefore + 1, host.NotifyCapabilitiesChangedCount);
-        }
-        else
-        {
-            Assert.Equal(["mai-transcribe-preview"], host.GetSetting<IReadOnlyList<string>>("cachedModels"));
-            Assert.Equal("mai-transcribe-preview", sut.SelectedModelId);
-            Assert.Equal("mai-transcribe-preview", host.GetSetting<string>("selectedModel"));
-            Assert.Equal(modelsBefore, sut.TranscriptionModels.Select(model => model.Id).ToArray());
-            Assert.Equal(optionsBefore, sut.GetSettingDefinitions()[2].Options!.ToArray());
-            Assert.Equal(notificationsBefore, host.NotifyCapabilitiesChangedCount);
-        }
-    }
-
-    [Fact]
-    public async Task CatalogSuccess_RepairsRemovedSelectionAndUpdatesDropdown()
-    {
-        var host = ConfiguredHost();
-        host.SetSetting("cachedModels", (string[])["mai-transcribe-old"]);
-        host.SetSetting("selectedModel", "mai-transcribe-old");
-        using var sut = new MicrosoftAiPlugin(new HttpClient(new CapturingHandler((_, _) =>
-            JsonResponse("""{"data":[{"id":" mai-transcribe-new "},{"id":"MAI-TRANSCRIBE-NEW"}]}"""))));
-        await sut.ActivateAsync(host);
-        await ((IModelCatalogProvider)sut).RefreshModelCatalogAsync();
-        Assert.Equal(MicrosoftAiPlugin.DefaultModelId, sut.SelectedModelId);
-        Assert.Equal(sut.SelectedModelId, host.GetSetting<string>("selectedModel"));
-        Assert.Equal(3, sut.TranscriptionModels.Count);
-        Assert.Contains(sut.GetSettingDefinitions()[2].Options!, option => option.Value == "mai-transcribe-new");
-        Assert.DoesNotContain(sut.TranscriptionModels, model => model.Id == "mai-transcribe-old");
+            "Settings.BothConnectionsVerified" => (true, host.Localization.GetString(outcome, "MAI Transcribe 2"), 2),
+            "primary" => (false, authentication, 1),
+            _ => (false, host.Localization.GetString(outcome, authentication), 2),
+        };
+        Assert.Equal(success, result.IsSuccess);
+        Assert.Equal(message, result.Message);
+        Assert.Equal(calls, hosts.Count);
     }
 
     [Fact]
@@ -640,11 +536,17 @@ public sealed class MicrosoftAiPluginTests
         var localization = new PluginLocalization(PluginDirectory(), "de");
         sut.SetLocalization(localization);
         var definitions = sut.GetSettingDefinitions();
-        Assert.Equal(["api-key", "endpoint", "selectedModel", "transcriptStyle", "speakerDiarizationEnabled"],
+        Assert.Equal(["api-key", "endpoint", "selectedModel", "transcriptStyle", "speakerDiarizationEnabled",
+                "backup-api-key", "backupEndpoint"],
             definitions.Select(definition => definition.Key).ToArray());
         Assert.Equal([PluginSettingKind.Secret, PluginSettingKind.Text, PluginSettingKind.Dropdown,
-            PluginSettingKind.Dropdown, PluginSettingKind.Boolean], definitions.Select(definition => definition.Kind).ToArray());
+            PluginSettingKind.Dropdown, PluginSettingKind.Boolean, PluginSettingKind.Secret, PluginSettingKind.Text],
+            definitions.Select(definition => definition.Kind).ToArray());
         Assert.True(definitions[0].IsSecret);
+        Assert.True(definitions[5].IsSecret);
+        Assert.Equal(localization.GetString("Settings.BackupEndpointPlaceholder"), definitions[6].Placeholder);
+        Assert.Equal(["MAI-Transcribe-2.5", "MAI-Transcribe-2"],
+            definitions[2].Options!.Select(option => option.Value).ToArray());
         Assert.Equal(localization.GetString("Settings.ApiKey"), definitions[0].Label);
         Assert.Equal(localization.GetString("Settings.EndpointPlaceholder"), definitions[1].Placeholder);
         Assert.All(definitions, definition => Assert.False(string.IsNullOrWhiteSpace(definition.Description)));
@@ -658,7 +560,7 @@ public sealed class MicrosoftAiPluginTests
     {
         var english = JsonSerializer.Deserialize<Dictionary<string, string>>(
             File.ReadAllText(Path.Join(PluginDirectory(), "Localization", "en.json")))!;
-        foreach (var locale in (string[])["en", "de", "es", "ru"])
+        foreach (var locale in (string[])["en", "de", "es", "ja", "ru", "zh"])
         {
             var values = JsonSerializer.Deserialize<Dictionary<string, string>>(
                 File.ReadAllText(Path.Join(PluginDirectory(), "Localization", locale + ".json")))!;
@@ -675,6 +577,9 @@ public sealed class MicrosoftAiPluginTests
             Assert.Contains("{0}", values["Error.HttpFailure"]);
             Assert.Contains("{1}", values["Error.HttpFailure"]);
             Assert.Contains("{0}", values["Transcript.SpeakerLabel"]);
+            foreach (var key in (string[])["Settings.BackupCheckFailed", "Settings.ConnectionVerified",
+                         "Settings.BothConnectionsVerified"])
+                Assert.Contains("{0}", values[key]);
             if (locale == "en")
                 continue;
             foreach (var key in english.Keys.Where(key => key.StartsWith("Error.", StringComparison.Ordinal)))
@@ -706,15 +611,19 @@ public sealed class MicrosoftAiPluginTests
         await sut.TranscribeAsync([1], language, false, null, CancellationToken.None);
     }
 
-    [Fact]
-    public async Task DictionaryTerms_AreTrimmedDeduplicatedAndClipped()
+    [Theory]
+    [InlineData("MAI-Transcribe-2.5", 500)]
+    [InlineData("MAI-Transcribe-2", 200)]
+    public async Task DictionaryTerms_AreTrimmedDeduplicatedAndClippedToTheModelBudget(string modelId, int maxTerms)
     {
         string[] prompts = [" TypeWhisper, typewhisper\rAzure\n azure , ",
             string.Join(',', Enumerable.Range(0, 501).Select(index => $"term{index}")),
-            new string('a', 10_000) + "," + new string('b', 10_000) + ",overflow"];
+            new string('a', 9_999) + "," + new string('b', 9_999) + ",overflow",
+            PluginTranscriptionPrompt.Encode("Contoso", ["Washington, D.C.", "contoso", "Azure"])!];
         string[][] expected = [["TypeWhisper", "Azure"],
-            [.. Enumerable.Range(0, 500).Select(index => $"term{index}")],
-            [new string('a', 10_000), new string('b', 10_000)]];
+            [.. Enumerable.Range(0, maxTerms).Select(index => $"term{index}")],
+            [new string('a', 9_999), new string('b', 9_999)],
+            ["Contoso", "Washington, D.C.", "Azure"]];
         for (var index = 0; index < prompts.Length; index++)
         {
             var expectedTerms = expected[index];
@@ -727,12 +636,154 @@ public sealed class MicrosoftAiPluginTests
                 return JsonResponse("""{"phrases":[]}""");
             })));
             await sut.ActivateAsync(ConfiguredHost());
+            sut.SelectModel(modelId);
             await sut.TranscribeAsync([1], null, false, prompts[index], CancellationToken.None);
             Assert.NotNull(definitionJson);
             using var document = JsonDocument.Parse(await definitionJson);
             Assert.Equal(expectedTerms, document.RootElement.GetProperty("phraseList").GetProperty("phrases")
                 .EnumerateArray().Select(term => term.GetString()).ToArray());
         }
+    }
+
+    [Theory]
+    [InlineData("429")]
+    [InlineData("408")]
+    [InlineData("500")]
+    [InlineData("503")]
+    [InlineData("network")]
+    [InlineData("timeout")]
+    public async Task BackupEndpoint_TakesRequestsThePrimaryRefusesForCapacity(string failure)
+    {
+        var hosts = new List<string>();
+        var handler = new CapturingHandler((request, _) =>
+        {
+            hosts.Add(request.RequestUri!.Host);
+            if (hosts.Count == 1)
+            {
+                return failure switch
+                {
+                    "network" => throw new HttpRequestException("refused"),
+                    "timeout" => throw new OperationCanceledException(),
+                    _ => new HttpResponseMessage((HttpStatusCode)int.Parse(failure)),
+                };
+            }
+            Assert.Equal("backup-key", Assert.Single(request.Headers.GetValues("Ocp-Apim-Subscription-Key")));
+            using var definition = ReadDefinition(request);
+            Assert.Equal("Azure", Assert.Single(definition.RootElement.GetProperty("phraseList")
+                .GetProperty("phrases").EnumerateArray()).GetString());
+            return JsonResponse(SuccessResponse);
+        });
+        var host = ConfiguredHost(backupEndpoint: "backup-speech");
+        using var sut = new MicrosoftAiPlugin(new HttpClient(handler));
+        await sut.ActivateAsync(host);
+
+        var result = await sut.TranscribeAsync([1], null, false, "Azure", CancellationToken.None);
+
+        Assert.Equal("Speaker 1: Hallo Welt\nSpeaker 2: Willkommen", result.Text);
+        Assert.Equal(["speech-demo.cognitiveservices.azure.com", "backup-speech.cognitiveservices.azure.com"], hosts);
+        var warning = Assert.Single(host.Logs, log => log.Level == PluginLogLevel.Warning);
+        Assert.Contains("backup endpoint", warning.Message);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, PluginRequestFailureKind.InvalidRequest)]
+    [InlineData(HttpStatusCode.Unauthorized, PluginRequestFailureKind.Authentication)]
+    [InlineData(HttpStatusCode.RequestEntityTooLarge, PluginRequestFailureKind.RequestTooLarge)]
+    public async Task BackupEndpoint_IsNotUsedWhenThePrimaryRejectsTheRequest(
+        HttpStatusCode statusCode, PluginRequestFailureKind expectedKind)
+    {
+        var calls = 0;
+        var handler = new CapturingHandler((_, _) =>
+        {
+            calls++;
+            return new HttpResponseMessage(statusCode);
+        });
+        using var sut = new MicrosoftAiPlugin(new HttpClient(handler));
+        await sut.ActivateAsync(ConfiguredHost(backupEndpoint: "backup-speech"));
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            sut.TranscribeAsync([1], null, false, null, CancellationToken.None));
+
+        Assert.Equal(expectedKind, error.FailureKind);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task BackupEndpoint_SurfacesItsOwnFailureWhenBothRefuse()
+    {
+        var hosts = new List<string>();
+        var handler = new CapturingHandler((request, _) =>
+        {
+            hosts.Add(request.RequestUri!.Host);
+            if (hosts.Count == 1)
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            var response = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+            response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(30));
+            return response;
+        });
+        using var sut = new MicrosoftAiPlugin(new HttpClient(handler));
+        await sut.ActivateAsync(ConfiguredHost(backupEndpoint: "backup-speech"));
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            sut.TranscribeAsync([1], null, false, null, CancellationToken.None));
+
+        Assert.Equal(PluginRequestFailureKind.RateLimit, error.FailureKind);
+        Assert.Equal(TimeSpan.FromSeconds(30), error.RetryAfter);
+        Assert.Equal(2, hosts.Count);
+    }
+
+    [Fact]
+    public async Task BackupEndpoint_NeedsItsKeyAndCallerCancellationSkipsIt()
+    {
+        var calls = 0;
+        using var cancellation = new CancellationTokenSource();
+        var handler = new CapturingHandler((_, _) =>
+        {
+            calls++;
+            // ReSharper disable once AccessToDisposedClosure -- the handler runs inside the awaited request.
+            cancellation.Cancel();
+            // ReSharper disable once AccessToDisposedClosure -- the handler runs inside the awaited request.
+            throw new OperationCanceledException(cancellation.Token);
+        });
+        using var sut = new MicrosoftAiPlugin(new HttpClient(handler));
+        await sut.ActivateAsync(ConfiguredHost(backupEndpoint: "backup-speech"));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            sut.TranscribeAsync([1], null, false, null, cancellation.Token));
+        Assert.Equal(1, calls);
+
+        var noBackupKey = ConfiguredHost(backupEndpoint: "backup-speech");
+        noBackupKey.Secrets.Remove("backup-api-key");
+        var withoutKeyCalls = 0;
+        using var withoutKey = new MicrosoftAiPlugin(new HttpClient(new CapturingHandler((_, _) =>
+        {
+            withoutKeyCalls++;
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        })));
+        await withoutKey.ActivateAsync(noBackupKey);
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            withoutKey.TranscribeAsync([1], null, false, null, CancellationToken.None));
+        Assert.Equal(PluginRequestFailureKind.ServerError, error.FailureKind);
+        Assert.Equal(1, withoutKeyCalls);
+    }
+
+    [Fact]
+    public async Task EmptyingTheBackupEndpoint_DeletesItsKey()
+    {
+        var host = ConfiguredHost(backupEndpoint: "backup-speech");
+        using var sut = new MicrosoftAiPlugin();
+        await sut.ActivateAsync(host);
+        Assert.Equal("backup-key", await sut.GetSettingValueAsync("backup-api-key"));
+
+        // The host resubmits the loaded key before the emptied endpoint.
+        await sut.SetSettingValueAsync("backup-api-key", "backup-key");
+        await sut.SetSettingValueAsync("backupEndpoint", " ");
+
+        Assert.Equal("", host.GetSetting<string>("backupEndpoint"));
+        Assert.False(host.Secrets.ContainsKey("backup-api-key"));
+        Assert.Null(await sut.GetSettingValueAsync("backup-api-key"));
+        Assert.Equal("azure-key", host.Secrets["api-key"]);
+        Assert.True(sut.IsConfigured);
     }
 
     [Fact]
@@ -836,79 +887,24 @@ public sealed class MicrosoftAiPluginTests
     }
 
     [Theory]
-    [InlineData("http")]
-    [InlineData("transport")]
-    [InlineData("timeout")]
-    public async Task CatalogRequestFailure_PreservesCacheSelectionModelsAndDropdown(string failure)
+    [InlineData("MAI-Transcribe-1.5")]
+    [InlineData("unknown")]
+    [InlineData("mai-transcribe-2-preview")]
+    public async Task Activation_MovesRetiredAndUnknownModelsToMai25AndKeepsDiarization(string storedModel)
     {
         var host = ConfiguredHost();
-        host.SetSetting("cachedModels", (string[])["mai-transcribe-preview"]);
-        host.SetSetting("selectedModel", "mai-transcribe-preview");
-        using var sut = new MicrosoftAiPlugin(new HttpClient(new CapturingHandler((_, _) =>
-        {
-            return failure switch
-            {
-                "http" => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable),
-                "transport" => throw new HttpRequestException(),
-                _ => throw new OperationCanceledException(),
-            };
-        })));
-        await sut.ActivateAsync(host);
-        var modelsBefore = sut.TranscriptionModels.Select(model => model.Id).ToArray();
-        var optionsBefore = sut.GetSettingDefinitions().Single(setting => setting.Key == "selectedModel").Options!.ToArray();
-        using var caller = new CancellationTokenSource();
-        Assert.False(await sut.RefreshModelCatalogAsync(caller.Token));
-        Assert.False(caller.IsCancellationRequested);
-        Assert.Equal("mai-transcribe-preview", sut.SelectedModelId);
-        Assert.Equal(["mai-transcribe-preview"], host.GetSetting<IReadOnlyList<string>>("cachedModels"));
-        Assert.Equal(modelsBefore, sut.TranscriptionModels.Select(model => model.Id).ToArray());
-        Assert.Equal(optionsBefore,
-            sut.GetSettingDefinitions().Single(setting => setting.Key == "selectedModel").Options!.ToArray());
-        Assert.Equal("mai-transcribe-preview", host.GetSetting<string>("selectedModel"));
-    }
-
-    [Fact]
-    public async Task CatalogCallerCancellation_PropagatesWithoutChangingCache()
-    {
-        using var cancellation = new CancellationTokenSource();
-        var host = ConfiguredHost();
-        host.SetSetting("cachedModels", (string[])["mai-transcribe-preview"]);
-        host.SetSetting("selectedModel", "mai-transcribe-preview");
-        using var sut = new MicrosoftAiPlugin(new HttpClient(new CapturingHandler((_, _) =>
-        {
-            // ReSharper disable once AccessToDisposedClosure -- the handler completes during the awaited request before the cancellation source is disposed.
-            cancellation.Cancel();
-            // ReSharper disable once AccessToDisposedClosure -- the handler completes during the awaited request before the cancellation source is disposed.
-            throw new OperationCanceledException(cancellation.Token);
-        })));
-        await sut.ActivateAsync(host);
-        var modelsBefore = sut.TranscriptionModels.Select(model => model.Id).ToArray();
-        var optionsBefore = sut.GetSettingDefinitions().Single(setting => setting.Key == "selectedModel").Options!.ToArray();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            ((IModelCatalogProvider)sut).RefreshModelCatalogAsync(cancellation.Token));
-        Assert.Equal("mai-transcribe-preview", sut.SelectedModelId);
-        Assert.Equal(["mai-transcribe-preview"], host.GetSetting<IReadOnlyList<string>>("cachedModels"));
-        Assert.Equal(modelsBefore, sut.TranscriptionModels.Select(model => model.Id).ToArray());
-        Assert.Equal(optionsBefore,
-            sut.GetSettingDefinitions().Single(setting => setting.Key == "selectedModel").Options!.ToArray());
-        Assert.Equal("mai-transcribe-preview", host.GetSetting<string>("selectedModel"));
-    }
-
-    [Fact]
-    public async Task Activation_RepairsUnknownModelAndClampsPersistedLegacyDiarization()
-    {
-        var host = ConfiguredHost();
-        host.SetSetting("selectedModel", "unknown");
+        host.SetSetting("selectedModel", storedModel);
+        host.SetSetting("speakerDiarizationEnabled", true);
         using var sut = new MicrosoftAiPlugin();
         await sut.ActivateAsync(host);
-        Assert.Equal(MicrosoftAiPlugin.DefaultModelId, sut.SelectedModelId);
+        Assert.Equal("MAI-Transcribe-2.5", sut.SelectedModelId);
         Assert.Equal(sut.SelectedModelId, host.GetSetting<string>("selectedModel"));
-        host.SetSetting("selectedModel", MicrosoftAiPlugin.LegacyModelId);
-        host.SetSetting("speakerDiarizationEnabled", true);
+        Assert.Equal("true", await sut.GetSettingValueAsync("speakerDiarizationEnabled"));
+
+        host.SetSetting("selectedModel", "mai-transcribe-2");
         using var reloaded = new MicrosoftAiPlugin();
         await reloaded.ActivateAsync(host);
-        Assert.Equal("false", await reloaded.GetSettingValueAsync("speakerDiarizationEnabled"));
-        Assert.False(host.GetSetting<bool>("speakerDiarizationEnabled"));
+        Assert.Equal("MAI-Transcribe-2", reloaded.SelectedModelId);
     }
 
     private static JsonDocument ReadDefinition(HttpRequestMessage request)
@@ -922,7 +918,7 @@ public sealed class MicrosoftAiPluginTests
     {
         var enhanced = root.GetProperty("enhancedMode");
         Assert.True(enhanced.GetProperty("enabled").GetBoolean());
-        Assert.Equal(MicrosoftAiPlugin.DefaultModelId, enhanced.GetProperty("model").GetString());
+        Assert.Equal("MAI-Transcribe-2.5", enhanced.GetProperty("model").GetString());
         var options = enhanced.GetProperty("modelOptions");
         Assert.Equal("segment", options.GetProperty("timestamps").GetString());
         Assert.Equal(style, options.GetProperty("transcribeStyle").GetString());
@@ -946,14 +942,22 @@ public sealed class MicrosoftAiPluginTests
         }
         """;
 
+    private const string SupportedRegions =
+        "centralindia, centralus, eastus, northeurope, southeastasia, swedencentral, westeurope, westus, westus2";
+
     private static TestPluginHostServices ConfiguredHost(
-        string endpoint = "https://speech-demo.cognitiveservices.azure.com")
+        string endpoint = "https://speech-demo.cognitiveservices.azure.com",
+        string? backupEndpoint = null)
     {
         var host = new TestPluginHostServices
         {
             Secrets = { ["api-key"] = "azure-key" },
         };
         host.SetSetting("endpoint", endpoint);
+        if (backupEndpoint is null)
+            return host;
+        host.Secrets["backup-api-key"] = "backup-key";
+        host.SetSetting("backupEndpoint", backupEndpoint);
         return host;
     }
 
@@ -993,20 +997,6 @@ public sealed class MicrosoftAiPluginTests
                 ? ""
                 : await request.Content.ReadAsStringAsync(cancellationToken);
             return responder(request, body);
-        }
-    }
-
-    private sealed class DelayedCatalogHandler : HttpMessageHandler
-    {
-        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public TaskCompletionSource<HttpResponseMessage> Response { get; } =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Started.SetResult();
-            return Response.Task.WaitAsync(cancellationToken);
         }
     }
 

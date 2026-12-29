@@ -105,7 +105,12 @@ internal sealed class SherpaDecodeCoordinator
         // Do not publish a completed aggregate after cancellation raced the final
         // chunk's parsing/stitching work.
         ct.ThrowIfCancellationRequested();
-        return result;
+        // After stitching: of two copies of a word, the seams keep the one with a marker.
+        return result with
+        {
+            Text = UnknownTokens.Remove(result.Text),
+            TokenTimings = UnknownTokens.Remove(result.TokenTimings),
+        };
     }
 
     internal static IReadOnlyList<SherpaChunkWindow> PlanChunks(
@@ -410,8 +415,8 @@ internal sealed class SherpaDecodeCoordinator
             return null;
         if (
             !string.Equals(
-                CollapseWhitespace(string.Concat(decoded.Tokens).Replace('▁', ' ')),
-                CollapseWhitespace(text),
+                NormalizeSpelling(string.Concat(decoded.Tokens).Replace('▁', ' ')),
+                NormalizeSpelling(text),
                 StringComparison.Ordinal
             )
         )
@@ -455,7 +460,18 @@ internal sealed class SherpaDecodeCoordinator
             );
         }
 
-        return groups.Select(group => new TimedWord(group)).Where(word => word.Text.Length > 0).ToList();
+        var words = groups.Select(group => new TimedWord(group)).Where(word => word.Text.Length > 0).ToList();
+        var spelling = string.Join(' ', SplitTokens(text));
+        var position = 0;
+        foreach (var word in words)
+        {
+            var spaced = position < spelling.Length && spelling[position] == ' ';
+            word.AttachedInText =
+                position > 0 && !spaced && word.Text.StartsWith("<unk>", StringComparison.Ordinal);
+            position += word.Text.Length + (spaced ? 1 : 0);
+        }
+
+        return words;
     }
 
     // Replaces the earlier chunk's words in the shared audio with one reading of it.
@@ -532,17 +548,19 @@ internal sealed class SherpaDecodeCoordinator
             region.AddRange(a.Take(anchor.A));
             region.AddRange(b.Skip(anchor.B));
 
-            // Either copy of a pair is the same word; a copy cut off at its chunk's edge
-            // gives way to the complete one for its timings.
+            // Both copies of a pair are the same word. Keep the one with an unknown marker, as the
+            // other is missing a character; otherwise the one not cut off at its chunk's edge.
             foreach (var (i, j) in pairs)
             {
                 var clippedA = !a[i].EndKnown || a[i].AcousticEnd >= earlierEnd - EdgeFrameSeconds;
                 var clippedB = b[j].Start < sharedStart + EdgeFrameSeconds;
-                if (clippedA == clippedB)
+                var markedA = HasMarker(a[i].Text);
+                var markedB = HasMarker(b[j].Text);
+                if (markedA == markedB && clippedA == clippedB)
                     continue;
                 var kept = i < anchor.A ? a[i] : b[j];
-                var complete = clippedA ? b[j] : a[i];
-                region[region.IndexOf(kept)] = complete;
+                var preferB = markedA == markedB ? clippedA : markedB;
+                region[region.IndexOf(kept)] = preferB ? b[j] : a[i];
             }
         }
 
@@ -634,11 +652,11 @@ internal sealed class SherpaDecodeCoordinator
         // The next chunk may restate only part of the tail, or only owned words; seam on
         // the longest tail prefix it overlaps rather than duplicating.
         var tailLength = tail.Length;
-        while (tailLength > 0 && CountTokenOverlap(JoinWords([.. owned, .. tail[..tailLength]]), next) == 0)
+        while (tailLength > 0 && CountTokenOverlap(SpellAsText([.. owned, .. tail[..tailLength]]), next) == 0)
             tailLength--;
-        if (CountTokenOverlap(JoinWords([.. owned, .. tail[..tailLength]]), next) == 0)
+        if (CountTokenOverlap(SpellAsText([.. owned, .. tail[..tailLength]]), next) == 0)
             tailLength = tail.Length;
-        return JoinWords([.. owned, .. tail[..tailLength]]);
+        return SpellAsText([.. owned, .. tail[..tailLength]]);
     }
 
     // Each chunk's own timings are ordered, but the two chunks' clocks drift, so a word
@@ -683,7 +701,13 @@ internal sealed class SherpaDecodeCoordinator
     private static string JoinWords(List<TimedWord> words) =>
         string.Join(' ', words.Select(word => word.Text));
 
-    private static string CollapseWhitespace(string text) => string.Join(' ', SplitTokens(text));
+    // Spaces timed words as their chunks' texts did, so they match a chunk that has only text.
+    private static string SpellAsText(List<TimedWord> words) =>
+        string.Concat(words.Select(word => word.AttachedInText ? word.Text : " " + word.Text)).Trim();
+
+    // sherpa's text drops the space before a separate unknown-token marker; its tokens keep it.
+    private static string NormalizeSpelling(string text) =>
+        string.Join(' ', SplitTokens(text)).Replace(" <unk>", "<unk>", StringComparison.Ordinal);
 
     // Untimed fallback: drop the longest run (up to the shared audio's capacity) that
     // ends the accumulated text and begins the next chunk, ignoring case and edge
@@ -695,14 +719,23 @@ internal sealed class SherpaDecodeCoordinator
         if (string.IsNullOrWhiteSpace(next))
             return accumulated.Trim();
 
-        return string.Join(
-            ' ',
-            SplitTokens(accumulated).Concat(SplitTokens(next).Skip(CountTokenOverlap(accumulated, next)))
-        );
+        var kept = SplitTokens(accumulated);
+        var nextTokens = SplitTokens(next);
+        var overlap = CountTokenOverlap(accumulated, next, ignoreMarkers: true);
+        for (var i = 0; i < overlap; i++)
+        {
+            if (!HasMarker(kept[^(overlap - i)]) && HasMarker(nextTokens[i]))
+                kept[^(overlap - i)] = nextTokens[i];
+        }
+
+        return string.Join(' ', kept.Concat(nextTokens.Skip(overlap)));
     }
 
-    private static int CountTokenOverlap(string accumulated, string next)
+    // Choosing which tail to keep needs exact matches: "Johnson" must not match a restated
+    // "Johnson<unk>" that comes before it.
+    private static int CountTokenOverlap(string accumulated, string next, bool ignoreMarkers = false)
     {
+        Func<string, string> key = ignoreMarkers ? WordKey : MarkedWordKey;
         var accumulatedTokens = SplitTokens(accumulated);
         var nextTokens = SplitTokens(next);
         var maximumOverlap = Math.Min(
@@ -717,8 +750,8 @@ internal sealed class SherpaDecodeCoordinator
                 // ReSharper disable once InvertIf -- already the inverted mismatch guard; inverting again would re-nest the loop body.
                 if (
                     !string.Equals(
-                        WordKey(accumulatedTokens[accumulatedTokens.Length - length + i]),
-                        WordKey(nextTokens[i]),
+                        key(accumulatedTokens[accumulatedTokens.Length - length + i]),
+                        key(nextTokens[i]),
                         StringComparison.Ordinal
                     )
                 )
@@ -739,8 +772,18 @@ internal sealed class SherpaDecodeCoordinator
     private static string[] SplitTokens(string text) =>
         text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
 
-    private static string WordKey(string word) =>
+    // One chunk may miss a character the other wrote as an unknown marker. A word that is
+    // only a marker keeps it, so its key is not empty.
+    private static string WordKey(string word)
+    {
+        var unmarked = MarkedWordKey(word.Replace(UnknownTokens.Marker, string.Empty, StringComparison.Ordinal));
+        return unmarked.Length > 0 ? unmarked : MarkedWordKey(word);
+    }
+
+    private static string MarkedWordKey(string word) =>
         word.Trim().Trim(s_punctuationToTrim).Replace('’', '\'').ToUpperInvariant();
+
+    private static bool HasMarker(string word) => word.Contains(UnknownTokens.Marker, StringComparison.Ordinal);
 
     private static readonly char[] s_punctuationToTrim =
         ['.', ',', '!', '?', ';', ':', '"', '\'', '“', '”', '‘', '’', '¿', '¡', '…', '(', ')'];
@@ -758,6 +801,8 @@ internal sealed class SherpaDecodeCoordinator
         internal string Text { get; } =
             string.Concat(tokens.Select(token => token.Timing.Text)).Replace('▁', ' ').Trim();
         internal string Key => WordKey(Text);
+        // An unknown-token marker the chunk's text wrote without a space before it.
+        internal bool AttachedInText { get; set; }
     }
 
     private static SherpaDecodeResult ParseCanaryResult(string rawText)

@@ -364,6 +364,29 @@ public sealed class RecordingNotificationServiceTests
     }
 
     [Fact]
+    public async Task Disabled_service_shows_only_the_lost_microphone_warning()
+    {
+        var source = new FakeOverlayStateSource();
+        var runner = new FakeProcessRunner { Default = new ProcessRunResult(true, false, 0, "(uint32 7,)", "") };
+        var service = new RecordingNotificationService(
+            source,
+            CreateSettings(AppSettings.Default).Object,
+            runner,
+            false
+        );
+        service.Initialize();
+
+        source.Raise(new DictationOverlayState { IsRecording = true, MicrophoneWarning = "Microphone lost" });
+        await service.WaitForIdleAsync().WaitAsync(s_testGuard);
+        source.Raise(new DictationOverlayState { IsOverlayVisible = true, StatusText = "Processing" });
+        await service.WaitForIdleAsync().WaitAsync(s_testGuard);
+
+        Assert.Equal(2, runner.Invocations.Count);
+        Assert.Contains("Microphone lost", runner.Invocations[0].Args);
+        Assert.True(IsClose(runner.Invocations[1]));
+    }
+
+    [Fact]
     public async Task Enabled_dispose_closes_owned_notification_and_ignores_later_states()
     {
         var (source, runner, service) = CreateSut(AppSettings.Default);

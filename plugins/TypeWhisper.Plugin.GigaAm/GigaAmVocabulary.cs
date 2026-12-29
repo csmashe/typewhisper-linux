@@ -76,6 +76,10 @@ internal sealed partial class GigaAmVocabulary
         return NormalizeSpacing(joined.Replace(WordStart, ' ').ToString());
     }
 
+    /// <summary>The piece's characters without the word marker.</summary>
+    public string Piece(int token) =>
+        _pieces.GetValueOrDefault(token, "").Replace(WordStart.ToString(), "");
+
     /// <summary>Collapses runs of spaces and removes spaces before closing and after opening punctuation.</summary>
     private static string NormalizeSpacing(string text)
     {

@@ -3,6 +3,7 @@
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services.Diagnostics;
@@ -10,6 +11,7 @@ using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.Services.Telemetry;
+using TypeWhisper.Linux.Views;
 using TypeWhisper.PluginSDK;
 
 namespace TypeWhisper.Linux.ViewModels.Sections;
@@ -17,6 +19,7 @@ namespace TypeWhisper.Linux.ViewModels.Sections;
 public partial class AdvancedSectionViewModel : ObservableObject
 {
     private readonly LocalDiagnosticLogService? _diagnosticLog;
+    private readonly IHistoryService _history;
     private readonly PluginManager _pluginManager;
     private readonly Action<Action> _post;
     private readonly ISettingsService _settings;
@@ -76,12 +79,14 @@ public partial class AdvancedSectionViewModel : ObservableObject
         ISettingsService settings,
         SpeechFeedbackService speechFeedback,
         PluginManager pluginManager,
+        IHistoryService history,
         LocalDiagnosticLogService diagnosticLog
     )
         : this(
             settings,
             speechFeedback,
             pluginManager,
+            history,
             action => Dispatcher.UIThread.Post(action),
             diagnosticLog
         )
@@ -92,6 +97,7 @@ public partial class AdvancedSectionViewModel : ObservableObject
         ISettingsService settings,
         SpeechFeedbackService speechFeedback,
         PluginManager pluginManager,
+        IHistoryService history,
         Action<Action> post,
         LocalDiagnosticLogService? diagnosticLog = null
     )
@@ -100,6 +106,7 @@ public partial class AdvancedSectionViewModel : ObservableObject
         _diagnosticLog = diagnosticLog;
         _speechFeedback = speechFeedback;
         _pluginManager = pluginManager;
+        _history = history;
         _post = post;
         RefreshSpokenFeedbackProviders();
         Refresh(settings.Current);
@@ -514,12 +521,75 @@ public partial class AdvancedSectionViewModel : ObservableObject
             return;
         }
 
+        var deleted = CountEntriesDeletedBy(value);
+        if (deleted == 0)
+        {
+            SaveHistoryRetention(value);
+            return;
+        }
+
+        _ = ConfirmHistoryRetentionAsync(value, deleted);
+    }
+
+    /// <summary>How many entries <see cref="HistoryRetentionCoordinator" /> would delete, now or when the app closes.</summary>
+    private int CountEntriesDeletedBy(HistoryRetentionOption option)
+    {
+        if (option.Mode == HistoryRetentionMode.UntilAppCloses)
+        {
+            return _history.Records.Count;
+        }
+
+        if (option.Minutes is not { } minutes)
+        {
+            return 0;
+        }
+
+        var cutoff = DateTime.UtcNow - TimeSpan.FromMinutes(minutes);
+        return _history.Records.Count(record => record.CreatedAt < cutoff);
+    }
+
+    private async Task ConfirmHistoryRetentionAsync(HistoryRetentionOption option, int deleted)
+    {
+        try
+        {
+            var dialog = new MessageDialogWindow();
+            var confirmed = option.Mode == HistoryRetentionMode.UntilAppCloses
+                ? await dialog.ShowConfirmationAsync(
+                    Loc.Instance["Advanced.RetentionCloseTitle"],
+                    Loc.Instance.GetString("Advanced.RetentionCloseMessage", deleted)
+                )
+                : await dialog.ShowConfirmationAsync(
+                    Loc.Instance["Advanced.RetentionDeleteTitle"],
+                    Loc.Instance.GetString("Advanced.RetentionDeleteMessage", option.DisplayName, deleted),
+                    Loc.Instance["Common.Delete"]
+                );
+            if (confirmed)
+            {
+                SaveHistoryRetention(option);
+            }
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[AdvancedSection] Changing history retention failed: {ex.Message}");
+        }
+
+        // After a cancel or a failure the drop-down still shows the rejected choice.
+        RunProgrammaticRefresh(() =>
+            SelectedHistoryRetention = MatchRetention(
+                _settings.Current.HistoryRetentionMode,
+                _settings.Current.HistoryRetentionMinutes
+            )
+        );
+    }
+
+    private void SaveHistoryRetention(HistoryRetentionOption option)
+    {
         _settings.Update(current =>
             current with
             {
-                HistoryRetentionMode = value.Mode,
+                HistoryRetentionMode = option.Mode,
                 HistoryRetentionMinutes =
-                value.Minutes ?? current.HistoryRetentionMinutes,
+                option.Minutes ?? current.HistoryRetentionMinutes,
             }
         );
     }

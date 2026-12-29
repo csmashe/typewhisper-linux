@@ -66,7 +66,8 @@ public sealed partial class DictationOrchestrator
         string engineProviderId,
         string? engineModelId,
         List<(string Name, TimeSpan Elapsed)>? stepTimings = null,
-        bool recordUsage = true
+        bool recordUsage = true,
+        List<Action>? usageOnDelivery = null
     )
     {
         var pipelineContext = new PostProcessingContext
@@ -91,6 +92,8 @@ public sealed partial class DictationOrchestrator
 
         var translationTarget =
             context.Profile?.TranslationTarget ?? _settings.Current.TranslationTargetLanguage;
+        // With usageOnDelivery the counts wait there until the text can no longer be cancelled.
+        var recordUsageNow = recordUsage && usageOnDelivery is null;
         var cleanupLevel = ResolveCleanupLevel(context, promptAction);
         var referenceContext = BuildReferenceContext(context);
 
@@ -106,7 +109,11 @@ public sealed partial class DictationOrchestrator
         {
             DictionaryCorrector = SelectFinalDictionaryCorrector(
                 usedPreviewFallback,
-                recordUsage ? _dictionary.ApplyCorrections : _dictionary.PreviewCorrections
+                recordUsageNow ? _dictionary.ApplyCorrections : text =>
+                {
+                    usageOnDelivery?.Add(() => _dictionary.ApplyCorrections(text));
+                    return _dictionary.PreviewCorrections(text);
+                }
             ),
             VocabularyBooster = !skipVocabularyBooster && _settings.Current.VocabularyBoostingEnabled
                 ? _vocabularyBoosting.Apply
@@ -123,7 +130,10 @@ public sealed partial class DictationOrchestrator
                         }, token, referenceContext, context.ReferenceContextUse.MarkSent,
                         context.CleanupFallback.Mark),
             SnippetExpander = text =>
-                _snippets.ApplySnippets(text, profileId: context.Profile?.Id, recordUsage: recordUsage),
+            {
+                usageOnDelivery?.Add(() => _snippets.ApplySnippets(text, profileId: context.Profile?.Id));
+                return _snippets.ApplySnippets(text, profileId: context.Profile?.Id, recordUsage: recordUsageNow);
+            },
             LlmHandler = promptAction is not null
                 ? (text, token) => RunPromptActionAsync(context, promptAction, text, token)
                 : null,
@@ -207,29 +217,100 @@ public sealed partial class DictationOrchestrator
         };
     }
 
-    private void AddFailedHistoryRecord(
+    // False only when the entry should have been saved and was not.
+    private bool AddFailedHistoryRecord(
         RecordingContext context, string? wavPath, double duration, string rawText,
         TranscriptionRecordStatus status, string message, string engine, string? model,
         string? prompt = null)
     {
         if (!_settings.Current.SaveToHistoryEnabled)
-            return;
+            return true;
 
         try
         {
-            _history.AddRecord(BuildHistoryRecord(context, Guid.NewGuid().ToString(),
+            return TrySaveHistoryRecord(BuildHistoryRecord(context, Guid.NewGuid().ToString(),
                 context.RecordingStart == default ? DateTime.UtcNow : context.RecordingStart,
                 rawText, rawText, duration, null, wavPath, engine, model) with
             {
                 Status = status,
                 FailureMessage = FailureMessageSanitizer.Sanitize(message, rawText, prompt,
                     context.StreamingFinalText, context.RecoveredPartialPreview),
-            });
+            }, wavPath);
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"[Dictation] Failed to save recovery record: {ex.GetType().Name}");
+            return false;
         }
+    }
+
+    private IDisposable? KeepPendingEntry(RecordingContext context, string wavPath, double duration)
+    {
+        try
+        {
+            var settings = _settings.Current;
+            var modelId = context.Profile?.TranscriptionModelOverride ?? settings.SelectedModelId;
+            return SessionAudioFileService.TryKeepPendingEntry(
+                wavPath,
+                BuildHistoryRecord(context, Guid.NewGuid().ToString(),
+                    context.RecordingStart == default ? DateTime.UtcNow : context.RecordingStart,
+                    "", "", duration, null, wavPath,
+                    _models.GetTranscriptionPlugin(modelId)?.ProviderId ?? "unknown", modelId) with
+                {
+                    Status = TranscriptionRecordStatus.TranscriptionFailed,
+                    FailureMessage = Loc.Instance["History.Interrupted"],
+                },
+                settings
+            );
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[Dictation] Failed to keep a pending entry: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    /// <summary>Saves an entry, or logs the failure and keeps the recording for the user.</summary>
+    private bool TrySaveHistoryRecord(TranscriptionRecord record, string? wavPath)
+    {
+        try
+        {
+            _history.AddRecord(record);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[Dictation] Failed to save history record: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}");
+            // The write can land and still report a failure.
+            if (_history.Records.Any(existing => existing.Id == record.Id))
+            {
+                return true;
+            }
+
+            var recording = wavPath is null ? ""
+                : SessionAudioFileService.KeepUnsavedCapture(wavPath) ? $" Its recording was kept as '{wavPath}'."
+                : $" Its recording '{wavPath}' could not be protected and may be deleted when TypeWhisper closes or starts.";
+            _errorLog.AddEntry(
+                $"A dictation could not be saved to History ({ex.GetType().Name}).{recording}",
+                ErrorCategory.Recording
+            );
+            return false;
+        }
+    }
+
+    // Added to the result already on screen, which can tell the user where the text went.
+    private void ShowHistorySaveFailure(RecordingContext context)
+    {
+        if (!IsContextStillOwningOverlay(context))
+            return;
+
+        var message = Loc.Instance["Overlay.HistorySaveFailed"];
+        SetOverlayState(
+            context,
+            state => state is { ShowFeedback: true, FeedbackText.Length: > 0 }
+                ? state with { FeedbackText = $"{state.FeedbackText} {message}", FeedbackIsError = true }
+                : FeedbackState(state, message, isError: true)
+        );
     }
 
     private static readonly TimeSpan s_recoveryDrainBudget = TimeSpan.FromSeconds(5);
@@ -285,7 +366,7 @@ public sealed partial class DictationOrchestrator
 
         try
         {
-            _hotkey.IsCancelShortcutEnabled = true;
+            _cancellation.SetRetryRunning(true);
             var record = _history.Records.FirstOrDefault(candidate => candidate.Id == recordId);
             var path = _sessionAudioFiles.GetAudioPath(record?.AudioFileName);
             if (record is null || path is null)
@@ -330,14 +411,18 @@ public sealed partial class DictationOrchestrator
                     record = record with { EngineUsed = plugin.ProviderId, ModelUsed = plugin.SelectedModelId };
                     supportsTranslation = plugin.SupportsTranslation;
                     (selection, languageHints) = plugin.ResolveEffectiveLanguage(selection, languageHints);
-                    result = await plugin.TranscribeAsync(
-                        wav,
-                        selection,
-                        languageHints,
-                        translate,
-                        TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
-                        ct
-                    );
+                    // The saved audio of a failed dictation is transcribed as the dictation it was.
+                    using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
+                    {
+                        result = await plugin.TranscribeAsync(
+                            wav,
+                            selection,
+                            languageHints,
+                            translate,
+                            TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
+                            ct
+                        );
+                    }
                     transcriptionSeconds = Stopwatch.GetElapsedTime(transcriptionStarted).TotalSeconds;
                 }
                 rawText = SelectRawTextWithPreviewFallback(result.Text, "", out _);
@@ -437,7 +522,7 @@ public sealed partial class DictationOrchestrator
         {
             lock (_recoveryLock)
             {
-                _hotkey.IsCancelShortcutEnabled = false;
+                _cancellation.SetRetryRunning(false);
                 _recoveryCts = null;
                 _recoveryCompletion = null;
                 recoveryCts.Dispose();

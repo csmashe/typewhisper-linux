@@ -23,7 +23,10 @@ public sealed class ElevenLabsPlugin
         IPluginSettingsProvider,
         IPluginLocalizationAware
 {
-    internal const string DefaultModelId = "scribe_v2";
+    internal const string ScribeV3ModelId = "scribe_v3";
+    internal const string ScribeV2ModelId = "scribe_v2";
+    // Scribe v3 costs the same as Scribe v2 and makes fewer errors.
+    internal const string DefaultModelId = ScribeV3ModelId;
     internal const string MedicalModelId = "scribe_v2_medical";
     private const string BaseUrl = "https://api.elevenlabs.io";
     private const string ApiKeySecretName = "api-key";
@@ -37,6 +40,7 @@ public sealed class ElevenLabsPlugin
     internal const int DefaultSpeakerCount = 1;
     // Off by default (keyterms cost 20% more): dictionary terms then reach ElevenLabs only as HTTP API comma prompts.
     internal const string UseDictionaryTermsSettingName = "useDictionaryTerms";
+    internal const string MultilangModeSettingName = "multilangMode";
 
     private static readonly SearchValues<char> s_invalidKeytermCharacters = SearchValues.Create("<>{}[]\\");
 
@@ -45,7 +49,8 @@ public sealed class ElevenLabsPlugin
 
     private static readonly IReadOnlyList<ElevenLabsModelEntry> s_modelEntries =
     [
-        new(DefaultModelId, "Scribe v2", "scribe_v2", "scribe_v2_realtime"),
+        new(ScribeV3ModelId, "Scribe v3", ScribeV3ModelId, "scribe_v3_live"),
+        new(ScribeV2ModelId, "Scribe v2", ScribeV2ModelId, "scribe_v2_realtime"),
         // Same request shape and price as Scribe v2, but batch only.
         new(MedicalModelId, "Scribe v2 Medical", MedicalModelId, RealtimeModelId: null),
     ];
@@ -196,6 +201,7 @@ public sealed class ElevenLabsPlugin
         NoVerbatim = host.GetSetting<bool?>(NoVerbatimSettingName) ?? true;
         SpeakerCount = NormalizeSpeakerCount(host.GetSetting<int?>(SpeakerCountSettingName) ?? DefaultSpeakerCount);
         UseDictionaryTerms = host.GetSetting<bool?>(UseDictionaryTermsSettingName) ?? false;
+        MultilangMode = host.GetSetting<bool?>(MultilangModeSettingName) ?? false;
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured})");
     }
 
@@ -240,9 +246,11 @@ public sealed class ElevenLabsPlugin
     {
         var entry = ResolveModelEntry(modelId);
         var streamedBefore = SupportsStreaming;
+        var multilangBefore = SupportsMultilangMode(SelectedModelId);
         SelectedModelId = entry.Id;
         _host?.SetSetting(SelectedModelSettingName, entry.Id);
-        if (SupportsStreaming != streamedBefore)
+        // Also reloads the settings page, which shows Mixed languages only for Scribe v3.
+        if (SupportsStreaming != streamedBefore || SupportsMultilangMode(entry.Id) != multilangBefore)
             _host?.NotifyCapabilitiesChanged();
     }
 
@@ -313,7 +321,10 @@ public sealed class ElevenLabsPlugin
         }
     }
 
-    public async Task<IStreamingSession> StartStreamingAsync(string? language, CancellationToken ct)
+    public async Task<IStreamingSession> StartStreamingAsync(string? language, CancellationToken ct) =>
+        await ElevenLabsStreamingSession.ConnectAsync(CreateStreamingAdapter(language), ct);
+
+    internal ElevenLabsWebSocketAdapter CreateStreamingAdapter(string? language)
     {
         if (!IsConfigured || SelectedModelId is null)
             throw new PluginRequestException(
@@ -326,12 +337,12 @@ public sealed class ElevenLabsPlugin
                 $"{entry.DisplayName} has no live transcription.", PluginRequestFailureKind.Configuration
             );
 
-        return await ElevenLabsStreamingSession.ConnectAsync(
+        return new ElevenLabsWebSocketAdapter(
             ApiKey!,
             realtimeModelId,
             NormalizeLanguage(language),
             NoVerbatim,
-            ct
+            MultilangMode && SupportsMultilangMode(entry.Id)
         );
     }
 
@@ -340,6 +351,7 @@ public sealed class ElevenLabsPlugin
     internal bool NoVerbatim { get; private set; } = true;
     internal int SpeakerCount { get; private set; } = DefaultSpeakerCount;
     internal bool UseDictionaryTerms { get; private set; }
+    internal bool MultilangMode { get; private set; }
 
     internal static int NormalizeSpeakerCount(int count) => Math.Clamp(count, AutomaticSpeakerCount, MaxSpeakerCount);
 
@@ -602,6 +614,16 @@ public sealed class ElevenLabsPlugin
                 ],
                 Kind: PluginSettingKind.Dropdown
             ),
+            .. SupportsMultilangMode(SelectedModelId)
+                ? [
+                    new PluginSettingDefinition(
+                        MultilangModeSettingName,
+                        Loc.L("Settings.MultilangMode"),
+                        Description: Loc.L("Settings.MultilangModeDescription"),
+                        Kind: PluginSettingKind.Boolean
+                    ),
+                ]
+                : Array.Empty<PluginSettingDefinition>(),
             new(
                 NoVerbatimSettingName,
                 Loc.L("Settings.NoVerbatim"),
@@ -640,6 +662,7 @@ public sealed class ElevenLabsPlugin
                 TagAudioEventsSettingName => TagAudioEvents ? "true" : "false",
                 SpeakerCountSettingName => SpeakerCount.ToString(CultureInfo.InvariantCulture),
                 UseDictionaryTermsSettingName => UseDictionaryTerms ? "true" : "false",
+                MultilangModeSettingName => MultilangMode ? "true" : "false",
                 _ => null,
             }
         );
@@ -684,6 +707,10 @@ public sealed class ElevenLabsPlugin
                 UseDictionaryTerms = ParseBool(value);
                 _host?.SetSetting(UseDictionaryTermsSettingName, UseDictionaryTerms);
                 break;
+            case MultilangModeSettingName:
+                MultilangMode = ParseBool(value);
+                _host?.SetSetting(MultilangModeSettingName, MultilangMode);
+                break;
             case "selectedModel":
                 if (!string.IsNullOrWhiteSpace(value))
                     SelectModel(value);
@@ -716,8 +743,13 @@ public sealed class ElevenLabsPlugin
             ? null
             : language;
 
-    internal static bool ModelStreams(string? modelId) =>
-        s_modelEntries.FirstOrDefault(m => m.Id == modelId)?.RealtimeModelId is not null;
+    internal static string? RealtimeModelIdFor(string? modelId) =>
+        s_modelEntries.FirstOrDefault(m => m.Id == modelId)?.RealtimeModelId;
+
+    internal static bool ModelStreams(string? modelId) => RealtimeModelIdFor(modelId) is not null;
+
+    // Only Scribe v3 Live takes multilang_mode; Scribe v2 Realtime rejects the session.
+    internal static bool SupportsMultilangMode(string? modelId) => modelId == ScribeV3ModelId;
 
     private static string NormalizeModelId(string? modelId) =>
         s_modelEntries.Any(m => m.Id == modelId) ? modelId! : DefaultModelId;

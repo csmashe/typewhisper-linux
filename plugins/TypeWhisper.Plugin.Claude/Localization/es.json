@@ -11,6 +11,7 @@
   "Settings.ModelRefreshFailed": "No se pudieron cargar los modelos de Claude: {0} La lista de modelos guardada no ha cambiado.",
   "Settings.ModelRefreshStale": "La clave de API cambió mientras se cargaban los modelos. Vuelve a validar.",
   "Errors.ModelNotFound": "Claude no encontró el modelo {0}. Valida la clave de API en Extensiones para actualizar la lista de modelos y luego elige un modelo disponible.",
+  "Errors.UnscopedApiKey": "Esta clave de API no está asignada a ningún espacio de trabajo. En la Claude Console, crea una clave en un espacio de trabajo como Default.",
   "Manifest.Name": "Claude",
   "Manifest.Description": "LLM Claude de Anthropic para el procesamiento de prompts"
 }

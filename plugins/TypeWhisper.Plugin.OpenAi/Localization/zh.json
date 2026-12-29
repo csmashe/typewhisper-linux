@@ -35,6 +35,8 @@
   "Settings.VoiceDescription": "选择OpenAI语音合成声音。",
   "Settings.VoiceInstructions": "声音指令",
   "Settings.VoiceInstructionsDescription": "可选。应用于语音合成声音的风格指导。",
+  "Settings.VoiceNoLongerAvailable": "{0}(已不再提供)",
+  "Settings.VoiceRetired": "OpenAI 已不再提供 {0} 声音。请选择其他声音。",
   "Settings.Optional": "可选",
   "Settings.ForgetChatGptLogin": "忘记ChatGPT登录",
   "Settings.ForgetChatGptLoginDescription": "设置后，下次验证时会移除已存储的ChatGPT登录。",

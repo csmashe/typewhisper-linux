@@ -68,6 +68,13 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private ProfileAutoEnterMode _editAutoEnterMode = ProfileAutoEnterMode.SpokenCommand;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasTargetApp), nameof(IsTargetAppInvalid))]
+    private string _editTargetApp = "";
+
+    [ObservableProperty]
+    private bool _editTargetAppSubmitWithoutFieldCheck;
+
+    [ObservableProperty]
     private CleanupLevel? _editCleanupLevelOverride;
 
     [ObservableProperty]
@@ -416,13 +423,18 @@ public partial class ProfilesSectionViewModel : ObservableObject
             );
         set
         {
-            var selected = value?.Value;
-            if (string.Equals(selected, EditModelId, StringComparison.Ordinal))
+            // A rebuilt list briefly clears the ComboBox; that null is not a user choice.
+            if (value is null)
             {
                 return;
             }
 
-            EditModelId = selected;
+            if (string.Equals(value.Value, EditModelId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            EditModelId = value.Value;
             OnPropertyChanged();
         }
     }
@@ -435,13 +447,18 @@ public partial class ProfilesSectionViewModel : ObservableObject
             );
         set
         {
-            var selected = value?.Value;
-            if (string.Equals(selected, EditPromptActionId, StringComparison.Ordinal))
+            // A rebuilt list briefly clears the ComboBox; that null is not a user choice.
+            if (value is null)
             {
                 return;
             }
 
-            EditPromptActionId = selected;
+            if (string.Equals(value.Value, EditPromptActionId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            EditPromptActionId = value.Value;
             OnPropertyChanged();
         }
     }
@@ -522,6 +539,10 @@ public partial class ProfilesSectionViewModel : ObservableObject
             EditHotkeyBehavior = selected;
         }
     }
+
+    public bool HasTargetApp => !string.IsNullOrWhiteSpace(EditTargetApp);
+
+    public bool IsTargetAppInvalid => HasTargetApp && !ProfileTargetApp.IsValid(EditTargetApp);
 
     public ProfileAutoEnterModeOption? SelectedAutoEnterModeOption
     {
@@ -660,6 +681,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
             EditCleanupLevelOverride = null;
             EditDeveloperFormattingOverride = null;
             EditAutoEnterMode = ProfileAutoEnterMode.SpokenCommand;
+            EditTargetApp = "";
+            EditTargetAppSubmitWithoutFieldCheck = false;
             EditScreenContextOverride = null;
             EditClipboardContextOverride = null;
             EditPriority = 0;
@@ -675,8 +698,15 @@ public partial class ProfilesSectionViewModel : ObservableObject
         EditTask = value.SelectedTask;
         EditTranslationTarget = value.TranslationTarget;
         EditWhisperModeOverride = value.WhisperModeOverride;
-        EditModelId = value.TranscriptionModelOverride;
+        // A model the provider renamed since shows, and saves, under its current ID.
+        EditModelId = ModelManagerService.ResolveCurrentModelId(
+            _pluginManager.TranscriptionEngines,
+            value.TranscriptionModelOverride
+        );
         EditPromptActionId = value.PromptActionId;
+        // Lists this profile's unavailable choices and drops the previous profile's.
+        RefreshModelOptions();
+        RefreshPromptActionOptions();
         EditMemorySourceId = value.MemorySourceId;
         EditHotkeyData = value.HotkeyData;
         EditHotkeyBehavior = value.HotkeyBehavior;
@@ -685,6 +715,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
         EditCleanupLevelOverride = value.CleanupLevelOverride;
         EditDeveloperFormattingOverride = value.DeveloperFormattingOverride;
         EditAutoEnterMode = value.AutoEnterMode;
+        EditTargetApp = value.TargetAppProcessName ?? "";
+        EditTargetAppSubmitWithoutFieldCheck = value.TargetAppSubmitWithoutFieldCheck;
         EditScreenContextOverride = value.ScreenContextOverride;
         EditClipboardContextOverride = value.ClipboardContextOverride;
         EditPriority = value.Priority;
@@ -728,6 +760,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     partial void OnEditModelIdChanged(string? value)
     {
+        // A saved model its engine no longer lists stays selected, so saving the profile keeps it.
+        if (ModelOptions.All(option => option.Value != value) && FindEngine(value) is not null)
+        {
+            RefreshModelOptions();
+        }
+
         OnPropertyChanged(nameof(SelectedModelOption));
     }
 
@@ -834,11 +872,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
     [RelayCommand]
     private void SaveProfile()
     {
-        if (SelectedProfile is null || string.IsNullOrWhiteSpace(EditName))
+        if (SelectedProfile is null || string.IsNullOrWhiteSpace(EditName) || IsTargetAppInvalid)
         {
             return;
         }
 
+        var targetApp = HasTargetApp ? EditTargetApp.Trim() : null;
         var promptActionId = string.IsNullOrWhiteSpace(EditPromptActionId)
             ? null
             : EditPromptActionId.Trim();
@@ -893,6 +932,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
             CleanupLevelOverride = EditCleanupLevelOverride,
             DeveloperFormattingOverride = EditDeveloperFormattingOverride,
             AutoEnterMode = EditAutoEnterMode,
+            TargetAppProcessName = targetApp,
+            TargetAppSubmitWithoutFieldCheck = targetApp is not null && EditTargetAppSubmitWithoutFieldCheck,
             ScreenContextOverride = EditScreenContextOverride,
             ClipboardContextOverride = EditClipboardContextOverride,
             Priority = EditPriority,
@@ -1450,7 +1491,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     private void RefreshModelOptions()
     {
-        var selected = EditModelId;
+        // The catalog can arrive after the profile was selected.
+        var selected = ModelManagerService.ResolveCurrentModelId(_pluginManager.TranscriptionEngines, EditModelId);
         ModelOptions.Clear();
         ModelOptions.Add(new ProfileModelOption(null, Loc.Instance["Profiles.UseGlobalDefault"]));
 
@@ -1467,8 +1509,28 @@ public partial class ProfilesSectionViewModel : ObservableObject
             }
         }
 
-        EditModelId = ModelOptions.Any(option => option.Value == selected) ? selected : null;
+        if (selected is not null && ModelOptions.All(option => option.Value != selected))
+        {
+            var label = FindEngine(selected) is { } owner
+                ? $"{owner.ProviderDisplayName} — {selected[ModelIdPrefix(owner).Length..]}"
+                : Loc.Instance.GetString(
+                    "Prompts.ProviderUnavailableFormat",
+                    PromptProcessingService.DescribeSelection(selected)
+                );
+            ModelOptions.Add(new ProfileModelOption(selected, label));
+        }
+
+        EditModelId = selected;
+        OnPropertyChanged(nameof(SelectedModelOption));
     }
+
+    private ITranscriptionEngineRole? FindEngine(string? modelId) =>
+        _pluginManager.TranscriptionEngines.FirstOrDefault(engine =>
+            modelId?.StartsWith(ModelIdPrefix(engine), StringComparison.Ordinal) == true
+        );
+
+    private static string ModelIdPrefix(ITranscriptionEngineRole engine) =>
+        ModelManagerService.GetPluginModelId(engine.GetTranscriptionSelectionId(), "");
 
     private void RefreshPromptActionOptions()
     {
@@ -1480,15 +1542,26 @@ public partial class ProfilesSectionViewModel : ObservableObject
             var action in _promptActions
                 .Actions.Where(action => !action.IsManualOnly)
                 .OrderBy(action => action.SortOrder)
-                .ThenBy(action => action.Name)
+                .ThenBy(action => action.Name, StringComparer.CurrentCulture)
         )
         {
             PromptActionOptions.Add(new PromptActionOption(action.Id, action.Name));
         }
 
-        EditPromptActionId = PromptActionOptions.Any(option => option.Value == selected)
-            ? selected
-            : null;
+        if (PromptActionOptions.All(option => option.Value != selected))
+        {
+            // A manual-only action still has a name; a deleted one has only an internal ID.
+            var name = _promptActions.Actions.FirstOrDefault(action => action.Id == selected)?.Name
+                ?? Loc.Instance["Profiles.PromptAction"];
+            PromptActionOptions.Add(
+                new PromptActionOption(
+                    selected,
+                    Loc.Instance.GetString("Profiles.MemorySourceUnavailable", name)
+                )
+            );
+        }
+
+        OnPropertyChanged(nameof(SelectedPromptActionOption));
     }
 
     private void RefreshMemorySourceOptions()

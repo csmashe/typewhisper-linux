@@ -169,7 +169,7 @@ public sealed class ProcessRunnerTests
     {
         var runTask = new ProcessRunner().RunAsync(
             "/bin/bash",
-            // Bash reads ~/.bashrc when the test runner's stdin is a socket.
+            // Bash reads ~/.bashrc, which may print, when its input is a socket.
             ["--norc", "-c", "echo hello"],
             timeout: TimeSpan.FromSeconds(2)
         );

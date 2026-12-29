@@ -549,6 +549,7 @@ public sealed partial class LocalDataResetService
                     or LocalDataCategory.Recordings
                     or LocalDataCategory.Logs
                     or LocalDataCategory.Secrets
+                    or LocalDataCategory.SearchIndex
                     or LocalDataCategory.Internal => Decision.Delete,
                 LocalDataCategory.PluginData => options.DeleteModels ? Decision.Delete : Decision.Partial,
                 LocalDataCategory.Models or LocalDataCategory.Runtimes =>

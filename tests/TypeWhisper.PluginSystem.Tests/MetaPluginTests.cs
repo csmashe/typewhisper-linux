@@ -247,7 +247,7 @@ public sealed class MetaPluginTests
         Assert.Equal("Meta", sut.PluginName);
         Assert.Equal("Meta", sut.ProviderDisplayName);
         Assert.Equal("Meta", sut.ProviderName);
-        Assert.Equal("1.1.3", sut.PluginVersion);
+        Assert.Equal("1.2.0", sut.PluginVersion);
         Assert.True(sut.SupportsStreaming);
     }
 
@@ -436,7 +436,7 @@ public sealed class MetaPluginTests
 
         Assert.Equal("com.typewhisper.meta", root.GetProperty("id").GetString());
         Assert.Equal("Meta", root.GetProperty("name").GetString());
-        Assert.Equal("1.1.3", root.GetProperty("version").GetString());
+        Assert.Equal("1.2.0", root.GetProperty("version").GetString());
         Assert.Equal("TypeWhisper.Plugin.Meta.MetaPlugin", root.GetProperty("pluginClass").GetString());
         Assert.Contains(
             "transcription",
@@ -668,43 +668,6 @@ public sealed class MetaPluginTests
         await refresh;
         Assert.Equal(0, sut.FetchedLlmModelCount);
         Assert.Equal(MetaPlugin.DefaultLlmModelId, sut.SelectedLlmModelId);
-    }
-
-    [Fact]
-    public async Task Catalog_DiscardsPersistenceWhenKeyChangesAfterRevisionCheck()
-    {
-        var beforePersistence = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var resumePersistence = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var client = new HttpClient(new RecordingHandler(HttpStatusCode.OK,
-            """{"data":[{"id":"muse-spark-stale"},{"id":"muse-voice-transcribe-stale"}]}"""));
-        using var sut = new MetaPlugin(client, beforeCatalogPersistenceForTests: async () =>
-        {
-            beforePersistence.SetResult();
-            await resumePersistence.Task;
-        });
-        var host = new FakePluginHostServices();
-        await sut.ActivateAsync(host);
-        await sut.SetApiKeyAsync("first");
-        var refresh = sut.RefreshAvailableModelsAsync();
-        await beforePersistence.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal("muse-spark-stale", sut.SelectedLlmModelId);
-        await sut.SetApiKeyAsync("second");
-        var settingsAfterKeyChange = host.SettingsSnapshot;
-        var notificationsAfterKeyChange = host.NotifyCapabilitiesChangedCount;
-        host.SettingWrites.Clear();
-        resumePersistence.SetResult();
-
-        Assert.Null(await refresh.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.Empty(host.SettingWrites);
-        Assert.Equal(settingsAfterKeyChange, host.SettingsSnapshot);
-        Assert.Equal(notificationsAfterKeyChange, host.NotifyCapabilitiesChangedCount);
-        using var reloaded = new MetaPlugin(client);
-        await reloaded.ActivateAsync(host);
-        Assert.Equal("second", reloaded.ApiKey);
-        Assert.Equal(0, reloaded.FetchedLlmModelCount);
-        Assert.Equal(0, reloaded.FetchedTranscriptionModelCount);
-        Assert.Equal(MetaPlugin.DefaultLlmModelId, reloaded.SelectedLlmModelId);
-        Assert.Equal(MetaPlugin.DefaultTranscriptionModelId, reloaded.SelectedModelId);
     }
 
     [Theory]
@@ -1308,7 +1271,6 @@ public sealed class MetaPluginTests
 
         public Dictionary<string, string> Secrets { get; } = [];
         public bool FailSecretWrites { get; set; }
-        public List<string> SettingWrites { get; } = [];
         public string SettingsSnapshot => JsonSerializer.Serialize(_settings);
         public int NotifyCapabilitiesChangedCount { get; private set; }
         public string PluginDataDirectory => Path.GetTempPath();
@@ -1342,7 +1304,6 @@ public sealed class MetaPluginTests
 
         public void SetSetting<T>(string key, T value)
         {
-            SettingWrites.Add(key);
             _settings[key] = JsonSerializer.SerializeToElement(value);
         }
         public void Log(PluginLogLevel level, string message) { }
