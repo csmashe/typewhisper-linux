@@ -590,7 +590,8 @@ public partial class PluginsSectionViewModel : ObservableObject
 
         if (loaded.Instance is IPluginCollectionSettingsProvider collectionProvider)
         {
-            if (!await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, CollectionItems(row)))
+            if (!await TrySaveCollectionSettingsAsync(
+                    row, loaded, collectionProvider, CollectionItems(row), row.CaptureSettingsDraft()))
             {
                 return;
             }
@@ -618,7 +619,8 @@ public partial class PluginsSectionViewModel : ObservableObject
         PluginRow row,
         LoadedPlugin loaded,
         IPluginCollectionSettingsProvider collectionProvider,
-        IEnumerable<(string Key, List<PluginCollectionItem> Items)> collections
+        IEnumerable<(string Key, List<PluginCollectionItem> Items)> collections,
+        PluginRow.PluginSettingsDraftEntry[] submittedDraft
     )
     {
         foreach (var (key, items) in collections)
@@ -651,7 +653,21 @@ public partial class PluginsSectionViewModel : ObservableObject
                 continue;
             }
 
-            ShowSettingsFailure(row, loaded, setResult.Value.Message);
+            // Switched off meanwhile: the values can no longer be corrected, so show it like other failures.
+            if (!CanStoreSettings(row.Id))
+            {
+                ShowSettingsFailure(row, loaded, setResult.Value.Message);
+                return false;
+            }
+
+            // A refresh may replace the row while the plugin validates the submitted draft.
+            var visible = AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded));
+            if (visible is null)
+                return false;
+
+            await visible.ObservedSettingsLoad;
+            if (AllRows.Contains(visible) && submittedDraft.SequenceEqual(visible.CaptureSettingsDraft()))
+                visible.ShowSaveRefusal(setResult.Value.Message);
             return false;
         }
 
@@ -743,7 +759,8 @@ public partial class PluginsSectionViewModel : ObservableObject
                 }
 
                 if (loaded.Instance is IPluginCollectionSettingsProvider collectionProvider
-                    && !await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, submittedCollections))
+                    && !await TrySaveCollectionSettingsAsync(
+                        row, loaded, collectionProvider, submittedCollections, submittedDraft))
                 {
                     return;
                 }
@@ -1811,6 +1828,7 @@ public partial class PluginRow : ObservableObject
         CategoryKey = descriptor.Key;
         CategorySortOrder = descriptor.SortOrder;
         Actions.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasActions));
+        Collections.CollectionChanged += (_, _) => CollectionEdited();
     }
 
     public string Id { get; }
@@ -1883,6 +1901,30 @@ public partial class PluginRow : ObservableObject
     public ObservableCollection<PluginSettingFieldRow> SettingFields { get; } = [];
     public ObservableCollection<PluginCollectionRow> Collections { get; } = [];
     public ObservableCollection<PluginSettingsActionRow> Actions { get; } = [];
+    public bool IsSaveRefused
+    {
+        get;
+        private set
+        {
+            if (SetProperty(ref field, value))
+                OnPropertyChanged(nameof(ShowsStatus));
+        }
+    }
+
+    internal void ShowSaveRefusal(string message)
+    {
+        Status = string.IsNullOrWhiteSpace(message) ? Loc.Instance["Plugins.SettingsSaveFailed"] : message;
+        IsSaveRefused = true;
+    }
+
+    internal void CollectionEdited()
+    {
+        if (IsSaveRefused)
+            Status = Loc.Instance["Plugins.EditValuesHint"];
+    }
+
+    partial void OnStatusChanging(string value) => IsSaveRefused = false;
+
     public bool HasActions => Actions.Count > 0;
     public bool HasPendingAction => PendingAction is not null;
 
@@ -1912,8 +1954,10 @@ public partial class PluginRow : ObservableObject
     public bool CanStoreSettings => IsEnabled || PluginsSectionViewModel.StoresSettingsWhileOff(Id);
     public bool NeedsEnablingToSave => !CanStoreSettings && (CanEditSettings || CanValidateSettings);
     // Not NeedsEnablingToSave: it is false during a load, which would flash an old "Settings saved.".
-    public bool ShowsStatus => CanStoreSettings || StatusFailedWhileOff
-        || LoadedPlugin?.Instance is not (IPluginSettingsProvider or IPluginCollectionSettingsProvider);
+    // A refused save is shown next to the Save button instead.
+    public bool ShowsStatus => !IsSaveRefused
+        && (CanStoreSettings || StatusFailedWhileOff
+            || LoadedPlugin?.Instance is not (IPluginSettingsProvider or IPluginCollectionSettingsProvider));
     public bool ShowsSwitchOnHint => NeedsEnablingToSave && !HasUnsavedSettings;
     public bool ShowsUnsavedWhileOffHint => NeedsEnablingToSave && HasUnsavedSettings;
     public bool CanSave => CanEditSettings && CanStoreSettings;
