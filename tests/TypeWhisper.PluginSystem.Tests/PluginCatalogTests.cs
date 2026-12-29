@@ -12,7 +12,7 @@ public sealed class PluginCatalogTests
     {
         var catalog = PluginCatalogTestData.Catalog;
         Assert.Equal(1, catalog.SchemaVersion);
-        Assert.Equal(41, catalog.Plugins.Length);
+        Assert.Equal(42, catalog.Plugins.Length);
 
         var catalogProjectPaths = new HashSet<string>(StringComparer.Ordinal);
         foreach (var entry in catalog.Plugins)
@@ -69,8 +69,11 @@ public sealed class PluginCatalogTests
 
 public sealed class PluginCatalogParityTests
 {
+    // CA1825 misreads the collection expression: it builds a TheoryData from the catalog, never an empty array.
+#pragma warning disable CA1825
     public static TheoryData<string> CatalogEntries =>
         [.. PluginCatalogTestData.Catalog.Plugins.Select(entry => entry.Id)];
+#pragma warning restore CA1825
 
     [Theory]
     [MemberData(nameof(CatalogEntries))]
