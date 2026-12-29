@@ -198,13 +198,34 @@ public sealed class AssemblyAiPlugin
         }
 
         var started = Stopwatch.StartNew();
-        var uploadUrl = await UploadAudioAsync(wavAudio, ct);
-        var transcriptId = await SubmitTranscriptionAsync(
-            new SubmitOptions(uploadUrl, AssemblyAiModels.Resolve(modelId).AsyncModels, normalizedLanguage, keyterms, speakerLabels),
-            ct);
-        var result = await PollForResultAsync(transcriptId, speakerLabels, ct);
+        var model = AssemblyAiModels.Resolve(modelId);
+        var asyncKeyterms = LimitCharacters(keyterms, model.AsyncMaxTermCharacters);
+        PluginTranscriptionResult result;
+        try
+        {
+            result = await RunAsyncJobAsync(asyncKeyterms);
+        }
+        catch (PluginRequestException ex) when (asyncKeyterms.Count > 0
+            && ex.Message.Contains("prompt is too long", StringComparison.OrdinalIgnoreCase))
+        {
+            _host?.Log(
+                PluginLogLevel.Warning,
+                $"AssemblyAI rejected {asyncKeyterms.Count} dictionary terms as too long; transcribing without them.");
+            result = await RunAsyncJobAsync([]);
+        }
+
         _host?.Log(PluginLogLevel.Info, $"AssemblyAI async API returned the transcript after {started.ElapsedMilliseconds} ms.");
         return result;
+
+        // Uploads for every job: AssemblyAI does not guarantee that an upload URL works for a second one.
+        async Task<PluginTranscriptionResult> RunAsyncJobAsync(IReadOnlyList<string> jobKeyterms)
+        {
+            var uploadUrl = await UploadAudioAsync(wavAudio, ct);
+            var transcriptId = await SubmitTranscriptionAsync(
+                new SubmitOptions(uploadUrl, model.AsyncModels, normalizedLanguage, jobKeyterms, speakerLabels),
+                ct);
+            return await PollForResultAsync(transcriptId, speakerLabels, ct);
+        }
     }
 
     internal sealed record SyncRequest(string ModelId, string Language, IReadOnlyList<string> Keyterms);
@@ -446,6 +467,15 @@ public sealed class AssemblyAiPlugin
         }
 
         return limited;
+    }
+
+    private static IReadOnlyList<string> LimitCharacters(IReadOnlyList<string> terms, int? maxCharacters)
+    {
+        if (maxCharacters is not { } max)
+            return terms;
+
+        var total = 0;
+        return [.. terms.TakeWhile(term => (total += term.Length) <= max)];
     }
 
     internal static IReadOnlyList<string> StreamingKeytermsFor(string? prompt, bool useDictionaryTerms)

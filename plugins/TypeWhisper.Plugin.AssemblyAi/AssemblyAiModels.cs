@@ -4,6 +4,7 @@ namespace TypeWhisper.Plugin.AssemblyAi;
 
 // AsyncModels is the async API's speech_models list: the model, then the one it falls back to for a detected
 // language it does not support. LiveLanguages is null when the model has no live sessions.
+// AsyncMaxTermCharacters caps the total keyterm text of an async job; null when the model has no such limit.
 internal sealed record AssemblyAiModel(
     string Id,
     string DisplayName,
@@ -11,7 +12,8 @@ internal sealed record AssemblyAiModel(
     DictionaryTermsBudget Budget,
     IReadOnlyList<string> AsyncModels,
     AssemblyAiSyncLimits? Sync = null,
-    IReadOnlyList<string>? LiveLanguages = null
+    IReadOnlyList<string>? LiveLanguages = null,
+    int? AsyncMaxTermCharacters = null
 );
 
 // The Sync API rejects anything outside these limits, so such recordings go to the async API.
@@ -83,7 +85,9 @@ internal static class AssemblyAiModels
                 MaxBytes: 256L * 1024 * 1024,
                 MaxTerms: 100,
                 MaxTermCharacters: 8000),
-            s_stt37Languages
+            s_stt37Languages,
+            // Async jobs fail over 2672 prompt tokens; dictionaries measured up to 0.62 tokens per character.
+            AsyncMaxTermCharacters: 4000
         ),
         // No live sessions: Universal-Streaming retires on 1 February 2027.
         new(
