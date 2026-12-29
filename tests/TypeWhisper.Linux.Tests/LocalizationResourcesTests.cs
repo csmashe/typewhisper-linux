@@ -82,6 +82,31 @@ public sealed partial class LocalizationResourcesTests
     }
 
     [Fact]
+    public void GermanDashboardAndProfiles_UseUmlautsAndThePluginDisplayName()
+    {
+        var german = Load("de");
+        Assert.Contains("Schreibaktivität", german["Dashboard.StatisticsHint"]);
+        Assert.Contains("zurück", german["Dashboard.Subtitle"]);
+        Assert.Contains("für", german["Profiles.ProcessNamesHint"]);
+        Assert.Contains("Wähle", german["ProfilesContext.SelectProfileFirst"]);
+        Assert.Contains("übernehmen", german["ProfilesContext.UseCurrentApp"]);
+        Assert.Contains("übernehmen", german["ProfilesContext.UseCurrentDomain"]);
+        Assert.Contains("Parakeet-CTC-Wortschatz", german["Dictionary.AcousticBoostingHint"]);
+        Assert.Contains("Parakeet-CTC-Wortschatz", german["Dictionary.AcousticBoostingStatusNoPlugin"]);
+    }
+
+    [Fact]
+    public void GermanProfilePrompts_UseInformalAddress()
+    {
+        foreach (var (key, text) in Load("de"))
+        {
+            if (key.StartsWith("Profiles.Browser", StringComparison.Ordinal)
+                || key is "Profiles.CleanupOverrideHint" or "Profiles.HotkeyMalformed" or "Profiles.HotkeyPromptActionRequired")
+                Assert.DoesNotMatch(@"\b(Sie|Ihnen|Ihr(?:e|en|em|er|es)?)\b", text);
+        }
+    }
+
+    [Fact]
     public void CanonicalCatalogLoadsAndIsNonEmpty()
     {
         var en = Load(CanonicalLanguage);

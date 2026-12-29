@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Threading;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Linux.Services.Localization;
 
 namespace TypeWhisper.Linux.Views;
 
@@ -52,7 +53,7 @@ public partial class PromptPaletteWindow : Window
     private void BeginRunning(string actionName)
     {
         _running = true;
-        ShowStatus($"Running '{actionName}'… (Esc to cancel)");
+        ShowStatus(Loc.Instance.GetString("PromptPalette.Running", actionName));
         ResultText.Text = string.Empty;
         ResultBorder.IsVisible = true;
     }

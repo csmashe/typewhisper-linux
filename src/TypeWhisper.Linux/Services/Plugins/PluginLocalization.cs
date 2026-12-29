@@ -70,6 +70,29 @@ public sealed class PluginLocalization : IPluginLocalization
             : Loc.CatalogLanguageFor(CultureInfo.CurrentUICulture));
     public IReadOnlyList<string> AvailableLanguages { get; }
 
+    /// <summary>Both the wizard and the Plugins page fall back to the manifest for missing translations.</summary>
+    internal static (string Name, string Description) GetManifestText(LoadedPlugin plugin)
+    {
+        var manifest = plugin.Manifest;
+        try
+        {
+            var catalog = new PluginLocalization(plugin.PluginDirectory);
+            var name = catalog.GetString("Manifest.Name");
+            var description = catalog.GetString("Manifest.Description");
+            return (
+                string.IsNullOrWhiteSpace(name) || name == "Manifest.Name" ? manifest.Name : name,
+                string.IsNullOrWhiteSpace(description) || description == "Manifest.Description"
+                    ? manifest.Description ?? ""
+                    : description
+            );
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A plugin directory can disappear or become inaccessible while the page is open.
+            return (manifest.Name, manifest.Description ?? "");
+        }
+    }
+
     public string GetString(string key)
     {
         var language = CurrentLanguage;

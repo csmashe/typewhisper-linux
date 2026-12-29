@@ -196,7 +196,7 @@ public partial class PluginsSectionViewModel : ObservableObject
 
             try
             {
-                var loc = new PluginLocalization(plugin.PluginDirectory);
+                var (name, description) = PluginLocalization.GetManifestText(plugin);
                 var hasExpandableSettings = false;
                 var settingsDefinitionFailed = false;
 
@@ -242,13 +242,9 @@ public partial class PluginsSectionViewModel : ObservableObject
                 var row = new PluginRow(
                     this,
                     plugin.Manifest.Id,
-                    LocalizeManifest(loc, "Manifest.Name", plugin.Manifest.Name),
+                    name,
                     plugin.Manifest.Version,
-                    LocalizeManifest(
-                        loc,
-                        "Manifest.Description",
-                        plugin.Manifest.Description ?? ""
-                    ),
+                    description,
                     plugin.Metadata,
                     hasExpandableSettings || settingsDefinitionFailed,
                     _pluginManager.IsEnabled(plugin.Manifest.Id)
@@ -1804,9 +1800,7 @@ public partial class PluginsSectionViewModel : ObservableObject
 
     private void RelabelDraftRow(PluginRow row, LoadedPlugin plugin)
     {
-        var loc = new PluginLocalization(plugin.PluginDirectory);
-        row.Name = LocalizeManifest(loc, "Manifest.Name", plugin.Manifest.Name);
-        row.Description = LocalizeManifest(loc, "Manifest.Description", plugin.Manifest.Description ?? "");
+        (row.Name, row.Description) = PluginLocalization.GetManifestText(plugin);
 
         if (plugin.Instance is IPluginSettingsProvider flatProvider)
         {
@@ -1857,17 +1851,6 @@ public partial class PluginsSectionViewModel : ObservableObject
         }
 
         row.RelabelSettingsBaseline();
-    }
-
-    // Plugin card name/description come from manifest.json (single-language).
-    // Resolve them through the plugin's own catalog so they follow the UI
-    // language, falling back to the manifest literal when the catalog has no
-    // entry (third-party plugins, or keys not yet translated). PluginLocalization
-    // returns the key itself on a miss, so an unchanged key signals "no entry".
-    private static string LocalizeManifest(PluginLocalization loc, string key, string fallback)
-    {
-        var localized = loc.GetString(key);
-        return string.Equals(localized, key, StringComparison.Ordinal) ? fallback : localized;
     }
 }
 
