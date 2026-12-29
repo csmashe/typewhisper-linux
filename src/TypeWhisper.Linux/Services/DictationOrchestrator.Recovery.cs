@@ -234,6 +234,32 @@ public sealed partial class DictationOrchestrator
         }
     }
 
+    private IDisposable? KeepPendingEntry(RecordingContext context, string wavPath, double duration)
+    {
+        try
+        {
+            var settings = _settings.Current;
+            var modelId = context.Profile?.TranscriptionModelOverride ?? settings.SelectedModelId;
+            return SessionAudioFileService.TryKeepPendingEntry(
+                wavPath,
+                BuildHistoryRecord(context, Guid.NewGuid().ToString(),
+                    context.RecordingStart == default ? DateTime.UtcNow : context.RecordingStart,
+                    "", "", duration, null, wavPath,
+                    _models.GetTranscriptionPlugin(modelId)?.ProviderId ?? "unknown", modelId) with
+                {
+                    Status = TranscriptionRecordStatus.TranscriptionFailed,
+                    FailureMessage = Loc.Instance["History.Interrupted"],
+                },
+                settings
+            );
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[Dictation] Failed to keep a pending entry: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
     /// <summary>Saves an entry, or logs the failure and keeps the recording for the user.</summary>
     private bool TrySaveHistoryRecord(TranscriptionRecord record, string? wavPath)
     {

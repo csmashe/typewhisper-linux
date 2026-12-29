@@ -1671,9 +1671,10 @@ public class App : Application
                 [],
                 () =>
                 {
-                    services
-                        .GetRequiredService<SessionAudioFileService>()
-                        .ApplyRetention(services.GetRequiredService<ISettingsService>().Current);
+                    var sessionAudio = services.GetRequiredService<SessionAudioFileService>();
+                    var settings = services.GetRequiredService<ISettingsService>().Current;
+                    sessionAudio.RecoverInterrupted(settings);
+                    sessionAudio.ApplyRetention(settings);
                     return Task.CompletedTask;
                 },
                 Required: false
