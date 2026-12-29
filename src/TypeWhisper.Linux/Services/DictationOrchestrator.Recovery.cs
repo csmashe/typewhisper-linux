@@ -32,7 +32,7 @@ public sealed partial class DictationOrchestrator
                     budget.CancelAfter(TimeSpan.FromSeconds(5));
                     try
                     {
-                        var reused = await draft.ReuseAsync(text.Trim(), capture, budget.Token);
+                        var reused = await draft.ReuseAsync(text, capture, budget.Token);
                         if (reused is not null)
                         {
                             Trace.WriteLine("[LiveCleanup] Reused matching draft for final cleanup.");

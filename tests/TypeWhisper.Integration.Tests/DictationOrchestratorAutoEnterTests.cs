@@ -32,6 +32,39 @@ public sealed class DictationOrchestratorAutoEnterTests
         });
     }
 
+    [Theory]
+    [InlineData(SpokenFormattingStrategy.Automatic, CleanupLevel.None, "How are you? Press enter.", "How are you?", "How are you? ", 1)]
+    [InlineData(SpokenFormattingStrategy.NativeOnly, CleanupLevel.None, "How are you? New line.", "How are you?\n", "How are you?\n", 0)]
+    [InlineData(SpokenFormattingStrategy.Automatic, CleanupLevel.None, "Hello there new line", "Hello there\n", "Hello there\n", 0)]
+    [InlineData(SpokenFormattingStrategy.FallbackOnly, CleanupLevel.None, "Hello there new paragraph", "Hello there\n\n", "Hello there\n\n", 0)]
+    [InlineData(SpokenFormattingStrategy.Automatic, CleanupLevel.None, "Hello there, new line.", "Hello there\n", "Hello there\n", 0)]
+    [InlineData(SpokenFormattingStrategy.Automatic, CleanupLevel.None, "Hello new line press enter", "Hello\n", "Hello\n", 1)]
+    [InlineData(SpokenFormattingStrategy.FallbackOnly, CleanupLevel.Light, "Hello new line press enter", "Hello\n", "Hello\n", 1)]
+    [InlineData(SpokenFormattingStrategy.Automatic, CleanupLevel.Light, "Hello there new paragraph", "Hello there\n\n", "Hello there\n\n", 0)]
+    [InlineData(SpokenFormattingStrategy.Automatic, CleanupLevel.Light, "Hello new line! Press enter.", "Hello\n", "Hello\n", 1)]
+    [InlineData(SpokenFormattingStrategy.Automatic, CleanupLevel.Light, "Hello new paragraph!", "Hello\n\n", "Hello\n\n", 0)]
+    [Trait("Category", "Integration")]
+    public Task Dictation_KeepsSentenceEndingsAndSpokenBreaksAroundCommands(
+        SpokenFormattingStrategy strategy, CleanupLevel cleanup, string transcript, string expectedText,
+        string expectedInsertion, int expectedEnters)
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = CreateFixture(ProfileAutoEnterMode.SpokenCommand, cleanup: cleanup);
+            fixture.Settings.Update(current => current with { SpokenFormattingStrategy = strategy });
+
+            var result = await DictateAsync(fixture, transcript);
+            var processed = await fixture.Orchestrator.ProcessTextAsync(
+                new TextProcessingRequest(transcript, ProfileId: "chat"));
+
+            Assert.Equal("ready", result.Status);
+            Assert.Equal(expectedText, result.Text);
+            Assert.Equal(expectedText, processed.Text);
+            Assert.Contains(expectedInsertion, fixture.InsertionPlatform.ClipboardWrites);
+            Assert.Equal(expectedEnters, fixture.InsertionPlatform.EnterCount);
+        });
+    }
+
     [Fact]
     [Trait("Category", "Integration")]
     public Task Always_DoesNotSubmitWhenAPostProcessingStepFailed()
