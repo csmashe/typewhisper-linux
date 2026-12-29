@@ -580,12 +580,6 @@ public partial class PluginsSectionViewModel : ObservableObject
         if (!await TrySubmitSettingsAsync(row, loaded, catalogNotices))
             return;
 
-        // Switched off during the save, so some values may not be stored.
-        if (!CanStoreSettings(row.Id))
-        {
-            return;
-        }
-
         row.Status = catalogNotices.Count == 0
             ? Loc.Instance["Plugins.SettingsSaved"]
             : string.Join(Environment.NewLine, catalogNotices);
@@ -612,6 +606,10 @@ public partial class PluginsSectionViewModel : ObservableObject
             && !await TrySaveFlatSettingsAsync(row, loaded, provider, fields))
             return false;
 
+        // Switched off during the save, so some values may not be stored.
+        if (!CanStoreSettings(row.Id))
+            return false;
+
         if (!includeCollections)
         {
             row.SetFlatSettingsBaseline(submitted);
@@ -619,7 +617,8 @@ public partial class PluginsSectionViewModel : ObservableObject
         }
 
         if (loaded.Instance is IPluginCollectionSettingsProvider collectionProvider
-            && !await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, collections, catalogNotices))
+            && !await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, collections, catalogNotices)
+            || !CanStoreSettings(row.Id))
             return false;
 
         row.SetSettingsBaseline(submitted);
