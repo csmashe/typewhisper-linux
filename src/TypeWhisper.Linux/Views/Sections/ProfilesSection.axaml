@@ -268,7 +268,7 @@
                                              KeyDown="OnProcessNameKeyDown" />
                                     <Button Grid.Row="1"
                                             Content="{loc:Str Profiles.CaptureCurrent}"
-                                            Command="{Binding CaptureCurrentProcessNameCommand}" />
+                                            Command="{Binding AddCurrentProcessRuleCommand}" />
                                 </Grid>
                                 <TextBlock
                                     Text="{loc:Str Profiles.ProcessNamesHint}"
@@ -313,7 +313,7 @@
                                                  KeyDown="OnUrlPatternKeyDown" />
                                         <Button Grid.Row="1"
                                                 Content="{loc:Str Profiles.CaptureCurrent}"
-                                                Command="{Binding CaptureCurrentUrlPatternCommand}" />
+                                                Command="{Binding AddCurrentUrlRuleCommand}" />
                                     </Grid>
                                     <TextBlock Text="{loc:Str Profiles.UrlPatternsHint}"
                                                Classes="page-subtitle" />
