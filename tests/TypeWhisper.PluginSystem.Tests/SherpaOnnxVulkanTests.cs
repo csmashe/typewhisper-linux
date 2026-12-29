@@ -259,6 +259,163 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
     }
 
     [Fact]
+    public async Task VulkanLoad_RepairsSameSizeDamageBeforeOpeningEvenWhenTheTimestampIsUnchanged()
+    {
+        var server = new FakeRepository();
+        using var plugin = CreatePlugin(server);
+        var opened = new List<byte[]>();
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, path) =>
+        {
+            // A native open can succeed even when some weights have changed.
+            opened.Add(File.ReadAllBytes(path));
+            return new FakeGpuSession();
+        });
+        plugin.SetParakeetRecognizerFactoryForTests((_, _) => throw new InvalidOperationException("unexpected CPU fallback"));
+        WriteOnnxFiles();
+        var path = Path.Join(_root, "Models", ModelId, "model.gguf");
+        await File.WriteAllBytesAsync(path, s_gguf);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        Assert.Empty(server.RequestedPaths);
+
+        var timestamp = File.GetLastWriteTimeUtc(path);
+        var damaged = s_gguf.ToArray();
+        damaged[^2] ^= 0xff;
+        await File.WriteAllBytesAsync(path, damaged);
+        File.SetLastWriteTimeUtc(path, timestamp);
+        Assert.True(plugin.IsModelDownloaded(ModelId));
+        Assert.Equal(damaged, await File.ReadAllBytesAsync(path));
+        Assert.Empty(server.RequestedPaths);
+
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+
+        Assert.Equal(2, opened.Count);
+        Assert.All(opened, bytes => Assert.Equal(s_gguf, bytes));
+        Assert.Equal(["/repo/model.gguf"], server.RequestedPaths);
+        Assert.Equal(TranscriptionAccelerationBackend.Vulkan, plugin.AccelerationStatus.ActiveBackend);
+    }
+
+    [Fact]
+    public async Task VulkanLoad_ConcurrentRepairsDownloadOnlyOnce()
+    {
+        var requested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = new ControlledRepository
+        {
+            BeforeReply = ct =>
+            {
+                requested.TrySetResult();
+                return reply.Task.WaitAsync(ct);
+            },
+        };
+        var secondServer = new FakeRepository();
+        using var first = CreatePlugin(server);
+        using var second = CreatePlugin(secondServer);
+        foreach (var plugin in new[] { first, second })
+        {
+            plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) => new FakeGpuSession());
+            plugin.SetParakeetRecognizerFactoryForTests((_, _) => throw new InvalidOperationException("unexpected CPU fallback"));
+            plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+        }
+
+        WriteOnnxFiles();
+        var path = Path.Join(_root, "Models", ModelId, "model.gguf");
+        var damaged = s_gguf.ToArray();
+        damaged[^1] ^= 0xff;
+        await File.WriteAllBytesAsync(path, damaged);
+
+        var load = first.LoadModelAsync(ModelId, CancellationToken.None);
+        Task competing;
+        try
+        {
+            await requested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            competing = second.LoadModelAsync(ModelId, CancellationToken.None);
+        }
+        finally
+        {
+            reply.TrySetResult();
+        }
+
+        await Task.WhenAll(load, competing).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(["/repo/model.gguf"], server.RequestedPaths);
+        Assert.Empty(secondServer.RequestedPaths);
+        Assert.Equal(TranscriptionAccelerationBackend.Vulkan, first.AccelerationStatus.ActiveBackend);
+        Assert.Equal(TranscriptionAccelerationBackend.Vulkan, second.AccelerationStatus.ActiveBackend);
+        Assert.Equal(s_gguf, await File.ReadAllBytesAsync(path));
+    }
+
+    [Fact]
+    public async Task VulkanLoad_FailedRepairUsesCpuAndTheNextLoadRetriesVulkan()
+    {
+        var server = new ControlledRepository { BeforeReply = _ => throw new HttpRequestException("offline") };
+        using var plugin = CreatePlugin(server);
+        var opened = 0;
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) =>
+        {
+            opened++;
+            return new FakeGpuSession();
+        });
+        string? provider = null;
+        plugin.SetParakeetRecognizerFactoryForTests((_, requested) =>
+        {
+            provider = requested;
+            throw new InvalidOperationException("stop before the native runtime");
+        });
+        WriteOnnxFiles();
+        var path = Path.Join(_root, "Models", ModelId, "model.gguf");
+        var damaged = s_gguf.ToArray();
+        damaged[^1] ^= 0xff;
+        await File.WriteAllBytesAsync(path, damaged);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => plugin.LoadModelAsync(ModelId, CancellationToken.None));
+
+        Assert.Equal(0, opened);
+        Assert.Equal("cpu", provider);
+        Assert.True(plugin.IsModelDownloaded(ModelId));
+        Assert.False(File.Exists(path));
+        Assert.Equal("vulkan", plugin.ComputeBackendForTests);
+
+        server.BeforeReply = null;
+        await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        Assert.Equal(1, opened);
+        Assert.Equal(TranscriptionAccelerationBackend.Vulkan, plugin.AccelerationStatus.ActiveBackend);
+        Assert.Equal(s_gguf, await File.ReadAllBytesAsync(path));
+    }
+
+    [Fact]
+    public async Task VulkanLoad_CancellationWhileWaitingForRepairLeavesTheFileAlone()
+    {
+        var server = new FakeRepository();
+        using var plugin = CreatePlugin(server);
+        var opened = false;
+        plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) =>
+        {
+            opened = true;
+            return new FakeGpuSession();
+        });
+        plugin.SetParakeetRecognizerFactoryForTests((_, _) => throw new InvalidOperationException("unexpected CPU fallback"));
+        WriteOnnxFiles();
+        var path = Path.Join(_root, "Models", ModelId, "model.gguf");
+        var damaged = s_gguf.ToArray();
+        damaged[^1] ^= 0xff;
+        await File.WriteAllBytesAsync(path, damaged);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
+        await using var held = File.Open(Path.Join(_root, "Models", $".{ModelId}.download.lock"), FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+        using var cancellation = new CancellationTokenSource();
+
+        var load = plugin.LoadModelAsync(ModelId, cancellation.Token);
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => load.WaitAsync(TimeSpan.FromSeconds(3), CancellationToken.None));
+
+        Assert.False(opened);
+        Assert.Null(plugin.LoadedModelIdForTests);
+        Assert.Empty(server.RequestedPaths);
+        Assert.Equal(damaged, await File.ReadAllBytesAsync(path, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task VulkanLoad_ReplacesAGgufThatIsNotOne()
     {
         var server = new FakeRepository();
@@ -271,13 +428,8 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
 
         plugin.SetParakeetRecognizerFactoryForTests((_, _) => throw new InvalidOperationException("stop before the native runtime"));
 
-        // The same-size file passes the download check but fails the header check at open.
-        await Assert.ThrowsAsync<InvalidOperationException>(() => plugin.LoadModelAsync(ModelId, CancellationToken.None));
-        Assert.False(File.Exists(gguf));
-
-        // Only that load fell back. A worker never hears the preference again, so the next load retries Vulkan.
-        Assert.Equal("vulkan", plugin.ComputeBackendForTests);
         await plugin.LoadModelAsync(ModelId, CancellationToken.None);
+        Assert.Equal(["/repo/model.gguf"], server.RequestedPaths);
         Assert.Equal(TranscriptionAccelerationBackend.Vulkan, plugin.AccelerationStatus.ActiveBackend);
         Assert.Equal(s_gguf, await File.ReadAllBytesAsync(gguf));
     }
@@ -303,12 +455,9 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.Vulkan);
         plugin.SetParakeetRecognizerFactoryForTests((_, _) => throw new InvalidOperationException("stop before the native runtime"));
 
-        // Same size and GGUF header: only the pin catches it, after the native open fails.
-        await Assert.ThrowsAsync<InvalidOperationException>(() => plugin.LoadModelAsync(ModelId, CancellationToken.None));
-        Assert.False(File.Exists(gguf));
-
         await plugin.LoadModelAsync(ModelId, CancellationToken.None);
-        Assert.Equal(2, opens);
+        Assert.Equal(1, opens);
+        Assert.Equal(["/repo/model.gguf"], server.RequestedPaths);
         Assert.Equal(TranscriptionAccelerationBackend.Vulkan, plugin.AccelerationStatus.ActiveBackend);
         Assert.Equal(s_gguf, await File.ReadAllBytesAsync(gguf));
     }
@@ -342,7 +491,7 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         FileStream? held = null;
         plugin.SetVulkanDependenciesForTests(new FakeVulkanInstaller(_root), (_, _) =>
         {
-            // .NET locks FileShare.None on Linux, so the pin check after this failed open cannot read the file.
+            // Simulate a device failure while the file is in use. Only a confirmed mismatch warrants removal.
             held = new FileStream(gguf, FileMode.Open, FileAccess.Read, FileShare.None);
             throw new InvalidOperationException("transcribe.cpp could not load the model: out of memory");
         });
@@ -976,7 +1125,19 @@ public sealed class SherpaOnnxVulkanTests : IDisposable
         public void Report(double value) => report(value);
     }
 
-    private sealed class FakeRepository : HttpMessageHandler
+    private sealed class ControlledRepository : FakeRepository
+    {
+        public Func<CancellationToken, Task>? BeforeReply { get; set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (BeforeReply is { } beforeReply)
+                await beforeReply(ct);
+            return await base.SendAsync(request, ct);
+        }
+    }
+
+    private class FakeRepository : HttpMessageHandler
     {
         public List<string> RequestedPaths { get; } = [];
 

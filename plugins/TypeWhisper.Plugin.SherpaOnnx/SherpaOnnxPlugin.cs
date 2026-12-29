@@ -1044,7 +1044,7 @@ public sealed partial class SherpaOnnxPlugin
                                 IParakeetGpuSession? opened = null;
                                 try
                                 {
-                                    opened = OpenGpuSession(model, file, dir);
+                                    opened = OpenGpuSession(file, dir);
                                 }
                                 catch (Exception ex)
                                 {
@@ -1312,15 +1312,16 @@ public sealed partial class SherpaOnnxPlugin
             .ConfigureAwait(false);
 
         var path = Path.Join(dir, gpuFile.FileName);
-        if (!IsGpuFileComplete(path, gpuFile))
+        if (!await MatchesGpuPinAsync(path, gpuFile, ct).ConfigureAwait(false))
         {
             // The same lock as the model's ONNX download, which may share this directory.
             await using var lease = await InterProcessFileLock
                 .AcquireAsync(Path.Join(Path.GetDirectoryName(dir), $".{model.Id}.download.lock"), ct)
                 .ConfigureAwait(false);
-            if (!IsGpuFileComplete(path, gpuFile))
+            // Another process may have repaired the file while we waited.
+            if (!await MatchesGpuPinAsync(path, gpuFile, ct).ConfigureAwait(false))
             {
-                // A wrong-size file is not a resumable partial; start it over.
+                ct.ThrowIfCancellationRequested();
                 TryDeleteFile(path);
                 _host?.Log(PluginLogLevel.Info, $"sherpa-onnx: downloading the {model.DisplayName} GPU model");
                 IProgress<double> forward = new ScaledProgress(progress, runtimeShare, 1.0);
@@ -1359,6 +1360,29 @@ public sealed partial class SherpaOnnxPlugin
         public void Report(double value) => forward?.Report(start + Math.Clamp(value, 0, 1) * (end - start));
     }
 
+    // A damaged tensor can still have the expected size, header and timestamp and
+    // open successfully. Check the pin on Vulkan load, never in the model list.
+    private static async Task<bool> MatchesGpuPinAsync(string path, ModelFileDefinition file, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!IsGpuFileComplete(path, file))
+            return false;
+
+        try
+        {
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var digest = await SHA256.HashDataAsync(stream, ct).ConfigureAwait(false);
+            return string.Equals(Convert.ToHexStringLower(digest), file.Sha256, StringComparison.Ordinal);
+        }
+        catch (FileNotFoundException)
+        {
+            // A competing repair removed the damaged file. Other read errors must
+            // leave the user's copy alone and fall back to the CPU.
+            return false;
+        }
+    }
+
     private static bool IsGpuFileComplete(string path, ModelFileDefinition file) =>
         new FileInfo(path) is { Exists: true } info && info.Length == file.SizeBytes;
 
@@ -1370,53 +1394,18 @@ public sealed partial class SherpaOnnxPlugin
             throw new InvalidDataException($"{Path.GetFileName(path)} is not a GGUF file.");
     }
 
-    // Called under _sync. A GGUF that fails its structural check is deleted so the next load fetches it again;
-    // one that cannot be read is kept and the read error falls back to the CPU.
-    private IParakeetGpuSession OpenGpuSession(ModelDefinition model, ModelFileDefinition file, string dir)
+    // Called under _sync after the pin check. A device failure does not invalidate the file.
+    private IParakeetGpuSession OpenGpuSession(ModelFileDefinition file, string dir)
     {
         var path = Path.Join(dir, file.FileName);
-        try
-        {
-            if (!IsGpuFileComplete(path, file))
-                throw new InvalidDataException($"{file.FileName} is missing or incomplete.");
-            VerifyGgufHeader(path);
-        }
-        catch (InvalidDataException ex)
-        {
-            TryDeleteFile(path);
-            throw new InvalidDataException($"The {model.DisplayName} GPU model was invalid and is downloaded again on the next load.", ex);
-        }
+        if (!IsGpuFileComplete(path, file))
+            throw new InvalidDataException($"{file.FileName} is missing or incomplete.");
+        VerifyGgufHeader(path);
 
         var runtime =
             _vulkanRuntimeInstaller?.RuntimeDirectory
             ?? throw new InvalidOperationException("The transcribe.cpp runtime installer is not initialized.");
-        try
-        {
-            return (_vulkanSessionFactory ?? CreateVulkanSession)(runtime, path);
-        }
-        catch (Exception ex) when (!TranscribeCppRuntime.HasFailed && ex is not TranscribeCppNoVulkanDeviceException)
-        {
-            // A cached file can keep its size and header yet be damaged inside. Hashing every load would
-            // cost seconds, so the pin is checked only after a failed open; a matching file is kept.
-            try
-            {
-                VerifyPinnedFile(path, file);
-            }
-            catch (InvalidDataException)
-            {
-                TryDeleteFile(path);
-                throw new InvalidDataException($"The {model.DisplayName} GPU model was invalid and is downloaded again on the next load.", ex);
-            }
-            catch (Exception verify) when (verify is IOException or UnauthorizedAccessException)
-            {
-                _host?.Log(
-                    PluginLogLevel.Warning,
-                    $"sherpa-onnx could not read the {model.DisplayName} GPU model to check it ({verify.Message}); keeping it."
-                );
-            }
-
-            throw;
-        }
+        return (_vulkanSessionFactory ?? CreateVulkanSession)(runtime, path);
     }
 
     private TranscribeCppSession CreateVulkanSession(string runtimeDirectory, string modelPath)
