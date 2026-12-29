@@ -7,6 +7,7 @@ using TypeWhisper.Core.Audio;
 using TypeWhisper.Plugin.WhisperCpp;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
+using Whisper.net.LibraryLoader;
 // The WhisperCpp plugin's (global) copy of the shared provisioner; the WhisperCpp ref is
 // not aliased, so this is the unambiguous CudaRuntimeProvisioner/CudaRuntimeProfile.
 using TypeWhisper.Plugins.Shared.Cuda;
@@ -464,6 +465,84 @@ public partial class WhisperCppPluginTests
         }
     }
 
+    [Theory]
+    [InlineData("old")]
+    [InlineData("new")]
+    [InlineData(null)]
+    public async Task LoadModelAsync_StorageMovedDuringProvision_LoadsRuntimeFromTheFolderThatHasIt(string? runtimeIn)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        using var temp = new TempAssetDir();
+        var oldDir = Path.Join(temp.Path, "old", "PluginData", "com.typewhisper.whisper-cpp");
+        var newDir = Path.Join(temp.Path, "new", "PluginData", "com.typewhisper.whisper-cpp");
+        var host = CreateHostMock(oldDir);
+        var provisioner = new BlockingProvisioner();
+        var installer = new NoopWhisperInstaller(oldDir);
+        using var loadCts = new CancellationTokenSource();
+        Task? loadTask = null;
+        var originalLibraryPath = RuntimeOptions.LibraryPath;
+        var originalLibraryOrder = RuntimeOptions.RuntimeLibraryOrder;
+        string? libraryPath = null;
+        string? loadedModelPath = null;
+
+        try
+        {
+            var plugin = new WhisperCppPlugin
+            {
+                OpenFactory = (modelPath, _) =>
+                {
+                    loadedModelPath = modelPath;
+                    libraryPath = RuntimeOptions.LibraryPath;
+                    throw new InvalidOperationException("No native load in tests.");
+                },
+            };
+            plugin.SetCudaDependenciesForTests(provisioner, installer, oldDir);
+            await plugin.ActivateAsync(host.Object);
+            WriteDummyModel(oldDir, "ggml-tiny.bin");
+            plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.NvidiaCuda);
+            var runningLoadTask = plugin.LoadModelAsync("tiny", loadCts.Token);
+            loadTask = runningLoadTask;
+
+            // ReSharper disable once MethodSupportsCancellation -- fixed hang-guard; wiring loadCts.Token here would make the deadline racy with the finally's teardown cancel instead of fixed.
+            await provisioner.Started.WaitAsync(s_coordinationTimeout);
+            var populated = runtimeIn is null
+                ? null
+                : new WhisperCudaRuntimeInstaller(runtimeIn == "new" ? newDir : oldDir, new HttpClient());
+            if (populated is not null)
+                WriteDummyRuntime(populated);
+            if (runtimeIn == "new")
+            {
+                Directory.Move(Path.Join(oldDir, "Models"), Path.Join(newDir, "Models"));
+            }
+
+            host.SetupGet(h => h.PluginAssetDirectory).Returns(newDir);
+            _ = plugin.IsCudaRuntimeProvisioned;
+            provisioner.Release();
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                // ReSharper disable once MethodSupportsCancellation -- fixed hang-guard; wiring loadCts.Token here would make the deadline racy with the finally's teardown cancel instead of fixed.
+                () => runningLoadTask.WaitAsync(s_coordinationTimeout)
+            );
+            // A native load without the runtime would fail until a restart, so none is tried.
+            Assert.Equal(populated?.LibraryPath, libraryPath);
+            Assert.Equal(
+                runtimeIn is null ? null : Path.Join(runtimeIn == "new" ? newDir : oldDir, "Models", "ggml-tiny.bin"),
+                loadedModelPath
+            );
+        }
+        finally
+        {
+            provisioner.Release();
+            // ReSharper disable once MethodHasAsyncOverload -- synchronous Cancel is the teardown signal; CancelAsync buys nothing in cleanup.
+            loadCts.Cancel();
+            await CompleteBestEffort(loadTask);
+            RuntimeOptions.LibraryPath = originalLibraryPath;
+            RuntimeOptions.RuntimeLibraryOrder = originalLibraryOrder;
+        }
+    }
+
     // Once Whisper.net's one-shot native loader has failed (poisoned static), a subsequent
     // load must fail fast with the restart-required message and NOT re-enter FromPath.
     [Fact]
@@ -495,6 +574,18 @@ public partial class WhisperCppPluginTests
         var modelsDir = Path.Join(assetDir, "Models");
         Directory.CreateDirectory(modelsDir);
         File.WriteAllText(Path.Join(modelsDir, fileName), "dummy");
+    }
+
+    private static void WriteDummyRuntime(WhisperCudaRuntimeInstaller installer)
+    {
+        Directory.CreateDirectory(installer.NativeDirectory);
+        foreach (var file in new[]
+                 {
+                     "libggml-base-whisper.so", "libggml-cpu-whisper.so", "libggml-cuda-whisper.so",
+                     "libggml-whisper.so", "libwhisper.so",
+                 })
+            File.WriteAllText(Path.Join(installer.NativeDirectory, file), "dummy");
+        Assert.True(installer.IsInstalled);
     }
 
     private static WhisperCppTranscriptionSegment Segment(

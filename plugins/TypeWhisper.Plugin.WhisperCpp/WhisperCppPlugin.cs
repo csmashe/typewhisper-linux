@@ -804,11 +804,12 @@ public sealed partial class WhisperCppPlugin
         // Provision + download the GPU runtime before touching the factory. Skipped
         // once the native runtime is pinned: it's already loaded, so re-fetching it
         // would be pointless (and a pinned mismatch is surfaced as restart-required).
+        WhisperCudaRuntimeInstaller? provisionedInstaller = null;
         if (string.Equals(desiredBackend, "cuda", StringComparison.OrdinalIgnoreCase) && !alreadyPinned)
         {
             try
             {
-                await EnsureCudaRuntimeReadyAsync(progress, ct).ConfigureAwait(false);
+                provisionedInstaller = await ProvisionCudaRuntimeAsync(progress, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -867,11 +868,26 @@ public sealed partial class WhisperCppPlugin
             // would leave RuntimeOptions.LibraryPath pointing at the CUDA cache if the
             // user switched to CPU mid-download and we aborted the load above — a later
             // CPU load would then resolve the runtime against the wrong directory.
-            // Harmless to (re)set when already pinned: LibraryPath is consulted only at
-            // the one-time native load.
+            // Not needed when already pinned: LibraryPath is consulted only at the one-time
+            // native load.
             if (string.Equals(_computeBackend, "cuda", StringComparison.OrdinalIgnoreCase)
-                && _gpuRuntimes is not null)
-                RuntimeOptions.LibraryPath = _gpuRuntimes.Installer.LibraryPath;
+                && provisionedInstaller is not null)
+            {
+                // A model storage move during provisioning leaves the runtime in the old folder
+                // or takes it along to the new one.
+                var installer = provisionedInstaller.IsInstalled
+                    ? provisionedInstaller
+                    : ResolveGpuRuntimes(_host).Installer;
+                // Whisper.net would cache the failed native load until a restart.
+                if (!installer.IsInstalled)
+                    throw new InvalidOperationException(
+                        "The model storage moved during model load; load the model again."
+                    );
+
+                if (!File.Exists(modelPath))
+                    modelPath = GetModelPath(modelId);
+                RuntimeOptions.LibraryPath = installer.LibraryPath;
+            }
             else if (_computeBackend == "vulkan")
                 RuntimeOptions.LibraryPath = Path.Join(
                     Path.GetDirectoryName(typeof(WhisperCppPlugin).Assembly.Location) ?? AppContext.BaseDirectory,
@@ -906,7 +922,7 @@ public sealed partial class WhisperCppPlugin
             //    library load), which yields a working CPU transcriber.
             try
             {
-                _factory = WhisperFactory.FromPath(modelPath, CreateFactoryOptions());
+                _factory = OpenFactory(modelPath, CreateFactoryOptions());
             }
             catch (Exception ex)
                 when (_computeBackend is "cuda" or "vulkan"
@@ -1319,7 +1335,13 @@ public sealed partial class WhisperCppPlugin
     // backend — so a backend switch during this (slow) download can't leave that
     // process-wide path committed to a load we then abort. Throws on any failure so
     // the caller can fall back to a working CPU load.
-    public async Task EnsureCudaRuntimeReadyAsync(IProgress<double>? progress, CancellationToken ct)
+    public Task EnsureCudaRuntimeReadyAsync(IProgress<double>? progress, CancellationToken ct) =>
+        ProvisionCudaRuntimeAsync(progress, ct);
+
+    private async Task<WhisperCudaRuntimeInstaller> ProvisionCudaRuntimeAsync(
+        IProgress<double>? progress,
+        CancellationToken ct
+    )
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
             throw new PlatformNotSupportedException(
@@ -1346,6 +1368,7 @@ public sealed partial class WhisperCppPlugin
                 ct
             )
             .ConfigureAwait(false);
+        return installer;
     }
 
     public async Task ClearCudaRuntimeAsync(CancellationToken ct)
@@ -1670,6 +1693,9 @@ public sealed partial class WhisperCppPlugin
         }
     }
 
+    // Test seam: opens the model; the real one loads the native runtime once per process.
+    internal Func<string, WhisperFactoryOptions, WhisperFactory> OpenFactory { get; set; } = WhisperFactory.FromPath;
+
     // Test seam: free-space probe for model downloads (null = the real filesystem).
     internal Func<string, long?>? SpaceProbe { get; set; }
 
@@ -1686,10 +1712,11 @@ public sealed partial class WhisperCppPlugin
     // machine can be driven without a network or GPU.
     internal void SetCudaDependenciesForTests(
         CudaRuntimeProvisioner provisioner,
-        WhisperCudaRuntimeInstaller installer
+        WhisperCudaRuntimeInstaller installer,
+        string? assetDirectory = null
     )
     {
-        _gpuRuntimes = new GpuRuntimes(null, provisioner, installer);
+        _gpuRuntimes = new GpuRuntimes(assetDirectory, provisioner, installer);
     }
 
     // Test seam: exercise the same eager construction path as ActivateAsync without
