@@ -260,7 +260,7 @@ internal sealed class HeadlessAtSpiClient : IAtSpiEventClient
     public int StartRequestCount { get; private set; }
 
     public event Action<AtSpiElementRef>? FocusChanged;
-    public event Action<AtSpiElementRef>? TextChanged;
+    public event Action<AtSpiElementRef, AtSpiTextEdit?>? TextChanged;
 
     public IReadOnlyList<AtSpiElementRef> GetRecentFocusedElements()
     {

@@ -5945,7 +5945,7 @@ public sealed class TextInsertionServiceTests
             remove { }
         }
 
-        public event Action<AtSpiElementRef>? TextChanged;
+        public event Action<AtSpiElementRef, AtSpiTextEdit?>? TextChanged;
 
         public AtSpiElementRef? CurrentFocusedElement { get; set; }
 
@@ -6059,7 +6059,7 @@ public sealed class TextInsertionServiceTests
 
         public void RaiseTextChanged(AtSpiElementRef element)
         {
-            TextChanged?.Invoke(element);
+            TextChanged?.Invoke(element, null);
         }
 
         // Idempotent, mirroring the real handle.

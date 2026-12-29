@@ -1848,6 +1848,153 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ChatField_SentRightAfterTheLastLetter_LearnsTheSentText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock());
+
+        client.Delete(0, client.TextToReturn!.Length);
+        await RunSnapshotAsync(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+        Assert.Equal(0, client.ActiveAcquisitions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChatField_NextMessageTypedRightAfterSending_LearnsTheSentText(bool switchApp)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        var clock = new ManualClock();
+        using var service = await ArmAndFixWordAsync(client, clock);
+
+        client.Delete(0, client.TextToReturn!.Length);
+        clock.Advance(10);
+        client.Insert(0, "o");
+        client.Insert(1, "k");
+        if (switchApp)
+        {
+            client.RaiseFocus(s_otherAppField);
+            await AwaitCommit(service);
+        }
+        else
+        {
+            await RunSnapshotAsync(service);
+        }
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+        Assert.Equal(0, client.ActiveAcquisitions);
+    }
+
+    [Theory]
+    [InlineData("I deployed to Kubernetes")]
+    [InlineData(" I deployed to Kubernetes")]
+    public async Task TypingOverTheWholeText_DoesNotLearnTheReplacedText(string retyped)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock(), "Kubernete");
+
+        client.Delete(0, client.TextToReturn!.Length);
+        client.Insert(0, retyped[..1]);
+        client.Insert(1, retyped[1..]);
+        await RunSnapshotAsync(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+        Assert.Equal(1, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task ChatField_NextMessageStartsWithEmoji_LearnsTheSentText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        var clock = new ManualClock();
+        using var service = await ArmAndFixWordAsync(client, clock);
+
+        client.Delete(0, client.TextToReturn!.Length);
+        clock.Advance(10);
+        client.Insert(0, "😀");
+        client.TextToReturn = "😀k";
+        client.RaiseText(s_field, new AtSpiTextEdit(IsInsertion: true, Offset: 1, "k"));
+        await RunSnapshotAsync(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task ClearingAndRetypingTheDictation_LearnsTheRetypedText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        var clock = new ManualClock();
+        using var service = await ArmAndFixWordAsync(client, clock, "Kubernete");
+
+        client.Delete(0, client.TextToReturn!.Length);
+        clock.Advance(50);
+        client.Insert(0, "I deployed to Kubernetes");
+        await RunSnapshotAsync(service);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task ClearingARichTextFieldByHand_IsNotTakenAsSending()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock(), "Kubernete");
+
+        // Browsers put a line break into a rich text field that the user emptied.
+        client.Delete(0, client.TextToReturn!.Length);
+        client.Insert(0, "\n");
+        await RunSnapshotAsync(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+        Assert.Equal(1, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task DeletingTheStartOfTheText_IsNotTakenAsSending()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock());
+
+        // The deleted part alone would read as "kubernets" -> "Kubernete".
+        client.Delete(0, client.TextToReturn!.Length - 1);
+        await RunSnapshotAsync(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+        Assert.Equal(1, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task ErasingTheTextPieceByPiece_LearnsNothing()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock());
+
+        client.Delete(client.TextToReturn!.Length - 1, 1);
+        client.Delete(client.TextToReturn!.Length - 1, 1);
+        client.Delete(0, client.TextToReturn!.Length);
+        await RunSnapshotAsync(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Fact]
+    public async Task ChatField_FixEndingInBackspaceThenSent_LearnsTheSentText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock(), "Kubernetess");
+
+        client.Delete(client.TextToReturn!.Length - 1, 1);
+        client.Delete(0, client.TextToReturn!.Length);
+        await RunSnapshotAsync(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
     public async Task FieldClearedToRetype_LearnsTheRetypedText()
     {
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
@@ -2556,7 +2703,8 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         TimeSpan? trackingWindow = null,
         TimeSpan? idleCommitDelay = null,
         IWindowFrameLocator? windowFrames = null,
-        TimeSpan? textSnapshotDelay = null
+        TimeSpan? textSnapshotDelay = null,
+        TimeProvider? timeProvider = null
     )
     {
         // Snapshots default to effectively off so tests that count reads stay deterministic;
@@ -2570,7 +2718,8 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             idleCommitDelay ?? TimeSpan.FromSeconds(3),
             TimeSpan.FromMilliseconds(1),
             textSnapshotDelay ?? TimeSpan.FromSeconds(30),
-            windowFrames
+            windowFrames,
+            timeProvider
         );
     }
 
@@ -2586,6 +2735,35 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             ),
             textSnapshotDelay: textSnapshotDelay ?? TimeSpan.FromMilliseconds(10)
         );
+    }
+
+    // Arms on "I deployed to kubernets" and types the fix, with no snapshot taken yet.
+    private async Task<TargetAppCorrectionLearningService> ArmAndFixWordAsync(
+        FakeAtSpiEventClient client,
+        ManualClock clock,
+        string replacement = "Kubernetes"
+    )
+    {
+        var service = CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            idleCommitDelay: Timeout.InfiniteTimeSpan,
+            textSnapshotDelay: Timeout.InfiniteTimeSpan,
+            timeProvider: clock
+        );
+        client.TextToReturn = "I deployed to kubernets";
+        await service.ArmAsync("I deployed to kubernets");
+        client.Delete(14, 9);
+        client.Insert(14, replacement);
+        return service;
+    }
+
+    private static async Task RunSnapshotAsync(TargetAppCorrectionLearningService service)
+    {
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     private static async Task RaiseTextAndAwaitSnapshot(
@@ -2608,6 +2786,17 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
     private static CompositorWindowFrame Frame(int x, int y, int width, int height)
     {
         return new CompositorWindowFrame(new AtSpiScreenRect(x, y, width, height), new AtSpiScreenRect(0, 0, 2560, 800));
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private long _ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => _ticks;
+
+        public void Advance(int milliseconds) => _ticks += TimeSpan.FromMilliseconds(milliseconds).Ticks;
     }
 
     private sealed class ReadGate
@@ -2711,7 +2900,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         public TaskCompletionSource? StartGate { get; init; }
 
         public event Action<AtSpiElementRef>? FocusChanged;
-        public event Action<AtSpiElementRef>? TextChanged;
+        public event Action<AtSpiElementRef, AtSpiTextEdit?>? TextChanged;
 
         public bool IsRunning { get; private set; }
 
@@ -2874,9 +3063,23 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             FocusChanged?.Invoke(element);
         }
 
-        public void RaiseText(AtSpiElementRef element)
+        public void RaiseText(AtSpiElementRef element, AtSpiTextEdit? edit = null)
         {
-            TextChanged?.Invoke(element);
+            TextChanged?.Invoke(element, edit);
+        }
+
+        // Applies the edit to TextToReturn and reports it, as an app does for each keystroke.
+        public void Insert(int offset, string text)
+        {
+            TextToReturn = TextToReturn!.Insert(offset, text);
+            RaiseText(s_field, new AtSpiTextEdit(IsInsertion: true, offset, text));
+        }
+
+        public void Delete(int offset, int length)
+        {
+            var text = TextToReturn!.Substring(offset, length);
+            TextToReturn = TextToReturn.Remove(offset, length);
+            RaiseText(s_field, new AtSpiTextEdit(IsInsertion: false, offset, text));
         }
 
         // Idempotent, mirroring the real handle: a double-dispose must not double-decrement.

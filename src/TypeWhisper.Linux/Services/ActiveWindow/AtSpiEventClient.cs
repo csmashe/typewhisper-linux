@@ -216,6 +216,31 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             );
         };
 
+    // Longest changed text worth decoding; terminals can report whole screens of output.
+    private const int MaxTextEditLength = 8192;
+
+    // Text-changed bodies are (detail, offset, length, text). The text is a plain variant string,
+    // but some toolkits leave it out or send another type.
+    private static readonly MessageValueReader<AtSpiTextSignal> s_readTextSignal =
+        static (m, _) =>
+        {
+            var reader = m.GetBodyReader();
+            var detail = reader.ReadString();
+            var offset = reader.ReadInt32();
+            var value =
+                m.SignatureAsString.StartsWith("siiv", StringComparison.Ordinal)
+                && reader.ReadInt32() <= MaxTextEditLength
+                    ? reader.ReadVariantValue()
+                    : default;
+            var text = value.Type == VariantValueType.String ? value.GetString() : null;
+
+            return new AtSpiTextSignal(
+                m.SenderAsString ?? string.Empty,
+                m.PathAsString ?? string.Empty,
+                ToTextEdit(detail, offset, text)
+            );
+        };
+
     private readonly IErrorLogService _errorLog;
     private readonly string? _busAddress;
     private readonly Lock _focusLock = new();
@@ -351,7 +376,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     }
 
     public event Action<AtSpiElementRef>? FocusChanged;
-    public event Action<AtSpiElementRef>? TextChanged;
+    public event Action<AtSpiElementRef, AtSpiTextEdit?>? TextChanged;
 
     public AtSpiElementRef? CurrentFocusedElement
     {
@@ -540,7 +565,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
                         Interface = EventObjectInterface,
                         Member = "TextChanged",
                     },
-                    s_readSignal,
+                    s_readTextSignal,
                     notification => HandleTextChanged(next, notification),
                     emitOnCapturedContext: false,
                     flags: ObserverFlags.EmitOnConnectionFailed
@@ -1673,7 +1698,23 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         }
     }
 
-    private void HandleTextChanged(DBusConnection connection, Notification<AtSpiSignal> notification)
+    // Firefox appends ":system" to the detail of changes a page script made.
+    internal static AtSpiTextEdit? ToTextEdit(string detail, int offset, string? text)
+    {
+        if (string.IsNullOrEmpty(text) || offset < 0)
+        {
+            return null;
+        }
+
+        return detail.Split(':')[0] switch
+        {
+            "insert" => new AtSpiTextEdit(IsInsertion: true, offset, text),
+            "delete" => new AtSpiTextEdit(IsInsertion: false, offset, text),
+            _ => null,
+        };
+    }
+
+    private void HandleTextChanged(DBusConnection connection, Notification<AtSpiTextSignal> notification)
     {
         if (!notification.HasValue)
         {
@@ -1712,7 +1753,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
         try
         {
-            TextChanged?.Invoke(element);
+            TextChanged?.Invoke(element, signal.Edit);
         }
         catch (Exception ex)
         {
@@ -2048,6 +2089,8 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     }
 
     internal readonly record struct AtSpiSignal(string Sender, string Path, string Detail, int Detail1);
+
+    private readonly record struct AtSpiTextSignal(string Sender, string Path, AtSpiTextEdit? Edit);
 
     // Handle returned by AcquireTextChangedEvents. Idempotent: only the first Dispose releases the
     // underlying lease, so a caller (or a double-dispose from finalization patterns) can't drive
