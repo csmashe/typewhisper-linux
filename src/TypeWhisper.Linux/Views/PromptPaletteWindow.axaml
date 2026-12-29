@@ -36,7 +36,7 @@
             <TextBlock x:Name="SourcePreviewText"
                        TextWrapping="Wrap"
                        MaxHeight="36"
-                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                       Foreground="{DynamicResource TwTextMutedBrush}" />
         </Border>
 
         <Border Grid.Row="1"
@@ -75,7 +75,7 @@
                    Text="{loc:Str PromptPalette.NoActions}"
                    HorizontalAlignment="Center"
                    VerticalAlignment="Center"
-                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                   Foreground="{DynamicResource TwTextMutedBrush}"
                    IsVisible="False" />
 
         <!-- Streamed LLM result. Declared after the list so it renders on top and
@@ -107,7 +107,7 @@
                 IsVisible="False">
             <TextBlock x:Name="StatusText"
                        HorizontalAlignment="Center"
-                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                       Foreground="{DynamicResource TwTextMutedBrush}" />
         </Border>
     </Grid>
 </Window>

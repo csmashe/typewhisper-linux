@@ -46,7 +46,7 @@
                 <TextBlock DockPanel.Dock="Right"
                            Text="{Binding VersionLabel}"
                            FontSize="11"
-                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                           Foreground="{DynamicResource TwTextMutedBrush}" />
             </DockPanel>
 
             <ScrollViewer Grid.Row="1"
