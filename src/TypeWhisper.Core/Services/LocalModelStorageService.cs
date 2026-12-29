@@ -22,6 +22,7 @@ public sealed class LocalModelStorageService
             ["com.typewhisper.cohere-transcribe"] = ["Models", "Runtimes"],
             ["com.typewhisper.gemma-local"] = ["Models"],
             ["com.typewhisper.supertonic-tts"] = ["Models"],
+            ["com.typewhisper.nemotron-diarization"] = ["Models"],
             ["com.typewhisper.granite-speech"] =
             [
                 "python",

@@ -94,6 +94,31 @@
                             Margin="18,0" />
 
                     <Border Classes="section-row">
+                        <Grid ColumnDefinitions="*,Auto"
+                              ColumnSpacing="16">
+                            <StackPanel Margin="0,0,16,0">
+                                <TextBlock Text="{loc:Str FileTranscription.LabelSpeakers}"
+                                           Classes="row-title" />
+                                <TextBlock Text="{loc:Str FileTranscription.LabelSpeakersHint}"
+                                           Classes="row-hint" />
+                                <TextBlock Text="{loc:Str FileTranscription.LabelSpeakersUnavailable}"
+                                           Classes="row-hint"
+                                           IsVisible="{Binding !IsSpeakerDiarizationReady}" />
+                            </StackPanel>
+
+                            <ToggleSwitch Grid.Column="1"
+                                          AutomationProperties.Name="{loc:Str FileTranscription.LabelSpeakers}"
+                                          IsChecked="{Binding LabelSpeakers}"
+                                          IsEnabled="{Binding CanToggleLabelSpeakers}"
+                                          VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+
+                    <Border Height="1"
+                            Background="{DynamicResource TwFillSubtleBrush}"
+                            Margin="18,0" />
+
+                    <Border Classes="section-row">
                         <Border x:Name="DropZone"
                                 Classes="drop-zone"
                                 Padding="26"
