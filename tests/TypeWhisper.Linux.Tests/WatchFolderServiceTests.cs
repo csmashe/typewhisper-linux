@@ -169,16 +169,7 @@ public sealed class WatchFolderServiceTests : IDisposable
         await using var service = new WatchFolderService(Path.Join(_tempDir, "data"));
         var denied = new TaskCompletionSource<WatchFolderHistoryItem>(TaskCreationOptions.RunContinuationsAsynchronously);
         var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var changed = false;
         var attempts = 0;
-        service.StateChanged += (sender, _) =>
-        {
-            if (changed || sender is not WatchFolderService { CurrentlyProcessing: "meeting.wav" })
-                return;
-
-            changed = true;
-            File.SetUnixFileMode(path, UnixFileMode.None);
-        };
         service.FileProcessed += (_, item) =>
         {
             if (item.Success)
@@ -190,7 +181,10 @@ public sealed class WatchFolderServiceTests : IDisposable
         {
             service.Start(CreateOptions(folder, Path.Join(_tempDir, "out")), (request, ct) =>
             {
-                attempts++;
+                // Access is lost only once the last readiness check has passed.
+                if (++attempts == 1)
+                    File.SetUnixFileMode(path, UnixFileMode.None);
+
                 try
                 {
                     _ = File.ReadAllBytes(request.FilePath);
