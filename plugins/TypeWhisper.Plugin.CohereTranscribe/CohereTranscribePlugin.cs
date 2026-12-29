@@ -16,6 +16,9 @@ public sealed class CohereTranscribePlugin
     private const string DefaultProviderName = "Cohere Transcribe (Local)";
 
     private readonly SemaphoreSlim _gate = new(1, 1);
+    // A model download holds only this gate, so the loaded model keeps working meanwhile. Where both are needed,
+    // this one is taken first.
+    private readonly SemaphoreSlim _downloadGate = new(1, 1);
     private readonly HttpClient _http;
     private readonly Func<IPluginHostServices, ICrispAsrServer> _createServer;
     private readonly Func<string, CudaRuntimeProvisioner> _createCudaProvisioner;
@@ -23,7 +26,7 @@ public sealed class CohereTranscribePlugin
     private IPluginLocalization? _injectedLocalization;
     private ICrispAsrServer? _server;
     private string? _cudaCacheRoot;
-    // Cancelled before deactivation waits for the gate, so a download in flight ends promptly.
+    // Cancelled before deactivation waits for the gates, so a download in flight ends promptly.
     private CancellationTokenSource? _activation;
     private CrispAsrBackend _loadedRequest;
     private string? _fallbackDetail;
@@ -160,8 +163,10 @@ public sealed class CohereTranscribePlugin
     public async Task DeactivateAsync()
     {
         var activation = EndActivation();
-        // ReSharper disable once MethodSupportsCancellation -- deactivation has no token and must wait for the cancelled work to leave.
+        // ReSharper disable MethodSupportsCancellation -- deactivation has no token and must wait for the cancelled work to leave.
+        await _downloadGate.WaitAsync().ConfigureAwait(false);
         await _gate.WaitAsync().ConfigureAwait(false);
+        // ReSharper restore MethodSupportsCancellation
         try
         {
             _server?.Dispose();
@@ -172,6 +177,7 @@ public sealed class CohereTranscribePlugin
         finally
         {
             _gate.Release();
+            _downloadGate.Release();
         }
     }
 
@@ -191,7 +197,7 @@ public sealed class CohereTranscribePlugin
     public async Task DownloadModelAsync(string modelId, IProgress<double>? progress, CancellationToken ct)
     {
         _ = CohereModelCatalog.Resolve(modelId);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        await _downloadGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             using var download = CancellationTokenSource.CreateLinkedTokenSource(ct, EnsureActive());
@@ -209,7 +215,7 @@ public sealed class CohereTranscribePlugin
         }
         finally
         {
-            _gate.Release();
+            _downloadGate.Release();
         }
     }
 
@@ -534,8 +540,10 @@ public sealed class CohereTranscribePlugin
     public void Dispose()
     {
         var activation = EndActivation();
-        // ReSharper disable once MethodSupportsCancellation -- Dispose has no token and must wait for the cancelled work to leave.
+        // ReSharper disable MethodSupportsCancellation -- Dispose has no token and must wait for the cancelled work to leave.
+        _downloadGate.Wait();
         _gate.Wait();
+        // ReSharper restore MethodSupportsCancellation
         try
         {
             activation?.Dispose();
@@ -549,6 +557,7 @@ public sealed class CohereTranscribePlugin
         finally
         {
             _gate.Release();
+            _downloadGate.Release();
         }
     }
 

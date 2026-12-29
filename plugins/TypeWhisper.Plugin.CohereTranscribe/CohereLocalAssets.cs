@@ -20,6 +20,7 @@ internal sealed class CohereLocalAssets(
 )
 {
     private const string RuntimeManifestName = ".typewhisper-runtime.json";
+    private const string AuxiliaryLock = "auxiliary";
     // The CUDA build's largest file, libggml-cuda.so, is 261 MB; the whole build unpacks to 366 MB.
     private const long MaximumEntryBytes = 1L << 30;
     private const long MaximumExtractedBytes = 2L << 30;
@@ -57,15 +58,16 @@ internal sealed class CohereLocalAssets(
         var targets = ModelTargets(modelId);
         var directory = Path.GetDirectoryName(targets[0].Path)!;
         Directory.CreateDirectory(directory);
-        // Two app instances share the asset folder.
-        await using var lease = await InterProcessFileLock
-            .AcquireAsync(Path.Join(ModelsRoot, ".download.lock"), ct)
-            .ConfigureAwait(false);
+        // Two app instances share the asset folder. The lock is per model, so another one can be deleted meanwhile.
+        await using var lease = await LockAsync(modelId, ct).ConfigureAwait(false);
 
         DownloadSpace.EnsureAvailable(directory, RemainingModelBytes(modelId), model.DisplayName, availableBytes);
         long completed = 0;
         foreach (var (artifact, path) in targets)
         {
+            await using var shared = artifact == model.Weights
+                ? null
+                : await LockAsync(AuxiliaryLock, ct).ConfigureAwait(false);
             if (!HasExpectedSize(path, artifact.Size))
             {
                 var before = completed;
@@ -88,22 +90,28 @@ internal sealed class CohereLocalAssets(
             return;
 
         // Waits out a download of the same files by another app instance.
-        await using var lease = await InterProcessFileLock
-            .AcquireAsync(Path.Join(ModelsRoot, ".download.lock"), ct)
-            .ConfigureAwait(false);
+        await using var lease = await LockAsync(modelId, ct).ConfigureAwait(false);
         var directory = Path.GetDirectoryName(GetModelPaths(modelId).Weights)!;
         if (Directory.Exists(directory))
             Directory.Delete(directory, recursive: true);
 
-        if (model.UsesAuxiliaryModels
-            && !CohereModelCatalog.All.Any(other => other.UsesAuxiliaryModels && Directory.Exists(
-                Path.GetDirectoryName(GetModelPaths(other.Id).Weights))))
-        {
-            var auxiliary = Path.GetDirectoryName(GetModelPaths(modelId).VadModel)!;
-            if (Directory.Exists(auxiliary))
-                Directory.Delete(auxiliary, recursive: true);
-        }
+        // Checked before the lock too: a download that holds it already has its model folder.
+        if (!model.UsesAuxiliaryModels || AuxiliaryModelsInUse())
+            return;
+
+        await using var shared = await LockAsync(AuxiliaryLock, ct).ConfigureAwait(false);
+        var auxiliary = Path.GetDirectoryName(GetModelPaths(modelId).VadModel)!;
+        if (!AuxiliaryModelsInUse() && Directory.Exists(auxiliary))
+            Directory.Delete(auxiliary, recursive: true);
     }
+
+    private bool AuxiliaryModelsInUse() =>
+        CohereModelCatalog.All.Any(model => model.UsesAuxiliaryModels
+                                            && Directory.Exists(Path.GetDirectoryName(GetModelPaths(model.Id).Weights)));
+
+    /// <summary>Locks one model's files, or with <see cref="AuxiliaryLock" /> those the 03-2026 models share.</summary>
+    private Task<FileStream> LockAsync(string name, CancellationToken ct) =>
+        InterProcessFileLock.AcquireAsync(Path.Join(ModelsRoot, $".{name}.download.lock"), ct);
 
     internal bool IsRuntimeInstalled(RuntimePackage package) =>
         FindExecutable(RuntimeDirectory(package), package) is not null;
