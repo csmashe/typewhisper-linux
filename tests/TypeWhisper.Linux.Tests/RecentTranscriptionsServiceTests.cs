@@ -114,6 +114,34 @@ public sealed class RecentTranscriptionsServiceTests
         Assert.Empty(fixture.Activations);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("kwin-browser")]
+    public async Task FocusLeavesTheTargetBeforeThePaste_StopsTheInsertion(string? focusedId)
+    {
+        var captured = Snapshot("editor", "Document", "kwin-editor", "editor", "kwin");
+        var left = focusedId is null ? null : Snapshot("browser", "Browser", focusedId, "browser", "kwin");
+        var fixture = new Fixture(isWayland: true, null, captured, captured, captured, left);
+
+        await fixture.CaptureAndInsertAsync();
+
+        var stillFocused = Assert.Single(fixture.InsertionRequests).TargetStillFocused!;
+        Assert.True(await stillFocused());
+        Assert.False(await stillFocused());
+    }
+
+    [Fact]
+    public async Task FocusUnreadableForAMomentBeforeThePaste_KeepsTheInsertion()
+    {
+        var captured = Snapshot("editor", "Document", "kwin-editor", "editor", "kwin");
+        var staleXwayland = Snapshot("browser", "Browser", "0x1", "browser", "xdotool");
+        var fixture = new Fixture(isWayland: true, null, captured, captured, null, staleXwayland, captured);
+
+        await fixture.CaptureAndInsertAsync();
+
+        Assert.True(await Assert.Single(fixture.InsertionRequests).TargetStillFocused!());
+    }
+
     [Fact]
     public async Task OwnWindowReportedByOtherProvider_DoesNotReactivateAfterTheFirstPoll()
     {
@@ -365,6 +393,7 @@ public sealed class RecentTranscriptionsServiceTests
         Assert.Equal("line one\nline two", request.Text);
         Assert.True(request.AutoPaste);
         Assert.Equal("x11-target", request.TargetWindowId);
+        Assert.Null(request.TargetStillFocused);
         // The process name lets insertion recognise the terminal and paste multiline text safely.
         Assert.Equal("kitty", request.TargetProcessName);
         Assert.Empty(fixture.Delays);

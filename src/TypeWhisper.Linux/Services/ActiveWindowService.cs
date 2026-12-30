@@ -302,6 +302,17 @@ public sealed class ActiveWindowService : IActiveWindowService
     }
 
     /// <summary>
+    ///     Whether the session can activate windows (KWin today). Such a session can also read the active window,
+    ///     which GNOME without its extension can't, so a missing snapshot there means no known window.
+    /// </summary>
+    internal bool CanActivateWindows()
+    {
+        return _providers
+            .OfType<IActiveWindowActivator>()
+            .Any(candidate => candidate is IActiveWindowProvider provider && provider.IsApplicable());
+    }
+
+    /// <summary>
     ///     The provider that can find and bring forward another app's window in this session, or null where none can
     ///     (GNOME on Wayland). On Wayland xdotool only sees XWayland windows, so only the compositor's own tool counts.
     /// </summary>

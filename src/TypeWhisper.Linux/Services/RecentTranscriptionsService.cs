@@ -11,10 +11,6 @@ namespace TypeWhisper.Linux.Services;
 
 public sealed class RecentTranscriptionsService
 {
-    private const int FocusRestorePollAttempts = 11;
-    private static readonly TimeSpan s_focusRestorePollInterval = TimeSpan.FromMilliseconds(100);
-    private static readonly TimeSpan s_focusRestoreTimeout = TimeSpan.FromSeconds(1);
-
     // Lets the tray menu close and focus return to the window it was opened over.
     private static readonly TimeSpan s_trayMenuCloseDelay = TimeSpan.FromMilliseconds(250);
 
@@ -29,13 +25,13 @@ public sealed class RecentTranscriptionsService
     private readonly Func<string?> _activeWindowIdProvider;
     private readonly Func<CancellationToken, Task<ActiveWindowSnapshot?>>
         _activeWindowSnapshotProvider;
-    private readonly Func<ActiveWindowSnapshot, CancellationToken, Task<bool>> _activateWindowAsync;
     private readonly Func<bool> _autoPasteProvider;
     private readonly Func<bool> _inputAllowedProvider;
     private readonly Func<string?, TextInsertionStrategy> _insertionStrategyProvider;
     private readonly string _ownProcessName;
     private readonly SemaphoreSlim _pasteLastGate = new(1, 1);
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+    private readonly PaletteTargetFocus _focus;
     private readonly IHistoryService _history;
     private readonly Func<TextInsertionRequest, Task<InsertionResult>> _insertTextAsync;
     private readonly bool _isWaylandSession;
@@ -105,11 +101,16 @@ public sealed class RecentTranscriptionsService
         _insertionStrategyProvider =
             insertionStrategyProvider ?? (static _ => TextInsertionStrategy.Auto);
         _ownProcessName = ProcessNameNormalizer.Normalize(ownProcessName);
-        _activateWindowAsync =
-            activateWindowAsync ?? (static (_, _) => Task.FromResult(false));
+        _focus = new PaletteTargetFocus(
+            activeWindowIdProvider,
+            activeWindowSnapshotProvider,
+            activateWindowAsync ?? (static (_, _) => Task.FromResult(false)),
+            delay,
+            ownProcessName
+        );
     }
 
-    private static string CurrentProcessName()
+    internal static string CurrentProcessName()
     {
         using var process = Process.GetCurrentProcess();
         return process.ProcessName;
@@ -276,7 +277,10 @@ public sealed class RecentTranscriptionsService
                 entries,
                 item => InsertEntryFireAndForget(item.Entry, target)
             );
-            var window = new RecentTranscriptionsPaletteWindow(viewModel);
+            var window = new RecentTranscriptionsPaletteWindow(viewModel)
+            {
+                ReturnFocusAsync = () => _focus.ActivateAsync(target.Snapshot),
+            };
             _paletteWindow = window;
             window.Closed += (_, _) =>
             {
@@ -362,17 +366,23 @@ public sealed class RecentTranscriptionsService
         // failed verification falls back to clipboard-only.
         var focusVerified =
             !_autoPasteProvider()
-            || target.Snapshot is not null && await WaitForFocusRestorationAsync(target.Snapshot)
+            || target.Snapshot is not null && await _focus.WaitForRestorationAsync(target.Snapshot)
             || !string.IsNullOrWhiteSpace(target.WindowId)
                 && (target.Snapshot is null || !_isWaylandSession);
 
-        return await InsertAsync(entry.FinalText, target, focusVerified);
+        return await InsertAsync(
+            entry.FinalText,
+            target,
+            focusVerified,
+            _focus.StillFocusedCheck(target.WindowId, target.Snapshot)
+        );
     }
 
     private async Task<InsertionResult> InsertAsync(
         string text,
         RecentTranscriptionInsertionTarget target,
-        bool focusVerified
+        bool focusVerified,
+        Func<Task<bool>>? targetStillFocused = null
     )
     {
         // Process and title drive terminal detection and the per-app strategy, as for a dictation.
@@ -390,7 +400,8 @@ public sealed class RecentTranscriptionsService
                 target.WindowId,
                 processName,
                 target.Snapshot?.Title,
-                Strategy: _insertionStrategyProvider(processName)
+                Strategy: _insertionStrategyProvider(processName),
+                TargetStillFocused: targetStillFocused
             )
             : new TextInsertionRequest(text, AutoPaste: false);
         var result = await _insertTextAsync(request);
@@ -412,96 +423,6 @@ public sealed class RecentTranscriptionsService
                && !string.Equals(process, _ownProcessName, StringComparison.OrdinalIgnoreCase);
     }
 
-    private bool IsOwnWindow(ActiveWindowSnapshot? snapshot)
-    {
-        return snapshot is not null
-               && string.Equals(
-                   ProcessNameNormalizer.Normalize(snapshot.ProcessName ?? snapshot.AppId),
-                   _ownProcessName,
-                   StringComparison.OrdinalIgnoreCase
-               );
-    }
-
-    private async Task<bool> WaitForFocusRestorationAsync(ActiveWindowSnapshot target)
-    {
-        using var timeout = new CancellationTokenSource(s_focusRestoreTimeout);
-        for (var attempt = 0; attempt < FocusRestorePollAttempts; attempt++)
-        {
-            ActiveWindowSnapshot? current;
-            try
-            {
-                current = await _activeWindowSnapshotProvider(timeout.Token);
-            }
-            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
-            {
-                return false;
-            }
-            catch (Exception ex)
-            {
-                Trace.WriteLine(
-                    $"[RecentTranscriptionsService] Focus verification failed: {ex.Message}"
-                );
-                current = null;
-            }
-
-            if (MatchesTargetIdentity(target, current))
-            {
-                return true;
-            }
-
-            if (attempt == FocusRestorePollAttempts - 1 || timeout.IsCancellationRequested)
-            {
-                break;
-            }
-
-            // KWin hands focus to another TypeWhisper window when the palette closes, or to no
-            // window when the palette sat alone on its monitor, so ask the compositor for the
-            // captured window back; the next poll still has to confirm it. Focus the user moved
-            // to a different app is left alone. No-window or other-provider readings (on Wayland
-            // an xdotool fallback reports stale XWayland focus) only count on the first poll,
-            // which starts as the palette closes, leaving little time for an app switch to be
-            // overridden.
-            var compositorFocus =
-                current is not null
-                && string.Equals(current.Source, target.Source, StringComparison.OrdinalIgnoreCase);
-            if (compositorFocus ? IsOwnWindow(current) : attempt == 0)
-            {
-                await TryActivateTargetAsync(target, timeout.Token);
-            }
-
-            try
-            {
-                await _delay(s_focusRestorePollInterval, timeout.Token);
-            }
-            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
-            {
-                break;
-            }
-        }
-
-        return false;
-    }
-
-    private async Task TryActivateTargetAsync(
-        ActiveWindowSnapshot target,
-        CancellationToken cancellationToken
-    )
-    {
-        try
-        {
-            await _activateWindowAsync(target, cancellationToken);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            Trace.WriteLine(
-                $"[RecentTranscriptionsService] Focus restore failed: {ex.Message}"
-            );
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-    }
-
     private static bool HasUsableIdentity(ActiveWindowSnapshot? snapshot)
     {
         return snapshot is not null
@@ -515,59 +436,6 @@ public sealed class RecentTranscriptionsService
                        )
                    )
                );
-    }
-
-    private static bool MatchesTargetIdentity(
-        ActiveWindowSnapshot target,
-        ActiveWindowSnapshot? current
-    )
-    {
-        if (current is null)
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrWhiteSpace(target.WindowId))
-        {
-            return string.Equals(target.WindowId, current.WindowId, StringComparison.Ordinal)
-                   && string.Equals(target.Source, current.Source, StringComparison.OrdinalIgnoreCase);
-        }
-
-        if (
-            string.IsNullOrWhiteSpace(target.Title)
-            || !string.Equals(target.Title, current.Title, StringComparison.Ordinal)
-        )
-        {
-            return false;
-        }
-
-        var hasAppIdentity = false;
-        if (!string.IsNullOrWhiteSpace(target.AppId))
-        {
-            hasAppIdentity = true;
-            if (!string.Equals(target.AppId, current.AppId, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-        }
-
-        // ReSharper disable once InvertIf -- kept symmetrical with the identical AppId block above.
-        if (!string.IsNullOrWhiteSpace(target.ProcessName))
-        {
-            hasAppIdentity = true;
-            if (
-                !string.Equals(
-                    target.ProcessName,
-                    current.ProcessName,
-                    StringComparison.OrdinalIgnoreCase
-                )
-            )
-            {
-                return false;
-            }
-        }
-
-        return hasAppIdentity;
     }
 
     private static bool IsError(InsertionResult result)

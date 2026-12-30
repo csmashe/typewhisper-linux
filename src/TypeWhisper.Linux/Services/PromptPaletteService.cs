@@ -16,6 +16,7 @@ public sealed class PromptPaletteService
     private readonly ActiveWindowService _activeWindow;
     private readonly ActionPluginExecutionHost _actionPluginExecutionHost;
     private readonly DictationOrchestrator _dictation;
+    private readonly PaletteTargetFocus _focus;
     private readonly PluginManager _pluginManager;
     private readonly PromptProcessingService _processing;
     private readonly IPromptActionService _promptActions;
@@ -50,6 +51,7 @@ public sealed class PromptPaletteService
         _activeWindow = activeWindow;
         _actionPluginExecutionHost = actionPluginExecutionHost;
         _dictation = dictation;
+        _focus = new PaletteTargetFocus(activeWindow);
     }
 
     /// <summary>True from selection capture until the result is delivered: the clipboard is in use.</summary>
@@ -126,6 +128,12 @@ public sealed class PromptPaletteService
         // Capture the target window before the palette steals focus, so the paste
         // can re-activate it and land in the editor even while the palette streamed.
         var targetWindowId = _activeWindow.GetActiveWindowId();
+        var targetWindow = await CaptureWindowSnapshotAsync(_activeWindow.GetActiveWindowSnapshotAsync);
+        if (WaylandSessionDetector.IsWaylandSession() && targetWindow is { Source: "xdotool" })
+        {
+            // xdotool can't see native Wayland windows, so its answer may be some other app.
+            targetWindow = null;
+        }
 
         var capturedText = await _textInsertion.CaptureSelectedTextAsync();
 
@@ -152,7 +160,7 @@ public sealed class PromptPaletteService
             return;
         }
 
-        await ExecuteActionAsync(selectedAction, capturedText, window, targetWindowId, null, null);
+        await ExecuteActionAsync(selectedAction, capturedText, window, targetWindowId, targetWindow, null);
     }
 
     private async Task ExecuteActionAsync(
@@ -184,9 +192,17 @@ public sealed class PromptPaletteService
         }
 
         string result;
+        var focusReturned = false;
         try
         {
             result = await RunActionAsync(action, capturedText, window, memorySourceId, userCts.Token);
+
+            // Only while the palette still has the focus: a user who moved on keeps the app they went to.
+            if (window is not null && await Dispatcher.UIThread.InvokeAsync(() => window.IsActive))
+            {
+                await _focus.ActivateAsync(targetWindow);
+                focusReturned = true;
+            }
 
             // Don't paste a result the user aborted while it was being finalized.
             userCts.Token.ThrowIfCancellationRequested();
@@ -227,7 +243,7 @@ public sealed class PromptPaletteService
             await RouteActionDeliveryAsync(
                 action.TargetActionPluginId,
                 actionPlugin,
-                () => InsertResultAsync(result, targetWindowId, targetWindow),
+                () => InsertResultAsync(result, targetWindowId, targetWindow, focusReturned),
                 async resolvedActionPlugin =>
                 {
                     // Unlinked: userCts is dead once the palette closed; the plugin's
@@ -274,21 +290,66 @@ public sealed class PromptPaletteService
         }
     }
 
-    private async Task InsertResultAsync(string result, string? targetWindowId, ActiveWindowSnapshot? targetWindow)
+    private async Task InsertResultAsync(
+        string result,
+        string? targetWindowId,
+        ActiveWindowSnapshot? targetWindow,
+        bool focusReturned
+    )
     {
-        if (await IsTargetWindowStillFocusedAsync(
+        var isWayland = WaylandSessionDetector.IsWaylandSession();
+        var hasTargetWindow = !string.IsNullOrWhiteSpace(targetWindow?.WindowId);
+        if (isWayland && hasTargetWindow)
+        {
+            // The compositor's window decides here; xdotool's may be a stale XWayland one.
+            targetWindowId = null;
+        }
+
+        bool focused;
+        if (!hasTargetWindow && (isWayland || string.IsNullOrEmpty(targetWindowId)) && _activeWindow.CanActivateWindows())
+        {
+            // KWin could not name the original window, so the focused one may be any app.
+            focused = false;
+        }
+        else if (focusReturned && hasTargetWindow && string.IsNullOrEmpty(targetWindowId))
+        {
+            // Nothing re-activates the window later, so a closing palette's focus change has to settle first.
+            focused = await _focus.WaitForRestorationAsync(targetWindow!);
+        }
+        else
+        {
+            focused = await IsTargetWindowStillFocusedAsync(
                 _activeWindow.GetActiveWindowSnapshotAsync,
                 targetWindow,
                 targetWindowId,
-                WaylandSessionDetector.IsWaylandSession()
-            ))
+                isWayland
+            );
+        }
+
+        var left = !focused;
+        InsertionResult insertion;
+        if (focused)
         {
-            await _textInsertion.InsertTextAsync(result, targetWindowId: targetWindowId);
+            var check = _focus.StillFocusedCheck(isWayland ? null : targetWindowId, hasTargetWindow ? targetWindow : null);
+            insertion = await _textInsertion.InsertTextAsync(
+                new TextInsertionRequest(
+                    result,
+                    TargetWindowId: targetWindowId,
+                    TargetStillFocused: check is null ? null : async () => !(left = !await check())
+                )
+            );
+        }
+        else
+        {
+            insertion = await _textInsertion.InsertTextAsync(result, autoPaste: false);
+        }
+
+        if (!left)
+        {
             return;
         }
 
         Trace.WriteLine("[PromptPalette] Auto paste fell back to clipboard: focus moved off the prompt's window.");
-        var insertion = await _textInsertion.InsertTextAsync(result, autoPaste: false);
         await ShowWarningAsync(
             "TypeWhisper",
             Loc.Instance[
