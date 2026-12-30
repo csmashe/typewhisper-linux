@@ -443,8 +443,8 @@
           "Sentry": "[6.11.0, )",
           "SharpHook": "[5.3.9, )",
           "Tmds.DBus.Protocol": "[0.94.1, )",
-          "TypeWhisper.Core": "[0.19.0, )",
-          "TypeWhisper.PluginSDK": "[0.19.0, )"
+          "TypeWhisper.Core": "[0.21.0, )",
+          "TypeWhisper.PluginSDK": "[0.21.0, )"
         }
       },
       "typewhisper.core": {
@@ -453,10 +453,22 @@
           "Microsoft.Data.Sqlite": "[10.0.16, )"
         }
       },
+      "typewhisper.plugin.fillerwords": {
+        "type": "Project",
+        "dependencies": {
+          "TypeWhisper.PluginSDK": "[0.21.0, )"
+        }
+      },
+      "typewhisper.plugin.reson8": {
+        "type": "Project",
+        "dependencies": {
+          "TypeWhisper.PluginSDK": "[0.21.0, )"
+        }
+      },
       "typewhisper.plugin.script": {
         "type": "Project",
         "dependencies": {
-          "TypeWhisper.PluginSDK": "[0.19.0, )"
+          "TypeWhisper.PluginSDK": "[0.21.0, )"
         }
       },
       "typewhisper.pluginsdk": {

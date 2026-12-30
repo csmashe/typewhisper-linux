@@ -266,7 +266,7 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
     }
 
     /// <summary>Offers a second engine beside <see cref="Plugin" />.</summary>
-    internal void AddTranscriptionEngine(RecordingTranscriptionPlugin plugin) =>
+    internal void AddTranscriptionEngine(ITranscriptionEngineRole plugin) =>
         InjectTranscriptionEngine(PluginManager, Plugin, plugin);
 
     internal void FeedNonSilentAudio()

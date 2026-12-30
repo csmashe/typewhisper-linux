@@ -583,7 +583,7 @@
   "Dictation.SpeechPluginDisabled": "{0} is off. Turn it on under Plugins.",
   "Dictation.TranslationUnsupported": "{0} cannot translate to English. Choose a model that supports translation, or set the task to transcribe.",
   "Translation.JapaneseNeedsLlm": "Translating to Japanese needs an LLM provider. Set one up in Plugins, or choose another target language.",
-  "Translation.SourceLanguageUnknown": "The spoken language was not recognized, so the text could not be translated. Choose a spoken language, or set up an LLM provider in Plugins.",
+  "Translation.SourceLanguageUnknown": "The spoken language was not recognized, so the text could not be translated. Choose one spoken language, or set up an LLM provider in Plugins.",
   "Dictation.StrategyClipboardPaste": "Clipboard paste",
   "Dictation.StrategyCopyOnly": "Copy only",
   "Dictation.StrategyDirectTyping": "Direct typing",
