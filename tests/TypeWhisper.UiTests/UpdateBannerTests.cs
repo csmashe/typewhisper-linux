@@ -1,5 +1,6 @@
 using System.Net;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
@@ -240,6 +241,69 @@ public sealed class UpdateBannerTests(UiSession ui)
         return true;
     }, CancellationToken.None);
 
+    [Fact]
+    public Task DailyCheckSwitchInAboutStoresTheChoiceAndKeepsTheBanner() => ui.Session.Dispatch(() =>
+    {
+        Loc.Instance.CurrentLanguage = "en";
+        var path = Path.Join(UiEnvironment.Root, $"daily-check-{Guid.NewGuid():N}.json");
+        var writeFails = false;
+        var prefs = new LinuxPreferencesService(path, (file, contents) =>
+        {
+            // ReSharper disable once AccessToModifiedClosure -- the test makes writes fail halfway.
+            if (writeFails)
+                throw new IOException("disk full");
+            File.WriteAllText(file, contents);
+        });
+        var server = new ReleaseServer { Latest = Version };
+        var updateCheck = new UpdateCheckService(prefs, new HttpClient(server));
+        var about = ActivatorUtilities.CreateInstance<AboutSectionViewModel>(ui.Services, updateCheck);
+        var viewModel = ActivatorUtilities.CreateInstance<MainWindowViewModel>(ui.Services, updateCheck, about);
+        viewModel.Navigate<AboutSectionViewModel>();
+        var window = new MainWindow(viewModel) { Width = 1200, Height = 780 };
+        window.Show();
+        try
+        {
+            MainWindowRenderTests.Settle();
+            Assert.True(Switch().IsChecked);
+            Click(window, Loc.Instance["About.CheckForUpdates"]);
+            Assert.True(viewModel.UpdateBannerVisible);
+
+            ClickControl(window, Switch());
+            Assert.False(Switch().IsChecked);
+            Assert.False(new LinuxPreferencesService(path).Current.CheckForUpdatesOnStartup);
+            Assert.True(viewModel.UpdateBannerVisible);
+            Click(window, Loc.Instance["About.CheckForUpdates"]);
+            Assert.Equal(2, server.Requests);
+
+            writeFails = true;
+            ClickControl(window, Switch());
+            Assert.False(Switch().IsChecked);
+            Assert.False(updateCheck.DailyChecksEnabled);
+
+            writeFails = false;
+            ClickControl(window, Switch());
+            Assert.True(Switch().IsChecked);
+            Assert.True(new LinuxPreferencesService(path).Current.CheckForUpdatesOnStartup);
+
+            foreach (var language in s_languages)
+            {
+                Loc.Instance.CurrentLanguage = language;
+                MainWindowRenderTests.Settle();
+                Assert.True(Switch().IsEffectivelyVisible);
+            }
+        }
+        finally
+        {
+            window.Close();
+            Loc.Instance.CurrentLanguage = "en";
+        }
+
+        return true;
+
+        ToggleSwitch Switch() => window.GetVisualDescendants().OfType<ToggleSwitch>()
+            .Single(toggle => AutomationProperties.GetName(toggle) == Loc.Instance["About.CheckForNewVersionsDaily"]);
+    }, CancellationToken.None);
+
     private static List<string> InspectBanner(MainWindowViewModel viewModel, string language, string sizeName, double width, double height)
     {
         var window = new MainWindow(viewModel) { Width = width, Height = height };
@@ -325,7 +389,12 @@ public sealed class UpdateBannerTests(UiSession ui)
         // A real pointer click, so it also proves nothing covers the button where it is drawn.
         var button = FindButton(window, text);
         Assert.NotNull(button);
-        var point = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), window)!.Value;
+        ClickControl(window, button);
+    }
+
+    private static void ClickControl(Window window, Control control)
+    {
+        var point = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), window)!.Value;
         window.MouseDown(point, MouseButton.Left);
         window.MouseUp(point, MouseButton.Left);
         MainWindowRenderTests.Settle();

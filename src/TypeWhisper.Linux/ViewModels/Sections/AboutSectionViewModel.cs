@@ -56,6 +56,9 @@ public partial class AboutSectionViewModel : ObservableObject
     private bool _isCheckingForUpdates;
 
     [ObservableProperty]
+    private bool _dailyUpdateChecks;
+
+    [ObservableProperty]
     private string? _latestReleaseUrl;
 
     [ObservableProperty]
@@ -134,10 +137,31 @@ public partial class AboutSectionViewModel : ObservableObject
         // can't throw a cross-thread mutation back into the producer's failure path.
         _errorLog.EntriesChanged += OnErrorEntriesChanged;
 
+        DailyUpdateChecks = _updateCheck.DailyChecksEnabled;
         _updateCheck.ResultChanged += OnUpdateResultChanged;
         // Reflect any check that already ran (e.g. the startup check).
         ApplyUpdateResult(_updateCheck.LastResult);
         Loc.Instance.LanguageChanged += OnInterfaceLanguageChanged;
+    }
+
+    partial void OnDailyUpdateChecksChanged(bool value)
+    {
+        if (_updateCheck.DailyChecksEnabled == value)
+        {
+            return;
+        }
+
+        try
+        {
+            _updateCheck.DailyChecksEnabled = value;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            System.Diagnostics.Trace.WriteLine($"[About] Could not persist the daily update check: {ex.Message}");
+
+            // Put the switch back. Posted, because its binding ignores a change made while it is writing.
+            Dispatcher.UIThread.Post(() => DailyUpdateChecks = _updateCheck.DailyChecksEnabled);
+        }
     }
 
     private string _updateStatusDefault = Loc.Instance["About.UpdateStatusDefault"];

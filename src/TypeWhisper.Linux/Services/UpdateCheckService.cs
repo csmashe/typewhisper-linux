@@ -94,8 +94,19 @@ public sealed class UpdateCheckService
     public UpdateCheckResult LastResult { get; private set; } = UpdateCheckResult.NotChecked;
 
     /// <summary>
+    ///     Whether the daily checks run. The background loop follows a change at once; <see cref="CheckAsync" />
+    ///     works either way. Setting it throws if the preferences can't be written.
+    /// </summary>
+    public bool DailyChecksEnabled
+    {
+        get => _prefs.Current.CheckForUpdatesOnStartup;
+        set => _prefs.Update(current => current with { CheckForUpdatesOnStartup = value });
+    }
+
+    /// <summary>
     ///     Checks at startup, then daily for the app's lifetime. Waits out recordings, retries a
-    ///     failed check after an hour, brings the banner back when Later ends, and stops once the opt-out is set.
+    ///     failed check after an hour, brings the banner back when Later ends, and idles while
+    ///     <see cref="DailyChecksEnabled" /> is off.
     ///     It compares wall-clock times in short steps; a step with nothing due does nothing.
     ///     <paramref name="announce" /> returns whether the notice was shown; a failed one is retried
     ///     after the next check or when Later ends.
@@ -109,8 +120,14 @@ public sealed class UpdateCheckService
         var firstPass = true;
         DateTime? handledSnoozeEnd = null;
 
-        while (_prefs.Current.CheckForUpdatesOnStartup)
+        while (true)
         {
+            if (!DailyChecksEnabled)
+            {
+                await WaitForSwitchOnAsync(cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
             if (isRecording())
             {
                 await _delay(s_recordingDeferral, cancellationToken).ConfigureAwait(false);
@@ -128,6 +145,39 @@ public sealed class UpdateCheckService
             firstPass = false;
             handledSnoozeEnd = snoozeEnd;
             await _delay(TimeUntilNextWake(), cancellationToken).ConfigureAwait(false);
+        }
+        // ReSharper disable once FunctionNeverReturns -- runs until cancelled or the app exits.
+    }
+
+    // Returns when the daily checks are switched on, or after one step so the caller looks again.
+    private async Task WaitForSwitchOnAsync(CancellationToken cancellationToken)
+    {
+        var switchedOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var step = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _prefs.Changed += OnChanged;
+        try
+        {
+            // It may have been switched on before the subscription.
+            if (!DailyChecksEnabled)
+            {
+                await (await Task.WhenAny(switchedOn.Task, _delay(s_maximumWait, step.Token)).ConfigureAwait(false))
+                    .ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _prefs.Changed -= OnChanged;
+            await step.CancelAsync().ConfigureAwait(false);
+        }
+
+        return;
+
+        void OnChanged(LinuxPreferences preferences)
+        {
+            if (preferences.CheckForUpdatesOnStartup)
+            {
+                switchedOn.TrySetResult();
+            }
         }
     }
 
@@ -218,10 +268,12 @@ public sealed class UpdateCheckService
             : wait;
     }
 
-    // Announces each new version once, unless the user already skipped it or said Later.
+    // Announces each new version once, unless the user already skipped it, said Later, or
+    // switched the daily checks off while this one was running.
     private async Task AnnounceIfDueAsync(Func<string, Task<bool>> announce)
     {
-        if (LastResult is not { Checked: true, UpdateAvailable: true, LatestVersion: { } version }
+        if (!DailyChecksEnabled
+            || LastResult is not { Checked: true, UpdateAvailable: true, LatestVersion: { } version }
             || IsSuppressed(version)
             || string.Equals(_notifiedVersion ?? _prefs.Current.LastNotifiedUpdateVersion, version, StringComparison.OrdinalIgnoreCase))
         {

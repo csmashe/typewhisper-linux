@@ -25,6 +25,7 @@ public sealed class UpdateCheckServiceTests : IDisposable
     private TimeSpan _awake;
     private TimeSpan _runFor;
     private Action? _afterFirstStep;
+    private Action? _afterEveryStep;
     private bool _writeFails;
 
     public UpdateCheckServiceTests()
@@ -89,15 +90,96 @@ public sealed class UpdateCheckServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task Loop_StopsWhenTheOptOutIsSet()
+    public async Task Loop_ChecksNothingWhileTheSwitchIsOff()
     {
         _prefs.Update(p => p with { CheckForUpdatesOnStartup = false });
+        _runFor = TimeSpan.FromHours(48);
         var sut = CreateService();
 
-        await sut.RunBackgroundChecksAsync(() => false, Announce);
-
+        await RunLoopAsync(sut);
         Assert.Equal(0, _handler.Requests);
-        Assert.Equal(TimeSpan.Zero, _awake);
+
+        await sut.CheckAsync();
+        Assert.Equal(1, _handler.Requests);
+        Assert.True(sut.LastResult.UpdateAvailable);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Loop_StopsChecksAndRetriesOnceSwitchedOff(bool checkFails)
+    {
+        _handler.Fail = checkFails;
+        _runFor = TimeSpan.FromHours(48);
+        var sut = CreateService();
+        _afterFirstStep = () => sut.DailyChecksEnabled = false;
+
+        await RunLoopAsync(sut);
+
+        Assert.Equal([TimeSpan.Zero], _requestTimes);
+    }
+
+    [Theory]
+    [InlineData(5, 24)]
+    [InlineData(30, 30)]
+    public async Task Loop_ChecksWhenDueAfterBeingSwitchedOnAgain(double onAfterHours, double checkedAfterHours)
+    {
+        _runFor = TimeSpan.FromHours(checkedAfterHours + 1);
+        var sut = CreateService();
+        _afterFirstStep = () => sut.DailyChecksEnabled = false;
+        _afterEveryStep = () =>
+        {
+            if (_awake >= TimeSpan.FromHours(onAfterHours))
+            {
+                sut.DailyChecksEnabled = true;
+            }
+        };
+
+        await RunLoopAsync(sut);
+
+        Assert.Equal([TimeSpan.Zero, TimeSpan.FromHours(checkedAfterHours)], _requestTimes);
+    }
+
+    [Fact]
+    public async Task Loop_ChecksAtOnceWhenSwitchedOnAndOnlyOnce()
+    {
+        // Waits that never end by themselves, so only the switch can wake the loop.
+        using var waits = new SemaphoreSlim(0);
+        using var stop = new CancellationTokenSource();
+        var sut = new UpdateCheckService(_prefs, new HttpClient(_handler, disposeHandler: false), () => _now, (_, token) =>
+        {
+            // ReSharper disable once AccessToDisposedClosure -- the loop has ended before the semaphore is disposed.
+            waits.Release();
+            return Task.Delay(Timeout.InfiniteTimeSpan, token);
+        }) { DailyChecksEnabled = false };
+        var loop = sut.RunBackgroundChecksAsync(() => false, Announce, stop.Token);
+        Assert.True(await waits.WaitAsync(TimeSpan.FromSeconds(10), stop.Token));
+        Assert.Equal(0, _handler.Requests);
+
+        sut.DailyChecksEnabled = true;
+        Assert.True(await waits.WaitAsync(TimeSpan.FromSeconds(10), stop.Token));
+        Assert.Equal(1, _handler.Requests);
+
+        sut.DailyChecksEnabled = false;
+        sut.DailyChecksEnabled = true;
+        Assert.False(await waits.WaitAsync(TimeSpan.FromMilliseconds(100), stop.Token));
+        Assert.Equal(1, _handler.Requests);
+
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => loop);
+    }
+
+    [Fact]
+    public async Task Loop_DoesNotAnnounceWhatACheckFindsAfterBeingSwitchedOff()
+    {
+        var sut = CreateService();
+        _handler.Requested = () => sut.DailyChecksEnabled = false;
+
+        await RunLoopAsync(sut);
+
+        Assert.True(sut.LastResult.UpdateAvailable);
+        Assert.Empty(_announced);
+        Assert.False(_prefs.Current.CheckForUpdatesOnStartup);
     }
 
     [Fact]
@@ -412,6 +494,7 @@ public sealed class UpdateCheckServiceTests : IDisposable
         var afterFirstStep = _afterFirstStep;
         _afterFirstStep = null;
         afterFirstStep?.Invoke();
+        _afterEveryStep?.Invoke();
         return Task.CompletedTask;
     }
 
