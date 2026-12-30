@@ -12,6 +12,7 @@ using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.Plugins.Shared.Catalog;
+using TypeWhisper.Plugins.Shared.Net;
 
 namespace TypeWhisper.Plugin.Reson8;
 
@@ -59,7 +60,10 @@ public sealed partial class Reson8Plugin
     // A redirect would forward a custom auth header to the new host, so none are followed.
     public Reson8Plugin()
         : this(
-            new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(120) },
+            new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, Proxy = new LoopbackBypassProxy() })
+            {
+                Timeout = TimeSpan.FromSeconds(120),
+            },
             refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
