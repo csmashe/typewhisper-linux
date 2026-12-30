@@ -13,6 +13,7 @@ public sealed class StreamingTranscriptionCoordinatorTests
     [Theory]
     [InlineData("de")]
     [InlineData("DE")]
+    [InlineData("German")]
     public async Task DetectedLanguage_IsLatchedFromAgreeingFinalSegments(string secondLanguage)
     {
         var session = new FakeStreamingSession();

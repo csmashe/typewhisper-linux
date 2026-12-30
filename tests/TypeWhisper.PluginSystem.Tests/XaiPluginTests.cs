@@ -482,7 +482,7 @@ public class XaiPluginTests
         var result = await sut.TranscribeAsync([1, 2, 3], "de", translate: false, prompt: null, CancellationToken.None);
 
         Assert.Equal("Hallo Welt", result.Text);
-        Assert.Equal("German", result.DetectedLanguage);
+        Assert.Equal("de", result.DetectedLanguage);
         Assert.Equal(1.25, result.DurationSeconds);
         Assert.Equal(["Hallo", "Welt"], result.Segments.Select(s => s.Text).ToArray());
     }
