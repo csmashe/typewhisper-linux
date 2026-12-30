@@ -145,11 +145,16 @@ public partial class PluginCollectionRow : ObservableObject
 
     private void AddSeededItem(Dictionary<string, string?> seed)
     {
-        Items.Add(CreateItemRow(new PluginCollectionItem(seed)));
+        AddItemRow(CreateItemRow(new PluginCollectionItem(seed)));
+    }
+
+    internal void AddItemRow(PluginCollectionItemRow item)
+    {
+        Items.Add(item);
         OnPropertyChanged(nameof(HasNoMatches));
     }
 
-    private PluginCollectionItemRow CreateItemRow(PluginCollectionItem item) =>
+    internal PluginCollectionItemRow CreateItemRow(PluginCollectionItem item) =>
         new(ItemFields, item, ItemLabelFieldKey)
         {
             OwnerCollection = this,
@@ -366,10 +371,18 @@ public partial class PluginCollectionItemRow : ObservableObject
             && field.Value.Contains(query, StringComparison.OrdinalIgnoreCase)
         );
 
+    /// <summary>True when a visible text of this item is the same in <paramref name="other" />.</summary>
+    internal bool SharesText(PluginCollectionItem other) =>
+        Fields.Any(field =>
+            field is { IsHidden: false, IsSecretMultiline: false }
+            && (field.IsTextKind || field.IsMultilineKind)
+            && !string.IsNullOrWhiteSpace(field.Value)
+            && field.Value.Trim() == other.Values.GetValueOrDefault(field.Key)?.Trim()
+        );
+
     public string HiddenId
     {
         get => Fields.FirstOrDefault(f => f.Key == "__id")?.Value ?? string.Empty;
-        // ReSharper disable once UnusedMember.Global  paired write accessor for the collection-item identity property (mirrors the __id field); not currently called in-tree
         set
         {
             var idField = Fields.FirstOrDefault(f => f.Key == "__id");
@@ -382,6 +395,7 @@ public partial class PluginCollectionItemRow : ObservableObject
         get
         {
             var value = _labelField?.Value;
+            // ReSharper disable once ConvertIfStatementToReturnStatement -- the merged ternary would nest the placeholder choice.
             if (string.IsNullOrWhiteSpace(value))
             {
                 return Loc.Instance[_labelField is null ? "Plugins.NewItem" : "Plugins.UnnamedItem"];

@@ -577,68 +577,100 @@ public partial class PluginsSectionViewModel : ObservableObject
         }
 
         var catalogNotices = new List<string>();
-        if (!await TrySubmitSettingsAsync(row, loaded, catalogNotices))
-            return;
-
-        row.Status = catalogNotices.Count == 0
-            ? Loc.Instance["Plugins.SettingsSaved"]
-            : string.Join(Environment.NewLine, catalogNotices);
-        await ReloadCurrentVisibleRowAsync(row, loaded, true);
+        await TrySubmitSettingsAsync(row, loaded, catalogNotices, onStored: () =>
+        {
+            row.Status = catalogNotices.Count == 0
+                ? Loc.Instance["Plugins.SettingsSaved"]
+                : string.Join(Environment.NewLine, catalogNotices);
+            return ReloadCurrentVisibleRowAsync(row, loaded, true);
+        });
     }
 
     private async Task<bool> TrySubmitSettingsAsync(
         PluginRow row,
         LoadedPlugin loaded,
         List<string>? catalogNotices = null,
-        bool includeCollections = true
+        Func<bool>? includeCollections = null,
+        Func<Task>? onStored = null
+    )
+    {
+        // Save, Validate and Refresh can overlap. Each must see the item IDs the previous one stored,
+        // and not capture a row that the previous one's reload is still filling.
+        await row.SettingsSubmission.WaitAsync();
+        try
+        {
+            if (!CanStoreSettings(row.Id)
+                || !await SubmitSettingsAsync(row, loaded, catalogNotices, includeCollections?.Invoke() ?? true))
+            {
+                return false;
+            }
+
+            if (onStored is not null)
+            {
+                await onStored();
+            }
+
+            return true;
+        }
+        finally
+        {
+            row.SettingsSubmission.Release();
+        }
+    }
+
+    private async Task<bool> SubmitSettingsAsync(
+        PluginRow row,
+        LoadedPlugin loaded,
+        List<string>? catalogNotices,
+        bool includeCollections
     )
     {
         // Take both payloads before the first await. A later keystroke belongs
         // to the next submission, even if the current one is still saving.
         var submitted = row.CaptureSettingsDraft();
         var fields = FlatFieldValues(row).ToList();
-        var collections = row.Collections.Select(collection => (
-            collection.Key,
-            Items: collection.Items.Select(item => item.ToDraft()).ToList()
+        var collections = row.Collections.Select((collection, index) => new SubmittedCollection(
+            index,
+            collection,
+            collection.Items.ToList(),
+            collection.Items.Select(item => item.ToDraft()).ToList()
         )).ToList();
 
         if (loaded.Instance is IPluginSettingsProvider provider
-            && !await TrySaveFlatSettingsAsync(row, loaded, provider, fields))
+            && !await TrySaveFlatSettingsAsync(row, loaded, provider, fields, submitted))
             return false;
 
         // Switched off during the save, so some values may not be stored.
         if (!CanStoreSettings(row.Id))
             return false;
 
-        if (!includeCollections)
+        row.SetFlatSettingsBaseline(submitted);
+        if (!includeCollections || loaded.Instance is not IPluginCollectionSettingsProvider collectionProvider)
         {
-            row.SetFlatSettingsBaseline(submitted);
             return true;
         }
 
-        if (loaded.Instance is IPluginCollectionSettingsProvider collectionProvider
-            && !await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, collections, catalogNotices)
-            || !CanStoreSettings(row.Id))
-            return false;
-
-        row.SetSettingsBaseline(submitted);
-        return true;
+        return await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, collections, submitted, catalogNotices)
+            && CanStoreSettings(row.Id);
     }
 
     private async Task<bool> TrySaveCollectionSettingsAsync(
         PluginRow row,
         LoadedPlugin loaded,
         IPluginCollectionSettingsProvider collectionProvider,
-        IEnumerable<(string Key, List<PluginCollectionItem> Items)> collections,
+        IEnumerable<SubmittedCollection> collections,
+        PluginRow.PluginSettingsDraftEntry[] submitted,
         List<string>? catalogNotices = null
     )
     {
-        foreach (var (key, items) in collections)
+        var stored = new List<SubmittedCollection>();
+        foreach (var collection in collections)
         {
+            var key = collection.Row.Key;
             var setResult = await TryInvokePluginBoundaryAsync(
                 loaded,
                 new PluginOperation("save collection", key),
-                ct => collectionProvider.SetItemsAsync(key, items, ct)
+                ct => collectionProvider.SetItemsAsync(key, collection.Items, ct)
             );
             if (!setResult.IsSuccess || setResult.Value is null)
             {
@@ -654,12 +686,17 @@ public partial class PluginsSectionViewModel : ObservableObject
                 }
 
                 ShowSettingsFailure(row, loaded, Loc.Instance["Plugins.SettingsSaveFailed"]);
+                // A save that threw or timed out may still have stored the items.
+                stored.Add(collection);
+                await AdoptStoredValuesAsync();
                 await ReloadCurrentVisibleRowAsync(row, loaded, true);
                 return false;
             }
 
             if (setResult.Value.IsSuccess)
             {
+                await AdoptStoredCollectionAsync(row, loaded, collectionProvider, collection, submitted);
+                stored.Add(collection);
                 // A persisted endpoint can still fail to load its models. Keep the
                 // provider's explanation while adopting the newly saved baseline.
                 if (collectionProvider is IModelCatalogProvider && !string.IsNullOrWhiteSpace(setResult.Value.Message))
@@ -668,11 +705,150 @@ public partial class PluginsSectionViewModel : ObservableObject
             }
 
             ShowSettingsFailure(row, loaded, setResult.Value.Message);
+            await AdoptStoredValuesAsync();
             return false;
         }
 
         return true;
+
+        // The draft can stay after a failure, so the baseline takes the values as the plugin stored them.
+        async Task AdoptStoredValuesAsync()
+        {
+            foreach (var collection in stored)
+            {
+                await AdoptStoredCollectionAsync(row, loaded, collectionProvider, collection, null);
+            }
+
+            // The flat values were stored before the collections.
+            if (loaded.Instance is IPluginSettingsProvider provider)
+            {
+                var flatCount = submitted.Count(entry => entry.Kind == PluginRow.PluginSettingsDraftEntryKind.FlatField);
+                await AdoptStoredFlatSettingsAsync(row, loaded, provider, submitted, flatCount);
+            }
+        }
     }
+
+    /// <summary>
+    ///     Gives the saved items the IDs the plugin stored them under and moves the collection's
+    ///     baseline to what was saved: <paramref name="submitted" />, or the stored items when the
+    ///     save failed (null). Edits made meanwhile stay in the row.
+    /// </summary>
+    private async Task AdoptStoredCollectionAsync(
+        PluginRow row,
+        LoadedPlugin loaded,
+        IPluginCollectionSettingsProvider provider,
+        SubmittedCollection collection,
+        PluginRow.PluginSettingsDraftEntry[]? submitted
+    )
+    {
+        var stored = await TryInvokePluginBoundaryAsync(
+            loaded,
+            new PluginOperation("read collection", collection.Row.Key),
+            async ct =>
+                (await provider.GetItemsAsync(collection.Row.Key, ct).ConfigureAwait(false))
+                    .Select(item => (Item: item, HasId: !string.IsNullOrEmpty(item.Values.GetValueOrDefault("__id"))))
+                    .ToList()
+        );
+        List<PluginCollectionItemRow> unseen = [];
+        List<PluginCollectionItemRow> storedRows = [];
+        if (stored.IsSuccess)
+        {
+            storedRows = stored.Value!.Select(entry => collection.Row.CreateItemRow(entry.Item)).ToList();
+            var storedIds = storedRows.Select(item => item.HiddenId).ToHashSet(StringComparer.Ordinal);
+            var submittedIds = collection.Items.Select(item => item.Values["__id"] ?? string.Empty).ToList();
+            var knownIds = row.BaselineItemIds(collection.Index);
+            knownIds.UnionWith(submittedIds);
+
+            // Collections are ordered, so a replaced ID is found at its item's position.
+            for (var i = 0; i < submittedIds.Count && storedRows.Count >= submittedIds.Count; i++)
+            {
+                if (
+                    !storedIds.Contains(submittedIds[i])
+                    // After a failed save the item there may be someone else's.
+                    && (submitted is not null || storedRows[i].SharesText(collection.Items[i]))
+                    && knownIds.Add(storedRows[i].HiddenId)
+                )
+                {
+                    collection.Rows[i].HiddenId = storedRows[i].HiddenId;
+                }
+            }
+
+            // Items stored outside the editor must be shown, or the next save would delete them.
+            unseen = storedRows
+                .Where((item, index) => stored.Value![index].HasId && knownIds.Add(item.HiddenId))
+                .ToList();
+            foreach (var item in unseen)
+            {
+                collection.Row.AddItemRow(item);
+            }
+
+            if (submitted is not null)
+            {
+                submitted = ShowSavedSecrets(collection, storedRows, submitted);
+            }
+        }
+
+        if (!CanStoreSettings(row.Id))
+        {
+            return;
+        }
+
+        if (submitted is not null)
+        {
+            row.SetCollectionBaseline(collection.Index,
+            [
+                .. submitted
+                    .Where(entry => entry.CollectionIndex == collection.Index)
+                    .Select(entry => entry is { Kind: PluginRow.PluginSettingsDraftEntryKind.CollectionField, Key: "__id" }
+                        ? entry with { Value = collection.Rows[entry.ItemIndex].HiddenId }
+                        : entry),
+                .. PluginRow.CaptureItems(collection.Index, unseen, collection.Rows.Count),
+            ]);
+        }
+        else if (stored.IsSuccess)
+        {
+            row.SetCollectionBaseline(collection.Index,
+            [
+                PluginRow.CaptureCollection(collection.Index, collection.Row),
+                .. PluginRow.CaptureItems(collection.Index, storedRows),
+            ]);
+        }
+    }
+
+    /// <summary>
+    ///     Shows saved secrets as a reload would, so the next save does not send them again, for
+    ///     example to a server address changed meanwhile. A secret edited since stays pending.
+    /// </summary>
+    private static PluginRow.PluginSettingsDraftEntry[] ShowSavedSecrets(
+        SubmittedCollection collection,
+        List<PluginCollectionItemRow> storedRows,
+        PluginRow.PluginSettingsDraftEntry[] submitted
+    ) =>
+        submitted.Select(entry =>
+        {
+            if (!entry.SecretModified || entry.CollectionIndex != collection.Index)
+            {
+                return entry;
+            }
+
+            var item = collection.Rows[entry.ItemIndex];
+            var stored = storedRows.FirstOrDefault(candidate => candidate.HiddenId == item.HiddenId);
+            if (stored is null)
+            {
+                return entry;
+            }
+
+            var storedValue = stored.Fields[entry.FieldIndex].Value;
+            var field = item.Fields[entry.FieldIndex];
+            // ReSharper disable once InvertIf -- the baseline below moves either way; inverting would duplicate it.
+            if (field.Value == entry.Value)
+            {
+                field.Value = storedValue;
+                field.ResetUserModifiedState();
+            }
+
+            return entry with { Value = storedValue, SecretModified = false };
+        }).ToArray();
 
     [RelayCommand]
     private async Task ValidateSettingsAsync(PluginRow row)
@@ -690,7 +866,7 @@ public partial class PluginsSectionViewModel : ObservableObject
         // Catalog validation checks the edited profiles too. Keep unrelated
         // plugins' collection drafts untouched by their flat-field validation.
         if (!await TrySubmitSettingsAsync(row, loaded,
-            includeCollections: provider is IModelCatalogProvider && row.HasUnsavedSettings))
+            includeCollections: () => provider is IModelCatalogProvider && row.HasUnsavedSettings))
         {
             return;
         }
@@ -877,7 +1053,7 @@ public partial class PluginsSectionViewModel : ObservableObject
             var submitted = row.CaptureSettingsDraft();
             if (
                 loaded.Instance is IPluginSettingsProvider settingsProvider
-                && !await TrySaveFlatSettingsAsync(row, loaded, settingsProvider, FlatFieldValues(row).ToList())
+                && !await TrySaveFlatSettingsAsync(row, loaded, settingsProvider, FlatFieldValues(row).ToList(), submitted)
             )
             {
                 return;
@@ -1069,9 +1245,11 @@ public partial class PluginsSectionViewModel : ObservableObject
         PluginRow row,
         LoadedPlugin loaded,
         IPluginSettingsProvider provider,
-        IEnumerable<(string Key, string? Value)> fields
+        IEnumerable<(string Key, string? Value)> fields,
+        PluginRow.PluginSettingsDraftEntry[] submitted
     )
     {
+        var savedCount = 0;
         foreach (var field in fields)
         {
             var setResult = await TryInvokePluginBoundaryAsync(
@@ -1088,12 +1266,63 @@ public partial class PluginsSectionViewModel : ObservableObject
             if (!setResult.IsSuccess)
             {
                 ShowSettingsFailure(row, loaded, Loc.Instance["Plugins.SettingsSaveFailed"]);
+                await AdoptStoredFlatSettingsAsync(row, loaded, provider, submitted, savedCount);
                 await ReloadCurrentVisibleRowAsync(row, loaded, true);
                 return false;
             }
+
+            savedCount++;
         }
 
         return true;
+    }
+
+    /// <summary>
+    ///     After a partial save, moves the flat baseline to the stored values and keeps the draft.
+    ///     If they cannot be read, only the fields saved before the failure move.
+    /// </summary>
+    private async Task AdoptStoredFlatSettingsAsync(
+        PluginRow row,
+        LoadedPlugin loaded,
+        IPluginSettingsProvider provider,
+        PluginRow.PluginSettingsDraftEntry[] submitted,
+        int savedCount
+    )
+    {
+        if (!CanStoreSettings(row.Id))
+        {
+            return;
+        }
+
+        row.SetSavedFieldsBaseline(submitted, savedCount);
+        var load = row.CurrentSettingsLoad;
+        var stored = new List<PluginRow.PluginSettingsDraftEntry>();
+        foreach (var (field, index) in row.SettingFields.Select((field, index) => (field, index)).ToList())
+        {
+            // A saved secret may read back masked; what was submitted is what is stored.
+            if (index < savedCount && submitted[index].SecretModified && field.IsUserModified)
+            {
+                stored.Add(submitted[index]);
+                continue;
+            }
+
+            var value = await TryInvokePluginBoundaryAsync(
+                loaded,
+                new PluginOperation("read setting", field.Key),
+                ct => provider.GetSettingValueAsync(field.Key, ct)
+            );
+            if (!value.IsSuccess || !row.IsCurrentSettingsLoad(load))
+            {
+                return;
+            }
+
+            stored.Add(PluginRow.CaptureFlatField(index, field.WithStoredValue(value.Value ?? string.Empty)));
+        }
+
+        if (CanStoreSettings(row.Id))
+        {
+            row.SetFlatSettingsBaseline(stored.ToArray());
+        }
     }
 
     private async Task ReloadCurrentVisibleRowAsync(
@@ -1647,6 +1876,14 @@ public partial class PluginsSectionViewModel : ObservableObject
         Ambient,
     }
 
+    /// <summary>A collection as it was when its save started; the rows may be edited meanwhile.</summary>
+    private sealed record SubmittedCollection(
+        int Index,
+        PluginCollectionRow Row,
+        List<PluginCollectionItemRow> Rows,
+        List<PluginCollectionItem> Items
+    );
+
     private enum SettingsReloadKind
     {
         PreserveDraft,
@@ -1946,6 +2183,9 @@ public partial class PluginRow : ObservableObject
         SettingsBaseline = CaptureSettingsDraft();
     }
 
+    /// <summary>Held from capturing this row's draft until the row knows what was stored.</summary>
+    internal SemaphoreSlim SettingsSubmission { get; } = new(1, 1);
+
     internal int CurrentSettingsLoad { get; private set; }
 
     /// <summary>The latest fire-and-forget settings load started for this row.</summary>
@@ -1957,9 +2197,37 @@ public partial class PluginRow : ObservableObject
     /// <summary>False once a later load has claimed the row, so the older one must stop appending.</summary>
     internal bool IsCurrentSettingsLoad(int load) => CurrentSettingsLoad == load;
 
-    internal void SetSettingsBaseline(PluginSettingsDraftEntry[] draft)
+    internal HashSet<string> BaselineItemIds(int collectionIndex) =>
+        (SettingsBaseline ?? [])
+            .Where(entry => entry.CollectionIndex == collectionIndex && entry is { Kind: PluginSettingsDraftEntryKind.CollectionField, Key: "__id" })
+            .Select(entry => entry.Value ?? string.Empty)
+            .ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>Re-baselines one collection, keeping other edits unsaved.</summary>
+    internal void SetCollectionBaseline(int collectionIndex, PluginSettingsDraftEntry[] collection)
     {
-        SettingsBaseline = WithCurrentOptions(draft);
+        var baseline = SettingsBaseline ?? [];
+        SettingsBaseline = WithCurrentOptions(
+        [
+            .. baseline.Where(entry => entry.CollectionIndex < collectionIndex),
+            .. collection,
+            .. baseline.Where(entry => entry.CollectionIndex > collectionIndex),
+        ]);
+    }
+
+    /// <summary>Re-baselines the first <paramref name="savedCount" /> flat fields only.</summary>
+    internal void SetSavedFieldsBaseline(PluginSettingsDraftEntry[] draft, int savedCount)
+    {
+        if (SettingsBaseline is { } baseline)
+        {
+            SettingsBaseline = WithCurrentOptions(
+                baseline
+                    .Select(entry => entry.Kind == PluginSettingsDraftEntryKind.FlatField && entry.FieldIndex < savedCount
+                        ? draft[entry.FieldIndex]
+                        : entry)
+                    .ToArray()
+            );
+        }
     }
 
     /// <summary>Re-baselines the flat fields only, keeping collection edits unsaved.</summary>
@@ -2008,68 +2276,44 @@ public partial class PluginRow : ObservableObject
         return field?.Key == entry.Key ? field : null;
     }
 
-    internal PluginSettingsDraftEntry[] CaptureSettingsDraft()
-    {
-        var entries = new List<PluginSettingsDraftEntry>();
-        // ReSharper disable once LoopCanBeConvertedToQuery -- the loop index is captured into each entry; a query would need Select((_, i) => ...) and read worse.
-        for (var fieldIndex = 0; fieldIndex < SettingFields.Count; fieldIndex++)
-        {
-            var field = SettingFields[fieldIndex];
-            entries.Add(
-                new PluginSettingsDraftEntry(
-                    PluginSettingsDraftEntryKind.FlatField,
-                    -1,
-                    -1,
-                    fieldIndex,
-                    field.Key,
-                    field.Value,
-                    field.SelectedOption,
-                    field is { IsSecretKind: true, IsUserModified: true }
-                )
-            );
-        }
+    internal PluginSettingsDraftEntry[] CaptureSettingsDraft() =>
+    [
+        .. SettingFields.Select((field, index) => CaptureFlatField(index, field)),
+        .. Collections.SelectMany((collection, index) =>
+            CaptureItems(index, collection.Items).Prepend(CaptureCollection(index, collection))),
+    ];
 
-        for (var collectionIndex = 0; collectionIndex < Collections.Count; collectionIndex++)
-        {
-            var collection = Collections[collectionIndex];
-            entries.Add(
-                new PluginSettingsDraftEntry(
-                    PluginSettingsDraftEntryKind.Collection,
-                    collectionIndex,
-                    -1,
-                    -1,
-                    collection.Key,
-                    null,
-                    null,
-                    false
-                )
-            );
+    internal static PluginSettingsDraftEntry CaptureFlatField(int fieldIndex, PluginSettingFieldRow field) =>
+        CaptureField(PluginSettingsDraftEntryKind.FlatField, -1, -1, fieldIndex, field);
 
-            for (var itemIndex = 0; itemIndex < collection.Items.Count; itemIndex++)
-            {
-                var item = collection.Items[itemIndex];
-                // ReSharper disable once LoopCanBeConvertedToQuery -- the loop index is captured into each entry; a query would need Select((_, i) => ...) and read worse.
-                for (var fieldIndex = 0; fieldIndex < item.Fields.Count; fieldIndex++)
-                {
-                    var field = item.Fields[fieldIndex];
-                    entries.Add(
-                        new PluginSettingsDraftEntry(
-                            PluginSettingsDraftEntryKind.CollectionField,
-                            collectionIndex,
-                            itemIndex,
-                            fieldIndex,
-                            field.Key,
-                            field.Value,
-                            field.SelectedOption,
-                            field is { IsSecretKind: true, IsUserModified: true }
-                        )
-                    );
-                }
-            }
-        }
+    internal static PluginSettingsDraftEntry CaptureCollection(int collectionIndex, PluginCollectionRow collection) =>
+        new(PluginSettingsDraftEntryKind.Collection, collectionIndex, -1, -1, collection.Key, null, null, false);
 
-        return entries.ToArray();
-    }
+    internal static IEnumerable<PluginSettingsDraftEntry> CaptureItems(
+        int collectionIndex,
+        IEnumerable<PluginCollectionItemRow> items,
+        int firstItemIndex = 0
+    ) =>
+        items.SelectMany((item, itemIndex) => item.Fields.Select((field, fieldIndex) =>
+            CaptureField(PluginSettingsDraftEntryKind.CollectionField, collectionIndex, firstItemIndex + itemIndex, fieldIndex, field)));
+
+    private static PluginSettingsDraftEntry CaptureField(
+        PluginSettingsDraftEntryKind kind,
+        int collectionIndex,
+        int itemIndex,
+        int fieldIndex,
+        PluginSettingFieldRow field
+    ) =>
+        new(
+            kind,
+            collectionIndex,
+            itemIndex,
+            fieldIndex,
+            field.Key,
+            field.Value,
+            field.SelectedOption,
+            field is { IsSecretKind: true, IsUserModified: true }
+        );
 
     partial void OnIsActionRunningChanged(bool value)
     {
@@ -2244,6 +2488,10 @@ public sealed partial class PluginSettingFieldRow : ObservableObject
 
     internal PluginSettingOption? FindOption(string value) =>
         Options.FirstOrDefault(option => option.Value == value);
+
+    /// <summary>An untouched field showing <paramref name="value" />, as a settings load would build it.</summary>
+    internal PluginSettingFieldRow WithStoredValue(string value) =>
+        new(Key, Label, Description, Placeholder, Options, IsSecretKind || IsSecretMultiline, Kind, value);
 
     /// <summary>
     ///     Takes the definition's text in the current language and keeps the value and the option
