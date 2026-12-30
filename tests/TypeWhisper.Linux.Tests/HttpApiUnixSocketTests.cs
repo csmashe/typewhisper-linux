@@ -27,6 +27,28 @@ namespace TypeWhisper.Linux.Tests;
 
 public sealed class HttpApiUnixSocketTests
 {
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"terms\":null}")]
+    [InlineData("{\"term\":\"x\"}")]
+    [InlineData("{\"terms\":[null]}")]
+    [InlineData("{\"terms\":[\"first\",null],\"replace\":true}")]
+    public async Task PutDictionaryTerms_RejectsMissingOrNullTermsWithoutChangingDictionary(string body)
+    {
+        var dictionary = new Mock<IDictionaryService>(MockBehavior.Strict);
+        using var fixture = new ApiFixture(dictionary: dictionary.Object);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = new StringContent(body, Encoding.UTF8, "application/json");
+
+        using var response = await client.PutAsync("/v1/dictionary/terms", content);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Contains("terms", json.RootElement.GetProperty("error").GetString(), StringComparison.OrdinalIgnoreCase);
+        dictionary.VerifyNoOtherCalls();
+    }
+
     [Fact]
     public async Task TextProcessRoute_IsListedAndRequiresBearer()
     {
@@ -529,6 +551,46 @@ public sealed class HttpApiUnixSocketTests
                 _firstMatch.TrySetResult(message);
             }
         }
+    }
+
+    [Fact]
+    public async Task UploadMissingModelExplainsTheDownloadQueryParameter()
+    {
+        var engine = new DownloadableTranscriptionEngine { Downloaded = false };
+        using var fixture = CreateDecodingFixture(engine);
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var content = new ByteArrayContent([1, 2, 3]);
+        content.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
+
+        using var response = await client.PostAsync("/v1/transcribe", content);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Contains("await_download=1 to the URL query string", json.RootElement.GetProperty("error").GetString());
+        Assert.Equal(0, engine.LoadCount);
+    }
+
+    [Fact]
+    public async Task LocalFileMissingModelExplainsBothJsonAndCliDownloadOptions()
+    {
+        var engine = new DownloadableTranscriptionEngine { Downloaded = false };
+        using var fixture = CreateDecodingFixture(engine);
+        fixture.Start();
+        using var client = fixture.CreateUnixClient(withBearer: true);
+        using var content = new StringContent(
+            JsonSerializer.Serialize(new { path = fixture.CreateSupportedAudioFile(), engine = engine.ProviderId }),
+            Encoding.UTF8, "application/json");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var error = json.RootElement.GetProperty("error").GetString();
+        Assert.Contains("\"await_download\": true", error);
+        Assert.Contains("--await-download", error);
+        Assert.DoesNotContain("await_download=1", error);
+        Assert.Equal(0, engine.LoadCount);
     }
 
     private static ApiFixture CreateDecodingFixture(ITranscriptionEngineRole engine) =>
@@ -1142,6 +1204,9 @@ public sealed class HttpApiUnixSocketTests
         Assert.DoesNotContain("{{", html);
         Assert.DoesNotContain("queue is full", html);
         Assert.Contains("typewhisper-cli models", html);
+        Assert.Contains("translation_unsupported", html);
+        Assert.Contains("deleting a loaded model", html);
+        Assert.Contains("501</td><td>Requested target language", html);
         Assert.Contains("typewhisper-cli transcribe &lt;file&gt;", html);
         Assert.DoesNotContain("typewhisper models", html);
         Assert.Contains("Settings → General → Services", html);
@@ -1975,7 +2040,60 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(expectedAttempts, engine.Calls);
     }
 
-    private sealed class FailingTranscriptionEngine(Exception failure) : ITranscriptionEngineRole
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TranscriptionTimeoutOrShutdownReturnsACompleteServiceUnavailableResponse(bool shutdown)
+    {
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.GetEnabledTerms()).Returns([]);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var engine = new FailingTranscriptionEngine(new TimeoutException("private endpoint"), shutdown ? entered : null);
+        using var fixture = new ApiFixture(
+            transcriptionEngine: engine,
+            dictionary: dictionary.Object,
+            audioProbeResult: new ProcessRunOutcome(
+                ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
+        fixture.Start();
+        var request = PostLocalFileAsync(fixture, engine);
+        if (shutdown)
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(await fixture.Service.QuiesceAsync(TimeSpan.FromSeconds(5)));
+        }
+
+        using var response = await request.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var error = json.RootElement.GetProperty("error").GetString();
+        Assert.Equal(shutdown ? "Service unavailable" : "Transcription provider timed out", error);
+        if (!shutdown)
+            Assert.Equal("provider_unavailable", json.RootElement.GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public async Task ShutdownLetsAResponseThatIsBeingWrittenFinish()
+    {
+        // Larger than the socket and Kestrel buffers, so the write waits for the client to read.
+        var term = new string('a', 16 * 1024 * 1024);
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.GetEnabledTerms()).Returns([term]);
+        using var fixture = new ApiFixture(dictionary: dictionary.Object);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var response = await client.GetAsync("/v1/dictionary/terms", HttpCompletionOption.ResponseHeadersRead);
+
+        var discoveryPath = fixture.DiscoveryPath;
+        var quiesce = fixture.Service.QuiesceAsync(TimeSpan.FromSeconds(5));
+        // Quiesce deletes the discovery file once the requests are cancelled.
+        Assert.True(SpinWait.SpinUntil(() => !File.Exists(discoveryPath), TimeSpan.FromSeconds(5)));
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(term, json.RootElement.GetProperty("terms")[0].GetString());
+        Assert.True(await quiesce);
+    }
+
+    private sealed class FailingTranscriptionEngine(Exception failure, TaskCompletionSource? waitForShutdown = null) : ITranscriptionEngineRole
     {
         public int Calls { get; private set; }
         public string PluginId => "test-failing";
@@ -1987,11 +2105,16 @@ public sealed class HttpApiUnixSocketTests
         public bool SupportsTranslation => false;
 
         public void SelectModel(string modelId) { }
-        public Task<PluginTranscriptionResult> TranscribeAsync(
+        public async Task<PluginTranscriptionResult> TranscribeAsync(
             byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct)
         {
             Calls++;
-            return Task.FromException<PluginTranscriptionResult>(failure);
+            if (waitForShutdown is null)
+                throw failure;
+
+            waitForShutdown.TrySetResult();
+            var pending = new TaskCompletionSource<PluginTranscriptionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            return await pending.Task.WaitAsync(ct);
         }
     }
 
