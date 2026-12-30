@@ -1002,7 +1002,8 @@ public sealed class GeminiPlugin
         if (normalized is null)
             return false;
 
-        using var request = CreateAuthenticatedRequest(HttpMethod.Get, $"{BaseUrl}/models", normalized);
+        // The OpenAI-compatible address rejects a key with only a message; the native one gives a reason.
+        using var request = CreateNativeRequest(HttpMethod.Get, $"{NativeBaseUrl}/models?pageSize=1", normalized);
         using var response = await ApiKeyValidation.TrySendAsync(_httpClient, request, ct);
         if (response?.StatusCode != HttpStatusCode.BadRequest)
             return ApiKeyValidation.Classify(response);
@@ -1013,6 +1014,8 @@ public sealed class GeminiPlugin
         {
             using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
             var root = json.RootElement;
+            if (root.ValueKind == JsonValueKind.Array)
+                root = root.EnumerateArray().FirstOrDefault();
             var rejected = root.ValueKind == JsonValueKind.Object
                 && root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
                 && error.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Array

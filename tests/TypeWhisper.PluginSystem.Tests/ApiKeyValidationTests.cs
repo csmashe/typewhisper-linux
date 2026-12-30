@@ -63,6 +63,15 @@ public sealed class ApiKeyValidationTests
 
     [Theory]
     [MemberData(nameof(Providers))]
+    public async Task ConflictRejectsTheKeyOnlyForAssemblyAi(string provider)
+    {
+        var result = await Probe(provider, _ => Response(409));
+        Assert.False(result.IsSuccess);
+        Assert.Equal(provider == "AssemblyAi" ? "Settings.ApiKeyInvalid" : "Settings.ApiKeyUnavailable", result.Message);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
     public async Task CancellationRequestedByCallerPropagates(string provider)
     {
         using var cancellation = new CancellationTokenSource();

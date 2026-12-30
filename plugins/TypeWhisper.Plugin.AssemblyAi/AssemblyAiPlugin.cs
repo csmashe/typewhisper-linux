@@ -6,6 +6,7 @@
 
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -644,7 +645,11 @@ public sealed class AssemblyAiPlugin
             $"{BaseUrl}/v2/transcript?limit=1"
         );
         request.Headers.Add("Authorization", apiKey);
-        return await ApiKeyValidation.CheckAsync(_httpClient, request, ct);
+        using var response = await ApiKeyValidation.TrySendAsync(_httpClient, request, ct);
+        // AssemblyAI answers 409 for a key that was disabled or deleted.
+        return response?.StatusCode == HttpStatusCode.Conflict
+            ? false
+            : ApiKeyValidation.Classify(response);
     }
 
     public void Dispose()
