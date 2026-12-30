@@ -40,6 +40,8 @@ internal sealed record RecordingContext(
     CancellationToken CancelToken
 )
 {
+    // Only the final dictionary pass of this recording can supply learning evidence.
+    public DictionaryCorrectionTrace? CorrectionTrace { get; set; }
     public string? ScreenContext { get; init; }
     public string? ClipboardContext { get; init; }
 
@@ -3152,7 +3154,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     // the memory-extraction hook below — never blocks the dictation path.
                     // ReSharper disable once MethodSupportsCancellation -- background arm; not tied to the dictation token.
                     FireAndLog(
-                        () => _targetAppLearning.ArmAsync(insertionText),
+                        () => _targetAppLearning.ArmAsync(insertionText, context.CorrectionTrace),
                         "target-app correction learning"
                     );
                 }

@@ -96,6 +96,9 @@ public sealed partial class DictationOrchestrator
             context.Profile?.TranslationTarget ?? _settings.Current.TranslationTargetLanguage;
         // With usageOnDelivery the counts wait there until the text can no longer be cancelled.
         var recordUsageNow = recordUsage && usageOnDelivery is null;
+        Func<string, string> applyCorrections = _settings.Current.TargetAppCorrectionLearningEnabled
+            ? text => _dictionary.ApplyCorrections(text, context.CorrectionTrace = new DictionaryCorrectionTrace())
+            : _dictionary.ApplyCorrections;
         var cleanupLevel = ResolveCleanupLevel(context, promptAction);
         var referenceContext = BuildReferenceContext(context);
 
@@ -111,9 +114,9 @@ public sealed partial class DictationOrchestrator
         {
             DictionaryCorrector = SelectFinalDictionaryCorrector(
                 usedPreviewFallback,
-                recordUsageNow ? _dictionary.ApplyCorrections : text =>
+                recordUsageNow ? applyCorrections : text =>
                 {
-                    usageOnDelivery?.Add(() => _dictionary.ApplyCorrections(text));
+                    usageOnDelivery?.Add(() => applyCorrections(text));
                     return _dictionary.PreviewCorrections(text);
                 }
             ),
@@ -178,8 +181,18 @@ public sealed partial class DictationOrchestrator
             _spokenFormattingResolver, engineProviderId, engineModelId, languageHints, postProcessingLanguage,
             translate && engineSupportsTranslation, _settings.Current.SpokenFormattingStrategy);
 
+        // The text API also works without an engine, so it can have a requested
+        // language but no engine-specific formatting profile.
+        var automaticLanguage = string.IsNullOrWhiteSpace(engineProviderId)
+            ? SpokenFormattingLanguageNormalizer.Normalize(postProcessingLanguage)
+            : spokenStrategy.LanguageCode;
+
         return new PipelineOptions
         {
+            AutomaticSpokenFormatter = spokenStrategy.Strategy == SpokenFormattingStrategy.Automatic
+                && automaticLanguage is not null and not "en"
+                    ? (text, category) => _spokenFormatting.NormalizeAutomatic(text, automaticLanguage, category)
+                    : null,
             NormalizeSpokenLineBreaks = spokenStrategy.Strategy != SpokenFormattingStrategy.NativeOnly,
             NormalizeSpokenPunctuation = spokenStrategy.Strategy != SpokenFormattingStrategy.NativeOnly,
             SpokenFormatter = CreateSpokenFormatter(_spokenFormatting, spokenStrategy),

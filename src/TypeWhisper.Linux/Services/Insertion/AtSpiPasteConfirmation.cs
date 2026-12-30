@@ -118,7 +118,7 @@ public sealed class AtSpiPasteConfirmation : IPasteConfirmationSource
         // The event source identifies the element to read; only its exact expected substring
         // can confirm. Unreadable or non-matching elements stay indeterminate, leaving the
         // watch armed for a later event or the timeout fallback.
-        private async void OnTextChanged(AtSpiElementRef element)
+        private async void OnTextChanged(AtSpiElementRef element, AtSpiTextEdit? edit)
         {
             try
             {

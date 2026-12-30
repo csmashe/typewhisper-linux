@@ -4,6 +4,7 @@ using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.ActiveWindow;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Tests;
 using Xunit;
 
@@ -89,6 +90,8 @@ public sealed class LearnedCorrectionsNotificationServiceTests : IDisposable
         var call = Assert.Single(channel.ShowCalls);
         Assert.Equal(0u, call.ReplacesId); // first popup: no replace
         Assert.True(call.WithUndoAction);
+        Assert.Contains(Loc.Instance["Feedback.Undo"], call.Body);
+        Assert.Contains(Loc.Instance["Nav.Dictionary"], call.Body);
         Assert.Contains("kubernets", call.Summary);
         Assert.Contains("Kubernetes", call.Summary);
     }
@@ -111,6 +114,7 @@ public sealed class LearnedCorrectionsNotificationServiceTests : IDisposable
         var confirmation = channel.ShowCalls[1];
         Assert.Equal(shownId, confirmation.ReplacesId);
         Assert.False(confirmation.WithUndoAction);
+        Assert.Empty(confirmation.Body);
         Assert.Empty(channel.CloseCalls);
         // The correction was actually undone in the dictionary.
         Assert.Empty(dictionary.GetCorrections());
@@ -152,6 +156,7 @@ public sealed class LearnedCorrectionsNotificationServiceTests : IDisposable
             Times.Once);
         Assert.Equal(2, channel.ShowCalls.Count);
         Assert.True(channel.ShowCalls[1].WithUndoAction);
+        Assert.Contains(Loc.Instance["Feedback.Undo"], channel.ShowCalls[1].Body);
     }
 
     [Fact]
@@ -196,7 +201,10 @@ public sealed class LearnedCorrectionsNotificationServiceTests : IDisposable
         RaiseLearned(learning, learned);
         var shownId = channel.ShowCalls[0].ResultId;
 
-        // User dismissed the popup → the batch is dropped.
+        // Clicking the popup to dismiss it must never undo the learned correction.
+        channel.RaiseActionInvoked(shownId, "default");
+        Assert.Single(dictionary.GetCorrections());
+        Assert.Single(channel.ShowCalls);
         channel.RaiseNotificationClosed(shownId, reason: 2);
 
         // A late ActionInvoked for the now-forgotten id must be a no-op (nothing pending, and
@@ -235,7 +243,7 @@ public sealed class LearnedCorrectionsNotificationServiceTests : IDisposable
         );
         var channel = new FakeChannel();
         var scheduler = new FakeScheduler();
-        using var service = new LearnedCorrectionsNotificationService(
+        var service = new LearnedCorrectionsNotificationService(
             learning,
             dictionary,
             Mock.Of<IErrorLogService>(),
@@ -287,10 +295,10 @@ public sealed class LearnedCorrectionsNotificationServiceTests : IDisposable
         public event Action<uint, string>? ActionInvoked;
         public event Action<uint, uint>? Closed;
 
-        public Task<uint> ShowAsync(uint replacesId, string summary, bool withUndoAction)
+        public Task<uint> ShowAsync(uint replacesId, string summary, string body, bool withUndoAction)
         {
             var id = replacesId == 0 ? _nextId++ : replacesId;
-            ShowCalls.Add(new ShowCall(replacesId, summary, withUndoAction, id));
+            ShowCalls.Add(new ShowCall(replacesId, summary, body, withUndoAction, id));
             return Task.FromResult(id);
         }
 
@@ -314,6 +322,6 @@ public sealed class LearnedCorrectionsNotificationServiceTests : IDisposable
             Closed?.Invoke(id, reason);
         }
 
-        public sealed record ShowCall(uint ReplacesId, string Summary, bool WithUndoAction, uint ResultId);
+        public sealed record ShowCall(uint ReplacesId, string Summary, string Body, bool WithUndoAction, uint ResultId);
     }
 }

@@ -1,6 +1,7 @@
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.SpokenFormatting;
 
 namespace TypeWhisper.Core.Tests.Services;
 
@@ -8,6 +9,46 @@ namespace TypeWhisper.Core.Tests.Services;
 public class PostProcessingPipelineTests
 {
     private readonly PostProcessingPipeline _sut = new();
+
+    [Fact]
+    public async Task AutomaticFormatting_KeepsBothStagesAndTheirPriorities()
+    {
+        var formatter = new SpokenFormattingService(new SpokenFormattingRulesLoader());
+        string? afterBreaks = null;
+        const string input = "A neue Zeile B Fragezeichen. C newline D exclamation point!";
+        var result = await _sut.ProcessAsync(input, new PipelineOptions
+        {
+            NormalizeSpokenLineBreaks = true,
+            NormalizeSpokenPunctuation = true,
+            AutomaticSpokenFormatter = (text, category) => formatter.NormalizeAutomatic(text, "de", category),
+            PluginPostProcessors = [new PluginPostProcessor(55, (text, _) =>
+            {
+                afterBreaks = text;
+                return Task.FromResult(text);
+            })],
+        });
+
+        Assert.Equal("A\nB Fragezeichen. C\nD exclamation point!", afterBreaks);
+        Assert.Equal("A\nB? C\nD!", result.Text);
+        Assert.Equal(["SpokenCommands", "Plugin(55)", "SpokenPunctuation"], result.Steps.Take(3).Select(step => step.Name));
+    }
+
+    [Theory]
+    [InlineData("de", "Der Punkt ist klar Komma Doppelpunkt Tabulator Ausrufezeichenwort")]
+    [InlineData("es", "punto coma tabulador abrir comillas")]
+    [InlineData("ru", "точка запятая табуляция открыть скобку")]
+    public async Task AutomaticFormatting_LeavesOtherRuleCategoriesAlone(string language, string input)
+    {
+        var formatter = new SpokenFormattingService(new SpokenFormattingRulesLoader());
+        var result = await _sut.ProcessAsync(input, new PipelineOptions
+        {
+            NormalizeSpokenLineBreaks = true,
+            NormalizeSpokenPunctuation = true,
+            AutomaticSpokenFormatter = (text, category) => formatter.NormalizeAutomatic(text, language, category),
+        });
+
+        Assert.Equal(input, result.Text);
+    }
 
     [Fact]
     public async Task SpokenFormatter_ReplacesLegacyPassesAtPriority50()

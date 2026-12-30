@@ -1313,6 +1313,161 @@ public sealed class DictionaryServiceTests : IDisposable
     }
 
     [Fact]
+    public void Relearning_ImprovementUndoRestoresTheOriginalRuleAndKeepsUsage()
+    {
+        var original = Assert.Single(_sut.LearnCorrections([new CorrectionSuggestion("sharepont", "sharepoint")]));
+        var trace = new DictionaryCorrectionTrace();
+        var inserted = _sut.ApplyCorrections("Open sharepont today", trace);
+        trace.ConfirmInsertion(inserted + " ");
+        var improved = _sut.LearnObservedCorrections(
+            [new CorrectionSuggestion("sharepoint", "SharePoints")], trace,
+            new Dictionary<string, LearnedDictionaryCorrection>());
+
+        Assert.Equal(original.Id, Assert.Single(improved).Id);
+        Assert.Equal("SharePoints", _sut.ApplyCorrections("sharepont"));
+        _sut.UndoLearnedCorrections([original]); // Earlier toast, now stale.
+        Assert.Equal("SharePoints", Assert.Single(_sut.Entries).Replacement);
+        _sut.UndoLearnedCorrections(improved);
+
+        var restored = Assert.Single(new DictionaryService(_filePath).Entries);
+        Assert.Equal(original.Id, restored.Id);
+        Assert.Equal("sharepoint", restored.Replacement);
+        Assert.Equal(1, restored.TimesCorrected);
+        Assert.Equal(2, restored.TimesApplied);
+    }
+
+    [Theory]
+    [InlineData("Ask Jonson and Johnson", "Ask Johnson and Johnson")]
+    [InlineData("Ask Jonson and Jonson", "Ask Johnson and Johnson")]
+    [InlineData("Ask Jonson for the key", "Ask Johnson about a meeting")]
+    [InlineData("Ask Johnson for the key", "Ask Johnson for the key")]
+    public void Relearning_NoReverseRuleWithoutUniqueProvenance(string raw, string inserted)
+    {
+        var initial = Assert.Single(_sut.LearnCorrections([new CorrectionSuggestion("Jonson", "Johnson")]));
+        var trace = new DictionaryCorrectionTrace();
+        _sut.ApplyCorrections(raw, trace);
+        trace.ConfirmInsertion(inserted);
+
+        var learned = _sut.LearnObservedCorrections(
+            [new CorrectionSuggestion("Johnson", "Jonson")], trace,
+            new Dictionary<string, LearnedDictionaryCorrection>());
+
+        Assert.Empty(learned);
+        Assert.Equal(initial.Id, Assert.Single(_sut.Entries).Id);
+        Assert.Equal("Johnson", _sut.PreviewCorrections("Jonson"));
+    }
+
+    [Fact]
+    public void Relearning_UpdatesOnlyTheAppliedRuleWhenSeveralRulesShareAnOutput()
+    {
+        _sut.LearnCorrections([new CorrectionSuggestion("Jonson", "Johnson"), new CorrectionSuggestion("Jonhson", "Johnson")]);
+        var trace = new DictionaryCorrectionTrace();
+        trace.ConfirmInsertion(_sut.ApplyCorrections("Ask Jonson for the key", trace));
+        var removed = _sut.LearnObservedCorrections(
+            [new CorrectionSuggestion("Johnson", "Jonson")], trace,
+            new Dictionary<string, LearnedDictionaryCorrection>());
+
+        Assert.True(Assert.Single(removed).Removed);
+        Assert.Equal("Jonhson", Assert.Single(_sut.Entries).Original);
+        Assert.Equal("Jonson", _sut.PreviewCorrections("Jonson"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Relearning_RejectsAnAppliedRuleChangedAfterInsertion(bool delete)
+    {
+        var entry = Assert.Single(_sut.LearnCorrections([new CorrectionSuggestion("Jonson", "Johnson")]));
+        var trace = new DictionaryCorrectionTrace();
+        trace.ConfirmInsertion(_sut.ApplyCorrections("Ask Jonson for the key", trace));
+        if (delete)
+            _sut.DeleteEntry(entry.Id);
+        else
+            _sut.UpdateEntry(Assert.Single(_sut.Entries) with { Replacement = "Johnston" });
+
+        Assert.Empty(_sut.LearnObservedCorrections(
+            [new CorrectionSuggestion("Johnson", "Jonson")], trace,
+            new Dictionary<string, LearnedDictionaryCorrection>()));
+        if (delete)
+            Assert.Empty(_sut.Entries);
+        else
+            Assert.Equal("Johnston", Assert.Single(_sut.Entries).Replacement);
+    }
+
+    [Theory]
+    [InlineData(DictionaryEntrySource.Import)]
+    [InlineData(DictionaryEntrySource.Manual)]
+    [InlineData(DictionaryEntrySource.CorrectionSuggestion)]
+    public void Relearning_ProtectedRuleCannotBeRevisedFromItsOutput(DictionaryEntrySource source)
+    {
+        _sut.AddEntry(new DictionaryEntry
+        {
+            Id = "protected", Original = "Jonson", Replacement = "Johnson",
+            EntryType = DictionaryEntryType.Correction, Source = source,
+        });
+        var trace = new DictionaryCorrectionTrace();
+        trace.ConfirmInsertion(_sut.ApplyCorrections("Ask Jonson for the key", trace));
+
+        Assert.Empty(_sut.LearnObservedCorrections(
+            [new CorrectionSuggestion("Johnson", "Johnston")], trace,
+            new Dictionary<string, LearnedDictionaryCorrection>()));
+        Assert.Equal("Johnson", Assert.Single(_sut.Entries).Replacement);
+    }
+
+    [Fact]
+    public void Relearning_DoesNotAttributeANaturalWordAfterARegexRemovedTheAppliedWord()
+    {
+        _sut.LearnCorrections([new CorrectionSuggestion("Jonson", "Johnson")]);
+        _sut.AddEntry(new DictionaryEntry
+        {
+            Id = "manual", Original = "^Johnson", Replacement = "Chris",
+            EntryType = DictionaryEntryType.Correction, IsRegex = true, Priority = -1,
+        });
+        var trace = new DictionaryCorrectionTrace();
+        var text = _sut.ApplyCorrections("Jonson and Johnson", trace);
+        Assert.Equal("Chris and Johnson", text);
+        trace.ConfirmInsertion(text);
+
+        Assert.Empty(_sut.LearnObservedCorrections(
+            [new CorrectionSuggestion("Johnson", "Jonson")], trace,
+            new Dictionary<string, LearnedDictionaryCorrection>()));
+        Assert.Equal(2, _sut.Entries.Count);
+    }
+
+    [Theory]
+    [InlineData("Johnson", "Johnsons and johnson")]
+    [InlineData("Johnson-Smith", "Johnsons-Smith and johnson")]
+    public void Relearning_DoesNotAttributeASurvivingWordToAConsumedCorrection(string pattern, string input)
+    {
+        _sut.LearnCorrections([new CorrectionSuggestion("Johnsons", "Johnson")]);
+        _sut.AddEntry(new DictionaryEntry
+        {
+            Id = "manual", Original = pattern, Replacement = "Chris", Priority = -1,
+            EntryType = DictionaryEntryType.Correction, CaseSensitive = true,
+        });
+        var trace = new DictionaryCorrectionTrace();
+        var text = _sut.ApplyCorrections(input, trace);
+        Assert.Equal("Chris and johnson", text);
+        trace.ConfirmInsertion(text);
+
+        Assert.Empty(_sut.LearnObservedCorrections(
+            [new CorrectionSuggestion("johnson", "johnsons")], trace,
+            new Dictionary<string, LearnedDictionaryCorrection>()));
+        Assert.Equal(2, _sut.Entries.Count);
+    }
+
+    [Fact]
+    public void Relearning_StaleUndoDoesNotDeleteAManualEdit()
+    {
+        var learned = _sut.LearnCorrections([new CorrectionSuggestion("Jonson", "Johnson")]);
+        _sut.UpsertCorrection("Jonson", "My choice", false);
+
+        _sut.UndoLearnedCorrections(learned);
+
+        Assert.Equal("My choice", Assert.Single(new DictionaryService(_filePath).Entries).Replacement);
+    }
+
+    [Fact]
     public void UndoLearnedCorrections_RemovesOnlyListedIdsAndLeavesTheRest()
     {
         var learned = _sut.LearnCorrections([
@@ -1565,6 +1720,23 @@ public sealed class DictionaryServiceTests : IDisposable
 
         Assert.Equal("React.js", _sut.Entries[0].Original);
         Assert.True(_sut.Entries[0].CaseSensitive);
+    }
+
+    [Fact]
+    public void UpdateEntry_DoesNotResetUsageRecordedSinceThePageOpened()
+    {
+        _sut.UpsertCorrection("bakery", "Bäckerei", caseSensitive: false);
+        var stale = Assert.Single(_sut.Entries);
+        for (var i = 0; i < 3; i++)
+            _sut.ApplyCorrections("bakery");
+        var used = Assert.Single(_sut.Entries);
+        Assert.Equal(3, used.UsageCount);
+        Assert.NotNull(used.LastUsedAt);
+
+        _sut.UpdateEntry(stale with { IsStarred = true, Priority = 5, IsEnabled = false });
+
+        var saved = Assert.Single(new DictionaryService(_filePath).Entries);
+        Assert.Equal(used with { IsStarred = true, Priority = 5, IsEnabled = false }, saved);
     }
 
     [Fact]
