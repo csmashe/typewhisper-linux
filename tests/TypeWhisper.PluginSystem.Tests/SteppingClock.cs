@@ -19,6 +19,12 @@ internal sealed class SteppingClock(DateTimeOffset start) : TimeProvider
         }
     }
 
+    public bool HasTimerDueIn(TimeSpan dueIn)
+    {
+        lock (_gate)
+            return _timers.Any(timer => timer.DueAt - _now == dueIn);
+    }
+
     public override DateTimeOffset GetUtcNow()
     {
         lock (_gate)
