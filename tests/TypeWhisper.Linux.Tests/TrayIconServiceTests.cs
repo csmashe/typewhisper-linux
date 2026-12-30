@@ -127,12 +127,19 @@ public sealed class TrayIconServiceTests
     [Fact]
     public void Tray_is_unavailable_when_the_probe_cannot_run()
     {
-        // No watcher at all (gdbus errors on the missing dest), gdbus
-        // missing, or the session bus unreachable — fail safe to "no tray"
-        // so close-to-tray falls back to quitting rather than stranding.
         var runner = new FakeProcessRunner { Default = FakeProcessRunner.NotStarted() };
-        using var sut = new TrayIconService(runner);
+        using var sut = new TrayIconService(runner, _ => Task.FromException<bool>(new IOException()));
 
         Assert.False(sut.ProbeTrayAvailable());
+    }
+
+    [Fact]
+    public async Task MissingGdbusDoesNotWaitForeverForASessionBus()
+    {
+        var runner = new FakeProcessRunner { Default = FakeProcessRunner.NotStarted() };
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sut = new TrayIconService(runner, _ => pending.Task);
+        Assert.False(await Task.Run(sut.ProbeTrayAvailable).WaitAsync(TimeSpan.FromSeconds(6)));
+        pending.SetException(new IOException("late disconnect"));
     }
 }

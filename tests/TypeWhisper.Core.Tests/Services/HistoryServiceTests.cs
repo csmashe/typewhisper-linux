@@ -164,6 +164,23 @@ public sealed class HistoryServiceTests : IDisposable
         Assert.Equal(0.9, suggestion.Confidence);
     }
 
+    [Theory]
+    [InlineData(DateTimeKind.Utc)]
+    [InlineData(DateTimeKind.Unspecified)]
+    [InlineData(DateTimeKind.Local)]
+    public void HumanReadableExportsUseLocalTimeAndJsonKeepsTheStoredTimestamp(DateTimeKind kind)
+    {
+        var timestamp = new DateTime(2026, 12, 23, 2, 30, 45, kind);
+        var local = kind == DateTimeKind.Local ? timestamp : timestamp.ToLocalTime();
+        var records = new[] { CreateRecord("record", timestamp) };
+
+        Assert.Contains($"[{local:dd.MM.yyyy HH:mm}]", _sut.ExportToText(records));
+        Assert.Contains($"## {local:dd.MM.yyyy HH:mm}", _sut.ExportToMarkdown(records));
+        Assert.Contains(local.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture), _sut.ExportToCsv(records));
+        using var json = System.Text.Json.JsonDocument.Parse(_sut.ExportToJson(records));
+        Assert.Equal(timestamp.ToString("o"), json.RootElement[0].GetProperty("timestamp").GetString());
+    }
+
     [Fact]
     public void ExportToMarkdown_FormatsCorrectly()
     {

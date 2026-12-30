@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Xunit;
 
 namespace TypeWhisper.Cli.Tests;
@@ -22,6 +23,57 @@ public sealed class ProgramDispatchTests : IDisposable
         {
             Directory.Delete(_configHome, recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData("  command-token\r\n", null, "command-token")]
+    [InlineData(null, "env-token\n", "env-token")]
+    [InlineData(null, "", "discovered")]
+    [InlineData(null, " \t ", "discovered")]
+    public async Task TokenWhitespaceIsTrimmedBeforeSending(string? flag, string? variable, string expected)
+    {
+        var previous = Environment.GetEnvironmentVariable("TYPEWHISPER_API_TOKEN");
+        try
+        {
+            Environment.SetEnvironmentVariable("TYPEWHISPER_API_TOKEN", variable);
+            await using var stub = new UnixHttpStub(responseBody: """{"models":[]}""");
+            WriteDiscovery(stub.SocketPath);
+            string[] args = flag is null ? ["models"] : ["models", "--token", flag];
+
+            Assert.Equal("", await CaptureErrorAsync(args, 0));
+            var request = await stub.FirstRequest.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal("Bearer " + expected, request.Headers["Authorization"]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TYPEWHISPER_API_TOKEN", previous);
+        }
+    }
+
+    [Theory]
+    [InlineData("private\r\nvalue")]
+    [InlineData("private\tvalue")]
+    [InlineData("privateö")]
+    [InlineData("“private”")]
+    [InlineData("   ")]
+    public async Task InvalidTokenIsRejectedWithoutSendingOrEchoingIt(string token)
+    {
+        await using var stub = new UnixHttpStub();
+        WriteDiscovery(stub.SocketPath);
+
+        var error = await CaptureErrorAsync(["status", "--token", token]);
+
+        Assert.Contains("token", error, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("private", error);
+        Assert.Equal(0, stub.RequestCount);
+    }
+
+    private void WriteDiscovery(string socketPath)
+    {
+        var directory = Directory.CreateDirectory(Path.Join(_configHome, "typewhisper"));
+        File.WriteAllText(
+            Path.Join(directory.FullName, "api-discovery.json"),
+            JsonSerializer.Serialize(new { version = 2, port = 9876, token = "discovered", socket_path = socketPath }));
     }
 
     [Fact]

@@ -621,7 +621,7 @@ public sealed class StreamingProviderAdapterConformanceTests
             """{"type":"conversation.item.input_audio_transcription.completed","item_id":"tail","transcript":"tail."}"""
         );
         var tail = await observed.Reader.ReadAsync().AsTask().WaitAsync(s_timeout);
-        Assert.Equal(new StreamingTranscriptEvent("tail.", true), tail);
+        Assert.Equal(new StreamingTranscriptEvent("tail.", false), tail);
         Assert.False(finalize.IsCompleted);
 
         transport.EnqueueText(
@@ -629,6 +629,8 @@ public sealed class StreamingProviderAdapterConformanceTests
         );
         var earlier = await observed.Reader.ReadAsync().AsTask().WaitAsync(s_timeout);
         Assert.Equal(new StreamingTranscriptEvent("Earlier utterance.", true), earlier);
+        var releasedTail = await observed.Reader.ReadAsync().AsTask().WaitAsync(s_timeout);
+        Assert.Equal(new StreamingTranscriptEvent("tail.", true), releasedTail);
         await finalize.WaitAsync(s_timeout);
     }
 

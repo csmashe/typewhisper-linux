@@ -30,8 +30,43 @@ public sealed class DictationOrchestratorDeferredUrlTests
 
         Assert.False(DictationOrchestrator.IsSameWindowAndTab(owned, owned with { ProcessId = 200 }));
         Assert.True(DictationOrchestrator.IsSameWindowAndTab(owned, owned with { }));
-        // A side without a PID keeps the window-ID comparison.
-        Assert.True(DictationOrchestrator.IsSameWindowAndTab(owned, s_tabA));
+        Assert.False(DictationOrchestrator.IsSameWindowAndTab(owned, s_tabA));
+    }
+
+    [Fact]
+    public void Same_title_cannot_override_changed_or_missing_identity()
+    {
+        Assert.False(DictationOrchestrator.IsSameWindowAndTab(s_tabA, s_tabA with { Source = "xdotool" }));
+        Assert.False(DictationOrchestrator.IsSameWindowAndTab(s_tabA, s_tabA with { WindowId = null }));
+        Assert.False(DictationOrchestrator.IsSameWindowAndTab(s_tabA, s_tabA with { ProcessName = "chrome" }));
+        Assert.False(DictationOrchestrator.IsSameWindowAndTab(s_tabA, s_tabA with { AppId = "chrome" }));
+        Assert.False(DictationOrchestrator.IsSameWindowAndTab(s_tabA, s_tabA with { ProcessIdUnresolved = true }));
+    }
+
+    [Fact]
+    public void Missing_owner_is_not_a_known_desktop_target()
+    {
+        Assert.True(DictationOrchestrator.IsUnidentifiedWindow(null));
+        Assert.True(DictationOrchestrator.IsUnidentifiedWindow(s_tabA with { ProcessIdUnresolved = true }));
+        Assert.True(DictationOrchestrator.IsUnidentifiedWindow(s_tabA with { ProcessName = null, AppId = null }));
+        Assert.False(DictationOrchestrator.IsUnidentifiedWindow(s_tabA with { ProcessName = "gedit", AppId = null }));
+    }
+
+    [Theory]
+    [InlineData(false, true, false, true)]
+    [InlineData(true, false, true, false)]
+    [InlineData(null, null, false, true)]
+    public void Unknown_site_only_disables_the_sources_the_rule_forbids(
+        bool? screen, bool? clipboard, bool expectedScreen, bool expectedClipboard)
+    {
+        var settings = AppSettings.Default with { ScreenContextEnabled = false, ClipboardContextEnabled = true };
+        var rule = new Profile { Id = "private", Name = "Private", UrlPatterns = ["private.example"],
+            ScreenContextOverride = screen, ClipboardContextOverride = clipboard };
+        var unrelated = rule with { UrlPatterns = [], ScreenContextOverride = false, ClipboardContextOverride = false };
+
+        Assert.Equal((expectedScreen, expectedClipboard), DictationOrchestrator.RespectWebsiteOptOuts(
+            [rule, unrelated, unrelated with { UrlPatterns = ["other.example"], IsEnabled = false }], settings, true, true));
+        Assert.Equal((false, false), DictationOrchestrator.RespectWebsiteOptOuts([rule], settings, false, false));
     }
 
     [Fact]

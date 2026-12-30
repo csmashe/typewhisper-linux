@@ -152,19 +152,24 @@ public sealed partial class SettingsBackupService
             Directory.CreateDirectory(destinationDirectory);
         }
 
-        var tempPath = destinationZipPath + ".tmp";
-        if (File.Exists(tempPath))
+        // History and prompts are readable in the archive. Restrict access before
+        // writing the first byte, including when replacing an existing backup.
+        var tempPath = Path.Join(destinationDirectory, $".typewhisper-backup-{Guid.NewGuid():N}.tmp");
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows())
         {
-            File.Delete(tempPath);
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         }
 
+        var stream = new FileStream(tempPath, options);
         var published = false;
         try
         {
             var fileCount = 0;
             long bytes = 0;
 
-            using (var archive = ZipFile.Open(tempPath, ZipArchiveMode.Create))
+            using (stream)
+            using (var archive = new ZipArchive(stream, ZipArchiveMode.Create))
             {
                 WriteManifest(archive);
 
@@ -216,8 +221,7 @@ public sealed partial class SettingsBackupService
                 }
             }
 
-            // Atomic rename: write to .tmp so a crash mid-backup leaves the previous
-            // archive intact; the orphan .tmp is cleaned up on the next run.
+            // Publish only after the archive has closed successfully.
             File.Move(tempPath, destinationZipPath, true);
             published = true;
             return new SettingsBackupResult(fileCount, bytes);

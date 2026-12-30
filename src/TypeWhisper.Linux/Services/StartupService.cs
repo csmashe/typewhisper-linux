@@ -59,6 +59,27 @@ public static class StartupService
         }
     }
 
+    internal static async Task RepairAppImageEntryAsync()
+    {
+        if (InstallLocationResolver.AppImagePath is not { } appImage || !File.Exists(DesktopFilePath))
+            return;
+
+        await CreateTransaction().InstallAsync(BuildManagedSpec(appImage), UsesTemporaryMount, CancellationToken.None);
+    }
+
+    private static bool UsesTemporaryMount(ReadOnlyMemory<byte> published)
+    {
+        const string suffix = "/usr/bin/typewhisper\" --minimized";
+        var exec = Encoding.UTF8.GetString(published.Span).Split('\n')
+            .FirstOrDefault(line => line.StartsWith("Exec=\"", StringComparison.Ordinal));
+        if (exec is null || !exec.EndsWith(suffix, StringComparison.Ordinal))
+            return false;
+
+        var directory = Path.GetFileName(exec[..^suffix.Length]);
+        return directory.StartsWith(".mount_", StringComparison.Ordinal)
+               || directory.StartsWith("appimage_extracted_", StringComparison.Ordinal);
+    }
+
     public static StartupOperationResult Enable()
     {
         try
@@ -111,12 +132,18 @@ public static class StartupService
         bool includeManagedMarker
     )
     {
+        // Entries without the marker predate the escaping and must keep matching their exact bytes.
+        // The desktop entry reader unescapes backslashes before parsing Exec arguments.
+        var command = includeManagedMarker
+            ? InstallLocationResolver.WrapPercentCommand(InstallLocationResolver.QuoteExecutable(execPath))
+                .Replace(@"\", @"\\").Replace("%", "%%")
+            : $"\"{execPath}\"";
         var content =
             "[Desktop Entry]\n"
             + "Type=Application\n"
             + "Name=TypeWhisper\n"
             + "GenericName=Voice-to-text dictation\n"
-            + $"Exec=\"{execPath}\" --minimized\n"
+            + $"Exec={command} --minimized\n"
             + $"Icon={iconPath}\n"
             + "Terminal=false\n"
             + "Categories=Utility;Accessibility;\n"
@@ -140,10 +167,12 @@ public static class StartupService
         }
     }
 
-    private static ManagedFileSpec BuildManagedSpec()
+    private static ManagedFileSpec BuildManagedSpec() => BuildManagedSpec(InstallLocationResolver.AppImagePath);
+
+    private static ManagedFileSpec BuildManagedSpec(string? appImage)
     {
-        var execPath = ResolveExecutablePath();
-        var iconPath = ResolveIconPath();
+        var execPath = appImage ?? ResolveExecutablePath();
+        var iconPath = appImage is null ? ResolveIconPath() : "typewhisper";
         var desired = BuildDesktopFile(execPath, iconPath, includeManagedMarker: true);
         var legacy = ManagedFileSpec.Utf8(
             BuildDesktopFile(execPath, iconPath, includeManagedMarker: false)

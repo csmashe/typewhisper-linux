@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Automation;
@@ -18,6 +19,44 @@ namespace TypeWhisper.UiTests;
 [Collection("ui")]
 public sealed class DictionaryLayoutTests(UiSession ui)
 {
+    [Fact]
+    public async Task UsageOnTheOpenPageUpdatesWithoutRebuildingTheList()
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            var dictionary = ui.Services.GetRequiredService<IDictionaryService>();
+            var section = ui.Services.GetRequiredService<DictionarySectionViewModel>();
+            const string id = "live-usage";
+            dictionary.AddEntry(new DictionaryEntry
+            {
+                Id = id, EntryType = DictionaryEntryType.Correction, Original = "twhmistake", Replacement = "TypeWhisper",
+            });
+            try
+            {
+                MainWindowRenderTests.Settle();
+                var reset = false;
+                void Observe(object? sender, NotifyCollectionChangedEventArgs e) =>
+                    reset |= e.Action == NotifyCollectionChangedAction.Reset;
+                section.FilteredEntries.CollectionChanged += Observe;
+                try
+                {
+                    dictionary.ApplyCorrections("twhmistake");
+                    MainWindowRenderTests.Settle();
+                    Assert.Equal(1, section.FilteredEntries.Single(entry => entry.Id == id).UsageCount);
+                    Assert.False(reset);
+                }
+                finally
+                {
+                    section.FilteredEntries.CollectionChanged -= Observe;
+                }
+            }
+            finally
+            {
+                dictionary.DeleteEntry(id);
+            }
+        }, CancellationToken.None);
+    }
+
     // 1280x800 GNOME display minus the top bar and title bar, as measured in QA.
     [Theory]
     [InlineData(1280, 731)]

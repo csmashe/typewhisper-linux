@@ -747,6 +747,7 @@ public class VocabularyBoostingServiceTests
         // Interface requires the event; this fake never raises it (the SUT only reads
         // Entries once at construction), so no-op accessors satisfy it without CS0067.
         public event Action? EntriesChanged { add { } remove { } }
+        public event Action? UsageChanged { add { } remove { } }
 
         public void AddEntry(DictionaryEntry entry)
         {
@@ -866,6 +867,8 @@ public class VocabularyBoostingServiceTests
         {
             throw new NotSupportedException();
         }
+
+        public DictionaryCsvImportResult ImportCsv(string csv) => throw new NotSupportedException();
 
         public int ImportFromCsv(string csv)
         {

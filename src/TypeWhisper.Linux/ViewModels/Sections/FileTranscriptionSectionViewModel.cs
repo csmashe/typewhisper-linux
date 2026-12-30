@@ -2,6 +2,8 @@ using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using System.Collections.ObjectModel;
+using System.Globalization;
+using TypeWhisper.PluginSDK;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
@@ -129,6 +131,7 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
             RefreshStatusText();
         };
 
+        RefreshWatchLanguages();
         RefreshFromSettings(settings.Current);
         SyncWatchFolderState();
         _settings.SettingsChanged += settingsValue =>
@@ -169,6 +172,57 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
     public bool HasWatchFolderHistory => WatchFolderHistory.Count > 0;
     public bool IsWatchFolderStopped => !IsWatchFolderRunning;
 
+    public IReadOnlyList<WatchFormatOption> WatchFormats { get; } =
+        Enum.GetValues<WatchFolderOutputFormat>().Select(format => new WatchFormatOption(format)).ToArray();
+
+    public WatchFormatOption? SelectedWatchFormat
+    {
+        get => WatchFormats.FirstOrDefault(option => option.Format == WatchFolderOutputFormats.Parse(WatchFolderOutputFormat));
+        set
+        {
+            if (value is not null)
+                WatchFolderOutputFormat = WatchFolderOutputFormats.ToStoredValue(value.Format);
+        }
+    }
+
+    public IReadOnlyList<SpokenLanguageOption> WatchLanguages { get; private set; } = [];
+
+    public SpokenLanguageOption? SelectedWatchLanguage
+    {
+        get => WatchLanguages.FirstOrDefault(option =>
+            string.Equals(option.Code, WatchFolderLanguage.Trim(), StringComparison.OrdinalIgnoreCase));
+        set
+        {
+            if (value is not null)
+                WatchFolderLanguage = value.Code;
+        }
+    }
+
+    private void RefreshWatchLanguages()
+    {
+        var codes = CultureInfo.GetCultures(CultureTypes.AllCultures)
+            .Select(culture => culture.Name).Where(code => LanguageSelection.TryParse(code, out _));
+        var choices = DictationSectionViewModel.CreateLanguageChoices(codes);
+        // Preserve a valid regional or provider-specific tag from an earlier version.
+        if (LanguageSelection.TryParse(WatchFolderLanguage, out var selection)
+            && !choices.Any(option => option.Code.Equals(selection.ToString(), StringComparison.OrdinalIgnoreCase)))
+        {
+            var tag = selection.ToString();
+            choices = [.. choices, new SpokenLanguageOption(tag, DictationSectionViewModel.GetLanguageDisplayName(tag) ?? tag)];
+        }
+
+        WatchLanguages = choices;
+        OnPropertyChanged(nameof(WatchLanguages));
+        OnPropertyChanged(nameof(SelectedWatchLanguage));
+    }
+
+    private string? WatchSettingError =>
+        SelectedWatchFormat is null
+            ? $"{Loc.Instance["FileTranscription.UnsupportedFormat"]}: {WatchFolderOutputFormat}"
+            : !LanguageSelection.TryParse(WatchFolderLanguage, out _)
+                ? Loc.Instance.GetString("LanguageSelection.Invalid", WatchFolderLanguage)
+                : null;
+
     internal void TryAutoStartWatchFolder()
     {
         if (WatchFolderAutoStart && HasWatchFolderPath)
@@ -186,6 +240,9 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
     {
         get
         {
+            if (WatchSettingError is { } error)
+                return error;
+
             if (IsWatchFolderRunning && !string.IsNullOrWhiteSpace(CurrentlyProcessingWatchFile))
             {
                 return Loc.Instance.GetString(
@@ -510,6 +567,7 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
 
     private void OnLanguageChanged()
     {
+        RefreshWatchLanguages();
         foreach (var item in Items)
         {
             item.RefreshLocalizedText();
@@ -710,13 +768,19 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
         return new WatchFolderOptions(
             WatchFolderPath!,
             CleanSettingValue(WatchFolderOutputPath),
-            WatchFolderOutputFormats.Parse(WatchFolderOutputFormat),
+            SelectedWatchFormat!.Format,
             WatchFolderDeleteSource
         );
     }
 
     private void TryStartWatchFolder()
     {
+        if (WatchSettingError is not null)
+        {
+            StopWatchFolder();
+            return;
+        }
+
         try
         {
             _watchFolder.Start(BuildWatchFolderOptions(), TranscribeWatchFolderFileAsync);
@@ -813,6 +877,8 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
 
     partial void OnWatchFolderOutputFormatChanged(string value)
     {
+        OnPropertyChanged(nameof(SelectedWatchFormat));
+        OnPropertyChanged(nameof(WatchFolderStatusText));
         SaveWatchFolderSettings(true);
     }
 
@@ -828,6 +894,11 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
 
     partial void OnWatchFolderLanguageChanged(string value)
     {
+        if (SelectedWatchLanguage is null)
+            RefreshWatchLanguages();
+        else
+            OnPropertyChanged(nameof(SelectedWatchLanguage));
+        OnPropertyChanged(nameof(WatchFolderStatusText));
         SaveWatchFolderSettings(false);
     }
 
@@ -906,4 +977,12 @@ public partial class FileTranscriptionSectionViewModel : ObservableObject
         var cleaned = value?.Trim();
         return string.IsNullOrWhiteSpace(cleaned) || cleaned == DefaultSelectionId ? null : cleaned;
     }
+}
+
+
+public sealed record WatchFormatOption(WatchFolderOutputFormat Format)
+{
+    public override string ToString() => Format == WatchFolderOutputFormat.Markdown
+        ? "Markdown"
+        : WatchFolderOutputFormats.ToStoredValue(Format).ToUpperInvariant();
 }

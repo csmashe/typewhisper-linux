@@ -74,7 +74,9 @@ public static partial class CliConnectionResolver
     {
         var appDirectory = Path.Join(
             options.ApplicationDataRoot
-                ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                ?? Environment.GetFolderPath(
+                    Environment.SpecialFolder.LocalApplicationData,
+                    Environment.SpecialFolderOption.DoNotVerify),
             "TypeWhisper");
 
         var discovery = ReadDiscovery(Path.Join(appDirectory, "api-discovery.json"));

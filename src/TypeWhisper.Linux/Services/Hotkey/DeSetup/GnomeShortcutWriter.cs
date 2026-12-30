@@ -136,7 +136,7 @@ public sealed class GnomeShortcutWriter : IDeShortcutWriter
             foreach (
                 var (key, value) in new[]
                 {
-                    ("name", spec.DisplayName), ("command", spec.OnPressCommand),
+                    ("name", spec.DisplayName), ("command", FormatGSettingsString(spec.OnPressCommand)),
                     ("binding", FormatGnomeAccel(spec.Trigger)),
                 }
             )
@@ -556,34 +556,12 @@ public sealed class GnomeShortcutWriter : IDeShortcutWriter
     /// </summary>
     public static string FormatGSettingsList(IEnumerable<string> items)
     {
-        var sb = new StringBuilder();
-        sb.Append('[');
-        var first = true;
-        foreach (var item in items)
-        {
-            if (!first)
-            {
-                sb.Append(", ");
-            }
-
-            first = false;
-            sb.Append('\'');
-            foreach (var c in item)
-            {
-                if (c is '\\' or '\'')
-                {
-                    sb.Append('\\');
-                }
-
-                sb.Append(c);
-            }
-
-            sb.Append('\'');
-        }
-
-        sb.Append(']');
-        return sb.ToString();
+        return "[" + string.Join(", ", items.Select(FormatGSettingsString)) + "]";
     }
+
+    // gsettings parses a quoted command as a GVariant and otherwise strips the path quotes.
+    private static string FormatGSettingsString(string value) =>
+        "'" + value.Replace(@"\", @"\\").Replace("'", "\\'") + "'";
 
     /// <summary>
     ///     Converts "Ctrl+Shift+Space" to <c>&lt;Control&gt;&lt;Shift&gt;space</c>.
@@ -638,8 +616,7 @@ public sealed class GnomeShortcutWriter : IDeShortcutWriter
     }
 
     /// <summary>
-    ///     Read a single string-valued gsettings key and strip the surrounding
-    ///     single quotes gsettings prints (unescaping <c>\'</c> and <c>\\</c>).
+    ///     Strip the GVariant quotes. gsettings uses double quotes for paths with apostrophes.
     ///     Returns null when the key can't be read.
     /// </summary>
     private async Task<string?> GetStringValueAsync(
@@ -656,13 +633,10 @@ public sealed class GnomeShortcutWriter : IDeShortcutWriter
         }
 
         var s = raw.Trim();
-        if (s.Length < 2 || s[0] != '\'' || s[^1] != '\'')
-        {
+        if (s.Length < 2 || s[0] is not ('\'' or '"') || s[^1] != s[0])
             return s;
-        }
 
-        var inner = s.Substring(1, s.Length - 2);
-        return inner.Replace("\\'", "'").Replace(@"\\", "\\");
+        return s[1..^1].Replace($"\\{s[0]}", s[0].ToString()).Replace(@"\\", "\\");
     }
 
     private static string BuildCustomPath(string shortcutId)

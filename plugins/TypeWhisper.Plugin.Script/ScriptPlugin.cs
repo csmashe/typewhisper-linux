@@ -203,6 +203,7 @@ public sealed class ScriptService
             {
                 _host.Log(PluginLogLevel.Warning, $"Script '{script.Name}' failed: {ex.Message}");
                 // Return the text as-is up to this point; don't break the pipeline
+                ReportFailure(script, context);
             }
         }
 
@@ -304,6 +305,7 @@ public sealed class ScriptService
                 PluginLogLevel.Warning,
                 $"Script '{script.Name}' timed out after {Timeout.TotalSeconds:0} seconds"
             );
+            ReportFailure(script, context);
             return text;
         }
 
@@ -322,6 +324,7 @@ public sealed class ScriptService
                 PluginLogLevel.Warning,
                 $"Script '{script.Name}' exited with code {result.ExitCode}: {stderr}"
             );
+            ReportFailure(script, context);
             return text;
         }
 
@@ -332,6 +335,9 @@ public sealed class ScriptService
 
         return stdout;
     }
+
+    private static void ReportFailure(ScriptEntry script, PostProcessingContext context) =>
+        context.ReportFailure?.Invoke($"Script '{script.Name}' failed.");
 
     private int IndexOf(Guid id)
     {
