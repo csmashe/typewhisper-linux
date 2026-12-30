@@ -63,6 +63,10 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
     public bool SupportsStructuredDictionaryTerms { get; set; }
     public DictionaryTermsBudget? DictionaryTermsBudget { get; set; }
     internal bool? ReceivedTranslate { get; private set; }
+
+    /// <summary>The size of the last recording to transcribe, without its WAV header.</summary>
+    internal int ReceivedPcmBytes { get; private set; }
+
     public int TranscriptionCount => Volatile.Read(ref _transcriptionCount);
     public int LoadCount { get; private set; }
     public int UnloadCount { get; private set; }
@@ -128,6 +132,7 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
         _receivedLanguages.Enqueue(language);
         _receivedPrompts.Enqueue(prompt);
         ReceivedTranslate = translate;
+        ReceivedPcmBytes = wavAudio.Length - 44;
         _receivedTranslate.Enqueue(translate);
         Interlocked.Increment(ref _transcriptionCount);
         if (!_results.TryDequeue(out var result))
@@ -194,6 +199,9 @@ internal sealed class ScriptedStreamingSession(params string[] finalTexts) : ISt
     internal TaskCompletionSource FirstAudio { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    internal TaskCompletionSource Closed { get; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     internal int FinalizeCount => Volatile.Read(ref _finalizeCount);
 
     internal bool Disposed { get; private set; }
@@ -227,6 +235,7 @@ internal sealed class ScriptedStreamingSession(params string[] finalTexts) : ISt
     public ValueTask DisposeAsync()
     {
         Disposed = true;
+        Closed.TrySetResult();
         return ValueTask.CompletedTask;
     }
 }

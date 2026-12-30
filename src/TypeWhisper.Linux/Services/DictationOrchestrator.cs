@@ -906,15 +906,17 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
 
             var liveTarget = startupForcedMatch is null
-                ? DictationLiveTarget.ForActiveWindow(() => _profiles.Profiles, () => _settings.Current)
-                : DictationLiveTarget.ForProfile(startupForcedMatch.Profile, () => _settings.Current);
+                ? DictationLiveTarget.ForActiveWindow(
+                    () => _profiles.Profiles, () => _settings.Current, dictation!.Token)
+                : DictationLiveTarget.ForProfile(
+                    startupForcedMatch.Profile, () => _settings.Current, dictation!.Token);
             lock (_recordingSessionLock)
             {
                 _liveTarget = liveTarget;
             }
 
             // Cuts the live audio off as soon as this dictation is cancelled, also during the rest of the startup.
-            _ = dictation!.Token.Register(() => RevokeLiveStream(liveTarget));
+            _ = dictation.Token.Register(() => RevokeLiveStream(liveTarget));
 
             // One immutable view controls cue arbitration and the initial capture
             // mode even if settings change while the bounded cue is playing.

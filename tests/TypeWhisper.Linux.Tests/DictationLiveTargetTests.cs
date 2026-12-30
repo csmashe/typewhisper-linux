@@ -33,7 +33,7 @@ public sealed class DictationLiveTargetTests
     {
         var profiles = new List<Profile>();
         var target = DictationLiveTarget.ForActiveWindow(
-            () => profiles, () => AppSettings.Default with { SelectedModelId = Default });
+            () => profiles, () => AppSettings.Default with { SelectedModelId = Default }, CancellationToken.None);
         target.WindowMatched(matched, "firefox", websiteMayFollow: true);
         profiles.Add(added);
         return target.ModelId;
