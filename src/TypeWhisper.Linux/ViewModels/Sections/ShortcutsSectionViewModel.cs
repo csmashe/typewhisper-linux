@@ -373,11 +373,23 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML binding surface; ViewModel properties must be instance members for compiled bindings")]
     public string KeyboardAccessCommand => InputAccessSetupHelper.ManualInstallCommand();
 
-    // Bare binary name relies on the Phase 4 single-instance IPC: a second
+    // The shortcut relies on single-instance IPC: a second
     // invocation toggles the existing instance instead of launching a new one.
     // ReSharper disable once MemberCanBeMadeStatic.Global
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML binding surface; ViewModel properties must be instance members for compiled bindings")]
-    public string CustomShortcutCommand => "typewhisper";
+    public string CustomShortcutCommand => FormatShortcutCommand("");
+
+    // Copyable text goes straight into the compositor config, so it needs that config's escaping.
+    private string FormatShortcutCommand(string arguments)
+    {
+        var command = DictationShortcutSpecFactory.ResolveGuiCommand(manual: true) + arguments;
+        return DesktopName switch
+        {
+            "Hyprland" => HyprlandShortcutWriter.EscapeCommand(command),
+            "Sway" => SwayShortcutWriter.EscapeCommand(command),
+            _ => command,
+        };
+    }
 
     public string CompositorBindsToggleLabel =>
         Loc.Instance[
@@ -470,11 +482,11 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
     public string PushToTalkPressSnippet =>
         DesktopName switch
         {
-            "Hyprland" => "bind  = CTRL SHIFT, SPACE, exec, typewhisper record start",
+            "Hyprland" => $"bind  = CTRL SHIFT, SPACE, exec, {FormatShortcutCommand(" record start")}",
             // `--no-repeat` keeps a held key from hammering record.start many
             // times per second. The orchestrator is idempotent so it's safe,
             // just noisy.
-            "Sway" => "bindsym --no-repeat $mod+space exec typewhisper record start",
+            "Sway" => $"bindsym --no-repeat $mod+space exec {FormatShortcutCommand(" record start")}",
             _ => "",
         };
 
@@ -483,8 +495,8 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
     public string PushToTalkReleaseSnippet =>
         DesktopName switch
         {
-            "Hyprland" => "bindr = CTRL SHIFT, SPACE, exec, typewhisper record stop",
-            "Sway" => "bindsym --release $mod+space exec typewhisper record stop",
+            "Hyprland" => $"bindr = CTRL SHIFT, SPACE, exec, {FormatShortcutCommand(" record stop")}",
+            "Sway" => $"bindsym --release $mod+space exec {FormatShortcutCommand(" record stop")}",
             _ => "",
         };
 
@@ -518,8 +530,8 @@ public sealed partial class ShortcutsSectionViewModel : ObservableObject, IDispo
         {
             "GNOME" => Loc.Instance["Shortcuts.DesktopInstructionsGnome"],
             "KDE" => Loc.Instance["Shortcuts.DesktopInstructionsKde"],
-            "Hyprland" => Loc.Instance["Shortcuts.DesktopInstructionsHyprland"],
-            "Sway" => Loc.Instance["Shortcuts.DesktopInstructionsSway"],
+            "Hyprland" => Loc.Instance.GetString("Shortcuts.DesktopInstructionsHyprland", CustomShortcutCommand),
+            "Sway" => Loc.Instance.GetString("Shortcuts.DesktopInstructionsSway", CustomShortcutCommand),
             "XFCE" => Loc.Instance["Shortcuts.DesktopInstructionsXfce"],
             "Cinnamon" => Loc.Instance["Shortcuts.DesktopInstructionsCinnamon"],
             "MATE" => Loc.Instance["Shortcuts.DesktopInstructionsMate"],

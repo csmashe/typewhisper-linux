@@ -1363,3 +1363,28 @@ ma_remove() {
   ma_release_lock
   return "$status"
 }
+
+# StartupService creates this entry after installation. Match its entire output
+# so a user edit, a link or an entry from a different installation survives.
+ma_remove_autostart() {
+  local root="$1" config="${XDG_CONFIG_HOME:-$HOME/.config}" file icon
+  [[ "$config" = /* && "$root" = /* ]] || return 0
+  # StartupService records the physical executable path even if XDG_DATA_HOME is a link.
+  local data_home
+  data_home=$(readlink -f -- "${root%/*}") || return 0
+  root="${data_home%/}/${root##*/}"
+  file="$config/autostart/typewhisper.desktop"
+  [ -f "$file" ] && [ ! -L "$file" ] && [ ! -L "$config/autostart" ] || return 0
+
+  for icon in "$root/Resources/typewhisper-128.png" "$root/Resources/typewhisper-64.png" typewhisper; do
+    local expected
+    expected=$(printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=TypeWhisper' \
+      'GenericName=Voice-to-text dictation' "Exec=\"$root/typewhisper\" --minimized" \
+      "Icon=$icon" 'Terminal=false' 'Categories=Utility;Accessibility;' \
+      'X-GNOME-Autostart-enabled=true' 'X-TypeWhisper-Managed=true')
+    if printf '%s' "$expected" | cmp -s - "$file"; then
+      rm -- "$file"
+      return
+    fi
+  done
+}
