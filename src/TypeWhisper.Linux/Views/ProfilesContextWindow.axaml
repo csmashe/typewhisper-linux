@@ -71,7 +71,8 @@
                 <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                     <StackPanel Spacing="4">
                         <TextBlock Text="{loc:Str ProfilesContext.CurrentDomain}" FontWeight="SemiBold" />
-                        <TextBlock Text="{Binding CurrentUrlPattern}"
+                        <TextBlock Text="{Binding CurrentUrlText}"
+                                   TextTrimming="CharacterEllipsis"
                                    IsVisible="{Binding HasCurrentUrl}" />
                         <!-- Window title is shown here too as context for which
                              browser tab/page the URL was extracted from. -->
@@ -87,7 +88,7 @@
                             Content="{loc:Str ProfilesContext.UseCurrentDomain}"
                             Command="{Binding AddCurrentUrlRuleCommand}"
                             IsEnabled="{Binding HasSelectedProfile}"
-                            IsVisible="{Binding HasCurrentUrl}"
+                            IsVisible="{Binding CanAddCurrentUrlRule}"
                             VerticalAlignment="Top" />
                 </Grid>
             </Border>

@@ -259,6 +259,8 @@ public partial class PluginsSectionViewModel : ObservableObject
                     // Empty lets the settings load write the default once the plugin is on again.
                     row.Status = row.IsEnabled && previousRow.StatusFailedWhileOff ? string.Empty : previousRow.Status;
                     row.StatusFailedWhileOff = !row.IsEnabled && previousRow.StatusFailedWhileOff;
+                    if (previousRow.IsSaveRefused && row.CanStoreSettings)
+                        row.ShowSaveRefusal(previousRow.Status);
                 }
 
                 plugins.Add(row);
@@ -786,11 +788,18 @@ public partial class PluginsSectionViewModel : ObservableObject
     }
 
     // A refresh during the operation may have replaced the row, so the visible one gets the message too.
-    private void ShowSettingsFailure(PluginRow row, LoadedPlugin loaded, string message)
+    private void ShowSettingsFailure(PluginRow row, LoadedPlugin loaded, string message, bool besideSave = false)
     {
         var currentRow = AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded));
         foreach (var target in new[] { row, currentRow ?? row })
         {
+            // Once the plugin is off the values can't be corrected, so it shows like other failures.
+            if (besideSave && CanStoreSettings(row.Id))
+            {
+                target.ShowSaveRefusal(message);
+                continue;
+            }
+
             target.Status = message;
             target.StatusFailedWhileOff = !CanStoreSettings(row.Id);
         }
@@ -1163,7 +1172,7 @@ public partial class PluginsSectionViewModel : ObservableObject
         var labels = row.SettingFields.Select(field => field.Label).ToArray();
         if (BundledPluginSettingsValidation.Check(loaded.Manifest.Id, submitted) is { } error)
         {
-            row.Status = error;
+            ShowSettingsFailure(row, loaded, error, besideSave: true);
             return false;
         }
 
@@ -1196,13 +1205,16 @@ public partial class PluginsSectionViewModel : ObservableObject
             if (setResult is { IsSuccess: true, Value: true })
                 continue;
 
+            // A refresh may have replaced the row; its load would overwrite the message.
+            if (AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded)) is { } loading)
+                await loading.ObservedSettingsLoad;
             var visible = AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded));
             if (visible is null)
                 return false;
 
             if (!setResult.IsSuccess && index == 0)
             {
-                ShowSettingsFailure(row, loaded, Loc.Instance["Plugins.SettingsSaveFailed"]);
+                ShowSettingsFailure(row, loaded, Loc.Instance["Plugins.SettingsSaveFailed"], besideSave: true);
                 if (!visible.HasUnsavedSettings)
                     await ReloadCurrentVisibleRowAsync(row, loaded, true);
                 else
@@ -1226,7 +1238,8 @@ public partial class PluginsSectionViewModel : ObservableObject
                 loaded,
                 index == 0
                     ? reason
-                    : reason + " " + Loc.Instance.GetString("Plugins.FieldsAccepted", string.Join(", ", labels.Take(index)))
+                    : reason + " " + Loc.Instance.GetString("Plugins.FieldsAccepted", string.Join(", ", labels.Take(index))),
+                besideSave: true
             );
             return false;
         }
@@ -1961,7 +1974,6 @@ public partial class PluginRow : ObservableObject
         CategoryKey = descriptor.Key;
         CategorySortOrder = descriptor.SortOrder;
         Actions.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasActions));
-        Collections.CollectionChanged += (_, _) => CollectionEdited();
     }
 
     public string Id { get; }
@@ -2285,6 +2297,8 @@ public partial class PluginRow : ObservableObject
     {
         if (!IsToggling && ToggleMessageKey is not null)
             SetToggleFeedback(null, false);
+        if (!CanStoreSettings)
+            IsSaveRefused = false;
         foreach (var action in Actions)
         {
             action.NotifyCanRunChanged();

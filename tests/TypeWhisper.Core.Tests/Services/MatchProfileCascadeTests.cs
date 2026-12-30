@@ -259,6 +259,13 @@ public sealed class MatchProfileCascadeTests : IDisposable
     [InlineData("intranet", "http://intranet/")]
     [InlineData("https://intranet:8090/page", "http://intranet/")]
     [InlineData("[::1]:8080", "http://[::1]/")]
+    [InlineData("my_host.test", "https://my_host.test/page")]
+    [InlineData("https://my_host.test:8080/page", "https://sub.my_host.test/")]
+    [InlineData("*.my_host.test", "https://sub.my_host.test/")]
+    [InlineData("_internal.example.test", "https://_internal.example.test/")]
+    [InlineData("_internal.example.test", "https://sub._internal.example.test/")]
+    [InlineData("example.test", "https://_internal.example.test/")]
+    [InlineData("dev_box", "http://dev_box:3000/")]
     public void SavedAddressesMatchByDomain(string pattern, string url)
     {
         _sut.AddProfile(NewProfile("site", [], [pattern], 0));
@@ -285,6 +292,11 @@ public sealed class MatchProfileCascadeTests : IDisposable
     [InlineData("*example.test", "https://example.test/")]
     [InlineData(".example.test", "https://example.test/")]
     [InlineData("https://", "https://other.test/")]
+    [InlineData("a＜b.test", "https://a＜b.test/")]
+    [InlineData("a℀b.test", "https://a℀b.test/")]
+    [InlineData("a¨b.test", "https://a¨b.test/")]
+    [InlineData("-my_host.test", "https://-my_host.test/")]
+    [InlineData("my_host-.test", "https://my_host-.test/")]
     public void InvalidOrUnrelatedWebsiteRulesNeverTurnIntoGlobalMatches(string pattern, string url)
     {
         _sut.AddProfile(NewProfile("site", [], [pattern], 0));

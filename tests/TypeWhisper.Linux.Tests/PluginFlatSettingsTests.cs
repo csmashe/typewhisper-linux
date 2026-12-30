@@ -1,5 +1,7 @@
+using System.Reflection;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services.Localization;
+using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.PluginSDK;
 using Xunit;
@@ -10,6 +12,7 @@ public sealed class PluginFlatSettingsTests : IDisposable
 {
     private const string Compatible = "com.typewhisper.openai-compatible";
     private readonly string _directory = Directory.CreateTempSubdirectory("tw-flat-settings-").FullName;
+    private PluginManager? _manager;
 
     [Theory]
     [InlineData(Compatible, "9", "save", "2")]
@@ -41,6 +44,8 @@ public sealed class PluginFlatSettingsTests : IDisposable
         Assert.False(row.IsRefreshingModels);
         Assert.Contains($"Enter a temperature from 0 to {maximum} using a decimal point.", row.Status);
         Assert.DoesNotContain("synthetic-key", row.Status);
+        Assert.True(row.IsSaveRefused);
+        Assert.False(row.ShowsStatus);
         Assert.Empty(log.Entries);
         Assert.True(row.HasUnsavedSettings);
         vm.RefreshExpandedSettings();
@@ -53,6 +58,7 @@ public sealed class PluginFlatSettingsTests : IDisposable
         Assert.Equal(maximum, plugin.Writes["temperature"]);
         Assert.Equal("responses", plugin.Writes["textApi"]);
         Assert.Equal(Loc.Instance["Plugins.SettingsSaved"], row.Status);
+        Assert.False(row.IsSaveRefused);
         Assert.False(row.HasUnsavedSettings);
     }
 
@@ -112,6 +118,7 @@ public sealed class PluginFlatSettingsTests : IDisposable
         Assert.Contains("The plugin accepted these fields before the error: Text API.", row.Status);
         Assert.Contains("API key", row.Status);
         Assert.Contains(unexpected ? "did not confirm" : "rejected", row.Status);
+        Assert.True(row.IsSaveRefused);
         Assert.DoesNotContain("submitted-value", row.Status);
         Assert.DoesNotContain("synthetic-key", row.Status);
         Assert.DoesNotContain("raw provider detail", row.Status);
@@ -125,6 +132,95 @@ public sealed class PluginFlatSettingsTests : IDisposable
         await vm.SaveSettingsCommand.ExecuteAsync(row);
         Assert.Equal("provider-specific", plugin.Writes["temperature"]);
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FirstFieldFailure_ShowsBesideSave(bool edited)
+    {
+        var plugin = new TestProvider("com.test.other") { FailFirst = true };
+        var (vm, row, _) = await ExpandAsync(plugin);
+        if (edited)
+            Field(row, "textApi").Value = "draft";
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.True(row.IsSaveRefused);
+        Assert.Equal(Loc.Instance["Plugins.SettingsSaveFailed"], row.Status);
+        Assert.Equal(edited ? "draft" : "", Field(row, "textApi").Value);
+
+        vm.RefreshExpandedSettings();
+        await row.ObservedSettingsLoad;
+        Assert.True(row.IsSaveRefused);
+        Refresh(vm);
+        var visible = vm.EnabledGroups.SelectMany(group => group.Plugins).Single();
+        await visible.ObservedSettingsLoad;
+        Assert.True(visible.IsSaveRefused);
+        Assert.Equal(Loc.Instance["Plugins.SettingsSaveFailed"], visible.Status);
+    }
+
+    [Fact]
+    public async Task RefusalBeforeSwitchingOff_IsNotShownWhileOff()
+    {
+        var plugin = new TestProvider("com.test.other") { RefuseKey = true };
+        var (vm, row, _) = await ExpandAsync(plugin);
+        Field(row, "api-key").Value = "draft";
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+        Assert.True(row.IsSaveRefused);
+
+        await _manager!.DisablePluginAsync(plugin.PluginId);
+        Refresh(vm);
+
+        var visible = vm.DisabledGroups.SelectMany(group => group.Plugins).Single();
+        Assert.Equal("draft", Field(visible, "api-key").Value);
+        Assert.False(visible.IsSaveRefused);
+        Assert.False(visible.ShowsStatus);
+        Assert.True(visible.ShowsUnsavedWhileOffHint);
+    }
+
+    [Fact]
+    public async Task RefusalAfterARefresh_ShowsBesideSaveOnTheVisibleRow()
+    {
+        var plugin = new TestProvider("com.test.other") { RefuseKey = true, HoldKey = NewSignal() };
+        var (vm, row, _) = await ExpandAsync(plugin);
+        var saving = vm.SaveSettingsCommand.ExecuteAsync(row);
+        plugin.HoldRead = NewSignal();
+        Refresh(vm);
+        var visible = vm.EnabledGroups.SelectMany(group => group.Plugins).Single();
+        Assert.NotSame(row, visible);
+
+        plugin.HoldKey.SetResult();
+        // Lets the refusal arrive while the replacement row is still loading.
+        await Task.WhenAny(saving, Task.Delay(100));
+        plugin.HoldRead.SetResult();
+        await saving.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(visible.IsSaveRefused);
+        Assert.Contains("rejected", visible.Status);
+        Assert.True(visible.HasUnsavedSettings);
+    }
+
+    [Fact]
+    public async Task RefusalAfterSwitchingOff_StaysInTheStatusLine()
+    {
+        var plugin = new TestProvider("com.test.other") { RefuseKey = true, HoldKey = NewSignal() };
+        var (vm, row, _) = await ExpandAsync(plugin);
+        var saving = vm.SaveSettingsCommand.ExecuteAsync(row);
+        await _manager!.DisablePluginAsync(plugin.PluginId);
+        Refresh(vm);
+        plugin.HoldKey.SetResult();
+        await saving.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var visible = vm.DisabledGroups.SelectMany(group => group.Plugins).Single();
+        Assert.False(visible.IsSaveRefused);
+        Assert.True(visible.StatusFailedWhileOff);
+        Assert.True(visible.ShowsStatus);
+        Assert.Contains("rejected", visible.Status);
+    }
+
+    private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static void Refresh(PluginsSectionViewModel vm) =>
+        typeof(PluginsSectionViewModel).GetMethod("Refresh", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(vm, null);
 
     [Fact]
     public async Task RefreshAfterPartialSaveResubmitsEvenWhenDraftMatchesTheOldBaseline()
@@ -165,8 +261,8 @@ public sealed class PluginFlatSettingsTests : IDisposable
     {
         var log = new ErrorLogService(_directory);
         var loaded = TestPluginManagerFactory.CreateLoadedPlugin(_directory, plugin.PluginId, plugin);
-        var manager = TestPluginManagerFactory.Create(loadedPlugins: [loaded], activatedPluginIds: [plugin.PluginId]);
-        var vm = new PluginsSectionViewModel(manager, log, TimeSpan.FromSeconds(5), postToUi: action => action());
+        _manager = TestPluginManagerFactory.Create(loadedPlugins: [loaded], activatedPluginIds: [plugin.PluginId]);
+        var vm = new PluginsSectionViewModel(_manager, log, TimeSpan.FromSeconds(5), postToUi: action => action());
         var row = vm.EnabledGroups.SelectMany(group => group.Plugins).Single();
         await vm.ToggleExpandedCommand.ExecuteAsync(row);
         return (vm, row, log);
@@ -183,6 +279,9 @@ public sealed class PluginFlatSettingsTests : IDisposable
         public bool Contacted { get; private set; }
         public bool RefuseKey { get; set; }
         public bool Unexpected { get; init; }
+        public bool FailFirst { get; init; }
+        public TaskCompletionSource? HoldKey { get; init; }
+        public TaskCompletionSource? HoldRead { get; set; }
 
         public IReadOnlyList<PluginSettingDefinition> GetSettingDefinitions() =>
         [
@@ -195,17 +294,25 @@ public sealed class PluginFlatSettingsTests : IDisposable
             new("temperatureMode", "Temperature mode"),
         ];
 
-        public Task<string?> GetSettingValueAsync(string key, CancellationToken ct = default) =>
-            Task.FromResult(Writes.GetValueOrDefault(key, key switch
+        public async Task<string?> GetSettingValueAsync(string key, CancellationToken ct = default)
+        {
+            if (HoldRead is { } hold)
+                await hold.Task;
+            return Writes.GetValueOrDefault(key, key switch
             {
                 "temperature" => "0.3",
                 "temperatureMode" => "provider-default",
                 "llmRequestTimeoutSeconds" => "300",
                 _ => "",
-            }));
+            });
+        }
 
-        public Task SetSettingValueAsync(string key, string? value, CancellationToken ct = default)
+        public async Task SetSettingValueAsync(string key, string? value, CancellationToken ct = default)
         {
+            if (FailFirst)
+                throw new IOException("first field failed");
+            if (key == "api-key" && HoldKey is not null)
+                await HoldKey.Task;
             if (key == "api-key" && RefuseKey)
             {
                 var detail = $"raw provider detail {value}";
@@ -214,7 +321,6 @@ public sealed class PluginFlatSettingsTests : IDisposable
                 throw new ArgumentException(detail);
             }
             Writes[key] = value;
-            return Task.CompletedTask;
         }
 
         public Task<PluginSettingsValidationResult?> ValidateAsync(CancellationToken ct = default)

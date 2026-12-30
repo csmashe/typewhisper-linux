@@ -13,6 +13,7 @@ using TypeWhisper.Linux;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels;
 using TypeWhisper.Linux.ViewModels.Sections;
+using TypeWhisper.Linux.Views;
 using Xunit;
 
 namespace TypeWhisper.UiTests;
@@ -291,8 +292,15 @@ public sealed class ProfilesSmallWindowTests(UiSession ui)
                 Assert.Empty(profiles.ProcessNameChips);
                 Assert.Empty(profiles.UrlPatternChips);
 
+                var captureUrl = capture.Single(button => ReferenceEquals(button.Command, profiles.AddCurrentUrlRuleCommand));
+                profiles.CurrentUrl = "chrome://newtab";
+                MainWindowRenderTests.Settle();
+                Assert.False(captureUrl.IsEffectivelyEnabled);
+
                 profiles.CurrentProcessName = "firefox";
                 profiles.CurrentUrl = "https://github.com/typewhisper";
+                MainWindowRenderTests.Settle();
+                Assert.True(captureUrl.IsEffectivelyEnabled);
                 profiles.ProcessNameInput = "kate";
                 profiles.UrlPatternInput = "slack.com";
                 capture.ForEach(button => button.Command!.Execute(null));
@@ -307,6 +315,40 @@ public sealed class ProfilesSmallWindowTests(UiSession ui)
             {
                 window.Close();
                 profiles.DeleteSelectedProfileCommand.Execute(null);
+            }
+        }, CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData("-", null, false)]
+    [InlineData("about:blank", "about:blank", false)]
+    [InlineData("https://www.example.test/page", "www.example.test", true)]
+    public async Task LiveContextWindowShowsADetectedUrlEvenWhenItCannotBecomeARule(string url, string? shown, bool canAdd)
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            var viewModel = ui.Services.GetRequiredService<MainWindowViewModel>();
+            var profiles = (ProfilesSectionViewModel)viewModel.NavItems.First(item => item.Content is ProfilesSectionViewModel).Content!;
+            var window = new ProfilesContextWindow(profiles);
+            window.Show();
+            try
+            {
+                profiles.CurrentUrl = url;
+                MainWindowRenderTests.Settle();
+
+                var texts = window.GetVisualDescendants().OfType<TextBlock>()
+                    .Where(text => text.IsEffectivelyVisible).Select(text => text.Text).ToList();
+                Assert.Equal(shown is null, texts.Contains(Loc.Instance["ProfilesContext.NoBrowserUrl"]));
+                if (shown is not null)
+                    Assert.Contains(shown, texts);
+                var use = window.GetVisualDescendants().OfType<Button>()
+                    .Single(button => ReferenceEquals(button.Command, profiles.AddCurrentUrlRuleCommand));
+                Assert.Equal(canAdd, use.IsEffectivelyVisible);
+            }
+            finally
+            {
+                window.Close();
+                profiles.CurrentUrl = "-";
             }
         }, CancellationToken.None);
     }

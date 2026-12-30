@@ -72,6 +72,8 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     [InlineData("foo..example.com")]
     [InlineData("www.")]
     [InlineData("*.com")]
+    [InlineData("a＜b.test")]
+    [InlineData("-my_host.test")]
     public void WebsiteRules_InvalidInputStaysEditableAndCannotBeSaved(string pattern)
     {
         var service = CreateProfileService();
@@ -88,6 +90,57 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
         Assert.Equal(pattern, sut.UrlPatternInput);
         Assert.Empty(sut.UrlPatternChips);
         Assert.Equal(before, Assert.Single(service.Profiles));
+    }
+
+    [Fact]
+    public void WebsiteRules_UnderscoreHostsCanBeAddedAndSavedNextToOlderOnes()
+    {
+        var service = CreateProfileService();
+        var original = new Profile { Id = "site", Name = "Site", UrlPatterns = ["my_host.test"] };
+        service.AddProfile(original);
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(service, manager);
+        sut.SelectedProfile = original;
+        sut.UrlPatternInput = "https://dev_box.test:8080/page";
+        sut.AddUrlPatternChipCommand.Execute(null);
+        sut.EditName = "Changed";
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.False(sut.HasInvalidUrlPattern);
+        var saved = Assert.Single(service.Profiles);
+        Assert.Equal("Changed", saved.Name);
+        Assert.Equal(["my_host.test", "dev_box.test"], saved.UrlPatterns);
+    }
+
+    [Theory]
+    [InlineData("-", false, false, null)]
+    [InlineData(" ", false, false, null)]
+    [InlineData("about:blank", true, false, "about:blank")]
+    [InlineData("chrome://newtab", true, false, "newtab")]
+    [InlineData("https://user:private-key@example.test/", true, false, "example.test")]
+    [InlineData("https://www.example.test:8443/page", true, true, "www.example.test")]
+    public void LiveContext_SeparatesADetectedUrlFromOneThatCanBecomeARule(
+        string url, bool detected, bool canAdd, string? text)
+    {
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(CreateProfileService(), manager);
+        sut.CurrentUrl = "https://before.test/";
+        var changed = new List<string?>();
+        var commandChanges = 0;
+        sut.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        sut.AddCurrentUrlRuleCommand.CanExecuteChanged += (_, _) => commandChanges++;
+
+        sut.CurrentUrl = url;
+
+        Assert.Equal(detected, sut.HasCurrentUrl);
+        Assert.Equal(!detected, sut.ShowNoBrowserUrlHint);
+        Assert.Equal(canAdd, sut.CanAddCurrentUrlRule);
+        Assert.Equal(canAdd, sut.AddCurrentUrlRuleCommand.CanExecute(null));
+        if (text is not null)
+            Assert.Equal(text, sut.CurrentUrlText);
+        Assert.Contains(nameof(sut.HasCurrentUrl), changed);
+        Assert.Contains(nameof(sut.CurrentUrlText), changed);
+        Assert.Equal(1, commandChanges);
     }
 
     [Fact]

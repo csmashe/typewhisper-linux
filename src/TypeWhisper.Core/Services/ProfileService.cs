@@ -13,7 +13,7 @@ namespace TypeWhisper.Core.Services;
 public sealed class ProfileService : IProfileService
 {
     private static readonly JsonSerializerOptions s_jsonOptions = new() { WriteIndented = true };
-    private static readonly IdnMapping s_idn = new() { UseStd3AsciiRules = true };
+    private static readonly IdnMapping s_idn = new();
 
     private readonly IErrorLogService? _errorLog;
     private readonly IDefaultNameLocalizer _names;
@@ -339,7 +339,7 @@ public sealed class ProfileService : IProfileService
         var host = NormalizeHost(uri);
         if (!wildcard)
             return host;
-        return host is not null && uri.HostNameType == UriHostNameType.Dns && host.Contains('.')
+        return host is not null && IsDomainName(host) && host.Contains('.')
             ? "*." + host : null;
     }
 
@@ -352,11 +352,16 @@ public sealed class ProfileService : IProfileService
         // Keep IPv6 brackets; IdnHost drops them.
         if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
             return uri.Host;
-        if (uri.HostNameType != UriHostNameType.Dns)
+        // A label that starts with an underscore is Basic, not Dns.
+        if (uri.HostNameType is not (UriHostNameType.Dns or UriHostNameType.Basic))
             return null;
         try
         {
             var domain = s_idn.GetAscii(uri.Host).TrimEnd('.').ToLowerInvariant();
+            // Mapping can produce symbols, such as "<" from a full-width one. UseStd3AsciiRules
+            // would reject those too, but also the underscores that intranet hosts use.
+            if (!domain.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.' or '_'))
+                return null;
             return domain is "" or "www" ? null : domain;
         }
         catch (ArgumentException)
@@ -364,6 +369,9 @@ public sealed class ProfileService : IProfileService
             return null;
         }
     }
+
+    private static bool IsDomainName(string host) =>
+        Uri.CheckHostName(host) is not (UriHostNameType.IPv4 or UriHostNameType.IPv6);
 
     private static string? MatchUrlPattern(string host, string pattern)
     {
@@ -375,8 +383,8 @@ public sealed class ProfileService : IProfileService
         // Browsers may hide www. Only the exact bare host is an alias: treating
         // www.github.io as a suffix rule for github.io would include other tenants.
         var hiddenWww = domain.StartsWith("www.", StringComparison.Ordinal) && domain[4..] == host
-            && host.Contains('.') && Uri.CheckHostName(host) == UriHostNameType.Dns;
-        var subdomain = domain.Contains('.') && Uri.CheckHostName(domain) == UriHostNameType.Dns
+            && host.Contains('.') && IsDomainName(host);
+        var subdomain = domain.Contains('.') && IsDomainName(domain)
             && host.EndsWith("." + domain, StringComparison.Ordinal);
         if (host != domain && !hiddenWww && !subdomain)
             return null;

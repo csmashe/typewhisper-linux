@@ -60,6 +60,9 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private string _currentProcessName = "-";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasCurrentUrl), nameof(ShowNoBrowserUrlHint), nameof(CurrentUrlPattern))]
+    [NotifyPropertyChangedFor(nameof(CanAddCurrentUrlRule), nameof(CurrentUrlText))]
+    [NotifyCanExecuteChangedFor(nameof(AddCurrentUrlRuleCommand))]
     private string _currentUrl = "-";
 
     [ObservableProperty]
@@ -363,13 +366,21 @@ public partial class ProfilesSectionViewModel : ObservableObject
     public bool HasCurrentProcess =>
         !string.IsNullOrWhiteSpace(CurrentProcessName) && CurrentProcessName != "-";
 
-    public bool HasCurrentUrl => CurrentUrlPattern.Length > 0;
+    public bool HasCurrentUrl => !string.IsNullOrWhiteSpace(CurrentUrl) && CurrentUrl != "-";
     public bool ShowNoBrowserUrlHint => !HasCurrentUrl;
 
     public bool HasCurrentWindowTitle =>
         !string.IsNullOrWhiteSpace(CurrentWindowTitle) && CurrentWindowTitle != "-";
 
     public string CurrentUrlPattern => TryExtractUrlPattern(CurrentUrl);
+
+    /// <summary>False for a detected page that has no domain, such as chrome://newtab.</summary>
+    public bool CanAddCurrentUrlRule => CurrentUrlPattern.Length > 0;
+
+    public string CurrentUrlText =>
+        CanAddCurrentUrlRule ? CurrentUrlPattern
+        : Uri.TryCreate(CurrentUrl, UriKind.Absolute, out var uri) && uri.Host.Length > 0 ? uri.Host
+        : CurrentUrl;
 
     public IReadOnlyList<NullableBooleanOption> WhisperModeOptions { get; private set; } =
         CreateNullableBooleanOptions();
@@ -1161,7 +1172,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanAddCurrentUrlRule))]
     private void AddCurrentUrlRule()
     {
         AddRule(UrlPatternChips, CurrentUrlPattern);
@@ -1942,10 +1953,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
         OnPropertyChanged(nameof(MatchStatusText));
         OnPropertyChanged(nameof(ShowLiveContextProfileHint));
         OnPropertyChanged(nameof(HasCurrentProcess));
-        OnPropertyChanged(nameof(HasCurrentUrl));
-        OnPropertyChanged(nameof(ShowNoBrowserUrlHint));
         OnPropertyChanged(nameof(HasCurrentWindowTitle));
-        OnPropertyChanged(nameof(CurrentUrlPattern));
     }
 
     private static string TryExtractUrlPattern(string? rawUrl) =>
