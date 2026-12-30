@@ -90,10 +90,10 @@ public sealed class WatchFolderServiceTests : IDisposable
         var dataPath = Path.Join(_tempDir, "recovery-data");
         Directory.CreateDirectory(watchPath);
         Directory.CreateDirectory(outputPath);
-        var retainedPath = Path.Join(watchPath, "a-retained.wav");
-        var priorPath = Path.Join(watchPath, "b-prior.wav");
-        File.WriteAllBytes(retainedPath, [1, 2, 3]);
-        File.WriteAllBytes(priorPath, [4, 5, 6]);
+        File.WriteAllBytes(Path.Join(watchPath, "a.wav"), [1, 2, 3]);
+        File.WriteAllBytes(Path.Join(watchPath, "b.wav"), [4, 5, 6]);
+        string retainedPath;
+        string priorPath;
 
         var initialService = new WatchFolderService(dataPath);
         WatchFolderService.WatchFolderRun? initialRun = null;
@@ -107,6 +107,9 @@ public sealed class WatchFolderServiceTests : IDisposable
             initialRun = initialService.CurrentRun;
             Assert.NotNull(initialRun);
             Assert.All(initialItems, item => Assert.True(item.Success, item.ErrorMessage));
+            // The backup holds only the file processed first, which can be either one.
+            retainedPath = Path.Join(watchPath, initialItems[0].FileName);
+            priorPath = Path.Join(watchPath, initialItems[1].FileName);
         }
         finally
         {
@@ -132,7 +135,6 @@ public sealed class WatchFolderServiceTests : IDisposable
         File.WriteAllText(primaryPath, "{ definitely-not-json");
         File.Delete(priorPath);
         var freshPath = Path.Join(watchPath, "c-fresh.wav");
-        File.WriteAllBytes(freshPath, [7, 8, 9]);
 
         var freshProcessed = new TaskCompletionSource<WatchFolderHistoryItem>(
             TaskCreationOptions.RunContinuationsAsynchronously
@@ -161,6 +163,9 @@ public sealed class WatchFolderServiceTests : IDisposable
             );
             recoveredRun = recoveredService.CurrentRun;
             Assert.NotNull(recoveredRun);
+            // Checked before the fresh file exists: a retry could otherwise come after it, unseen.
+            Assert.Empty(recoveredRun.QueuedFiles);
+            File.WriteAllBytes(freshPath, [7, 8, 9]);
 
             var item = await freshProcessed.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
@@ -635,7 +640,6 @@ public sealed class WatchFolderServiceTests : IDisposable
         var retainedPath = Path.Join(watchPath, "a-retained.wav");
         var freshPath = Path.Join(watchPath, "z-fresh.wav");
         File.WriteAllBytes(retainedPath, [1, 2, 3]);
-        File.WriteAllBytes(freshPath, [4, 5, 6]);
 
         var retainedFingerprint = CreateTestFingerprint(retainedPath);
         var primaryPath = Path.Join(dataPath, "watch-folder-processed.json");
@@ -676,6 +680,9 @@ public sealed class WatchFolderServiceTests : IDisposable
             );
             run = service.CurrentRun;
             Assert.NotNull(run);
+            // Checked before the fresh file exists: a retry could otherwise come after it, unseen.
+            Assert.Empty(run.QueuedFiles);
+            File.WriteAllBytes(freshPath, [4, 5, 6]);
 
             var item = await freshProcessed.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
@@ -775,11 +782,17 @@ public sealed class WatchFolderServiceTests : IDisposable
             Assert.Empty(Directory.EnumerateFiles(outputPath));
         }
 
-        // Files are handled in name order, so a retry of the first would come before this one.
         var spokenPath = Path.Join(watchPath, "b-spoken.wav");
-        File.WriteAllBytes(spokenPath, [4, 5, 6]);
+        var spokenProcessed = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
         await using var restarted = new WatchFolderService(dataPath);
-        await StartAndWaitForProcessedItemsAsync(restarted, 1, options, Transcribe);
+        restarted.FileProcessed += (_, _) => spokenProcessed.TrySetResult();
+        restarted.Start(options, Transcribe);
+        // Checked before the spoken file exists: a retry could otherwise come after it, unseen.
+        Assert.Empty(restarted.CurrentRun!.QueuedFiles);
+        File.WriteAllBytes(spokenPath, [4, 5, 6]);
+        await spokenProcessed.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         Assert.Equal(["a-silent.wav", "b-spoken.wav"], transcribed);
         Assert.True(File.Exists(emptyPath));
@@ -1093,10 +1106,8 @@ public sealed class WatchFolderServiceTests : IDisposable
         var dataPath = Path.Join(_tempDir, "provider-cancellation-data");
         Directory.CreateDirectory(watchPath);
         Directory.CreateDirectory(outputPath);
-        var timeoutPath = Path.Join(watchPath, "a-timeout.wav");
-        var nextPath = Path.Join(watchPath, "b-next.wav");
-        File.WriteAllBytes(timeoutPath, [1, 2, 3]);
-        File.WriteAllBytes(nextPath, [4, 5, 6]);
+        File.WriteAllBytes(Path.Join(watchPath, "a.wav"), [1, 2, 3]);
+        File.WriteAllBytes(Path.Join(watchPath, "b.wav"), [4, 5, 6]);
 
         using var privateCancellation = new CancellationTokenSource();
         var timeoutEntered = new TaskCompletionSource<CancellationToken>(
@@ -1127,10 +1138,10 @@ public sealed class WatchFolderServiceTests : IDisposable
                 CreateOptions(watchPath, outputPath),
                 async (request, ct) =>
                 {
-                    var fileName = Path.GetFileName(request.FilePath);
-                    calls.Enqueue(fileName);
+                    calls.Enqueue(Path.GetFileName(request.FilePath));
+                    // Either file can come first. The first one times out, so the queue still has one left.
                     // ReSharper disable once InvertIf -- the positive form keeps the timeout case with the suppression comment it needs.
-                    if (fileName == "a-timeout.wav")
+                    if (calls.Count == 1)
                     {
                         timeoutEntered.TrySetResult(ct);
                         await releaseTimeout.Task;
@@ -1154,12 +1165,15 @@ public sealed class WatchFolderServiceTests : IDisposable
             releaseTimeout.TrySetResult(true);
             await twoItemsProcessed.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
-            Assert.Equal(["a-timeout.wav", "b-next.wav"], calls);
+            Assert.Equal(["a.wav", "b.wav"], calls.Order());
+            var timeoutName = calls.First();
+            var nextName = calls.Last();
+            var timeoutPath = Path.Join(watchPath, timeoutName);
             Assert.Equal(2, service.History.Count);
             Assert.Equal(2, processed.Count);
 
             var failedItem = Assert.Single(service.History, item => !item.Success);
-            Assert.Equal("a-timeout.wav", failedItem.FileName);
+            Assert.Equal(timeoutName, failedItem.FileName);
             Assert.Empty(failedItem.OutputPath);
             Assert.False(string.IsNullOrWhiteSpace(failedItem.ErrorMessage));
             Assert.Contains("timed out", failedItem.ErrorMessage, StringComparison.OrdinalIgnoreCase);
@@ -1174,11 +1188,16 @@ public sealed class WatchFolderServiceTests : IDisposable
             );
 
             var successfulItem = Assert.Single(service.History, item => item.Success);
-            Assert.Equal("b-next.wav", successfulItem.FileName);
-            Assert.Equal(Path.Join(outputPath, "b-next.txt"), successfulItem.OutputPath);
+            Assert.Equal(nextName, successfulItem.FileName);
+            Assert.Equal(
+                Path.Join(outputPath, Path.ChangeExtension(nextName, ".txt")),
+                successfulItem.OutputPath
+            );
             Assert.True(File.Exists(successfulItem.OutputPath));
             Assert.True(File.Exists(timeoutPath));
-            Assert.False(File.Exists(Path.Join(outputPath, "a-timeout.txt")));
+            Assert.False(
+                File.Exists(Path.Join(outputPath, Path.ChangeExtension(timeoutName, ".txt")))
+            );
 
             Assert.True(service.IsRunning);
             Assert.False(runToken.IsCancellationRequested);
