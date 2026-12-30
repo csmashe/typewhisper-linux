@@ -513,8 +513,8 @@ public partial class AboutSectionViewModel : ObservableObject
 
         if (result.Faulted)
         {
-            UpdateAvailable = false;
-            LatestReleaseUrl = null;
+            UpdateAvailable = result.UpdateAvailable;
+            LatestReleaseUrl = result.ReleaseUrl;
             UpdateStatusText =
                 Loc.Instance["About.UpdateCheckFailed"];
             return;

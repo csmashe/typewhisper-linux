@@ -7,9 +7,9 @@ namespace TypeWhisper.Linux.Services;
 /// <summary>
 ///     Outcome of an update check. <see cref="Checked" /> distinguishes "never
 ///     run" from "ran"; <see cref="Faulted" /> marks a check that ran but failed
-///     (offline, rate-limited, no releases yet). When a check succeeds and a
-///     newer release exists, <see cref="UpdateAvailable" /> is true and
-///     <see cref="LatestVersion" />/<see cref="ReleaseUrl" /> are populated.
+///     (offline, rate-limited, no releases yet). <see cref="UpdateAvailable" />,
+///     <see cref="LatestVersion" /> and <see cref="ReleaseUrl" /> describe the newest
+///     known release; a failed check carries over what an earlier one found.
 /// </summary>
 public sealed record UpdateCheckResult
 {
@@ -117,40 +117,58 @@ public sealed class UpdateCheckService
 
     private async Task CheckIfDueAsync(CancellationToken cancellationToken)
     {
-        // A failed refresh falls back to the newest known release, so a known update keeps its banner.
-        if (_utcNow() >= NextCheckDueUtc()
-            && !(await CheckAsync(cancellationToken).ConfigureAwait(false)).Faulted)
+        if (_utcNow() >= NextCheckDueUtc())
         {
+            if (!(await CheckAsync(cancellationToken).ConfigureAwait(false)).Faulted)
+            {
+                return;
+            }
+        }
+        else if (LastResult.Checked)
+        {
+            // Recomputes the banner (e.g. a snooze ended) and leaves a manual check's failure in About.
+            ResultChanged?.Invoke(LastResult);
             return;
         }
 
+        // At startup, or when a background check failed, which About doesn't report.
+        if (KnownRelease() is { } known)
+        {
+            Publish(known);
+        }
+    }
+
+    // The last successful check, from this session or else from preferences.
+    private UpdateCheckResult? KnownRelease()
+    {
         if (_lastGoodResult is { } lastGood)
         {
-            Publish(lastGood);
-            return;
+            return lastGood;
         }
 
         var known = _prefs.Current.LastKnownLatestVersion;
         if (string.IsNullOrWhiteSpace(known))
         {
-            return;
+            return null;
         }
 
-        // Re-surface the cached result so listeners recompute the banner (e.g. a snooze ended).
         var current = AppVersion.Display;
-        Publish(
-            new UpdateCheckResult
-            {
-                Checked = true,
-                UpdateAvailable = AppVersion.Compare(current, known) < 0,
-                CurrentVersion = current,
-                LatestVersion = known,
-                ReleaseUrl = string.IsNullOrWhiteSpace(_prefs.Current.LastKnownLatestUrl)
-                    ? ReleasesPage
-                    : _prefs.Current.LastKnownLatestUrl,
-            }
-        );
+        return new UpdateCheckResult
+        {
+            Checked = true,
+            UpdateAvailable = AppVersion.Compare(current, known) < 0,
+            CurrentVersion = current,
+            LatestVersion = known,
+            ReleaseUrl = string.IsNullOrWhiteSpace(_prefs.Current.LastKnownLatestUrl)
+                ? ReleasesPage
+                : _prefs.Current.LastKnownLatestUrl,
+        };
     }
+
+    // Keeps the known release, so a failed check doesn't take its banner or download link away.
+    private UpdateCheckResult FailedResult(string error) =>
+        (KnownRelease() ?? new UpdateCheckResult { Checked = true, CurrentVersion = AppVersion.Display })
+        with { Faulted = true, Error = error };
 
     private DateTime NextCheckDueUtc()
     {
@@ -185,7 +203,7 @@ public sealed class UpdateCheckService
     // Announces each new version once, unless the user already skipped it or said Later.
     private async Task AnnounceIfDueAsync(Func<string, Task<bool>> announce)
     {
-        if (LastResult is not { Checked: true, Faulted: false, UpdateAvailable: true, LatestVersion: { } version }
+        if (LastResult is not { Checked: true, UpdateAvailable: true, LatestVersion: { } version }
             || IsSuppressed(version)
             || string.Equals(_notifiedVersion ?? _prefs.Current.LastNotifiedUpdateVersion, version, StringComparison.OrdinalIgnoreCase))
         {
@@ -239,13 +257,7 @@ public sealed class UpdateCheckService
                 var latest = SelectHighestStable(releases, out var latestUrl);
                 if (string.IsNullOrWhiteSpace(latest))
                 {
-                    result = new UpdateCheckResult
-                    {
-                        Checked = true,
-                        Faulted = true,
-                        CurrentVersion = current,
-                        Error = "No published release was found.",
-                    };
+                    result = FailedResult("No published release was found.");
                 }
                 else
                 {
@@ -268,10 +280,7 @@ public sealed class UpdateCheckService
             catch (Exception ex)
             {
                 Debug.WriteLine($"[UpdateCheckService] Check failed: {ex.Message}");
-                result = new UpdateCheckResult
-                {
-                    Checked = true, Faulted = true, CurrentVersion = current, Error = ex.Message,
-                };
+                result = FailedResult(ex.Message);
             }
 
             // Only persist on a clean check — transient failures must not reset
