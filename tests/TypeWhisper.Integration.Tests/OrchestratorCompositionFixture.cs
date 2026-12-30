@@ -40,6 +40,7 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         (string Process, string? Title)? focusedApp = null,
         Func<IServiceProvider, ITranslationService>? translation = null,
         IPostProcessingPipeline? pipeline = null,
+        IAtSpiEventClient? atSpiClient = null,
         string? focusedWindowId = null,
         TimeSpan? microphoneCheckInterval = null,
         Func<ScriptedActiveWindowProvider, string?>? readAddressBar = null
@@ -108,6 +109,9 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
             AtSpi,
             InsertionPlatform
         );
+        if (atSpiClient is not null)
+            services.Replace(ServiceDescriptor.Singleton(atSpiClient));
+
         services.Replace(
             ServiceDescriptor.Singleton(
                 new SoundFeedbackService(CueProcessRunner, "integration-player", soundsDirectory)

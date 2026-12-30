@@ -447,6 +447,7 @@
   "Dictation.StripFinalPeriodFromStandaloneValues": "Strip final period from standalone values",
   "Dictation.StripFinalPeriodFromStandaloneValuesHint": "Removes a period the model added when a dictated email address, URL, number or version is pasted into an empty field. Abbreviations, dates and sentences keep theirs.",
   "Dictation.LockedFieldGone": "The text field active when dictation started is gone. The text was copied to the clipboard.",
+  "Dictation.LockedFieldServiceUnavailable": "The accessibility service is not available, so the text field could not be checked. The text was copied to the clipboard.",
   "Dictation.Microphone": "Microphone",
   "Dictation.MicTest": "Microphone test",
   "Dictation.MicTestHint": "Checks the selected microphone. No audio is saved or sent anywhere. Stops automatically after 15 seconds.",

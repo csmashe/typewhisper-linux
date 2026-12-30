@@ -123,10 +123,10 @@ public sealed class DictationOrchestratorTargetWindowTests
         var context = Context(null, s_editor with { Source = "xdotool" }) with
         {
             IsWaylandSession = true,
-            LockedFocusField = LockedFocusTarget.Window,
+            LockedFocusField = LockedFocusTarget.Window with { ConnectionId = 3 },
         };
 
-        Assert.Same(LockedFocusTarget.Refused, sut.ResolveLockedFocusForDelivery(context));
+        Assert.Equal(LockedFocusTarget.Refused with { ConnectionId = 3 }, sut.ResolveLockedFocusForDelivery(context));
     }
 
     [Theory]
@@ -274,6 +274,7 @@ public sealed class DictationOrchestratorTargetWindowTests
     private static void SetFocusedField(DictationOrchestrator sut, AtSpiElementRef focused, bool learningConsent = true)
     {
         var client = new Mock<IAtSpiEventClient>(MockBehavior.Strict);
+        client.SetupGet(c => c.ConnectionId).Returns(0);
         client.SetupGet(c => c.IsRunning).Returns(true);
         client.SetupGet(c => c.CurrentFocusedElement).Returns(focused);
         var settings = new Mock<ISettingsService>();

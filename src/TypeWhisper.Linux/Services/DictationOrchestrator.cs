@@ -122,6 +122,8 @@ public sealed partial class DictationOrchestrator : IDisposable
     // A slow accessibility provider must not hold up the paste; past this the plain trailing space is used.
     private static readonly TimeSpan s_insertionContextReadLimit = TimeSpan.FromMilliseconds(500);
 
+    private static readonly TimeSpan s_focusTrackingPollInterval = TimeSpan.FromMilliseconds(20);
+
     private readonly ActiveWindowService _activeWindow;
     private readonly TargetAppSwitcher _targetApps;
     private readonly ActionPluginExecutionHost _actionPluginExecutionHost;
@@ -1031,15 +1033,29 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             // AT-SPI only runs with correction-learning consent; the focused field also guards delivery
             // against a focus move within the same window.
+            var focusTracking = startupSettings is
+                { TargetAppCorrectionLearningEnabled: true, AutoPaste: true, LockPasteToFocusedField: true }
+                ? _atSpiClient?.FocusTracking ?? AtSpiFocusTracking.Unavailable
+                : AtSpiFocusTracking.Unavailable;
             var trackFocusedField = startupSettings.TargetAppCorrectionLearningEnabled && _atSpiClient?.IsRunning == true;
-            var captureLockedField = trackFocusedField
-                && startupSettings is { AutoPaste: true, LockPasteToFocusedField: true };
+            if (focusTracking == AtSpiFocusTracking.Ready && !trackFocusedField)
+            {
+                focusTracking = AtSpiFocusTracking.Lost;
+            }
+
             AtSpiElementRef? initialFocusedElement;
+            // Read before the element, so that a reconnect in between can only make the lock refuse.
+            var accessibilityConnection = _atSpiClient?.ConnectionId ?? 0;
             lock (_recordingSessionLock)
             {
                 _recordingWindowId = _activeWindow.GetActiveWindowId();
                 initialFocusedElement = trackFocusedField ? _atSpiClient!.CurrentFocusedElement : null;
-                _recordingLockedField = captureLockedField ? new LockedFocusTarget(null) : null;
+                _recordingLockedField = focusTracking switch
+                {
+                    AtSpiFocusTracking.Unavailable => null,
+                    AtSpiFocusTracking.Ready => LockedFocusTarget.Refused,
+                    _ => LockedFocusTarget.ServiceUnavailable,
+                };
             }
 
             // Set overlay to "Recording…" after the stream is confirmed open but
@@ -1165,8 +1181,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                     TimeSpan.FromMilliseconds(500)
                 );
                 var lockedFieldTask = CaptureLockedFieldAsync(
-                    captureLockedField,
+                    focusTracking,
                     initialFocusedElement,
+                    accessibilityConnection,
                     initialCts.Token
                 );
 
@@ -3177,7 +3194,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                         Localization.Loc.Instance.GetString("Overlay.TypedChars", finalText.Length),
                     InsertionResult.CopiedToClipboard when targetAppNotice is not null => targetAppNotice,
                     InsertionResult.CopiedToClipboard =>
-                        ClipboardFallbackMessage(targetApp ?? context.AppProcess),
+                        ClipboardFallbackMessage(
+                            targetApp ?? context.AppProcess, targetApp is null ? context.LockedFocusField : null),
                     InsertionResult.ActionHandled => Localization.Loc.Instance["ActionResult.Completed"],
                     InsertionResult.ActionFailed => Localization.Loc.Instance["ActionResult.Failed"],
                     InsertionResult.ActionUnavailable => Localization.Loc.Instance[promptActionUnavailable
@@ -4208,7 +4226,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             InsertionResult.Pasted or InsertionResult.Typed =>
                 Localization.Loc.Instance["Command.Done"],
             InsertionResult.CopiedToClipboard =>
-                ClipboardFallbackMessage(context.AppProcess),
+                ClipboardFallbackMessage(context.AppProcess, context.LockedFocusField),
             InsertionResult.MissingClipboardTool => ClipboardToolMissingMessage(),
             InsertionResult.MissingPasteTool => Localization.Loc.Instance.GetString(
                 "TextInsertion.FailedWithHint", _commands.GetSnapshot().PasteToolInstallHint),
@@ -4601,16 +4619,70 @@ public sealed partial class DictationOrchestrator : IDisposable
     }
 
     private async Task<LockedFocusTarget?> CaptureLockedFieldAsync(
-        bool enabled,
+        AtSpiFocusTracking focusTracking,
         AtSpiElementRef? initialElement,
+        long connectionId,
         CancellationToken cancellationToken
     )
     {
-        if (!enabled)
+        // ReSharper disable once ConvertIfStatementToSwitchStatement -- the second check also depends on initialElement.
+        if (focusTracking == AtSpiFocusTracking.Unavailable)
         {
             return null;
         }
 
+        // ReSharper disable once InvertIf -- inverting would duplicate the capture call below.
+        if (focusTracking == AtSpiFocusTracking.Lost
+            || (focusTracking == AtSpiFocusTracking.Pending && initialElement is null))
+        {
+            if (!_atSpiClient!.IsRunning)
+            {
+                _targetAppLearning.RetryListening();
+            }
+
+            // After a loss, focus can have moved before the service is back, so only a first start is waited for.
+            if (focusTracking == AtSpiFocusTracking.Pending)
+            {
+                focusTracking = await WaitForFocusTrackingAsync(cancellationToken);
+            }
+
+            if (focusTracking == AtSpiFocusTracking.Unavailable)
+            {
+                Trace.WriteLine("[Dictation] Focus lock skipped: no accessibility service.");
+                return null;
+            }
+
+            var currentConnection = _atSpiClient.ConnectionId;
+            if (focusTracking != AtSpiFocusTracking.Ready || (connectionId != 0 && connectionId != currentConnection))
+            {
+                Trace.WriteLine("[Dictation] Focus lock rejected: the accessibility service is not available.");
+                return LockedFocusTarget.ServiceUnavailable;
+            }
+
+            connectionId = currentConnection;
+            initialElement = _atSpiClient.CurrentFocusedElement;
+        }
+
+        return await CaptureKnownFieldAsync(initialElement, cancellationToken) is { } target
+            ? target with { ConnectionId = connectionId }
+            : null;
+    }
+
+    private async Task<AtSpiFocusTracking> WaitForFocusTrackingAsync(CancellationToken cancellationToken)
+    {
+        while (_atSpiClient!.FocusTracking == AtSpiFocusTracking.Pending && !cancellationToken.IsCancellationRequested)
+        {
+            await Task.Delay(s_focusTrackingPollInterval, CancellationToken.None);
+        }
+
+        return _atSpiClient.FocusTracking;
+    }
+
+    private async Task<LockedFocusTarget?> CaptureKnownFieldAsync(
+        AtSpiElementRef? initialElement,
+        CancellationToken cancellationToken
+    )
+    {
         // Consent withdrawn is feature unavailable (lock off); a stopped client still fails closed.
         if (!_settings.Current.TargetAppCorrectionLearningEnabled)
         {
@@ -4698,8 +4770,13 @@ public sealed partial class DictationOrchestrator : IDisposable
         }
 
         return CanVerifyTargetWindow(context)
-            ? lockedFocus with { IsWindowStillFocused = () => IsLockedWindowStillFocusedAsync(context) }
-            : LockedFocusTarget.Refused;
+            ? lockedFocus with
+            {
+                // The connection last: it can be replaced while the window check runs.
+                IsWindowStillFocused = async () => await IsLockedWindowStillFocusedAsync(context)
+                    && lockedFocus.ConnectionId == (_atSpiClient?.ConnectionId ?? 0),
+            }
+            : LockedFocusTarget.Refused with { ConnectionId = lockedFocus.ConnectionId };
     }
 
     // X11 compares the xdotool id itself, so an unreadable id fails closed; otherwise the compositor snapshot decides.
@@ -4721,12 +4798,18 @@ public sealed partial class DictationOrchestrator : IDisposable
     ///     (which names the terminal's Ctrl+Shift+V chord) only covers the cases
     ///     with no actionable diagnosis behind them.
     /// </summary>
-    private string ClipboardFallbackMessage(string? targetProcessName)
+    private string ClipboardFallbackMessage(string? targetProcessName, LockedFocusTarget? lockedFocus)
     {
         // One snapshot for both the terminal guard and the switch: a concurrent
         // insertion could change LastFailureReason between the two reads and
         // produce guidance that matches neither outcome.
         var failureReason = _textInsertion.LastFailureReason;
+        if (IsAccessibilityConnectionLost(lockedFocus)
+            && ResolveInsertionStrategy(targetProcessName) is not TextInsertionStrategy.CopyOnly)
+        {
+            return Localization.Loc.Instance["Dictation.LockedFieldServiceUnavailable"];
+        }
+
         if (
             TextInsertionService.IsTerminalApp(targetProcessName)
             && failureReason
@@ -4767,6 +4850,14 @@ public sealed partial class DictationOrchestrator : IDisposable
             _ => Localization.Loc.Instance["TextInsertion.ClipboardFallback"],
         };
     }
+
+    private bool IsAccessibilityConnectionLost(LockedFocusTarget? lockedFocus) =>
+        lockedFocus is not null
+        && _atSpiClient is not null
+        && _settings.Current.TargetAppCorrectionLearningEnabled
+        && (lockedFocus.IsServiceUnavailable
+            || !_atSpiClient.IsRunning
+            || (lockedFocus.ConnectionId != 0 && lockedFocus.ConnectionId != _atSpiClient.ConnectionId));
 
     private IActionPlugin? ResolveActionPlugin(PromptAction? promptAction)
     {
@@ -5228,8 +5319,17 @@ public sealed partial class DictationOrchestrator : IDisposable
         // A locked field is restored through AT-SPI by TextInsertionService, which falls back to
         // the clipboard itself (with its own reason) when it can't be or none was captured.
         // A window-only lock has no field to compare, so only the window check applies.
+        // ReSharper disable once InvertIf -- the locked case is the exception; the plain check stays last.
         if (context.LockedFocusField is { } lockedFocus)
         {
+            // Copied here, because for multiline terminal text a refused paste puts the old clipboard back.
+            // ReSharper disable once InvertIf -- guard clause.
+            if (IsAccessibilityConnectionLost(lockedFocus))
+            {
+                Trace.WriteLine("[Dictation] Auto paste fell back to clipboard: the accessibility service was lost.");
+                return false;
+            }
+
             return !lockedFocus.WindowOnly || await IsCapturedWindowFocusedAsync(context).ConfigureAwait(false);
         }
 
@@ -5244,6 +5344,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     {
         if (context.TargetField is not { } field
             || _atSpiClient?.IsRunning != true
+            || field.ConnectionId != _atSpiClient.ConnectionId
             || !_settings.Current.TargetAppCorrectionLearningEnabled)
         {
             return true;
