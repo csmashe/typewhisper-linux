@@ -53,6 +53,29 @@ public sealed class DictationStreamingPreviewTests
             Assert.True(session.FinalizeCount > 0);
         });
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task FullStream_RecognizesCommandsAndSnippetsSpokenAcrossTwoSegments() =>
+        BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = await CreateStreamingFixtureAsync(streamsPrompt: true);
+            fixture.Settings.Update(current => current.WithLanguageHints(["en"]) with
+            {
+                SpokenFormattingStrategy = SpokenFormattingStrategy.FallbackOnly,
+            });
+            fixture.Provider.GetRequiredService<ISnippetService>().AddSnippet(
+                new Snippet { Id = "sig", Trigger = "my signature", Replacement = "Best regards" }
+            );
+            var session = new ScriptedStreamingSession("are you coming question", "mark new", "line my", "signature");
+            fixture.Plugin.StreamingSession = session;
+
+            var result = await DictateAsync(fixture, session);
+
+            Assert.Equal("ready", result.Status);
+            Assert.Equal("are you coming?\nBest regards", result.Text);
+            Assert.Equal(0, fixture.Plugin.TranscriptionCount);
+        });
+
     private static async Task<OrchestratorCompositionFixture> CreateStreamingFixtureAsync(bool streamsPrompt)
     {
         var fixture = new OrchestratorCompositionFixture();

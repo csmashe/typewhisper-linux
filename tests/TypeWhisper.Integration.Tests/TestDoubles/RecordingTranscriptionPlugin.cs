@@ -179,8 +179,8 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
     public void Dispose() { }
 }
 
-/// <summary>Answers the first audio chunk with one final segment and counts finalize requests.</summary>
-internal sealed class ScriptedStreamingSession(string finalText) : IStreamingSession
+/// <summary>Answers the first audio chunk with its final segments and counts finalize requests.</summary>
+internal sealed class ScriptedStreamingSession(params string[] finalTexts) : IStreamingSession
 {
     private readonly ConcurrentQueue<byte[]> _chunks = new();
     private int _finalizeCount;
@@ -206,7 +206,11 @@ internal sealed class ScriptedStreamingSession(string finalText) : IStreamingSes
             return Task.CompletedTask;
         }
 
-        TranscriptReceived?.Invoke(new StreamingTranscriptEvent(finalText, true));
+        foreach (var finalText in finalTexts)
+        {
+            TranscriptReceived?.Invoke(new StreamingTranscriptEvent(finalText, true));
+        }
+
         FirstAudio.TrySetResult();
         return Task.CompletedTask;
     }

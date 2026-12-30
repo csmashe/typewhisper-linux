@@ -181,7 +181,7 @@ public static partial class DictationInsertionText
     // Han, Hiragana and Katakana words are not separated by spaces. Korean separates words with spaces, so unlike
     // macOS Hangul is left out. Like macOS, this uses the base character's Script_Extensions, so shared marks such
     // as the prolonged sound mark ー count, while a combining mark after a Latin letter does not.
-    private static bool IsCjk(string element)
+    internal static bool IsCjk(string element)
     {
         var enumerator = element.EnumerateRunes();
         if (!enumerator.MoveNext()) return false;

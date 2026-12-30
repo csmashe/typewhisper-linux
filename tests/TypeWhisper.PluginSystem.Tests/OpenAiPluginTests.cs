@@ -3438,11 +3438,11 @@ public partial class OpenAiPluginTests
     public void RealtimeTranscriptCollector_MultipleCompletedItems_EmitsPerSegmentFinals()
     {
         // The fork's StreamingTranscriptionCoordinator appends each IsFinal
-        // event's text to _finalSegments separated by newlines. If this
+        // event's text to the final transcript with a space. If this
         // collector emitted cumulative CurrentText on each completed item,
-        // two segments "hello" then "world" would become "hello\nhello world"
+        // two segments "hello" then "world" would become "hello hello world"
         // in the host's final transcript. Per-segment emission keeps the
-        // host's final output as "hello\nworld" while CurrentText still
+        // host's final output as "hello world" while CurrentText still
         // exposes the cumulative "hello world" for TranscribeWavAsync.
         var collector = new OpenAiRealtimeTranscriptCollector();
 
