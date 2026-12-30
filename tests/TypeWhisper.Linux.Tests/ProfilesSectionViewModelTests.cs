@@ -755,6 +755,36 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void ToggleProfileEnabled_PersistenceFailure_KeepsTheDraft()
+    {
+        var profile = CreateEditableProfile();
+        var profiles = CreateProfileServiceMock(profile);
+        profiles
+            .Setup(service => service.ToggleProfileEnabled(profile.Id))
+            .Throws(new IOException("disk full"));
+        using var pluginManager = CreatePluginManager();
+        var sut = new ProfilesSectionViewModel(
+            profiles.Object,
+            CreateActiveWindowService().Object,
+            pluginManager,
+            new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")),
+            _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(),
+            new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(),
+            _uiOperations
+        )
+        {
+            EditName = "Unsaved draft",
+        };
+
+        sut.ToggleProfileEnabledCommand.Execute(profile);
+
+        Assert.Equal("Unsaved draft", sut.EditName);
+        Assert.True(sut.HasUnsavedEdits);
+    }
+
+    [Fact]
     public void AddProfile_PersistenceFailure_DoesNotEscapeAndResyncsAndPresents()
     {
         var committed = CreateEditableProfile();
@@ -1010,6 +1040,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
             .Invoke(sut, null);
 
         Assert.Equal("plugin:test.renamed:model-v2", sut.EditModelId);
+        Assert.False(sut.HasUnsavedEdits);
         sut.SaveProfileCommand.Execute(null);
         Assert.Equal(
             "plugin:test.renamed:model-v2",
