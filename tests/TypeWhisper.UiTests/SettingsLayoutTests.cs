@@ -183,7 +183,7 @@ public sealed class SettingsLayoutTests(UiSession ui)
             MainWindowRenderTests.Settle();
             control.BringIntoView();
             MainWindowRenderTests.Settle();
-            window.CaptureRenderedFrame()?.Save(
+            window.SaveSnapshot(
                 Path.Join(UiEnvironment.SnapshotDir, $"{name}-{language}-{width}.png"), PngBitmapEncoderOptions.Default);
         }
 

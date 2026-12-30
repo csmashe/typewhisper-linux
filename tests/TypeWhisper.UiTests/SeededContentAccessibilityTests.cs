@@ -81,7 +81,7 @@ public sealed class SeededContentAccessibilityTests(UiSession ui)
                     Assert.Contains(window.GetVisualDescendants().OfType<ComboBox>(), combo =>
                         combo.IsEffectivelyVisible
                         && AutomationProperties.GetName(combo) == Loc.Instance["Profiles.Language"]);
-                    window.CaptureRenderedFrame()?.Save(
+                    window.SaveSnapshot(
                         Path.Join(UiEnvironment.SnapshotDir, $"ProfileEditor-{language}-{sizeName}.png"), PngBitmapEncoderOptions.Default);
                     findings.AddRange(UiInspector.Inspect(window, new HashSet<string>())
                         .Where(finding => finding.Kind == UiInspector.ClippedText)

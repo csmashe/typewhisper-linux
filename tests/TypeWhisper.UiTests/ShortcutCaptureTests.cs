@@ -58,7 +58,7 @@ public sealed class ShortcutCaptureTests(UiSession ui)
                 AssertFeedback(Loc.Instance["Shortcuts.HotkeyReservedBySystem"]);
                 Assert.Equal(original, field.Text);
                 if (shortcut == "PromptPalette")
-                    window.CaptureRenderedFrame()?.Save(
+                    window.SaveSnapshot(
                         Path.Join(UiEnvironment.SnapshotDir, "Shortcut-refused.png"), PngBitmapEncoderOptions.Default);
 
                 Apply("Ctrl+Shift+F9");

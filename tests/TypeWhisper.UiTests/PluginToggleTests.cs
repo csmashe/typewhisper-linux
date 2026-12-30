@@ -87,7 +87,7 @@ public sealed class PluginToggleTests(UiSession ui)
                     Assert.True(Shows(window, Loc.Instance["Plugins.EnablingCtc"]));
                     Assert.Contains(window.GetVisualDescendants().OfType<ProgressBar>(), bar =>
                         bar is { IsEffectivelyVisible: true, IsIndeterminate: true });
-                    window.CaptureRenderedFrame()?.Save(Path.Join(UiEnvironment.SnapshotDir,
+                    window.SaveSnapshot(Path.Join(UiEnvironment.SnapshotDir,
                         "plugin-toggle-waiting.png"), PngBitmapEncoderOptions.Default);
                     Click(window, other);
                     Pump(() => manager.IsEnabled(other.PluginId) && vm.EnabledCount == 1);
@@ -103,7 +103,7 @@ public sealed class PluginToggleTests(UiSession ui)
                     Assert.True(Shows(window, Loc.Instance["Plugins.EnableNetworkFailed"]));
                     Assert.False(Shows(window, PrivateText));
                     Assert.Equal(1, vm.DisabledCount);
-                    window.CaptureRenderedFrame()?.Save(Path.Join(UiEnvironment.SnapshotDir,
+                    window.SaveSnapshot(Path.Join(UiEnvironment.SnapshotDir,
                         "plugin-toggle-failed-de.png"), PngBitmapEncoderOptions.Default);
                 }
                 finally
@@ -143,7 +143,7 @@ public sealed class PluginToggleTests(UiSession ui)
                 var bounds = alert.GetTransformedBounds()!.Value;
                 var visible = bounds.Bounds.TransformToAABB(bounds.Transform).Intersect(bounds.Clip);
                 Assert.True(visible.Height > 0 && visible.Height >= alert.Bounds.Height - 0.5);
-                window.CaptureRenderedFrame()?.Save(Path.Join(UiEnvironment.SnapshotDir,
+                window.SaveSnapshot(Path.Join(UiEnvironment.SnapshotDir,
                     $"plugin-toggle-unsaved-{enabled}.png"), PngBitmapEncoderOptions.Default);
 
                 Directory.Delete(path);

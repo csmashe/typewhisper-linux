@@ -311,7 +311,7 @@ public sealed class UpdateBannerTests(UiSession ui)
         try
         {
             MainWindowRenderTests.Settle();
-            window.CaptureRenderedFrame()?.Save(
+            window.SaveSnapshot(
                 Path.Join(UiEnvironment.SnapshotDir, $"UpdateBanner-{language}-{sizeName}.png"), PngBitmapEncoderOptions.Default);
 
             string[] bannerText =
