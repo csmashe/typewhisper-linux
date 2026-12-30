@@ -514,6 +514,7 @@ public class SupertonicTtsPluginTests
     [InlineData("email anna.schmidt@example.org")]
     [InlineData("visit docs.example.com/reports?year=2026")]
     [InlineData("visit example.com?x=1")]
+    [InlineData("visit example.com/검색?q=test")]
     [InlineData("ask Mrs. Jones")]
     [InlineData("talk to Dr. Smith")]
     public void ChunkText_DoesNotTreatInternalPunctuationAsASentenceEnd(string phrase)
@@ -539,6 +540,17 @@ public class SupertonicTtsPluginTests
         var first = new string('あ', 112) + boundary;
         var text = first + "新しいコミュニケーションツールです";
         Assert.Equal([first, "新しいコミュニケーションツールです"], SupertonicOnnxSynthesizer.ChunkText(text, 120));
+    }
+
+    [Theory]
+    [InlineData("!")]
+    [InlineData("?")]
+    [InlineData("OK!")]
+    public void ChunkText_PrefersKoreanSentenceEndsWithoutSpaces(string boundary)
+    {
+        var first = new string('가', 100) + boundary;
+        var second = new string('나', 40);
+        Assert.Equal([first, second], SupertonicOnnxSynthesizer.ChunkText(first + second, 120));
     }
 
     [Fact]

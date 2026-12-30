@@ -228,6 +228,9 @@ internal sealed partial class SupertonicOnnxSynthesizer : ISupertonicSynthesizer
             or >= '\u3400' and <= '\u4DBF' or >= '\u4E00' and <= '\u9FFF' // Han
             or >= '\uFF66' and <= '\uFF9F'; // Half-width Katakana
 
+    private static bool IsHangul(char c) =>
+        c is >= '\u1100' and <= '\u11FF' or >= '\u3130' and <= '\u318F' or >= '\uAC00' and <= '\uD7AF';
+
     private static int FindSplitIndex(string text, int maxLength)
     {
         // This is called only when text exceeds the limit, so text[split] is available.
@@ -248,8 +251,8 @@ internal sealed partial class SupertonicOnnxSynthesizer : ISupertonicSynthesizer
                 case '.' when followedBySpace && AbbreviationRegex().IsMatch(text.AsSpan(0, split)):
                     continue;
                 case '.' or '!' or '?' or ';' when followedBySpace:
-                // Japanese may write no space after these.
-                case '!' or '?' when IsJapanese(text[split]) || (split > 1 && IsJapanese(text[split - 2])):
+                // Japanese and Korean may write no space after these. Hangul before one can be a URL path.
+                case '!' or '?' when IsHangul(text[split]) || IsJapanese(text[split]) || (split > 1 && IsJapanese(text[split - 2])):
                     return split;
             }
 
