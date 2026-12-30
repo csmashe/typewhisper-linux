@@ -452,7 +452,7 @@ public class App : Application
             Dispatcher.UIThread.Post(() =>
             {
                 if (!ShuttingDown)
-                    Program.Instance?.SetAccepting(true);
+                    Program.Instance?.SetAccepting(true, controlSocket.SocketPath);
             });
             BootTrace.Stage("controlSocket.Start");
 

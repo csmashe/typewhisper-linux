@@ -252,6 +252,23 @@ public sealed class StartupServiceTests : IDisposable
     }
 
     [Fact]
+    public void Legacy_entry_is_recognized_when_the_path_now_needs_escaping()
+    {
+        var path = Path.Join(_tempDir, "Type$Whisper 100%.AppImage");
+        File.WriteAllText(path, "");
+        Environment.SetEnvironmentVariable("APPIMAGE", path);
+        WriteTarget(
+            "[Desktop Entry]\nType=Application\nName=TypeWhisper\nGenericName=Voice-to-text dictation\n"
+            + $"Exec=\"{path}\" --minimized\nIcon=typewhisper\nTerminal=false\n"
+            + "Categories=Utility;Accessibility;\nX-GNOME-Autostart-enabled=true"
+        );
+
+        Assert.True(StartupService.IsEnabled);
+        Assert.True(StartupService.Disable().Success);
+        Assert.False(File.Exists(TargetPath));
+    }
+
+    [Fact]
     public void Disable_is_a_successful_no_op_when_entry_is_missing()
     {
         var result = StartupService.Disable();

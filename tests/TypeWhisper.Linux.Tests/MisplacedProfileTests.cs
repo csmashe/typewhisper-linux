@@ -108,6 +108,16 @@ public sealed class MisplacedProfileTests : IDisposable
     }
 
     [Fact]
+    public void ProfileWithANestedLinkIsNotMoved()
+    {
+        CreateProfile(Profile);
+        Directory.CreateDirectory(Path.Join(_home, "models"));
+        Directory.CreateSymbolicLink(Path.Join(Profile, "Models", "linked"), "../../models");
+
+        AssertStays("it contains a link");
+    }
+
+    [Fact]
     public void ProfileWithUnreadableSettingsIsNotMoved()
     {
         CreateProfile(Profile);

@@ -132,17 +132,12 @@ public static class StartupService
         bool includeManagedMarker
     )
     {
-        // GIO checks the executable before expanding %% field codes. In that case
-        // pass the path as an argument, keeping the shell script entirely static.
-        var command = InstallLocationResolver.QuoteExecutable(execPath);
-        if (execPath.Contains('%'))
-        {
-            var script = InstallLocationResolver.QuoteExecutable("exec \"$@\"");
-            command = $"/bin/sh -c {script} typewhisper {command}";
-        }
-
+        // Entries without the marker predate the escaping and must keep matching their exact bytes.
         // The desktop entry reader unescapes backslashes before parsing Exec arguments.
-        command = command.Replace(@"\", @"\\").Replace("%", "%%");
+        var command = includeManagedMarker
+            ? InstallLocationResolver.WrapPercentCommand(InstallLocationResolver.QuoteExecutable(execPath))
+                .Replace(@"\", @"\\").Replace("%", "%%")
+            : $"\"{execPath}\"";
         var content =
             "[Desktop Entry]\n"
             + "Type=Application\n"

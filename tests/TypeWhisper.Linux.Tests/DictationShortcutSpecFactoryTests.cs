@@ -173,7 +173,7 @@ public sealed class DictationShortcutSpecFactoryTests : IDisposable
 
             using var hotkey = TestShortcutBackend.CreateHotkeyService();
             using var panel = new ShortcutsSectionViewModel(hotkey, settings, [], action => action());
-            Assert.Equal(command, panel.CustomShortcutCommand);
+            Assert.Equal(desktop == "sway" ? $"exec {command}" : configured, panel.CustomShortcutCommand);
             if (!writer.SupportsPushToTalk)
                 return;
 
@@ -209,7 +209,9 @@ public sealed class DictationShortcutSpecFactoryTests : IDisposable
             var kde = new KdeShortcutWriter();
             var spec = Assert.IsType<DeShortcutSpec>(DictationShortcutSpecFactory.Build(settings, kde));
             Assert.Contains("""Type \"QA\" \$HOME \`test\` 100%.AppImage""", spec.OnPressCommand);
-            Assert.Contains("100%%.AppImage", kde.PreviewLines(spec));
+            var exec = kde.PreviewLines(spec).Split('\n').Single(line => line.StartsWith("Exec="));
+            Assert.StartsWith("""Exec=/bin/sh -c "exec \\"\\$@\\"" typewhisper "/""", exec);
+            Assert.EndsWith("100%%.AppImage\"", exec);
 
             File.Delete(path);
             Assert.Equal("typewhisper", DictationShortcutSpecFactory.ResolveGuiCommand(manual: true));
@@ -217,6 +219,51 @@ public sealed class DictationShortcutSpecFactoryTests : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable("APPIMAGE", original);
+        }
+    }
+
+    [Fact]
+    public void SwayCommands_KeepTheirShellQuoting()
+    {
+        var original = Environment.GetEnvironmentVariable("APPIMAGE");
+        var originalDesktop = Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP");
+        var hyprland = Environment.GetEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
+        var path = Path.Join(_tempDir, """Type "QA" \ $HOME.AppImage""");
+        File.WriteAllText(path, "");
+        try
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", path);
+            Environment.SetEnvironmentVariable("XDG_CURRENT_DESKTOP", "sway");
+            Environment.SetEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE", null);
+            // What Sway unescapes to the shell command "…/Type \"QA\" \\ \$HOME.AppImage".
+            var configured = $"\"{_tempDir}" + """/Type \\\"QA\\\" \\\\ \$HOME.AppImage""" + '"';
+            var writer = CreateWriter("sway");
+            var settings = CreateSettings(RecordingMode.Toggle);
+            var toggle = Assert.IsType<DeShortcutSpec>(DictationShortcutSpecFactory.Build(settings, writer));
+            Assert.Contains($"space exec exec {configured}\n", writer.PreviewLines(toggle));
+
+            using var hotkey = TestShortcutBackend.CreateHotkeyService();
+            using var panel = new ShortcutsSectionViewModel(hotkey, settings, [], action => action());
+            string? copied = null;
+            panel.CopyCustomShortcutRequested += (_, text) => copied = text;
+            panel.CopyCustomShortcutCommand.Execute(null);
+            Assert.Equal($"exec {configured}", copied);
+            Assert.Contains($"bindsym $mod+space exec exec {configured}\n", panel.DesktopInstructions);
+            Assert.EndsWith($"space exec {configured} record start", panel.PushToTalkPressSnippet);
+            Assert.EndsWith($"space exec {configured} record stop", panel.PushToTalkReleaseSnippet);
+
+            settings.Update(current => current with { Mode = RecordingMode.PushToTalk });
+            var push = Assert.IsType<DeShortcutSpec>(DictationShortcutSpecFactory.Build(settings, writer));
+            var lines = writer.PreviewLines(push);
+            Assert.Contains($"space exec {configured} record start\n", lines);
+            Assert.Contains($"space exec {configured} record stop\n", lines);
+            Assert.Contains($"Escape exec {configured} record cancel\n", lines);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APPIMAGE", original);
+            Environment.SetEnvironmentVariable("XDG_CURRENT_DESKTOP", originalDesktop);
+            Environment.SetEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE", hyprland);
         }
     }
 

@@ -20,6 +20,13 @@ internal static class InstallLocationResolver
     internal static string QuoteExecutable(string path) =>
         "\"" + path.Replace(@"\", @"\\").Replace("\"", "\\\"").Replace("$", "\\$").Replace("`", "\\`") + "\"";
 
+    // Desktops look up the first Exec token before they expand %%. A command with a percent sign
+    // becomes an argument, and the shell script that runs it stays static.
+    internal static string WrapPercentCommand(string command) =>
+        command.Contains('%')
+            ? $"/bin/sh -c {QuoteExecutable("exec \"$@\"")} typewhisper {command}"
+            : command;
+
     internal static string Resolve() => Resolve(
         Environment.GetEnvironmentVariable("APPIMAGE"), Environment.ProcessPath, AppContext.BaseDirectory);
 

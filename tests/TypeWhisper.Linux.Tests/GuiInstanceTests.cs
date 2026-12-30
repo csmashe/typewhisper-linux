@@ -183,15 +183,25 @@ public sealed class GuiInstanceTests : IDisposable
         Assert.Null(await pending);
     }
 
-    [Fact]
-    public void DifferentRuntimeDirectoriesStillShareTheDataLock()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LaunchUsesTheSocketAddressOfTheLockOwner(bool ownerMovedItsSocket)
     {
         var otherSocket = Path.Join(_directory, "other", "control.sock");
-        using var owner = new GuiInstance(SocketPath, _directory);
+        using var owner = new GuiInstance(ownerMovedItsSocket ? otherSocket : SocketPath, _directory);
         Assert.Null(owner.ForwardOrStart(CommandLineParser.Parse([]), _deadline.Token));
-        owner.SetAccepting(true);
-        using var contender = new GuiInstance(otherSocket, _directory);
-        Assert.Throws<IOException>(() => contender.ForwardOrStart(CommandLineParser.Parse([]), _deadline.Token));
+        using var launch = new GuiInstance(otherSocket, _directory);
+        var pending = LaunchAsync(launch, "");
+        using var listener = Listen();
+        owner.SetAccepting(true, ownerMovedItsSocket ? SocketPath : null);
+
+        using var peer = await listener.AcceptAsync(_deadline.Token);
+        await using var stream = new NetworkStream(peer);
+        using var reader = new StreamReader(stream);
+        Assert.Equal("toggle", await reader.ReadLineAsync(_deadline.Token));
+        await stream.WriteAsync("ok\n"u8.ToArray(), _deadline.Token);
+        Assert.Equal(0, await pending);
     }
 
     [Fact]

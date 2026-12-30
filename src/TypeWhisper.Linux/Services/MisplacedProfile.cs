@@ -59,7 +59,7 @@ internal sealed record MisplacedProfile(string Folder, string DataFolder, string
             obstacle =
                 linked ? "it is a link"
                 : !owned ? "it belongs to another user"
-                : folder.EnumerateFileSystemInfos().Any(entry => entry.LinkTarget is not null) ? "it contains a link"
+                : ContainsLink(folder) ? "it contains a link"
                 : !identified ? "its settings.json could not be read"
                 : null;
         }
@@ -106,6 +106,13 @@ internal sealed record MisplacedProfile(string Folder, string DataFolder, string
         }
 
         return $"The older TypeWhisper data in '{Folder}' is not used and was not moved to '{DataFolder}': {reason}";
+    }
+
+    // Nested links count too: a relative one can point elsewhere after the move.
+    private static bool ContainsLink(DirectoryInfo folder)
+    {
+        var everything = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.None };
+        return folder.EnumerateFileSystemInfos("*", everything).Any(entry => entry.LinkTarget is not null);
     }
 
     // Both keys have been in every version's settings.

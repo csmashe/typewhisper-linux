@@ -238,7 +238,7 @@ public sealed class KdeShortcutWriter : IDeShortcutWriter
             + "X-TypeWhisper-Managed=true\n"
             + "X-TypeWhisper-ShortcutId={3}\n",
             EscapeDesktopValue(spec.DisplayName),
-            EscapeDesktopValue(spec.OnPressCommand).Replace("%", "%%"),
+            EscapeDesktopValue(InstallLocationResolver.WrapPercentCommand(spec.OnPressCommand)).Replace("%", "%%"),
             EscapeDesktopValue(FormatShortcut(spec.Trigger)),
             EscapeDesktopValue(spec.ShortcutId)
         );

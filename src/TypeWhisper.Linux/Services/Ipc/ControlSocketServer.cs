@@ -85,7 +85,7 @@ internal sealed class ControlSocketServer : IDisposable
     public event Action<SettingsPage>? SettingsPageRequested;
 
     /// <summary>Absolute path of the socket file once <see cref="Start" /> succeeds.</summary>
-    private string SocketPath { get; }
+    internal string SocketPath { get; }
 
     public void Dispose()
     {

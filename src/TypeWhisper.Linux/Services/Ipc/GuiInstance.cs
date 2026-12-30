@@ -1,5 +1,6 @@
 using Microsoft.Win32.SafeHandles;
 using System.Diagnostics;
+using System.Text;
 using TypeWhisper.Linux.Cli;
 using TypeWhisper.Linux.Cli.Commands;
 
@@ -7,7 +8,8 @@ namespace TypeWhisper.Linux.Services.Ipc;
 
 /// <summary>
 /// The GUI owns this lock independently of the control socket, from before startup
-/// mutations through process exit. A single byte indicates when to attempt a handoff.
+/// mutations through process exit. Its first byte indicates when to attempt a handoff, and the
+/// control socket path of a ready owner follows it.
 /// Only the kernel lock grants ownership, even if a crash leaves a ready byte behind.
 /// </summary>
 internal sealed class GuiInstance : IDisposable
@@ -42,7 +44,7 @@ internal sealed class GuiInstance : IDisposable
                     int? exitCode;
                     try
                     {
-                        exitCode = TryForward(_socketPath, action);
+                        exitCode = TryForward(ReadOwnerSocketPath(), action);
                     }
                     catch (IOException) when (ReadState() == Closing)
                     {
@@ -88,11 +90,17 @@ internal sealed class GuiInstance : IDisposable
         }
     }
 
-    internal void SetAccepting(bool accepting)
+    /// <param name="accepting">Whether other launches may hand off to this instance.</param>
+    /// <param name="socketPath">Where this instance listens, if a profile move changed it.</param>
+    internal void SetAccepting(bool accepting, string? socketPath = null)
     {
         try
         {
-            RandomAccess.Write(_handle, accepting ? "R"u8 : "C"u8, 0);
+            RandomAccess.Write(
+                _handle,
+                accepting ? Encoding.UTF8.GetBytes($"R{socketPath ?? _socketPath}\0") : "C"u8,
+                0
+            );
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -106,6 +114,15 @@ internal sealed class GuiInstance : IDisposable
     {
         Span<byte> state = stackalloc byte[1];
         return RandomAccess.Read(_handle, state, 0) == 1 ? state[0] : (byte)0;
+    }
+
+    // The owner may run with another XDG_RUNTIME_DIR, or have moved the profile that held its socket.
+    private string ReadOwnerSocketPath()
+    {
+        Span<byte> path = stackalloc byte[256];
+        path = path[..RandomAccess.Read(_handle, path, 1)];
+        var end = path.IndexOf((byte)0);
+        return end > 0 ? Encoding.UTF8.GetString(path[..end]) : _socketPath;
     }
 
     public void Dispose() => _handle.Dispose();
