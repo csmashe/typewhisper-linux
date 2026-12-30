@@ -11,26 +11,30 @@ internal sealed class DictationLiveTarget
 {
     private readonly TaskCompletionSource<string?> _decided =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationToken _canceled;
     private readonly Func<IEnumerable<Profile>> _profiles;
     private readonly Func<AppSettings> _settings;
     private volatile bool _revoked;
     private volatile State _state;
 
-    private DictationLiveTarget(Func<IEnumerable<Profile>> profiles, Func<AppSettings> settings, State state)
+    private DictationLiveTarget(
+        Func<IEnumerable<Profile>> profiles, Func<AppSettings> settings, State state, CancellationToken canceled)
     {
+        _canceled = canceled;
         _profiles = profiles;
         _settings = settings;
         _state = state;
         DecideIfKnown();
     }
 
-    public static DictationLiveTarget ForProfile(Profile? profile, Func<AppSettings> settings) =>
-        new(static () => [], settings, new State(profile, null));
+    public static DictationLiveTarget ForProfile(
+        Profile? profile, Func<AppSettings> settings, CancellationToken canceled) =>
+        new(static () => [], settings, new State(profile, null), canceled);
 
     /// <summary>A dictation whose profile depends on the active window, which is still being read.</summary>
     public static DictationLiveTarget ForActiveWindow(
-        Func<IEnumerable<Profile>> profiles, Func<AppSettings> settings) =>
-        new(profiles, settings, new State(null, MayMatchWindow));
+        Func<IEnumerable<Profile>> profiles, Func<AppSettings> settings, CancellationToken canceled) =>
+        new(profiles, settings, new State(null, MayMatchWindow), canceled);
 
     /// <summary>The model a dictation with <paramref name="profile" /> is transcribed with.</summary>
     public static string? ResolveModelId(Profile? profile, AppSettings settings) =>
@@ -52,7 +56,8 @@ internal sealed class DictationLiveTarget
     {
         get
         {
-            if (_revoked)
+            // A cancel only queues the callback that revokes, so that can come late.
+            if (_revoked || _canceled.IsCancellationRequested)
             {
                 return null;
             }
