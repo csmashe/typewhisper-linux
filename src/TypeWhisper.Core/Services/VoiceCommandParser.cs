@@ -100,8 +100,12 @@ public static partial class VoiceCommandParser
         return true;
     }
 
-    private static string TrimBeforeCommand(string text, StringBuilder trailingOutput) =>
-        TakeTrailingBreaks(OrphanedPunctuationRegex().Replace(text, ""), trailingOutput);
+    private static string TrimBeforeCommand(string text, StringBuilder trailingOutput)
+    {
+        // Breaks after orphaned punctuation would hide it from the regex.
+        var trimmed = TakeTrailingBreaks(text, trailingOutput);
+        return TakeTrailingBreaks(OrphanedPunctuationRegex().Replace(trimmed, ""), trailingOutput);
+    }
 
     /// <summary>Moves line breaks at the end of the text to the output and drops the spaces and clause marks around them.</summary>
     private static string TakeTrailingBreaks(string text, StringBuilder trailingOutput)

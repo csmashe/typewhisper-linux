@@ -18,17 +18,19 @@ internal static class EdgeLineBreaks
         var trailing = Trailing(input);
         if (string.IsNullOrWhiteSpace(output))
         {
-            return Trailing(output).Length > trailing.Length ? trailing : output;
+            return Count(Trailing(output)) > Count(trailing) ? trailing : output;
         }
 
         var leading = Leading(input);
-        if (Leading(output).Length > leading.Length)
+        if (Count(Leading(output)) > Count(leading))
         {
             output = leading + output.TrimStart();
         }
 
-        return Trailing(output).Length > trailing.Length ? output.TrimEnd() + trailing : output;
+        return Count(Trailing(output)) > Count(trailing) ? output.TrimEnd() + trailing : output;
     }
+
+    private static int Count(string breaks) => breaks.Replace("\r\n", "\n").Length;
 
     private static string BreaksIn(string whitespace) =>
         string.Concat(whitespace.Where(character => character is '\n' or '\r'));

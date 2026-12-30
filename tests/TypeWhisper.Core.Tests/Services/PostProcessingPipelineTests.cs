@@ -1133,6 +1133,10 @@ public class PostProcessingPipelineTests
     [InlineData("hello", "one\ntwo", "one\ntwo")]
     [InlineData("hello", "\n", "")]
     [InlineData("umm\n", "\n", "\n")]
+    [InlineData("hello\r\n", "HELLO\n\n", "HELLO\r\n")]
+    [InlineData("\r\nhello", "\n\nHELLO", "\r\nHELLO")]
+    [InlineData("umm\r\n", "\n\n", "\r\n")]
+    [InlineData("hello\n", "HELLO\r\n", "HELLO\r\n")]
     public async Task ProcessAsync_ExternalStep_CannotAddLineBreaksAtTheEdges(string input, string output, string expected)
     {
         PipelineOptions[] steps =

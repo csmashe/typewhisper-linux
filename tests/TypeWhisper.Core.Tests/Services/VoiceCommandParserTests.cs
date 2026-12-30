@@ -132,6 +132,9 @@ public sealed class VoiceCommandParserTests
     [InlineData("Hello\ncancel", "Hello\n", false)]
     [InlineData("Hello press enter\n", "Hello\n", true)]
     [InlineData("Hello\n! press enter", "Hello\n", true)]
+    [InlineData("Hello\n!\n\npress enter", "Hello\n\n\n", true)]
+    [InlineData("Hello\r\n!\r\npress enter", "Hello\r\n\r\n", true)]
+    [InlineData("How are you?\n\npress enter", "How are you?\n\n", true)]
     [InlineData("  \nhello  ", "\nhello", false)]
     [InlineData("\npress enter", "\n", true)]
     public void Parse_ConvertedLineBreaks_Survive(string input, string expectedText, bool autoEnter)
