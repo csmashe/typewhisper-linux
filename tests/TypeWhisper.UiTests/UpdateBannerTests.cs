@@ -167,6 +167,79 @@ public sealed class UpdateBannerTests(UiSession ui)
         }
     }, CancellationToken.None);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task BackgroundWakeDuringAManualCheckKeepsItsStatusText(bool deliveredAfterTheCheck) => ui.Session.Dispatch(() =>
+    {
+        Loc.Instance.CurrentLanguage = "en";
+        var now = DateTime.UtcNow;
+        var sleeps = 0;
+        var sleep = new TaskCompletionSource();
+        var server = new ReleaseServer { Latest = Version };
+        var prefs = new LinuxPreferencesService(Path.Join(UiEnvironment.Root, $"wake-during-check-{Guid.NewGuid():N}.json"));
+        // ReSharper disable AccessToModifiedClosure -- the test moves the clock, the sleep and the held result on purpose.
+        // ReSharper disable AccessToDisposedClosure -- the finally block waits for the loop before the usings dispose anything.
+        var updateCheck = new UpdateCheckService(prefs, new HttpClient(server), () => now, (_, token) =>
+        {
+            Interlocked.Increment(ref sleeps);
+            return sleep.Task.WaitAsync(token);
+        });
+
+        // Runs before About's own handler, so it can hold the loop's event back until the manual check is over.
+        UpdateCheckResult? previous = null;
+        var republished = 0;
+        using var deliver = new ManualResetEventSlim(!deliveredAfterTheCheck);
+        updateCheck.ResultChanged += result =>
+        {
+            if (!ReferenceEquals(result, previous))
+                return;
+
+            Interlocked.Increment(ref republished);
+            deliver.Wait(TimeSpan.FromSeconds(10));
+        };
+        // ReSharper restore AccessToDisposedClosure
+        // ReSharper restore AccessToModifiedClosure
+        var about = ActivatorUtilities.CreateInstance<AboutSectionViewModel>(ui.Services, updateCheck);
+        using var stop = new CancellationTokenSource();
+        var loop = updateCheck.RunBackgroundChecksAsync(() => false, _ => Task.FromResult(true), stop.Token);
+        try
+        {
+            updateCheck.SnoozeUpdate();
+            now += TimeSpan.FromHours(23.9);
+            MainWindowRenderTests.Settle();
+
+            server.Hold = new TaskCompletionSource();
+            var check = about.CheckForUpdatesCommand.ExecuteAsync(null);
+            Assert.Equal(Loc.Instance["About.CheckingForUpdates"], about.UpdateStatusText);
+
+            // Later ends during the request, so the loop republishes the previous result.
+            now += TimeSpan.FromHours(0.2);
+            previous = updateCheck.LastResult;
+            var step = sleep;
+            sleep = new TaskCompletionSource();
+            step.SetResult();
+            // The loop resumes on a pool thread; its next sleep means the step is over.
+            SettleUntil(() => Volatile.Read(ref republished) == 1 && (deliveredAfterTheCheck || Volatile.Read(ref sleeps) == 2));
+            Assert.Equal(Loc.Instance["About.CheckingForUpdates"], about.UpdateStatusText);
+
+            server.Latest = null;
+            server.Hold.SetResult();
+            SettleUntil(() => check.IsCompleted);
+            deliver.Set();
+            SettleUntil(() => Volatile.Read(ref sleeps) == 2);
+            Assert.Equal(Loc.Instance["About.UpdateCheckFailed"], about.UpdateStatusText);
+        }
+        finally
+        {
+            deliver.Set();
+            stop.Cancel();
+            SettleUntil(() => loop.IsCompleted);
+        }
+
+        return true;
+    }, CancellationToken.None);
+
     private static List<string> InspectBanner(MainWindowViewModel viewModel, string language, string sizeName, double width, double height)
     {
         var window = new MainWindow(viewModel) { Width = width, Height = height };
@@ -223,6 +296,16 @@ public sealed class UpdateBannerTests(UiSession ui)
         Assert.ThrowsAny<OperationCanceledException>(() => loop.GetAwaiter().GetResult());
     }
 
+    private static void SettleUntil(Func<bool> done)
+    {
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            MainWindowRenderTests.Settle();
+            return done();
+        }, TimeSpan.FromSeconds(10)));
+        MainWindowRenderTests.Settle();
+    }
+
     private static Button? FindButton(Window window, string text) =>
         window.GetVisualDescendants().OfType<Button>().FirstOrDefault(button =>
             Equals(button.Content, text)
@@ -254,16 +337,22 @@ public sealed class UpdateBannerTests(UiSession ui)
         public string? Latest { get; set; }
         public int Requests { get; private set; }
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        /// <summary>When set, requests wait for it before they are answered.</summary>
+        public TaskCompletionSource? Hold { get; set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests++;
-            return Task.FromResult(Latest is null
+            if (Hold is { } hold)
+                await hold.Task;
+
+            return Latest is null
                 ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
                 : new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(
                         $$"""[{"tag_name":"v{{Latest}}","html_url":"https://example.com/release","prerelease":false,"draft":false}]"""),
-                });
+                };
         }
     }
 }

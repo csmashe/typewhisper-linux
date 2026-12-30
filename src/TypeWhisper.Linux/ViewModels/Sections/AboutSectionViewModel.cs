@@ -506,11 +506,21 @@ public partial class AboutSectionViewModel : ObservableObject
         // The startup check raises this from a background thread.
         if (Dispatcher.UIThread.CheckAccess())
         {
-            ApplyUpdateResult(result);
+            ApplyLastResult();
         }
         else
         {
-            Dispatcher.UIThread.Post(() => ApplyUpdateResult(result));
+            Dispatcher.UIThread.Post(ApplyLastResult);
+        }
+    }
+
+    // Reads LastResult because a queued event can arrive after a manual check replaced its result.
+    private void ApplyLastResult()
+    {
+        // A manual check applies its own result when it ends.
+        if (!IsCheckingForUpdates)
+        {
+            ApplyUpdateResult(_updateCheck.LastResult);
         }
     }
 
