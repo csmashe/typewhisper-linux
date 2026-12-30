@@ -11,6 +11,8 @@ namespace TypeWhisper.Linux.Services;
 /// </summary>
 public sealed class HistoryRetentionCoordinator : IDisposable
 {
+    private static readonly TimeSpan s_shutdownWait = TimeSpan.FromSeconds(2);
+
     private readonly IHistoryService _history;
     private readonly ISettingsService _settings;
     private int _applyInProgress;
@@ -45,7 +47,7 @@ public sealed class HistoryRetentionCoordinator : IDisposable
         _history.RecordsChanged += OnRecordsChanged;
         _initialized = true;
 
-        ApplyRetention(_settings.Current, HistoryRetentionTrigger.Startup);
+        TryApplyRetention(_settings.Current, HistoryRetentionTrigger.Startup);
     }
 
     public void HandleShutdown()
@@ -55,7 +57,11 @@ public sealed class HistoryRetentionCoordinator : IDisposable
             return;
         }
 
-        ApplyRetention(_settings.Current, HistoryRetentionTrigger.Shutdown);
+        // Only this run clears History kept until the app closes, so it waits for one on another thread.
+        SpinWait.SpinUntil(
+            () => TryApplyRetention(_settings.Current, HistoryRetentionTrigger.Shutdown),
+            s_shutdownWait
+        );
     }
 
     private void OnSettingsChanged(AppSettings settings)
@@ -65,7 +71,7 @@ public sealed class HistoryRetentionCoordinator : IDisposable
             return;
         }
 
-        ApplyRetention(settings, HistoryRetentionTrigger.SettingsChanged);
+        TryApplyRetention(settings, HistoryRetentionTrigger.SettingsChanged);
     }
 
     private void OnRecordsChanged()
@@ -77,14 +83,15 @@ public sealed class HistoryRetentionCoordinator : IDisposable
             return;
         }
 
-        ApplyRetention(_settings.Current, HistoryRetentionTrigger.HistoryChanged);
+        TryApplyRetention(_settings.Current, HistoryRetentionTrigger.HistoryChanged);
     }
 
-    private void ApplyRetention(AppSettings settings, HistoryRetentionTrigger trigger)
+    /// <summary>Returns false without applying anything while another run is in progress.</summary>
+    private bool TryApplyRetention(AppSettings settings, HistoryRetentionTrigger trigger)
     {
         if (Interlocked.Exchange(ref _applyInProgress, 1) != 0)
         {
-            return;
+            return false;
         }
 
         try
@@ -105,6 +112,8 @@ public sealed class HistoryRetentionCoordinator : IDisposable
                     _history.ClearAll();
                     break;
             }
+
+            return true;
         }
         finally
         {

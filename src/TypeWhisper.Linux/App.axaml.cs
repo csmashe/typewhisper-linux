@@ -355,6 +355,7 @@ public class App : Application
                 _ = ShutdownAndExitAsync(services, desktop);
             };
             RegisterSigtermShutdown(services, desktop);
+            XConnectionLoss.SetCleanUp(() => CleanUpAfterXConnectionLoss(services));
 
             var dictation = services.GetRequiredService<DictationOrchestrator>();
             dictation.Initialize();
@@ -1262,8 +1263,41 @@ public class App : Application
             ["[App] Quit after SIGTERM did not finish in time; forcing exit.", .. failures]
         );
 
+        XConnectionLoss.ClaimExit();
         // 128 + SIGTERM, the status of a process the signal ended.
         SigtermShutdown.ExitImmediately(143);
+    }
+
+    // The parts of TearDownAsync whose effects outlast the process, most important first. A normal quit can
+    // be running at the same time.
+    private static void CleanUpAfterXConnectionLoss(IServiceProvider services)
+    {
+        List<string> failures = [];
+        Try("History", () => services.GetService<HistoryRetentionCoordinator>()?.HandleShutdown());
+        // After History, so the text it dropped leaves the index too.
+        Try("History search", () => services.GetService<HistorySearchIndexer>()?.StopAsync().Wait());
+        Try(
+            "Session audio",
+            () => services.GetService<SessionAudioFileService>()
+                ?.ApplyRetention(services.GetRequiredService<ISettingsService>().Current)
+        );
+        // Their pactl children would outlive the process.
+        Try("pactl", PactlDefaultDeviceWatcher.DisposeAll);
+        failures.AddRange(TryRestoreAudioAndMedia(services));
+        TraceWithin(s_forcedExitTraceBudget, ["[App] The X connection was lost; exiting.", .. failures]);
+        return;
+
+        void Try(string part, Action action)
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"[App] {part} clean-up after losing X failed: {ex.Message}");
+            }
+        }
     }
 
     // _exit drops whatever is still unwritten, so a blocked listener cannot hold the process.

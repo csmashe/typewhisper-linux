@@ -782,6 +782,32 @@ public sealed class HistorySearchIndexerTests : IDisposable
     }
 
     [Fact]
+    public async Task StoppingAgainWaitsForTheRunningStop()
+    {
+        using var stopping = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        _history.Replace(HistorySearchTestData.Record("a", "budget"));
+        // ReSharper disable AccessToDisposedClosure -- the indexer has stopped before the test disposes the events.
+        var indexer = Started(isBusy: () =>
+        {
+            stopping.Set();
+            finish.Wait(TimeSpan.FromSeconds(10));
+            return false;
+        });
+        // ReSharper restore AccessToDisposedClosure
+        Assert.True(stopping.Wait(TimeSpan.FromSeconds(10)));
+
+        var first = indexer.StopAsync();
+        var second = indexer.StopAsync();
+        await Task.Delay(50);
+        Assert.False(second.IsCompleted);
+        finish.Set();
+        await second.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(first.IsCompletedSuccessfully);
+    }
+
+    [Fact]
     public async Task StoppingRightAfterHistoryIsClearedAndARecordAddedDeletesTheIndex()
     {
         _index.Upsert([HistorySearchRecord.From(HistorySearchTestData.Record("a", "budget"))!]);

@@ -48,6 +48,7 @@ public sealed class HistorySearchIndexer
     private readonly List<(TaskCompletionSource Waiter, long After)> _waiters = [];
     private long _passes;
     private Task? _worker;
+    private Task? _stop;
     private volatile bool _enabled;
     private volatile bool _deletionPending;
     private volatile bool _damaged;
@@ -197,22 +198,21 @@ public sealed class HistorySearchIndexer
 
     /// <summary>
     ///     Ends all index work for good, waits for the running step, removes what History dropped meanwhile and closes
-    ///     the index file.
+    ///     the index file. A repeated call waits for the first one's work.
     /// </summary>
-    public async Task StopAsync()
+    public Task StopAsync()
     {
-        Task? worker;
         lock (_gate)
         {
-            if (_stopped)
-            {
-                return;
-            }
-
             _stopped = true;
-            worker = _worker;
+            var worker = _worker;
+            // Not on the caller's thread, which can get stuck while a second caller waits.
+            return _stop ??= Task.Run(() => StopCoreAsync(worker));
         }
+    }
 
+    private async Task StopCoreAsync(Task? worker)
+    {
         _history.RecordsChanged -= OnRecordsChanged;
         await _stopping.CancelAsync().ConfigureAwait(false);
         if (worker is not null)
