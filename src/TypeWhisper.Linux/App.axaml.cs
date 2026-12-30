@@ -1272,6 +1272,8 @@ public class App : Application
     // be running at the same time.
     private static void CleanUpAfterXConnectionLoss(IServiceProvider services)
     {
+        // New launches then wait for this process to end instead of handing off to it.
+        ShuttingDown = true;
         List<string> failures = [];
         Try("History", () => services.GetService<HistoryRetentionCoordinator>()?.HandleShutdown());
         // After History, so the text it dropped leaves the index too.
