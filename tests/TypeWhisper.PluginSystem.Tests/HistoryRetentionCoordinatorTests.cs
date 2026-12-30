@@ -134,6 +134,57 @@ public class HistoryRetentionCoordinatorTests
         Assert.Equal(1, history.ClearAllCallCount);
     }
 
+    [Theory]
+    [InlineData(HistoryRetentionMode.Forever)]
+    [InlineData(HistoryRetentionMode.Duration)]
+    public void HandleShutdown_KeepsHistoryInOtherModes(HistoryRetentionMode mode)
+    {
+        var history = new FakeHistoryService();
+        var settings = new FakeSettingsService(
+            AppSettings.Default with { HistoryRetentionMode = mode }
+        );
+
+        using var sut = new HistoryRetentionCoordinator(history, settings);
+        sut.Initialize();
+
+        sut.HandleShutdown();
+
+        Assert.Equal(0, history.ClearAllCallCount);
+    }
+
+    [Fact]
+    public async Task HandleShutdown_WaitsForARunOnAnotherThread_ThenClears()
+    {
+        using var purging = new ManualResetEventSlim();
+        using var finishPurge = new ManualResetEventSlim();
+        var history = new FakeHistoryService();
+        var settings = new FakeSettingsService(
+            AppSettings.Default with { HistoryRetentionMode = HistoryRetentionMode.Forever }
+        );
+        using var sut = new HistoryRetentionCoordinator(history, settings);
+        sut.Initialize();
+        // ReSharper disable AccessToDisposedClosure -- the purge has ended before the test disposes the events.
+        history.OnPurge = () =>
+        {
+            purging.Set();
+            finishPurge.Wait(TimeSpan.FromSeconds(10));
+        };
+        // ReSharper restore AccessToDisposedClosure
+        var purge = Task.Run(() => settings.Save(
+            settings.Current with { HistoryRetentionMode = HistoryRetentionMode.Duration }
+        ));
+        Assert.True(purging.Wait(TimeSpan.FromSeconds(10)));
+        settings.Replace(settings.Current with { HistoryRetentionMode = HistoryRetentionMode.UntilAppCloses });
+
+        var shutdown = Task.Run(sut.HandleShutdown);
+        await Task.Delay(50);
+        Assert.False(shutdown.IsCompleted);
+        finishPurge.Set();
+        await Task.WhenAll(purge, shutdown);
+
+        Assert.Equal(1, history.ClearAllCallCount);
+    }
+
     [Fact]
     public void Initialize_UntilAppCloses_ClearsHistoryForCrashRecovery()
     {
@@ -177,6 +228,9 @@ public class HistoryRetentionCoordinatorTests
         public AppSettings Current { get; private set; } = initialSettings;
         public event Action<AppSettings>? SettingsChanged;
 
+        // Changes the settings without the lock or the event, while a Save is still running.
+        public void Replace(AppSettings settings) => Current = settings;
+
         public AppSettings Load()
         {
             return Current;
@@ -208,6 +262,7 @@ public class HistoryRetentionCoordinatorTests
         public int ClearAllCallCount { get; private set; }
         public TimeSpan? LastPurgeRetention { get; private set; }
         public bool RaiseRecordsChangedOnPurge { get; init; }
+        public Action? OnPurge { get; set; }
         public IReadOnlyList<TranscriptionRecord> Records => [];
         public event Action? RecordsChanged;
         public int TotalRecords => 0;
@@ -246,6 +301,7 @@ public class HistoryRetentionCoordinatorTests
         {
             PurgeCallCount++;
             LastPurgeRetention = retention;
+            OnPurge?.Invoke();
             if (RaiseRecordsChangedOnPurge)
             {
                 RecordsChanged?.Invoke();

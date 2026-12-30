@@ -230,7 +230,7 @@ public static class Program
         try
         {
             BootTrace.Stage("StartWithClassicDesktopLifetime begin");
-            return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+            return RunUi(args);
         }
         catch (Exception ex)
             when (ex is SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse })
@@ -263,6 +263,19 @@ public static class Program
         }
     }
 
+    private static int RunUi(string[] args)
+    {
+        XConnectionLoss.Install();
+        try
+        {
+            return BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+        }
+        finally
+        {
+            XConnectionLoss.EndCleanUp();
+        }
+    }
+
     // Like settings.json, these decide what happens to a recording: its provider, its prompts and its
     // text. Without one of them the app would dictate differently and could not save changes to it.
     private static void LoadRequiredDataFiles(ServiceProvider services)
@@ -283,7 +296,7 @@ public static class Program
         UnreadableFile = (path, uiLanguage);
         try
         {
-            BuildAvaloniaApp().StartWithClassicDesktopLifetime([]);
+            RunUi([]);
         }
         catch (Exception ex)
         {
@@ -399,7 +412,7 @@ public static class Program
             RenderingMode = [X11RenderingMode.Glx, X11RenderingMode.Egl, X11RenderingMode.Software],
             // Avalonia turns a logout into a window close, and the main window cancels closes,
             // which cancels the logout (KDE: "Logout canceled by ''"). The session's SIGTERM
-            // already runs the normal quit.
+            // runs the normal quit; if X goes away first, XConnectionLoss cleans up.
             EnableSessionManagement = false,
         };
 
