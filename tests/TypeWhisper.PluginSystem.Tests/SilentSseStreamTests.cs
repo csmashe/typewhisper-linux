@@ -23,10 +23,12 @@ public sealed class SilentSseStreamTests
     private const string EmptyDelta =
         "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n";
     private const string Ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+    private const string Comment = ": keep-alive\n\n";
 
     private static readonly TimeSpan s_firstText = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan s_betweenEvents = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_afterFinal = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_withoutRealEvent = TimeSpan.FromMinutes(10);
 
     [Fact]
     public async Task SilenceBeforeAnyText_TimesOut()
@@ -57,17 +59,68 @@ public sealed class SilentSseStreamTests
     }
 
     [Theory]
-    [InlineData(Ping)]
-    [InlineData(": keep-alive\n\n")]
-    public async Task PingsAndComments_DoNotExtendTheWait(string keepAlive)
+    [InlineData(Ping, false)]
+    [InlineData(Ping, true)]
+    [InlineData(Comment, false)]
+    [InlineData(Comment, true)]
+    public async Task PingsAndComments_ExtendTheWaitUntilTheAnswer(string keepAlive, bool afterText)
     {
         using var service = new Service();
         await using var answer = service.AskClaude();
+        var limit = await StartAsync(service, answer, afterText);
         var next = MoveNext(answer);
-        var remaining = s_firstText;
-        for (var i = 0; i < 2; i++)
+        for (var i = 0; i < 9; i++)
         {
-            Assert.Equal(remaining, await service.Clock.NextWaitAsync());
+            Assert.Equal(limit, await service.Clock.NextWaitAsync());
+            service.Clock.Advance(TimeSpan.FromSeconds(50));
+            await service.SendAsync(keepAlive);
+        }
+
+        await service.SendAsync(ClaudeText("done"));
+
+        Assert.True(await next);
+        Assert.Equal("done", answer.Current);
+    }
+
+    [Theory]
+    [InlineData(Ping, false)]
+    [InlineData(Ping, true)]
+    [InlineData(Comment, false)]
+    [InlineData(Comment, true)]
+    public async Task SilenceAfterKeepAlives_TimesOut(string keepAlive, bool afterText)
+    {
+        using var service = new Service();
+        await using var answer = service.AskClaude();
+        var limit = await StartAsync(service, answer, afterText);
+        var next = MoveNext(answer);
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Equal(limit, await service.Clock.NextWaitAsync());
+            service.Clock.Advance(TimeSpan.FromSeconds(50));
+            await service.SendAsync(keepAlive);
+        }
+
+        Assert.Equal(limit, await service.Clock.NextWaitAsync());
+        service.Clock.Advance(limit);
+
+        await AssertTimedOutAsync(next);
+    }
+
+    [Theory]
+    [InlineData(Ping, false)]
+    [InlineData(Ping, true)]
+    [InlineData(Comment, false)]
+    [InlineData(Comment, true)]
+    public async Task KeepAlivesForever_TimeOutTenMinutesAfterTheLastEvent(string keepAlive, bool afterText)
+    {
+        using var service = new Service();
+        await using var answer = service.AskClaude();
+        var limit = await StartAsync(service, answer, afterText);
+        var next = MoveNext(answer);
+        var remaining = s_withoutRealEvent;
+        while (remaining > TimeSpan.FromSeconds(50))
+        {
+            Assert.Equal(remaining < limit ? remaining : limit, await service.Clock.NextWaitAsync());
             service.Clock.Advance(TimeSpan.FromSeconds(50));
             remaining -= TimeSpan.FromSeconds(50);
             await service.SendAsync(keepAlive);
@@ -77,6 +130,25 @@ public sealed class SilentSseStreamTests
         service.Clock.Advance(remaining);
 
         await AssertTimedOutAsync(next);
+    }
+
+    [Fact]
+    public async Task ThinkingAndPingsThatArriveExactlyAtTheLimit_KeepTheRequestAlive()
+    {
+        using var service = new Service();
+        await using var answer = service.AskClaude();
+        var next = MoveNext(answer);
+        for (var i = 0; i < 12; i++)
+        {
+            Assert.Equal(s_firstText, await service.Clock.NextWaitAsync());
+            service.Clock.AdvanceBeforeTimerFires(s_firstText);
+            await service.SendAsync(i % 2 == 0 ? Ping : Thinking);
+        }
+
+        await service.SendAsync(ClaudeText("done"));
+
+        Assert.True(await next);
+        Assert.Equal("done", answer.Current);
     }
 
     [Theory]
@@ -158,6 +230,26 @@ public sealed class SilentSseStreamTests
         Assert.False(await next);
     }
 
+    [Theory]
+    [InlineData(Ping)]
+    [InlineData(Comment)]
+    public async Task KeepAlivesAfterTheFinalEvent_DoNotDelayCompletion(string keepAlive)
+    {
+        using var service = new Service();
+        await using var answer = service.AskClaude();
+        await service.SendAsync(ClaudeText("whole answer") + ClaudeStop);
+        Assert.True(await MoveNext(answer));
+
+        var next = MoveNext(answer);
+        Assert.Equal(s_afterFinal, await service.Clock.NextWaitAsync());
+        service.Clock.Advance(TimeSpan.FromSeconds(1.5));
+        await service.SendAsync(keepAlive);
+        Assert.Equal(TimeSpan.FromSeconds(0.5), await service.Clock.NextWaitAsync());
+        service.Clock.Advance(TimeSpan.FromSeconds(0.5));
+
+        Assert.False(await next);
+    }
+
     [Fact]
     public async Task TimerCallbackThatRunsLate_DoesNotCancelTheNextWait()
     {
@@ -226,26 +318,76 @@ public sealed class SilentSseStreamTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => next);
     }
 
-    [Fact]
-    public async Task EventThatArrivesAsTheTimerFires_IsKeptAndReadingGoesOn()
+    [Theory]
+    [InlineData(Ping, false)]
+    [InlineData(Ping, true)]
+    [InlineData(Comment, false)]
+    [InlineData(Comment, true)]
+    [InlineData(Thinking, false)]
+    [InlineData(Thinking, true)]
+    public async Task LineThatArrivesAsTheLimitExpires_TimesOutWithoutASecondRequest(string frame, bool afterText)
     {
         var clock = new ManualClock();
         SseSilenceLimits.Current = SseSilenceLimits.s_default with { Clock = clock };
-        var reader = new UncancellableReader();
-        await using var answer = SseEventDecoder.ReadValidatedAsync(reader, new EchoPolicy()).GetAsyncEnumerator();
-        var next = MoveNext(answer);
+        using var reader = new ClosedByCancellationReader();
+        var requests = new List<string>();
+        var run = RunWithFallbackAsync(reader, requests);
+        var limit = await clock.NextWaitAsync();
+        if (afterText)
+        {
+            reader.Send("data: text\n\n");
+            do
+                limit = await clock.NextWaitAsync();
+            while (limit != s_betweenEvents);
+        }
+
+        clock.Advance(limit);
+        reader.Send(frame);
+
+        await AssertTimedOutAsync(run);
+        Assert.Equal(["stream"], requests);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    public async Task ErrorOrEndThatArrivesAsTheLimitExpires_TimesOutWithoutASecondRequest(string? lastLine)
+    {
+        var clock = new ManualClock();
+        SseSilenceLimits.Current = SseSilenceLimits.s_default with { Clock = clock };
+        using var reader = new ClosedByCancellationReader();
+        var requests = new List<string>();
+        var run = RunWithFallbackAsync(reader, requests);
         await clock.NextWaitAsync();
-        clock.Advance(s_firstText);
-        reader.Lines.Writer.TryWrite("data: late");
-        reader.Lines.Writer.TryWrite("");
-        Assert.True(await next);
+        reader.SendLine("event: error");
+        await clock.NextWaitAsync();
+        reader.SendLine("data: overloaded");
 
-        next = MoveNext(answer);
-        reader.Lines.Writer.TryWrite("data: later");
-        reader.Lines.Writer.TryWrite("");
+        clock.Advance(await clock.NextWaitAsync());
+        reader.SendLine(lastLine);
 
-        Assert.True(await next);
-        Assert.Equal("later", answer.Current);
+        await AssertTimedOutAsync(run);
+        Assert.Equal(["stream"], requests);
+    }
+
+    [Fact]
+    public async Task UserCancellation_DuringALongWaitWithPings_StaysACancellation()
+    {
+        using var service = new Service();
+        using var user = new CancellationTokenSource();
+        await using var answer = service.AskClaude(user.Token);
+        var next = MoveNext(answer);
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.Equal(s_firstText, await service.Clock.NextWaitAsync());
+            service.Clock.Advance(TimeSpan.FromSeconds(50));
+            await service.SendAsync(Ping);
+        }
+
+        await service.Clock.NextWaitAsync();
+        await user.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => next);
     }
 
     [Theory]
@@ -333,6 +475,34 @@ public sealed class SilentSseStreamTests
     private static string ChatText(string text) =>
         $"data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}}}}]}}\n\n";
 
+    /// <summary>Receives a first text if asked to, and returns the limit that applies from then on.</summary>
+    private static async Task<TimeSpan> StartAsync(Service service, IAsyncEnumerator<string> answer, bool afterText)
+    {
+        if (!afterText)
+            return s_firstText;
+
+        await service.SendAsync(ClaudeText("partial"));
+        Assert.True(await MoveNext(answer));
+        return s_betweenEvents;
+    }
+
+    /// <summary>Streams like a dictation does, with its retries and its fallback, and notes each request.</summary>
+    private static Task<DictationOrchestrator.PromptActionStreamOutcome> RunWithFallbackAsync(
+        TextReader reader, List<string> requests) =>
+        DictationOrchestrator.RunPromptActionStreamWithFallbackAsync(
+            LlmRequestRetryPolicy.ExecuteStreamingAsync(ct =>
+            {
+                requests.Add("stream");
+                return SseEventDecoder.ReadValidatedAsync(reader, new TextPolicy(), ct);
+            }, CancellationToken.None),
+            () =>
+            {
+                requests.Add("batch");
+                return Task.FromResult("batch");
+            },
+            _ => { },
+            CancellationToken.None);
+
     // Bounded so that a missing limit fails the test instead of hanging it.
     private static Task<bool> MoveNext(IAsyncEnumerator<string> answer) =>
         answer.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
@@ -414,6 +584,43 @@ public sealed class SilentSseStreamTests
         }
     }
 
+    private sealed class TextPolicy : ISseEventPolicy<string>
+    {
+        public string StreamName => "test stream";
+        public string ExpectedTerminal => "nothing";
+        public SsePolicyDecision<string> Evaluate(SseEvent sseEvent) => sseEvent.EventType switch
+        {
+            "message" => new SsePolicyDecision<string>(true, sseEvent.Data),
+            "error" => new SsePolicyDecision<string>(Error: new PluginRequestException(
+                sseEvent.Data, PluginRequestFailureKind.ServerError, 503, isTransient: true)),
+            _ => default,
+        };
+    }
+
+    // Like an HTTP connection: cancelling a read closes it, even when that read still gets its line.
+    private sealed class ClosedByCancellationReader : TextReader
+    {
+        private readonly Channel<string?> _lines = Channel.CreateUnbounded<string?>();
+        private volatile bool _closed;
+
+        public void Send(string frame)
+        {
+            foreach (var line in frame[..^1].Split('\n'))
+                SendLine(line);
+        }
+
+        /// <summary>Sends one line, or the end of the stream if it is null.</summary>
+        public void SendLine(string? line) => _lines.Writer.TryWrite(line);
+
+        public override async ValueTask<string?> ReadLineAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(_closed, this);
+            await using var cancellation = cancellationToken.Register(() => _closed = true);
+            return await _lines.Reader.ReadAsync(CancellationToken.None);
+        }
+    }
+
     private sealed class ManualClock : TimeProvider
     {
         private readonly Lock _lock = new();
@@ -431,6 +638,13 @@ public sealed class SilentSseStreamTests
         /// <summary>Waits until the stream waits for the service, and returns how long it will.</summary>
         public Task<TimeSpan> NextWaitAsync() =>
             _waits.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+
+        /// <summary>Lets a line that arrives now win against a timer that is due.</summary>
+        public void AdvanceBeforeTimerFires(TimeSpan by)
+        {
+            lock (_lock)
+                _now += by;
+        }
 
         public void Advance(TimeSpan by)
         {

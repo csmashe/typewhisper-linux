@@ -166,7 +166,7 @@ public static class SseEventDecoder
         var sawDelta = false;
         var limits = SseSilenceLimits.Current;
         using var silence = limitSilence
-            ? new SseSilenceTimer(limits.Clock, limits.BeforeFirstText, cancellationToken)
+            ? new SseSilenceTimer(limits, cancellationToken)
             : null;
 
         await foreach (var sseEvent in DecodeAsync(reader, silence, cancellationToken))

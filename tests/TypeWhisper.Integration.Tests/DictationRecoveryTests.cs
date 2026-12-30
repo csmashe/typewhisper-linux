@@ -487,7 +487,7 @@ public sealed class DictationRecoveryTests
         async IAsyncEnumerable<string> AskSilentService([EnumeratorCancellation] CancellationToken ct)
         {
             var limit = TimeSpan.FromMilliseconds(200);
-            SseSilenceLimits.Current = new SseSilenceLimits(limit, limit, limit, TimeProvider.System);
+            SseSilenceLimits.Current = new SseSilenceLimits(limit, limit, limit, limit, TimeProvider.System);
             await foreach (var delta in OpenAiChatHelper.SendChatCompletionStreamingAsync(
                                client, $"http://{listener.LocalEndpoint}", "key", "model", "system", "user", ct))
                 yield return delta;
