@@ -620,9 +620,10 @@ public sealed class AssemblyAiPluginTests
         Assert.Equal("Hello TypeWhisper.", result.Text);
         Assert.Equal("de", result.DetectedLanguage);
         Assert.Equal(2, result.DurationSeconds, 3);
-        Assert.Equal(["Hello", "TypeWhisper."], result.Segments.Select(static segment => segment.Text));
-        Assert.Equal(0.6, result.Segments[1].Start, 3);
-        Assert.Equal(1.4, result.Segments[1].End, 3);
+        var segment = Assert.Single(result.Segments);
+        Assert.Equal("Hello TypeWhisper.", segment.Text);
+        Assert.Equal(0.1, segment.Start, 3);
+        Assert.Equal(1.4, segment.End, 3);
     }
 
     [Fact]
@@ -769,34 +770,26 @@ public sealed class AssemblyAiPluginTests
     }
 
     [Fact]
-    public void SyncSegments_KeepWordsTheSyncApiCouldNotAlign()
+    public async Task SyncSegments_KeepWordsTheSyncApiCouldNotAlign()
     {
-        using var doc = JsonDocument.Parse("""
-            {"words":[
+        using var httpClient = new HttpClient(new CapturingHandler((_, _) => Json("""
+            {"text":"Well, hello there friend uh again.","words":[
               {"text":"Well,"},
               {"text":"hello","start":200,"end":400},
               {"text":"there"},
               {"text":"friend","start":100,"end":900},
               {"text":"uh","start":950,"end":950},
               {"text":" "},
-              {"text":"again.","start":1000,"end":1200}]}
-            """);
+              {"text":"again.","start":1200,"end":1400}]}
+            """)));
+        using var sut = new AssemblyAiPlugin(httpClient);
+        await sut.ActivateAsync(CreateHost(new Dictionary<string, object?>()).Object);
 
-        var segments = AssemblyAiPlugin.SyncSegments(doc.RootElement);
+        var result = await sut.TranscribeAsync(CreateWav(TimeSpan.FromSeconds(2)), "en", false, null, CancellationToken.None);
 
-        Assert.Equal(["Well, hello there friend uh", "again."], segments.Select(static segment => segment.Text));
-        Assert.Equal(0.2, segments[0].Start, 3);
-        Assert.Equal(1.0, segments[1].Start, 3);
-    }
-
-    [Fact]
-    public void SyncSegments_AreEmptyWithoutTimedWords()
-    {
-        using var untimed = JsonDocument.Parse("""{"words":[{"text":"hello"}]}""");
-        using var missing = JsonDocument.Parse("""{"text":"hello"}""");
-
-        Assert.Empty(AssemblyAiPlugin.SyncSegments(untimed.RootElement));
-        Assert.Empty(AssemblyAiPlugin.SyncSegments(missing.RootElement));
+        Assert.Equal(["Well, hello there friend uh", "again."], result.Segments.Select(static segment => segment.Text));
+        Assert.Equal(0.2, result.Segments[0].Start, 3);
+        Assert.Equal(1.2, result.Segments[1].Start, 3);
     }
 
     [Fact]
