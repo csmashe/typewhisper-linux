@@ -4,6 +4,7 @@ using System.Text.Json;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Plugin.OpenRouter;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
 
 // The CapturingHandler lambdas assert on the outgoing request (method, URI,
@@ -825,7 +826,7 @@ public class OpenRouterPluginTests
         using var doc = JsonDocument.Parse(capturedBody!);
         Assert.True(doc.RootElement.GetProperty("stream").GetBoolean());
         Assert.Equal("openrouter/free", doc.RootElement.GetProperty("model").GetString());
-        Assert.Equal(2048, doc.RootElement.GetProperty("max_tokens").GetInt32());
+        Assert.Equal(LlmOutputTokenBudget.CalculateWithReasoningReserve("system", "user"), doc.RootElement.GetProperty("max_tokens").GetInt32());
         Assert.False(doc.RootElement.TryGetProperty("temperature", out _));
     }
 
