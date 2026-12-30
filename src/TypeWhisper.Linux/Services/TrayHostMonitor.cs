@@ -39,10 +39,13 @@ internal static class TrayHostMonitor
         }
     }
 
+    internal static Task<bool> ProbeOnceAsync(CancellationToken stop) =>
+        ProbeOnceAsync(DBusAddress.Session ?? throw new InvalidOperationException(), stop);
+
     // Startup can be blocking on the UI thread, so don't capture its context.
-    internal static async Task<bool> ProbeOnceAsync(CancellationToken stop)
+    internal static async Task<bool> ProbeOnceAsync(string address, CancellationToken stop)
     {
-        using var connection = new DBusConnection(DBusAddress.Session ?? throw new InvalidOperationException());
+        using var connection = new DBusConnection(address);
         await connection.ConnectAsync().AsTask().WaitOrAbandonAsync(stop).ConfigureAwait(false);
         return await ReadHostAsync(connection, stop).ConfigureAwait(false);
     }

@@ -151,17 +151,11 @@ public static partial class VoiceCommandParser
         }
     }
 
-    /// <summary>Trims the text but keeps line breaks at either end, without the spaces and clause marks around them.</summary>
-    public static string TrimEdges(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return text;
-        }
-
-        var trailingOutput = new StringBuilder();
-        return TrimEdges(text, trailingOutput) + trailingOutput;
-    }
+    /// <summary>Trims the text but keeps line breaks at either end, without the spaces around them.</summary>
+    public static string TrimEdges(string text) =>
+        string.IsNullOrWhiteSpace(text)
+            ? text
+            : EdgeLineBreaks.Leading(text) + text.Trim() + EdgeLineBreaks.Trailing(text);
 
     private static string TrimEdges(string text, StringBuilder trailingOutput)
     {

@@ -130,6 +130,44 @@ public sealed class DictationOrchestratorTargetWindowTests
     }
 
     [Theory]
+    [InlineData(true, "{aaa}", true)]
+    [InlineData(true, "{bbb}", false)]
+    [InlineData(true, null, false)]
+    [InlineData(false, null, true)]
+    public async Task IsTargetWindowStillFocused_FieldLockedAfterTheStart_ChecksTheWindow(
+        bool capturedAfterStart, string? currentId, bool expected)
+    {
+        var (sut, _) = Create(currentId is null ? null : s_editor with { WindowId = currentId });
+        var context = Context(null, s_editor) with
+        {
+            LockedFocusField = new LockedFocusTarget(s_field) { CapturedAfterStart = capturedAfterStart },
+        };
+
+        Assert.Equal(expected, await IsStillFocusedAsync(sut, context));
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, true)]
+    public void ResolveLockedFocusForDelivery_FieldLockedAfterTheStart_NeedsAKnownWindow(
+        bool capturedAfterStart, bool windowKnown, bool kept)
+    {
+        var (sut, _) = Create(s_editor);
+        var locked = new LockedFocusTarget(s_field) { ConnectionId = 3, CapturedAfterStart = capturedAfterStart };
+        var context = Context(null, windowKnown ? s_editor : null) with
+        {
+            IsWaylandSession = true,
+            LockedFocusField = locked,
+        };
+
+        Assert.Equal(
+            kept ? locked : LockedFocusTarget.Refused with { ConnectionId = 3 },
+            sut.ResolveLockedFocusForDelivery(context)
+        );
+    }
+
+    [Theory]
     [InlineData("{aaa}", true)]
     [InlineData("{bbb}", false)]
     public async Task ResolveLockedFocusForDelivery_WindowOnlyLock_CarriesTheCompositorCheck(string currentId, bool expected)
@@ -195,6 +233,18 @@ public sealed class DictationOrchestratorTargetWindowTests
         SetFocusedField(sut, s_field);
 
         Assert.True(await IsStillFocusedAsync(sut, Context(null, s_editor) with { TargetField = s_field }));
+    }
+
+    [Theory]
+    [InlineData("/field1", true)]
+    [InlineData("/field2", false)]
+    public async Task IsDeliveryTargetStillFocused_AfterAReconnect_ComparesTheField(string focusedPath, bool expected)
+    {
+        var (sut, _) = Create(s_editor);
+        SetFocusedField(sut, new AtSpiElementRef("app", focusedPath) { ConnectionId = 2 });
+
+        Assert.Equal(expected, await IsStillFocusedAsync(
+            sut, Context(null, s_editor) with { TargetField = s_field with { ConnectionId = 1 } }));
     }
 
     // Learning consent is off by default, so most users have no field to check: the window decides.

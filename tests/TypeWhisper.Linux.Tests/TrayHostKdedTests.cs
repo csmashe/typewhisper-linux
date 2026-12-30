@@ -17,7 +17,6 @@ public sealed class TrayHostKdedTests : IAsyncLifetime
     private readonly string? _previousDesktop = Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP");
     private readonly List<DBusConnection> _connections = [];
     private Process _daemon = null!;
-    // One path for the whole test process: DBusAddress.Session keeps the first address it reads.
     private static readonly string s_socket = Path.Join(Path.GetTempPath(), $"tw-tray-{Environment.ProcessId}.sock");
     private static readonly string s_address = "unix:path=" + s_socket;
 
@@ -122,6 +121,16 @@ public sealed class TrayHostKdedTests : IAsyncLifetime
         Assert.True(tray.ProbeTrayAvailable());
     }
 
+    [Fact]
+    public void Registered_host_reported_by_gdbus_still_needs_confirmation_on_Plasma()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((file, _) => file == "gdbus", "(<true>,)\n");
+        using var tray = new TrayIconService(runner, _ => Task.FromResult(false));
+
+        Assert.False(tray.ProbeTrayAvailable());
+    }
+
     // Without gdbus the managed probe answers alone, with the same read the monitor uses.
     // Off this thread, which can be the stand-in watcher's own receive loop.
     private static async Task<bool> ProbeAsync(bool gdbus)
@@ -129,7 +138,8 @@ public sealed class TrayHostKdedTests : IAsyncLifetime
         IProcessRunner runner = gdbus
             ? new ProcessRunner()
             : new FakeProcessRunner { Default = FakeProcessRunner.NotStarted() };
-        using var tray = new TrayIconService(runner);
+        // Given the address, because DBusAddress.Session keeps the first one the test process reads.
+        using var tray = new TrayIconService(runner, stop => TrayHostMonitor.ProbeOnceAsync(s_address, stop));
         return await Task.Run(tray.ProbeTrayAvailable);
     }
 

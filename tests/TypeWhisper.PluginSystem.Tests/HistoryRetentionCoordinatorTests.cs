@@ -176,12 +176,14 @@ public class HistoryRetentionCoordinatorTests
         Assert.True(purging.Wait(TimeSpan.FromSeconds(10)));
         settings.Replace(settings.Current with { HistoryRetentionMode = HistoryRetentionMode.UntilAppCloses });
 
+        // Each shutdown attempt reads the settings once, and the blocked purge no longer does.
+        var readsBefore = settings.CurrentReadCount;
         var shutdown = Task.Run(sut.HandleShutdown);
-        await Task.Delay(50);
-        Assert.False(shutdown.IsCompleted);
+        var retried = SpinWait.SpinUntil(() => settings.CurrentReadCount >= readsBefore + 2, TimeSpan.FromSeconds(10));
         finishPurge.Set();
         await Task.WhenAll(purge, shutdown);
 
+        Assert.True(retried);
         Assert.Equal(1, history.ClearAllCallCount);
     }
 
@@ -225,7 +227,20 @@ public class HistoryRetentionCoordinatorTests
         // ISettingsService.Update must read and persist under the same gate as Save.
         private readonly Lock _gate = new();
 
-        public AppSettings Current { get; private set; } = initialSettings;
+        private int _currentReadCount;
+
+        public int CurrentReadCount => Volatile.Read(ref _currentReadCount);
+
+        public AppSettings Current
+        {
+            get
+            {
+                Interlocked.Increment(ref _currentReadCount);
+                return field;
+            }
+            private set;
+        } = initialSettings;
+
         public event Action<AppSettings>? SettingsChanged;
 
         // Changes the settings without the lock or the event, while a Save is still running.

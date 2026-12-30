@@ -21,6 +21,9 @@ public sealed record LockedFocusTarget(AtSpiElementRef? Element, bool WindowOnly
 
     public bool IsServiceUnavailable { get; private init; }
 
+    /// <summary>The field was read after the recording started, so it can be in a window the user switched to.</summary>
+    public bool CapturedAfterStart { get; init; }
+
     /// <summary>
     ///     The <see cref="IAtSpiEventClient.ConnectionId" /> the target was captured on. After a reconnect,
     ///     focus changes may have been missed, so the target no longer counts.

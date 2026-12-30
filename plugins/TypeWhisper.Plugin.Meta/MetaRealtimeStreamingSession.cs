@@ -313,7 +313,7 @@ internal sealed class MetaRealtimeTranscriptCollector
         }
         else if (string.IsNullOrWhiteSpace(transcript))
         {
-            remaining = string.Join("\n", _turns.Values
+            remaining = string.Join(" ", _turns.Values
                 .Where(turn => turn is { Complete: true, Reported: false }
                     && !string.IsNullOrWhiteSpace(turn.Transcript))
                 .OrderBy(turn => turn.Id)
@@ -359,7 +359,7 @@ internal sealed class MetaRealtimeTranscriptCollector
             parts.Add(UsesDiarization ? FormatTurn(turn) : turn.Transcript);
         }
 
-        return string.Join("\n", parts);
+        return string.Join(UsesDiarization ? "\n" : " ", parts);
     }
 
     private string BuildSnapshot()

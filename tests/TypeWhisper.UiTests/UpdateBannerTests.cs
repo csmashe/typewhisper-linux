@@ -190,6 +190,7 @@ public sealed class UpdateBannerTests(UiSession ui)
         // Runs before About's own handler, so it can hold the loop's event back until the manual check is over.
         UpdateCheckResult? previous = null;
         var republished = 0;
+        var released = false;
         using var deliver = new ManualResetEventSlim(!deliveredAfterTheCheck);
         updateCheck.ResultChanged += result =>
         {
@@ -197,7 +198,7 @@ public sealed class UpdateBannerTests(UiSession ui)
                 return;
 
             Interlocked.Increment(ref republished);
-            deliver.Wait(TimeSpan.FromSeconds(10));
+            released = deliver.Wait(TimeSpan.FromSeconds(10));
         };
         // ReSharper restore AccessToDisposedClosure
         // ReSharper restore AccessToModifiedClosure
@@ -229,6 +230,7 @@ public sealed class UpdateBannerTests(UiSession ui)
             SettleUntil(() => check.IsCompleted);
             deliver.Set();
             SettleUntil(() => Volatile.Read(ref sleeps) == 2);
+            Assert.True(released);
             Assert.Equal(Loc.Instance["About.UpdateCheckFailed"], about.UpdateStatusText);
         }
         finally

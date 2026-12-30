@@ -1153,7 +1153,7 @@ public sealed class MetaPluginTests
         var late = collector.Apply(completeLaterTurnFirst ? first : second);
         var terminal = collector.Apply(
             """{"type":"transcript","transcript":"First Second","final":true}""");
-        Assert.Equal(completeLaterTurnFirst ? ["First\nSecond"] : ["First", "Second"], FinalSegments(early, late, terminal));
+        Assert.Equal(completeLaterTurnFirst ? ["First Second"] : ["First", "Second"], FinalSegments(early, late, terminal));
     }
 
     [Theory]

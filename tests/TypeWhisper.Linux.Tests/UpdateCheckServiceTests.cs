@@ -119,6 +119,25 @@ public sealed class UpdateCheckServiceTests : IDisposable
         Assert.Equal([TimeSpan.Zero], _requestTimes);
     }
 
+    [Fact]
+    public async Task Loop_SendsNothingWhenSwitchedOffWhileWaitingForAManualCheck()
+    {
+        var sut = CreateService();
+        var manualReply = new TaskCompletionSource();
+        _handler.Hold = manualReply.Task;
+        var manual = sut.CheckAsync();
+        _now += TimeSpan.FromHours(2);
+        _runFor = TimeSpan.Zero;
+        var loop = RunLoopAsync(sut);
+
+        sut.DailyChecksEnabled = false;
+        manualReply.SetResult();
+        await manual;
+        await loop;
+
+        Assert.Equal(1, _handler.Requests);
+    }
+
     [Theory]
     [InlineData(5, 24)]
     [InlineData(30, 30)]
@@ -503,27 +522,27 @@ public sealed class UpdateCheckServiceTests : IDisposable
         public bool Fail { get; set; }
         public int Requests { get; private set; }
         public Action? Requested { get; set; }
+        public Task Hold { get; set; } = Task.CompletedTask;
 
-        protected override Task<HttpResponseMessage> SendAsync(
+        protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken
         )
         {
             Requests++;
             Requested?.Invoke();
+            await Hold.WaitAsync(cancellationToken);
             if (Fail)
             {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             }
 
             const string body =
                 $$"""[{"tag_name":"v{{NewVersion}}","html_url":"https://example.com/release","prerelease":false,"draft":false}]""";
-            return Task.FromResult(
-                new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(body, Encoding.UTF8, "application/json"),
-                }
-            );
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
         }
     }
 }

@@ -4625,6 +4625,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         CancellationToken cancellationToken
     )
     {
+        var capturedAfterStart = false;
         // ReSharper disable once ConvertIfStatementToSwitchStatement -- the second check also depends on initialElement.
         if (focusTracking == AtSpiFocusTracking.Unavailable)
         {
@@ -4661,10 +4662,11 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             connectionId = currentConnection;
             initialElement = _atSpiClient.CurrentFocusedElement;
+            capturedAfterStart = true;
         }
 
         return await CaptureKnownFieldAsync(initialElement, cancellationToken) is { } target
-            ? target with { ConnectionId = connectionId }
+            ? target with { ConnectionId = connectionId, CapturedAfterStart = capturedAfterStart }
             : null;
     }
 
@@ -4764,6 +4766,13 @@ public sealed partial class DictationOrchestrator : IDisposable
     // A window-only lock needs a verifiable window; TextInsertionService re-checks it right before input.
     internal LockedFocusTarget? ResolveLockedFocusForDelivery(RecordingContext context)
     {
+        if (context.LockedFocusField is { WindowOnly: false, CapturedAfterStart: true, Element: not null } lateField
+            && !CanVerifyTargetWindow(context))
+        {
+            Trace.WriteLine("[Dictation] Focus lock rejected: can't tell whether the field is in the recording's window.");
+            return LockedFocusTarget.Refused with { ConnectionId = lateField.ConnectionId };
+        }
+
         if (context.LockedFocusField is not { WindowOnly: true } lockedFocus)
         {
             return context.LockedFocusField;
@@ -5318,7 +5327,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     {
         // A locked field is restored through AT-SPI by TextInsertionService, which falls back to
         // the clipboard itself (with its own reason) when it can't be or none was captured.
-        // A window-only lock has no field to compare, so only the window check applies.
+        // A window-only lock has no field to compare and a late field may be in another window: check the window.
         // ReSharper disable once InvertIf -- the locked case is the exception; the plain check stays last.
         if (context.LockedFocusField is { } lockedFocus)
         {
@@ -5330,7 +5339,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 return false;
             }
 
-            return !lockedFocus.WindowOnly || await IsCapturedWindowFocusedAsync(context).ConfigureAwait(false);
+            return lockedFocus is { WindowOnly: false, CapturedAfterStart: false }
+                   || await IsCapturedWindowFocusedAsync(context).ConfigureAwait(false);
         }
 
         return await IsCapturedWindowFocusedAsync(context).ConfigureAwait(false)
@@ -5344,13 +5354,14 @@ public sealed partial class DictationOrchestrator : IDisposable
     {
         if (context.TargetField is not { } field
             || _atSpiClient?.IsRunning != true
-            || field.ConnectionId != _atSpiClient.ConnectionId
             || !_settings.Current.TargetAppCorrectionLearningEnabled)
         {
             return true;
         }
 
-        if (_atSpiClient.CurrentFocusedElement == field)
+        // After a reconnect the same field has another connection id.
+        if (_atSpiClient.CurrentFocusedElement is { } focused
+            && focused with { ConnectionId = field.ConnectionId } == field)
         {
             return true;
         }

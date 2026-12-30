@@ -185,7 +185,7 @@ public sealed class UpdateCheckService
     {
         if (_utcNow() >= NextCheckDueUtc())
         {
-            if (!(await CheckAsync(cancellationToken).ConfigureAwait(false)).Faulted)
+            if (await CheckAsync(isBackground: true, cancellationToken).ConfigureAwait(false) is not { Faulted: true })
             {
                 return;
             }
@@ -297,12 +297,22 @@ public sealed class UpdateCheckService
         }
     }
 
-    /// <summary>Live GitHub check. Used by the manual button and the background loop. Serialized against races.</summary>
-    public async Task<UpdateCheckResult> CheckAsync(CancellationToken cancellationToken = default)
+    /// <summary>Live GitHub check for the manual button. Serialized against the background loop.</summary>
+    public async Task<UpdateCheckResult> CheckAsync(CancellationToken cancellationToken = default) =>
+        (await CheckAsync(isBackground: false, cancellationToken).ConfigureAwait(false))!;
+
+    // Returns null, without a request, only for a background check whose switch is off.
+    private async Task<UpdateCheckResult?> CheckAsync(bool isBackground, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // It can be switched off while this waits for a manual check.
+            if (isBackground && !DailyChecksEnabled)
+            {
+                return null;
+            }
+
             _lastAttemptUtc = _utcNow();
             var current = AppVersion.Display;
             UpdateCheckResult result;

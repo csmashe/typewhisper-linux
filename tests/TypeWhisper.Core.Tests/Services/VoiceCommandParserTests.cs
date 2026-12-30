@@ -165,6 +165,15 @@ public sealed class VoiceCommandParserTests
     }
 
     [Theory]
+    [InlineData("Regards,\n", "Regards,\n")]
+    [InlineData(" \nif ready: \n ", "\nif ready:\n")]
+    [InlineData("  Hello there,  ", "Hello there,")]
+    public void TrimEdges_KeepsPunctuationAndLineBreaks(string input, string expectedText)
+    {
+        Assert.Equal(expectedText, VoiceCommandParser.TrimEdges(input));
+    }
+
+    [Theory]
     [InlineData("hello presenter", "hello", true, false)]
     [InlineData("hello new line presenter.", "hello\n", true, false)]
     [InlineData("hello press center", "hello", true, false)]

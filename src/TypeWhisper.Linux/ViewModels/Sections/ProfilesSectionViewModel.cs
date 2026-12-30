@@ -1408,8 +1408,14 @@ public partial class ProfilesSectionViewModel : ObservableObject
             EditName = replacement.Name;
         if (selected.IsEnabled != replacement.IsEnabled)
             EditIsEnabled = replacement.IsEnabled;
-        if (ResolveModelId(EditModelId) == ResolveModelId(selected.TranscriptionModelOverride))
+        if (selected.TranscriptionModelOverride != replacement.TranscriptionModelOverride
+            && ResolveModelId(EditModelId) == ResolveModelId(selected.TranscriptionModelOverride))
+        {
             EditModelId = ResolveModelId(replacement.TranscriptionModelOverride);
+            // Lists the new model even when its engine is unavailable.
+            RefreshModelOptions();
+        }
+
         _loadedProfile = _loadedProfile! with
         {
             Name = replacement.Name.Trim(),
