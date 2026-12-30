@@ -237,7 +237,8 @@ public sealed class WatchFolderServiceTests : IDisposable
             await twoItemsProcessed.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
             Assert.True(service.IsRunning);
-            Assert.Equal(["a-first.wav", "b-second.wav"], calls);
+            // The worker can start during the first scan and see the second file first.
+            Assert.Equal(["a-first.wav", "b-second.wav"], calls.Order());
             Assert.All(processed, item => Assert.True(item.Success, item.ErrorMessage));
             var primaryFingerprints = ReadFingerprints(primaryPath);
             var backupFingerprints = ReadFingerprints(backupPath);
