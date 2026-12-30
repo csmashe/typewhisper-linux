@@ -200,7 +200,9 @@ public static class OpenAiChatHelper
 
         var filter = new ThinkingBlockStreamFilter();
         var producedVisibleText = false;
-        await foreach (var delta in SseEventDecoder.ReadValidatedAsync(reader, new ChatCompletionSsePolicy(options.ProviderName ?? "The provider"), ct))
+        // A caller with an infinite client timeout limits the whole request itself (OpenAI Compatible).
+        var limitSilence = httpClient.Timeout != Timeout.InfiniteTimeSpan;
+        await foreach (var delta in SseEventDecoder.ReadValidatedAsync(reader, new ChatCompletionSsePolicy(options.ProviderName ?? "The provider"), limitSilence, () => producedVisibleText, ct))
         {
             foreach (var visible in filter.Push(delta))
             {

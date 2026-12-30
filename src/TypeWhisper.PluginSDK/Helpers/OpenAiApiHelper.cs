@@ -6,6 +6,8 @@ namespace TypeWhisper.PluginSDK.Helpers;
 /// <summary>Shared HTTP failure classification for provider requests.</summary>
 public static class OpenAiApiHelper
 {
+    internal const string BodyTimeoutMessage = "API response body timed out.";
+
     /// <summary>Sends a request and buffers its response body, classifying HTTP and transport failures.</summary>
     /// <param name="httpClient">The caller-owned HTTP client.</param>
     /// <param name="request">The caller-owned request.</param>
@@ -136,7 +138,7 @@ public static class OpenAiApiHelper
         if (ex is OperationCanceledException)
         {
             return new PluginRequestException(
-                "API response body timed out.", PluginRequestFailureKind.Timeout, innerException: ex);
+                BodyTimeoutMessage, PluginRequestFailureKind.Timeout, innerException: ex);
         }
 
         return new PluginRequestException(

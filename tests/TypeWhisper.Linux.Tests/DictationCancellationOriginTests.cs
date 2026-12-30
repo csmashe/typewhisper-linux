@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using TypeWhisper.Linux.Services;
+using TypeWhisper.PluginSDK;
 using Xunit;
 
 namespace TypeWhisper.Linux.Tests;
@@ -169,6 +170,29 @@ public sealed class DictationCancellationOriginTests
 
         Assert.False(faulted);
         Assert.Equal(1, batchCalls);
+    }
+
+    [Fact]
+    public async Task SpokenCommand_SilentStreamBeforeTyping_DoesNotRetryBatch()
+    {
+        var batchCalls = 0;
+        var timeout = new PluginRequestException(
+            "API response body timed out.", PluginRequestFailureKind.Timeout, isTransient: false);
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            DictationOrchestrator.RecoverSpokenCommandStreamFaultAsync(
+                timeout,
+                typedAnything: false,
+                () =>
+                {
+                    batchCalls++;
+                    return Task.FromResult(true);
+                },
+                CancellationToken.None
+            ));
+
+        Assert.Same(timeout, error);
+        Assert.Equal(0, batchCalls);
     }
 
     [Fact]
