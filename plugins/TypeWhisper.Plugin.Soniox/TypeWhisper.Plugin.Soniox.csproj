@@ -18,6 +18,10 @@
         <ProjectReference Include="..\..\src\TypeWhisper.PluginSDK\TypeWhisper.PluginSDK.csproj" />
     </ItemGroup>
     <ItemGroup>
+        <Compile Include="..\Shared\Net\ProviderJobPolling.cs"
+                 Link="Shared\Net\ProviderJobPolling.cs" />
+    </ItemGroup>
+    <ItemGroup>
         <Content Include="manifest.json">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </Content>

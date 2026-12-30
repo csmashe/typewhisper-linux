@@ -9,6 +9,7 @@ using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -36,6 +37,12 @@ public sealed class AssemblyAiPlugin
     // Streaming keyterms go in the WebSocket URL; this keeps it inside common request-line limits.
     internal const int MaxStreamingKeytermsQueryLength = 6000;
 
+    private static readonly TimeSpan s_pollLimit = TimeSpan.FromMinutes(5);
+    // AssemblyAI allows 60 checks a minute per transcript; the first ones stay fast for short dictations.
+    private const int FastPolls = 5;
+    private static readonly TimeSpan s_fastPollDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan s_pollDelay = TimeSpan.FromSeconds(2);
+
     private readonly HttpClient _httpClient;
     private IPluginHostServices? _host;
 
@@ -56,6 +63,8 @@ public sealed class AssemblyAiPlugin
     {
         _httpClient = httpClient;
     }
+
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     public string PluginId => "com.typewhisper.assemblyai";
     public string PluginName => "AssemblyAI";
@@ -474,21 +483,27 @@ public sealed class AssemblyAiPlugin
         CancellationToken ct
     )
     {
-        for (var i = 0; i < 300; i++)
+        using var polling = new ProviderJobPolling(
+            "AssemblyAI", s_pollLimit, "AssemblyAI transcription timed out after 5 minutes", Clock, ct);
+
+        for (var i = 0; ; i++)
         {
-            ct.ThrowIfCancellationRequested();
-            await Task.Delay(1000, ct);
+            await polling.DelayAsync(i < FastPolls ? s_fastPollDelay : s_pollDelay);
 
-            using var request = new HttpRequestMessage(
-                HttpMethod.Get,
-                $"{BaseUrl}/v2/transcript/{Uri.EscapeDataString(transcriptId)}"
-            );
-            request.Headers.Add("Authorization", ApiKey);
+            var json = await polling.GetJsonAsync(async token =>
+            {
+                using var request = new HttpRequestMessage(
+                    HttpMethod.Get,
+                    $"{BaseUrl}/v2/transcript/{Uri.EscapeDataString(transcriptId)}"
+                );
+                request.Headers.Add("Authorization", ApiKey);
 
-            using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-                _httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
-                (errorResponse, errorBody) => $"AssemblyAI poll error {(int)errorResponse.StatusCode}: {errorBody}");
-            using var doc = await ReadObjectAsync(response, ct);
+                using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
+                    _httpClient, request, HttpCompletionOption.ResponseContentRead, token,
+                    (errorResponse, errorBody) => $"AssemblyAI poll error {(int)errorResponse.StatusCode}: {errorBody}");
+                return await response.Content.ReadAsStringAsync(token);
+            });
+            using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
             switch (RequiredString(root, "status"))
@@ -505,8 +520,6 @@ public sealed class AssemblyAiPlugin
                     throw InvalidResponse();
             }
         }
-
-        throw new TimeoutException("AssemblyAI transcription timed out after 5 minutes");
     }
 
     internal static PluginTranscriptionResult ParseCompleted(JsonElement root, bool speakerLabels)
