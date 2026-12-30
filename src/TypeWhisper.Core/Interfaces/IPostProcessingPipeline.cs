@@ -111,6 +111,9 @@ public sealed record PipelineOptions
     /// <summary>Plugin post-processors to include in the pipeline. Each delegate captures its own context.</summary>
     public IReadOnlyList<PluginPostProcessor>? PluginPostProcessors { get; init; }
 
+    /// <summary>Returns and clears the failure the last step reported while still returning text, or null.</summary>
+    public Func<string?>? TakeReportedFailure { get; init; }
+
     /// <summary>Callback to report status updates (e.g. "AI Processing...", "Translating...").</summary>
     public Func<string, Task>? StatusCallback { get; init; }
 

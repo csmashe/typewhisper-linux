@@ -1110,6 +1110,49 @@ public class PostProcessingPipelineTests
     }
 
     [Fact]
+    public async Task ProcessAsync_ReportedFailureKeepsTheTextAndFailsOnlyThatStep()
+    {
+        string? reported = null;
+        var completed = new List<(string Name, bool Succeeded)>();
+
+        var result = await _sut.ProcessAsync("hello", new PipelineOptions
+        {
+            PluginPostProcessors =
+            [
+                new PluginPostProcessor(10, (text, _) =>
+                {
+                    reported = "script failed";
+                    return Task.FromResult(text + "!");
+                }),
+                new PluginPostProcessor(20, (_, _) =>
+                {
+                    reported = "script failed";
+                    throw new InvalidOperationException("boom");
+                }),
+                new PluginPostProcessor(30, (text, _) => Task.FromResult(text + "?")),
+            ],
+            TakeReportedFailure = () =>
+            {
+                var failure = reported;
+                reported = null;
+                return failure;
+            },
+            StepCompleted = (name, _, succeeded) => completed.Add((name, succeeded)),
+        });
+
+        Assert.Equal("hello!?", result.Text);
+        Assert.Equal(
+            [
+                new PostProcessingStepResult("Plugin(10)", true, false, "script failed"),
+                new PostProcessingStepResult("Plugin(20)", false, false, "boom"),
+                new PostProcessingStepResult("Plugin(30)", true),
+            ],
+            result.Steps.Where(step => step.Name.StartsWith(PostProcessingStepNames.PluginPrefix, StringComparison.Ordinal)));
+        Assert.Contains(("Plugin(10)", false), completed);
+        Assert.Contains(("Plugin(30)", true), completed);
+    }
+
+    [Fact]
     public async Task ProcessAsync_ThrowingStepCompletedObserverDoesNotDuplicateOrFailSteps()
     {
         var result = await _sut.ProcessAsync("hello", new PipelineOptions

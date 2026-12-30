@@ -64,13 +64,16 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
             {
                 var before = text;
                 text = await executor(text, ct);
+                var reportedFailure = options.TakeReportedFailure?.Invoke();
                 stepResults.Add(
                     new PostProcessingStepResult(
                         name,
-                        !string.Equals(before, text, StringComparison.Ordinal)
+                        !string.Equals(before, text, StringComparison.Ordinal),
+                        reportedFailure is null,
+                        reportedFailure
                     )
                 );
-                ReportStepCompleted(options, name, stepStopwatch.Elapsed, true);
+                ReportStepCompleted(options, name, stepStopwatch.Elapsed, reportedFailure is null);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -81,6 +84,8 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                 Debug.WriteLine(
                     $"PostProcessingPipeline: Step '{name}' failed: {ex.Message}"
                 );
+                // Discarded so it isn't counted against the next step.
+                options.TakeReportedFailure?.Invoke();
                 stepResults.Add(
                     new PostProcessingStepResult(
                         name,
