@@ -68,6 +68,9 @@ public sealed record PipelineOptions
     /// <summary>When set, applies local spoken formatting and replaces both legacy spoken passes.</summary>
     public Func<string, string>? SpokenFormatter { get; init; }
 
+    /// <summary>Extends the English line-break and punctuation passes with the resolved language's commands.</summary>
+    public Func<string, SpokenFormattingRuleCategory, string>? AutomaticSpokenFormatter { get; init; }
+
     /// <summary>Applies cleanup before prompt actions and snippets.</summary>
     public Func<string, CancellationToken, Task<string>>? CleanupHandler { get; init; }
 
@@ -110,6 +113,9 @@ public sealed record PipelineOptions
 
     /// <summary>Plugin post-processors to include in the pipeline. Each delegate captures its own context.</summary>
     public IReadOnlyList<PluginPostProcessor>? PluginPostProcessors { get; init; }
+
+    /// <summary>Returns and clears the failure the last step reported while still returning text, or null.</summary>
+    public Func<string?>? TakeReportedFailure { get; init; }
 
     /// <summary>Callback to report status updates (e.g. "AI Processing...", "Translating...").</summary>
     public Func<string, Task>? StatusCallback { get; init; }

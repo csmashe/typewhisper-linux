@@ -1,4 +1,6 @@
 using Moq;
+using TypeWhisper.Core.Services;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Linux.Services.Vocabulary;
 using TypeWhisper.Linux.Tests.Vocabulary;
@@ -102,12 +104,84 @@ public sealed class FileTranscriptionLanguageHintsTests
         Assert.Equal("retired", engine.RequestedModel);
     }
 
+    [Fact]
+    public async Task FileProgressUsesTheInterfaceLanguage()
+    {
+        var old = Loc.Instance.CurrentLanguage;
+        try
+        {
+            Loc.Instance.CurrentLanguage = "de";
+            var progress = new List<string>();
+            await ProcessAsync("hello", EnglishOutputVariant.AsTranscribed, new FakeVocabularyRescorerPlugin(),
+                onProgress: update => progress.Add(update.StatusText));
+            Assert.Equal(["Audio wird geladen...", "Wird transkribiert..."], progress);
+        }
+        finally
+        {
+            Loc.Instance.CurrentLanguage = old;
+        }
+    }
+
+    [Fact]
+    public async Task DecoderErrorsDoNotExposeFfmpegOutput()
+    {
+        var error = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
+            ProcessAsync("hello", EnglishOutputVariant.AsTranscribed, new FakeVocabularyRescorerPlugin(),
+                decodeError: "[in#0 @ 0x1234] Error opening input: Permission denied"));
+
+        Assert.DoesNotContain("0x1234", error.Message);
+        Assert.Equal(Loc.Instance["FileTranscription.DecodeFailed"], error.Message);
+    }
+
+    [Fact]
+    public async Task CorrectedSubtitleMarkupAndParagraphsAreSafeForPlayers()
+    {
+        var engine = new TimedTranscriptionEngine("compare next")
+        {
+            Segments = [new PluginTranscriptionSegment("compare", 1, 2), new PluginTranscriptionSegment("next", 2, 3)],
+        };
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(d => d.PreviewSegmentCorrections(It.IsAny<IReadOnlyList<string>>()))
+            .Returns(["a < b\n\nA --> B", "next"]);
+
+        var (result, _) = await ProcessAsync("compare next", EnglishOutputVariant.AsTranscribed,
+            new FakeVocabularyRescorerPlugin(), engine, suppliedDictionary: dictionary);
+        var segments = result.RawResult.Segments;
+
+        Assert.Contains("a &lt; b\nA --&gt; B\n\n00:00:02.000 --> 00:00:03.000\nnext",
+            SubtitleExporter.ToWebVtt(segments).ReplaceLineEndings("\n"));
+        Assert.Contains("a < b\nA --> B\n\n2\n00:00:02,000 --> 00:00:03,000\nnext",
+            SubtitleExporter.ToSrt(segments).ReplaceLineEndings("\n"));
+    }
+
+    [Fact]
+    public async Task SubtitleExportsUseTheDictionaryWithoutCountingCorrectionsAgain()
+    {
+        var engine = new TimedTranscriptionEngine("Teh color") { Segments = [new PluginTranscriptionSegment("Teh color", 1, 2)] };
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(d => d.PreviewSegmentCorrections(It.IsAny<IReadOnlyList<string>>()))
+            .Returns((IReadOnlyList<string> texts) => texts.Select(text => text.Replace("Teh", "The")).ToList());
+
+        var (result, _) = await ProcessAsync("Teh color", EnglishOutputVariant.UnitedKingdom,
+            new FakeVocabularyRescorerPlugin(), engine, suppliedDictionary: dictionary);
+        var segments = result.RawResult.Segments;
+
+        Assert.Contains("The colour", SubtitleExporter.ToSrt(segments));
+        Assert.Contains("The colour", SubtitleExporter.ToWebVtt(segments));
+        Assert.Equal((1d, 2d), (segments[0].Start, segments[0].End));
+        dictionary.Verify(d => d.PreviewSegmentCorrections(It.IsAny<IReadOnlyList<string>>()), Times.Once);
+        dictionary.Verify(d => d.ApplyCorrections(It.IsAny<string>()), Times.Never);
+    }
+
     private static async Task<(FileTranscriptionProcessResult Result, Mock<IPostProcessingPipeline> Pipeline)> ProcessAsync(
         string engineText,
         EnglishOutputVariant englishOutputVariant,
         FakeVocabularyRescorerPlugin rescorer,
         TimedTranscriptionEngine? engine = null,
-        FileTranscriptionProcessOptions? options = null
+        FileTranscriptionProcessOptions? options = null,
+        Action<FileTranscriptionProcessProgress>? onProgress = null,
+        string? decodeError = null,
+        Mock<IDictionaryService>? suppliedDictionary = null
     )
     {
         using var plugins = TestPluginManagerFactory.Create(transcriptionEngines: [engine ?? new TimedTranscriptionEngine(engineText)]);
@@ -123,7 +197,7 @@ public sealed class FileTranscriptionLanguageHintsTests
                 EnglishOutputVariant = englishOutputVariant,
             }
         );
-        var dictionary = new Mock<IDictionaryService>();
+        var dictionary = suppliedDictionary ?? new Mock<IDictionaryService>();
         dictionary
             .SetupGet(d => d.Entries)
             .Returns([
@@ -152,9 +226,9 @@ public sealed class FileTranscriptionLanguageHintsTests
         {
             SupervisorDefault = new ProcessRunOutcome(
                 ProcessRunStatus.Exited,
-                0,
+                decodeError is null ? 0 : 1,
                 PcmWavTests.CreateWav([0, 123, -123], list: true, dataSize: uint.MaxValue),
-                [],
+                System.Text.Encoding.UTF8.GetBytes(decodeError ?? ""),
                 ProcessOutputStatus.Complete,
                 null
             ),
@@ -175,7 +249,7 @@ public sealed class FileTranscriptionLanguageHintsTests
         try
         {
             await File.WriteAllBytesAsync(path, [0]);
-            var result = await processor.ProcessAsync(path, _ => { }, options, CancellationToken.None);
+            var result = await processor.ProcessAsync(path, onProgress ?? (_ => { }), options, CancellationToken.None);
             return (result, pipeline);
         }
         finally
@@ -194,6 +268,7 @@ public sealed class FileTranscriptionLanguageHintsTests
             [new("parakeet-tdt-0.6b", "Test")];
         public string SelectedModelId => "parakeet-tdt-0.6b";
         public bool SupportsTranslation => false;
+        public IReadOnlyList<PluginTranscriptionSegment> Segments { get; init; } = [];
         public bool Structured { get; init; }
         public bool SupportsStructuredDictionaryTerms => Structured;
         public string? LastPrompt { get; private set; }
@@ -209,6 +284,7 @@ public sealed class FileTranscriptionLanguageHintsTests
             return Task.FromResult(new PluginTranscriptionResult(text, "en", 1)
             {
                 TokenTimings = [new VocabularyTokenTiming(text, 0, 1)],
+                Segments = Segments,
             });
         }
     }

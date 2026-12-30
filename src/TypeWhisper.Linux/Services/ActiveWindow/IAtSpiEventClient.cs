@@ -22,6 +22,12 @@ public readonly record struct AtSpiElementRef(string BusName, string ObjectPath)
 public readonly record struct AtSpiScreenRect(int X, int Y, int Width, int Height);
 
 /// <summary>
+///     The insertion or deletion a text-changed event reports: <see cref="Text" /> is the text that
+///     was added or removed at <see cref="Offset" />.
+/// </summary>
+public readonly record struct AtSpiTextEdit(bool IsInsertion, int Offset, string Text);
+
+/// <summary>
 ///     Event-driven view of the AT-SPI accessibility bus: a persistent connection
 ///     that surfaces focus/text-edit signals and one-shot text reads, without any
 ///     polling or per-read subprocess. Behind an interface so the correction-learning
@@ -32,8 +38,11 @@ public interface IAtSpiEventClient
     /// <summary>Raised when an element gains keyboard focus (object:state-changed:focused, gained).</summary>
     event Action<AtSpiElementRef>? FocusChanged;
 
-    /// <summary>Raised when an element's text changes (object:text-changed, insert/delete).</summary>
-    event Action<AtSpiElementRef>? TextChanged;
+    /// <summary>
+    ///     Raised when an element's text changes (object:text-changed, insert/delete). The edit is
+    ///     <c>null</c> when the app didn't report the changed text or it is too long to track.
+    /// </summary>
+    event Action<AtSpiElementRef, AtSpiTextEdit?>? TextChanged;
 
     /// <summary>The element that most recently gained focus, or <c>null</c> if none seen yet.</summary>
     AtSpiElementRef? CurrentFocusedElement { get; }
@@ -99,6 +108,17 @@ public interface IAtSpiEventClient
     Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength);
 
     /// <summary>
+    ///     Guard a baseline read immediately before requesting text. A client that
+    ///     first queries the character count must run the guard after that query.
+    /// </summary>
+    async Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength, Func<Task<bool>>? beforeGetText)
+    {
+        if (beforeGetText is not null && !await beforeGetText().ConfigureAwait(false))
+            return null;
+        return await TryReadTextAsync(element, maxLength).ConfigureAwait(false);
+    }
+
+    /// <summary>
     ///     Reads up to <paramref name="contextLength" /> characters either side of the element's
     ///     selection, or of its caret when nothing is selected, via org.a11y.atspi.Text. Returns
     ///     <c>null</c> when the element is a password field or has no known role, exposes no
@@ -151,6 +171,12 @@ public interface IAtSpiEventClient
     ///     that needs the unlock NOW — the cold-start focus bootstrap — can await it.
     /// </summary>
     Task PokeAccessibilityTreesAsync();
+
+    /// <summary>
+    ///     Forget a cached element that failed a live focus check, unless a newer focus
+    ///     has replaced it. Clients without a focus cache have nothing to discard.
+    /// </summary>
+    void DiscardStaleFocus(AtSpiElementRef element) { }
 
     /// <summary>
     ///     Actively locates the element currently holding keyboard focus. The client only

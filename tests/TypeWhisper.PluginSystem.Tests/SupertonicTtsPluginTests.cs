@@ -1,5 +1,12 @@
 using System.Buffers.Binary;
+using System.Runtime.Versioning;
 using System.Text.Json;
+using Moq;
+using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
+using TypeWhisper.Linux.Services;
+using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Plugin.SupertonicTts;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
@@ -140,6 +147,150 @@ public class SupertonicTtsPluginTests
                 .ToArray()
         );
     }
+
+    [Theory]
+    [InlineData("今天天气很好。", "zh-CN")]
+    [InlineData("今天我们介绍「アニメ」这个词。", "zh")]
+    [InlineData("今天我们介绍「アニメ」这个词。", null)]
+    [InlineData("今天我们介绍“君の名は”这部电影。", null)]
+    [InlineData("今天我们介绍“한글”这个词。", "auto")]
+    [InlineData("1234 ქართული", null)]
+    [InlineData("今天的會議取消了。", null)]
+    [InlineData("Hello 这是一个中文例子！12345", "en")]
+    [InlineData("𠀀𠀁𠀂", "auto")]
+    [InlineData("สวัสดีครับ", "th")]
+    [InlineData("สวัสดีครับ", null)]
+    [InlineData("שָׁלוֹם עוֹלָם", "he-IL")]
+    [InlineData("שלום ไทย", "auto")]
+    public async Task UnsupportedScriptStopsBeforeLoadingOrPlaying(string text, string? language)
+    {
+        var assets = new FakeSupertonicAssets { AreAssetsReadyValue = true };
+        var playback = new RecordingPcmPlaybackService();
+        using var plugin = new SupertonicTtsPlugin(assets, _ => throw new InvalidOperationException("Loaded model"));
+        await plugin.ActivateAsync(new TestPluginHostServices { PcmPlayback = playback });
+
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            plugin.SpeakAsync(new TtsSpeakRequest(text, language, TtsPurpose.Transcription), CancellationToken.None));
+        Assert.Empty(playback.Requests);
+        Assert.Equal(1, assets.VerifyCount); // Activation only.
+    }
+
+    [Fact]
+    public async Task CancelledReadbackDoesNotReportALanguageFailure()
+    {
+        var errors = new List<string>();
+        using var plugin = new SupertonicTtsPlugin(new FakeSupertonicAssets { AreAssetsReadyValue = true },
+            _ => new FakeSupertonicSynthesizer());
+        await plugin.ActivateAsync(new TestPluginHostServices
+        {
+            PcmPlayback = new RecordingPcmPlaybackService(),
+            OnLog = (level, message) =>
+            {
+                if (level == PluginLogLevel.Error)
+                    errors.Add(message);
+            },
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            plugin.SpeakAsync(new TtsSpeakRequest("你好", "zh"), new CancellationToken(canceled: true)));
+        Assert.Empty(errors);
+    }
+
+    [Theory]
+    [InlineData("Dette er en norsk setning.", "nb-NO", "en")]
+    [InlineData("Bon dia, com estàs?", "ca", "en")]
+    [InlineData("東京大学", "JA_jp", "ja")]
+    [InlineData("Καλημέρα κόσμε", "el", "el")]
+    [InlineData("한국어입니다", null, "ko")]
+    [InlineData("你好 ab", "auto", "en")]
+    [InlineData("東京駅に到着。", null, "ja")]
+    [InlineData("한글과 漢字", "ko", "ko")]
+    [InlineData("Mix English with 中文 and ไทย.", "en", "en")]
+    [InlineData("Keep this English text", "zh", "en")]
+    [InlineData("Voilà déjà l’été.", null, "en")]
+    [InlineData("Привет мир", "ru", "ru")]
+    [InlineData("नमस्ते दुनिया", "hi", "hi")]
+    [InlineData("مرحبا بالعالم", "ar", "ar")]
+    [InlineData("۱۲۳ سلام دنیا", "fa", "en")]
+    [InlineData("1234!", null, "en")]
+    [InlineData("𝐇𝐞𝐥𝐥𝐨", "en", "en")]
+    public async Task ReadableScriptsKeepWorking(string text, string? language, string expected)
+    {
+        var synth = new FakeSupertonicSynthesizer();
+        using var plugin = new SupertonicTtsPlugin(new FakeSupertonicAssets { AreAssetsReadyValue = true }, _ => synth);
+        await plugin.ActivateAsync(new TestPluginHostServices { PcmPlayback = new RecordingPcmPlaybackService() });
+
+        await plugin.SpeakAsync(new TtsSpeakRequest(text, language), CancellationToken.None);
+
+        Assert.Equal(expected, synth.LastRequest?.Language);
+        Assert.Equal(text, synth.LastRequest?.Text);
+    }
+
+    [Fact]
+    [SupportedOSPlatform("linux")]
+    public async Task UnsupportedScriptReachesTheHostErrorLogAndManualReadbackWithoutPrivateText()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var playback = new RecordingPcmPlaybackService();
+            var log = new ErrorLogService(root.FullName);
+            using var plugin = new SupertonicTtsPlugin(new FakeSupertonicAssets { AreAssetsReadyValue = true },
+                _ => new FakeSupertonicSynthesizer());
+            var activeWindow = Mock.Of<IActiveWindowService>();
+            var profiles = Mock.Of<IProfileService>();
+            await using var bus = new PluginEventBus();
+            var host = new PluginHostServices(plugin.PluginId, PluginDirectory(), activeWindow, bus, profiles,
+                errorLog: log, pluginDataRoot: root.FullName, pcmPlayback: playback);
+            await plugin.ActivateAsync(host);
+            var settings = Mock.Of<ISettingsService>(s => s.Current == new AppSettings { SpokenFeedbackEnabled = true });
+            using var manager = new PluginManager(new PluginLoader(root.FullName), bus, activeWindow, profiles, settings,
+                searchDirectories: []);
+            using var feedback = new SpeechFeedbackService(settings, manager, plugin);
+            const string text = "这是私人记录。";
+            var message = host.Localization.GetString("Speech.UnsupportedScript");
+
+            var announce = feedback.BeginAnnounceTranscriptionComplete(text, "zh", useConfiguredLanguageFallback: false);
+            Assert.NotNull(announce);
+            announce();
+
+            Assert.Equal($"{plugin.PluginId}: {message}", Assert.Single(log.Entries).Message);
+            var handle = feedback.StartReadBack(text, null);
+            Assert.NotNull(handle);
+            await handle.Completion.WaitAsync(s_coordinationTimeout);
+            Assert.Equal(message, handle.FailureMessage);
+            Assert.DoesNotContain(text, message);
+            Assert.Empty(playback.Requests);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("en", "Chinese", "Japanese", "Advanced")]
+    [InlineData("de", "Chinesisch", "Japanisch", "Erweitert")]
+    [InlineData("es", "chino", "japonés", "Avanzado")]
+    [InlineData("ru", "китайский", "японский", "Дополнительно")]
+    [InlineData("ja", "中国語", "日本語", "詳細")]
+    [InlineData("zh", "中文", "日语", "高级")]
+    public void VoiceSettingsExplainLanguageSupport(string locale, string excluded, string supported, string advanced)
+    {
+        using var plugin = new SupertonicTtsPlugin();
+        var localization = new PluginLocalization(PluginDirectory(), locale);
+        plugin.SetLocalization(localization);
+
+        var description = plugin.GetSettingDefinitions().Single(field =>
+            field.Key == SupertonicTtsPlugin.SelectedVoiceSettingName).Description;
+        Assert.Contains(SupertonicTextProcessor.SupportedLanguages.Count.ToString(), description);
+        Assert.Contains(excluded, description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(supported, description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(advanced, localization.GetString("Speech.UnsupportedScript"));
+    }
+
+    private static string PluginDirectory() =>
+        Path.GetDirectoryName(FindRepoFile("plugins", "TypeWhisper.Plugin.SupertonicTts", "manifest.json"))!;
 
     [Fact]
     public async Task ActivateAsync_VerifiesCachedAssets()
@@ -355,6 +506,59 @@ public class SupertonicTtsPluginTests
         // Matches Supertone's reference helper: f"<{lang}>" + text + f"</{lang}>".
         Assert.Equal("<en>Hello world.</en>", SupertonicTextProcessor.PreprocessText("Hello world", "EN"));
         Assert.Equal("<de>Hallo!</de>", SupertonicTextProcessor.PreprocessText("Hallo!", "de"));
+    }
+
+    [Theory]
+    [InlineData("exactly 2.71828 volts")]
+    [InlineData("Version 2.5 of the program")]
+    [InlineData("email anna.schmidt@example.org")]
+    [InlineData("visit docs.example.com/reports?year=2026")]
+    [InlineData("visit example.com?x=1")]
+    [InlineData("visit example.com/검색?q=test")]
+    [InlineData("ask Mrs. Jones")]
+    [InlineData("talk to Dr. Smith")]
+    public void ChunkText_DoesNotTreatInternalPunctuationAsASentenceEnd(string phrase)
+    {
+        var text = phrase + string.Concat(Enumerable.Repeat(" and more words", 30));
+        var chunks = SupertonicOnnxSynthesizer.ChunkText(text, 300);
+
+        Assert.StartsWith(phrase + " and", chunks[0]);
+        Assert.Equal(text, string.Join(' ', chunks));
+        Assert.All(chunks, chunk => Assert.InRange(chunk.Length, 1, 300));
+    }
+
+    [Theory]
+    [InlineData("。")]
+    [InlineData("！")]
+    [InlineData("？")]
+    [InlineData("、")]
+    [InlineData("!")]
+    [InlineData("?")]
+    [InlineData("OK!")]
+    public void ChunkText_PrefersJapanesePunctuationWithoutSpaces(string boundary)
+    {
+        var first = new string('あ', 112) + boundary;
+        var text = first + "新しいコミュニケーションツールです";
+        Assert.Equal([first, "新しいコミュニケーションツールです"], SupertonicOnnxSynthesizer.ChunkText(text, 120));
+    }
+
+    [Theory]
+    [InlineData("!")]
+    [InlineData("?")]
+    [InlineData("OK!")]
+    public void ChunkText_PrefersKoreanSentenceEndsWithoutSpaces(string boundary)
+    {
+        var first = new string('가', 100) + boundary;
+        var second = new string('나', 40);
+        Assert.Equal([first, second], SupertonicOnnxSynthesizer.ChunkText(first + second, 120));
+    }
+
+    [Fact]
+    public void ChunkText_PrefersSentenceEndsToLaterCommasOrSpaces()
+    {
+        const string text = "First sentence. More words, later words";
+        Assert.Equal("First sentence.", SupertonicOnnxSynthesizer.ChunkText(text, 28)[0]);
+        Assert.Equal("一。", SupertonicOnnxSynthesizer.ChunkText("一。二、三四五六七八", 6)[0]);
     }
 
     [Fact]

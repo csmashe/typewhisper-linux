@@ -64,9 +64,9 @@ public partial class DictationSection : UserControl
         await ConfirmAndDeleteModelAsync(card.DisplayName, () => viewModel.DeleteLocalModelAsync(card));
     }
 
-    // Only the confirmation dialog is uncontained here; the view model catches its own
+    // Only the dialogs are uncontained here; the view model catches its own
     // file-system failures, so Window alone is correct.
-    private static Task<bool> ConfirmAndDeleteModelAsync(string label, Func<Task> delete) =>
+    private static Task<bool> ConfirmAndDeleteModelAsync(string label, Func<Task<string?>> delete) =>
         UiOperations.RunAsync(
             "confirm and delete model",
             Loc.Instance["Common.Delete"],
@@ -80,9 +80,9 @@ public partial class DictationSection : UserControl
                     Loc.Instance["Common.Delete"]
                 );
 
-                if (confirmed)
+                if (confirmed && await delete() is { } error)
                 {
-                    await delete();
+                    await new MessageDialogWindow().ShowMessageAsync(Loc.Instance["Common.Delete"], error);
                 }
             }
         );

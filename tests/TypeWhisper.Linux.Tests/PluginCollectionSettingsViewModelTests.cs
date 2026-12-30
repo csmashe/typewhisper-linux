@@ -216,6 +216,62 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         await vm.SaveSettingsCommand.ExecuteAsync(row);
 
         Assert.Equal("Thing 'X': name is required.", row.Status);
+        Assert.True(row.IsSaveRefused);
+        row.Collections.Single().AddItemCommand.Execute(null);
+        Assert.False(row.IsSaveRefused);
+        Assert.Equal(Loc.Instance["Plugins.EditValuesHint"], row.Status);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SaveSettings_RefusalFollowsAnUnchangedRowAcrossRefresh(bool holdReload)
+    {
+        var (vm, row, plugin) = CreateSectionWithCollectionPlugin();
+        var pending = new TaskCompletionSource<PluginSettingsValidationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        plugin.PendingSave = pending.Task;
+        await vm.ToggleExpandedCommand.ExecuteAsync(row);
+
+        var saving = vm.SaveSettingsCommand.ExecuteAsync(row);
+        var reload = new TaskCompletionSource<IReadOnlyList<PluginCollectionItem>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (holdReload)
+            plugin.PendingLoad = reload.Task;
+        InvokeRefresh(vm);
+        var visible = AllGroups(vm).SelectMany(group => group.Plugins).Single();
+        Assert.NotSame(row, visible);
+        if (!holdReload)
+            await visible.ObservedSettingsLoad.WaitAsync(s_settleTimeout);
+
+        pending.SetResult(new PluginSettingsValidationResult(false, "No items."));
+        if (holdReload)
+        {
+            // Give the refusal a chance to arrive while the replacement row is still empty.
+            await Task.WhenAny(saving, Task.Delay(100));
+            reload.SetResult([]);
+        }
+        await Task.WhenAll(saving, visible.ObservedSettingsLoad).WaitAsync(s_settleTimeout);
+
+        Assert.True(visible.IsSaveRefused);
+        Assert.Equal("No items.", visible.Status);
+    }
+
+    [Fact]
+    public async Task SaveSettings_LateRefusalDoesNotDescribeANewerDraft()
+    {
+        var (vm, row, plugin) = CreateSectionWithCollectionPlugin();
+        var pending = new TaskCompletionSource<PluginSettingsValidationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        plugin.PendingSave = pending.Task;
+        await vm.ToggleExpandedCommand.ExecuteAsync(row);
+
+        var saving = vm.SaveSettingsCommand.ExecuteAsync(row);
+        row.Collections.Single().AddItemCommand.Execute(null);
+        pending.SetResult(new PluginSettingsValidationResult(false, "No items."));
+        await saving;
+
+        Assert.False(row.IsSaveRefused);
+        Assert.NotEqual("No items.", row.Status);
+        Assert.Single(row.Collections.Single().Items);
+        Assert.True(row.HasUnsavedSettings);
     }
 
     [Fact]
@@ -1717,6 +1773,8 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         public List<PluginCollectionItem> Items { get; } = [];
         public IReadOnlyList<PluginCollectionItem>? LastSetItems { get; private set; }
         public string? FailWith { get; set; }
+        public Task<PluginSettingsValidationResult>? PendingSave { get; set; }
+        public Task<IReadOnlyList<PluginCollectionItem>>? PendingLoad { get; set; }
 
         public IReadOnlyList<PluginCollectionDefinition> GetCollectionDefinitions()
         {
@@ -1728,7 +1786,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
             CancellationToken ct = default
         )
         {
-            return Task.FromResult<IReadOnlyList<PluginCollectionItem>>(Items.ToList());
+            return PendingLoad ?? Task.FromResult<IReadOnlyList<PluginCollectionItem>>(Items.ToList());
         }
 
         public Task<PluginSettingsValidationResult> SetItemsAsync(
@@ -1738,7 +1796,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         )
         {
             LastSetItems = items;
-            return Task.FromResult(
+            return PendingSave ?? Task.FromResult(
                 FailWith is null
                     ? new PluginSettingsValidationResult(true, "ok")
                     : new PluginSettingsValidationResult(false, FailWith)

@@ -91,7 +91,8 @@ public partial class DictationSectionViewModel
             card.LastStatusType = status?.Type;
             card.WasBusy = busy;
             var selected = card.ModelId == selectedId;
-            card.IsListed = ShowAllLocalModels || card.Downloaded || busy || selected || card.IsRecommended;
+            card.IsListed = ShowAllLocalModels || card.Downloaded || busy || selected
+                || card.IsRecommended || status?.Type == ModelStatusType.Error;
             ApplyCardState(card, status, busy, selected, anyDownloading, anyBusy);
         }
 
@@ -231,8 +232,8 @@ public partial class DictationSectionViewModel
         SelectedModel = option;
     }
 
-    public Task DeleteLocalModelAsync(LocalModelCard card) =>
+    public Task<string?> DeleteLocalModelAsync(LocalModelCard card) =>
         card is { ShowRemove: true, CanRemove: true }
             ? DeleteModelFilesAsync(card.ModelId, card.DisplayName)
-            : Task.CompletedTask;
+            : Task.FromResult<string?>(null);
 }

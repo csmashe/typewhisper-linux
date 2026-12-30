@@ -305,6 +305,7 @@ public sealed class CliInstallServiceTests : IDisposable
         var state = service.Install();
 
         Assert.False(beforeInstall.Installed);
+        Assert.False(beforeInstall.UpdateAvailable);
         Assert.False(state.Installed);
         Assert.Equal(foreignLauncher, File.ReadAllText(launcherPath));
         Assert.Equal("old-apphost", File.ReadAllText(installPath));
@@ -367,6 +368,78 @@ public sealed class CliInstallServiceTests : IDisposable
         Assert.False(state.Installed);
         Assert.EndsWith("# user customization\n", File.ReadAllText(launcherPath));
         Assert.Contains("not managed", state.StatusText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GetState_offers_an_explicit_update_only_for_a_changed_bundle(bool inPath)
+    {
+        var bundle = Path.Join(_tempDir, "bundle");
+        var install = Path.Join(_tempDir, "install");
+        var bin = Path.Join(_tempDir, "bin");
+        Environment.SetEnvironmentVariable("PATH", inPath ? bin : _tempDir);
+        WriteBundle(bundle, "v1");
+        var service = CreateService(bundle, install, bin);
+        var current = service.Install();
+        Assert.True(current.Installed);
+        Assert.False(current.UpdateAvailable);
+
+        WriteBundle(bundle, "v2");
+        var upgraded = CreateService(bundle, install, bin);
+        var stale = upgraded.GetState();
+        Assert.True(stale.Installed);
+        Assert.True(stale.UpdateAvailable);
+        Assert.Contains("update available", stale.StatusText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(current.LauncherPath, stale.StatusText);
+        Assert.Equal(inPath, stale.LauncherDirectoryInPath);
+        Assert.EndsWith(current.StatusText, stale.StatusText, StringComparison.Ordinal);
+        Assert.Equal("apphost-v1", File.ReadAllText(stale.InstallPath));
+
+        var updated = upgraded.Install();
+
+        Assert.Equal("apphost-v2", File.ReadAllText(updated.InstallPath));
+        Assert.False(updated.UpdateAvailable);
+        Assert.Equal(current.StatusText, updated.StatusText);
+        Assert.Equal(updated.StatusText, upgraded.GetState().StatusText);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Changed_bundle_does_not_replace_a_customized_entry(bool editLauncher)
+    {
+        var bundle = Path.Join(_tempDir, "bundle");
+        WriteBundle(bundle, "v1");
+        var service = CreateService(bundle, Path.Join(_tempDir, "install"), Path.Join(_tempDir, "bin"));
+        var installed = service.Install();
+        var edited = editLauncher ? installed.LauncherPath : installed.InstallPath;
+        File.WriteAllText(edited, "personal copy");
+        WriteBundle(bundle, "v2");
+
+        var state = service.GetState();
+        Assert.Contains("not managed", state.StatusText, StringComparison.OrdinalIgnoreCase);
+        Assert.False(state.UpdateAvailable);
+        Assert.False(service.Install().Installed);
+        Assert.Equal("personal copy", File.ReadAllText(edited));
+        if (editLauncher)
+            Assert.Equal("apphost-v1", File.ReadAllText(installed.InstallPath));
+    }
+
+    [Fact]
+    public void Missing_bundle_cannot_offer_an_update_for_a_managed_install()
+    {
+        var bundle = Path.Join(_tempDir, "bundle");
+        var install = Path.Join(_tempDir, "install");
+        var bin = Path.Join(_tempDir, "bin");
+        WriteBundle(bundle, "v1");
+        var current = CreateService(bundle, install, bin).Install();
+
+        var state = new CliInstallService(() => null, () => install, () => bin).GetState();
+
+        Assert.True(state.Installed);
+        Assert.False(state.UpdateAvailable);
+        Assert.Equal(current.StatusText, state.StatusText);
     }
 
     [Fact]
@@ -664,6 +737,38 @@ public sealed class CliInstallServiceTests : IDisposable
         Assert.True(state.Installed);
         Assert.Equal("apphost-v2", File.ReadAllText(installPath));
         Assert.Equal(ExpectedLauncher(installPath), File.ReadAllText(launcherPath));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Install_repairs_only_the_unmodified_launcher_after_profile_migration(bool customized)
+    {
+        var originalHome = Environment.GetEnvironmentVariable("HOME");
+        try
+        {
+            Environment.SetEnvironmentVariable("HOME", _tempDir);
+            var source = Path.Join(_tempDir, "bundle");
+            var launcherDir = Directory.CreateDirectory(Path.Join(_tempDir, ".local", "bin")).FullName;
+            var launcher = Path.Join(launcherDir, "typewhisper-cli");
+            var installDir = Directory.CreateDirectory(Path.Join(_tempDir, ".local", "share", "TypeWhisper", "Cli")).FullName;
+            var installed = Path.Join(installDir, "typewhisper-cli");
+            File.WriteAllText(installed, "apphost-v1");
+            WriteBundle(source, "v2");
+            var script = ExpectedLegacyLauncher(Path.Join(_tempDir, "TypeWhisper", "Cli", "typewhisper-cli"))
+                         + (customized ? "\n# keep my changes" : "");
+            File.WriteAllText(launcher, script);
+            var service = CreateService(source, installDir, launcherDir);
+
+            Assert.False(service.GetState().Installed);
+            Assert.Equal(!customized, service.Install().Installed);
+            Assert.Equal(customized ? script : ExpectedLauncher(installed), File.ReadAllText(launcher));
+            Assert.Equal(customized ? "apphost-v1" : "apphost-v2", File.ReadAllText(installed));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HOME", originalHome);
+        }
     }
 
     [Fact]

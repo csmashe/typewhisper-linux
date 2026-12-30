@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using TypeWhisper.Cli.Models;
 using TypeWhisper.Cli.Output;
 using Xunit;
 
@@ -34,12 +35,19 @@ public sealed partial class UsageTextTests
         Assert.Contains("Treat remaining arguments as file operands", output);
         Assert.Contains("Exit codes:", output);
         Assert.Contains("--no-corrections", output);
+        Assert.Contains("no CLI time limit", output);
+        Assert.Contains("Ctrl+C", output);
         Assert.Contains("history", output);
         Assert.Contains("dictation result", output);
         Assert.Contains(
             "mkdir -p ~/.local/share/bash-completion/completions" + Environment.NewLine
                 + "  typewhisper-cli completions bash > ~/.local/share/bash-completion/completions/typewhisper-cli",
             output);
+        var whisperExamples = exampleLines.Where(line => line.Contains("--engine whisper-cpp", StringComparison.Ordinal))
+            .Select(line => CliOptions.Parse(line.Split(' ')[1..])).ToList();
+        Assert.All(whisperExamples, options => Assert.Null(options.ErrorMessage));
+        Assert.Contains(whisperExamples, options => options is { Command: "models", Action: "load", Model: "tiny" });
+        Assert.Contains(whisperExamples, options => options is { Command: "transcribe", Model: "tiny", AwaitDownload: true });
         Assert.NotEmpty(exampleLines);
         Assert.All(
             exampleLines,

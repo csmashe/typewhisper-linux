@@ -40,6 +40,154 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void WebsiteRules_NormalizeAndDeduplicatePastedAddressesBeforeSaving()
+    {
+        var service = CreateProfileService();
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(service, manager);
+        sut.AddProfileCommand.Execute(null);
+        foreach (var input in new[] { " https://WWW.Example.test:8000/user?q=secret ", "www.example.test/", "*.docs.test/*" })
+        {
+            sut.UrlPatternInput = input;
+            sut.AddUrlPatternChipCommand.Execute(null);
+        }
+
+        Assert.Equal(["www.example.test", "*.docs.test"], sut.UrlPatternChips);
+        sut.UrlPatternInput = "other.test:8080/page";
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.Equal(["www.example.test", "*.docs.test", "other.test"], Assert.Single(service.Profiles).UrlPatterns);
+    }
+
+    [Theory]
+    [InlineData(".example.com")]
+    [InlineData("*example.com")]
+    [InlineData("user@example.com")]
+    [InlineData("https://example.com@evil.com/path")]
+    [InlineData("ftp://example.com")]
+    [InlineData("not a domain")]
+    [InlineData("https://")]
+    [InlineData("example.com:99999")]
+    [InlineData("example.com:")]
+    [InlineData("foo..example.com")]
+    [InlineData("www.")]
+    [InlineData("*.com")]
+    [InlineData("a＜b.test")]
+    [InlineData("-my_host.test")]
+    public void WebsiteRules_InvalidInputStaysEditableAndCannotBeSaved(string pattern)
+    {
+        var service = CreateProfileService();
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(service, manager);
+        sut.AddProfileCommand.Execute(null);
+        var before = Assert.Single(service.Profiles);
+        sut.EditName = "Unsaved";
+        sut.UrlPatternInput = pattern;
+
+        sut.AddUrlPatternChipCommand.Execute(null);
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.Equal(pattern, sut.UrlPatternInput);
+        Assert.Empty(sut.UrlPatternChips);
+        Assert.Equal(before, Assert.Single(service.Profiles));
+    }
+
+    [Fact]
+    public void WebsiteRules_UnderscoreHostsCanBeAddedAndSavedNextToOlderOnes()
+    {
+        var service = CreateProfileService();
+        var original = new Profile { Id = "site", Name = "Site", UrlPatterns = ["my_host.test"] };
+        service.AddProfile(original);
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(service, manager);
+        sut.SelectedProfile = original;
+        sut.UrlPatternInput = "https://dev_box.test:8080/page";
+        sut.AddUrlPatternChipCommand.Execute(null);
+        sut.EditName = "Changed";
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.False(sut.HasInvalidUrlPattern);
+        var saved = Assert.Single(service.Profiles);
+        Assert.Equal("Changed", saved.Name);
+        Assert.Equal(["my_host.test", "dev_box.test"], saved.UrlPatterns);
+    }
+
+    [Theory]
+    [InlineData("-", false, false, null)]
+    [InlineData(" ", false, false, null)]
+    [InlineData("about:blank", true, false, "about:blank")]
+    [InlineData("chrome://newtab", true, false, "newtab")]
+    [InlineData("https://user:private-key@example.test/", true, false, "example.test")]
+    [InlineData("https://www.example.test:8443/page", true, true, "www.example.test")]
+    public void LiveContext_SeparatesADetectedUrlFromOneThatCanBecomeARule(
+        string url, bool detected, bool canAdd, string? text)
+    {
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(CreateProfileService(), manager);
+        sut.CurrentUrl = "https://before.test/";
+        var changed = new List<string?>();
+        var commandChanges = 0;
+        sut.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        sut.AddCurrentUrlRuleCommand.CanExecuteChanged += (_, _) => commandChanges++;
+
+        sut.CurrentUrl = url;
+
+        Assert.Equal(detected, sut.HasCurrentUrl);
+        Assert.Equal(!detected, sut.ShowNoBrowserUrlHint);
+        Assert.Equal(canAdd, sut.CanAddCurrentUrlRule);
+        Assert.Equal(canAdd, sut.AddCurrentUrlRuleCommand.CanExecute(null));
+        if (text is not null)
+            Assert.Equal(text, sut.CurrentUrlText);
+        Assert.Contains(nameof(sut.HasCurrentUrl), changed);
+        Assert.Contains(nameof(sut.CurrentUrlText), changed);
+        Assert.Equal(1, commandChanges);
+    }
+
+    [Fact]
+    public void WebsiteRules_LiveContextAddsOnlyTheDomainAndIgnoresFileUrls()
+    {
+        var service = CreateProfileService();
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(service, manager);
+        sut.AddProfileCommand.Execute(null);
+        sut.CurrentUrl = "https://www.example.test:8443/page";
+        Assert.Equal("www.example.test", sut.CurrentUrlPattern);
+        sut.AddCurrentUrlRuleCommand.Execute(null);
+        sut.AddCurrentUrlRuleCommand.Execute(null);
+        Assert.Equal(["www.example.test"], sut.UrlPatternChips);
+        sut.CurrentUrl = "file:///home/test/private.txt";
+        Assert.Empty(sut.CurrentUrlPattern);
+    }
+
+    [Fact]
+    public void WebsiteRules_EditingAnOlderProfileKeepsItScopedUntilInvalidEntriesAreRemoved()
+    {
+        var service = CreateProfileService();
+        var original = new Profile { Id = "site", Name = "Site",
+            UrlPatterns = ["https://www.example.test/page", "www.example.test", "*bad"] };
+        service.AddProfile(original);
+        using var manager = CreatePluginManager();
+        var sut = CreateWebsiteEditor(service, manager);
+        sut.SelectedProfile = original;
+        sut.EditName = "Changed";
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.True(sut.HasInvalidUrlPattern);
+        Assert.Equal(original, Assert.Single(service.Profiles));
+        sut.RemoveUrlPatternChipCommand.Execute("*bad");
+        Assert.False(sut.HasInvalidUrlPattern);
+        sut.SaveProfileCommand.Execute(null);
+        Assert.Equal(["www.example.test"], Assert.Single(service.Profiles).UrlPatterns);
+        Assert.Equal(MatchKind.Website, service.MatchProfile("chrome", "https://example.test/").Kind);
+    }
+
+    private ProfilesSectionViewModel CreateWebsiteEditor(IProfileService profiles, PluginManager manager) =>
+        new(profiles, CreateActiveWindowService().Object, manager,
+            new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")), _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(), new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(), _uiOperations);
+
+    [Fact]
     public void Constructor_SeedsGlobalDefaultModelOption()
     {
         var service = CreateProfileService();
@@ -239,7 +387,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
 
             var message = ProfilesSectionViewModel.FormatBrowserSetupResult(result);
 
-            Assert.StartsWith("Browser-Barrierefreiheit aktiviert. Starten Sie", message, StringComparison.Ordinal);
+            Assert.StartsWith("Browser-Barrierefreiheit aktiviert. Starte deine Browser neu", message, StringComparison.Ordinal);
             Assert.DoesNotContain("enabled", message, StringComparison.Ordinal);
         }
         finally
@@ -272,7 +420,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
                 + "Entfernte Starter: firefox.desktop, chromium.desktop. "
                 + "Bereinigte Firefox-Profile: qa.default. "
                 + "user.js konnte in diesen Firefox-Profilen nicht aktualisiert werden: work. "
-                + "Starten Sie Ihre Browser neu, damit die Änderung wirksam wird.",
+                + "Starte deine Browser neu, damit die Änderung wirksam wird.",
                 ProfilesSectionViewModel.FormatBrowserRevertResult(result)
             );
         }
@@ -582,6 +730,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
         profiles.Verify(service => service.ToggleProfileEnabled(profile.Id), Times.Never);
         Assert.Equal(profile, sut.SelectedProfile);
         Assert.False(string.IsNullOrWhiteSpace(sut.HotkeyValidationMessage));
+        Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
     }
 
     [Fact]
@@ -1091,6 +1240,137 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void SaveProfile_KeepsAppAndWebsiteLeftInTheFields()
+    {
+        var service = CreateProfileService();
+        using var pluginManager = CreatePluginManager();
+        var sut = CreateViewModel(service, pluginManager);
+        sut.AddProfileCommand.Execute(null);
+        sut.ProcessNameInput = " firefox ";
+        sut.UrlPatternInput = " github.com ";
+
+        sut.SaveProfileCommand.Execute(null);
+
+        var saved = Assert.Single(service.Profiles);
+        Assert.Equal(["firefox"], saved.ProcessNames);
+        Assert.Equal(["github.com"], saved.UrlPatterns);
+        Assert.Equal(["firefox"], sut.ProcessNameChips);
+        Assert.Equal(["github.com"], sut.UrlPatternChips);
+        Assert.Equal("", sut.ProcessNameInput);
+        Assert.Equal("", sut.UrlPatternInput);
+        Assert.Null(service.MatchProfile("konsole", null).Profile);
+    }
+
+    [Theory]
+    [InlineData("   ")]
+    [InlineData("Firefox")]
+    public void SaveProfile_AddsNoRuleForBlankOrRepeatedText(string left)
+    {
+        var service = CreateProfileService();
+        using var pluginManager = CreatePluginManager();
+        var sut = CreateViewModel(service, pluginManager);
+        sut.AddProfileCommand.Execute(null);
+        sut.ProcessNameInput = "firefox";
+        sut.AddProcessNameChipCommand.Execute(null);
+        sut.ProcessNameInput = left;
+
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.Equal(["firefox"], Assert.Single(service.Profiles).ProcessNames);
+    }
+
+    [Theory]
+    [InlineData("", null)]
+    [InlineData("Profile", "Ctrl+NoSuchKey")]
+    public void SaveProfile_RefusedSaveLeavesTypedRulesInTheFields(string name, string? hotkey)
+    {
+        var service = CreateProfileService();
+        using var pluginManager = CreatePluginManager();
+        var sut = CreateViewModel(service, pluginManager);
+        sut.AddProfileCommand.Execute(null);
+        var stored = Assert.Single(service.Profiles);
+        sut.ProcessNameInput = "firefox";
+        sut.UrlPatternInput = "github.com";
+        sut.EditName = name;
+        sut.EditHotkeyData = hotkey;
+
+        sut.SaveProfileCommand.Execute(null);
+
+        Assert.Equal("firefox", sut.ProcessNameInput);
+        Assert.Equal("github.com", sut.UrlPatternInput);
+        Assert.Empty(sut.ProcessNameChips);
+        Assert.Empty(sut.UrlPatternChips);
+        Assert.Equal(stored, Assert.Single(service.Profiles));
+    }
+
+    [Fact]
+    public void SaveReasonTracksInvalidDraftLanguageAndSelection()
+    {
+        var previous = Loc.Instance.CurrentLanguage;
+        try
+        {
+            Loc.Instance.CurrentLanguage = "en";
+            var service = CreateProfileService();
+            service.AddProfile(CreateEditableProfile());
+            service.AddProfile(new Profile { Id = "taken", Name = "Other", HotkeyData = "Alt+F8" });
+            using var manager = CreatePluginManager();
+            var sut = new ProfilesSectionViewModel(
+                service, CreateActiveWindowService().Object, manager,
+                new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")), _hotkeys,
+                Mock.Of<IDetectionFailureTracker>(), new GnomeWindowCallsSetupHelper(),
+                new BrowserAccessibilitySetupHelper(), _uiOperations)
+            {
+                SelectedProfile = service.Profiles.Single(profile => profile.Id == "profile"),
+                EditName = "",
+                EditPriority = 8,
+            };
+
+            Assert.Null(sut.SaveValidationMessage);
+            sut.SaveProfileCommand.Execute(null);
+            Assert.Equal(Loc.Instance["Profiles.NameRequired"], sut.SaveValidationMessage);
+            Assert.Null(sut.HotkeyValidationMessage);
+            sut.EditName = "  ";
+            Assert.NotNull(sut.SaveValidationMessage);
+            sut.EditName = "Draft";
+            Assert.Null(sut.SaveValidationMessage);
+            sut.EditHotkeyData = "Alt+F8";
+            sut.SaveProfileCommand.Execute(null);
+            Assert.Equal(Loc.Instance["Profiles.HotkeyCollision"], sut.SaveValidationMessage);
+            Assert.Equal("Draft", sut.EditName);
+            Assert.Equal(8, sut.EditPriority);
+            Assert.Equal("Profile", service.Profiles.Single(profile => profile.Id == "profile").Name);
+
+            var notified = false;
+            sut.PropertyChanged += (_, args) => notified |= args.PropertyName == nameof(sut.SaveValidationMessage);
+            Loc.Instance.CurrentLanguage = "de";
+            Assert.True(notified);
+            Assert.Equal(Loc.Instance["Profiles.HotkeyCollision"], sut.SaveValidationMessage);
+            Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
+
+            sut.EditHotkeyData = "Meta+F9";
+            sut.EditHotkeyBehavior = ProfileHotkeyBehavior.ProcessSelectedText;
+            sut.EditPromptActionId = null;
+            sut.SaveProfileCommand.Execute(null);
+            Assert.Equal(Loc.Instance["Profiles.HotkeyPromptActionRequired"], sut.SaveValidationMessage);
+            // A bound picker clears its selection while the translated list is rebuilt.
+            sut.HotkeyBehaviorOptions.CollectionChanged += (_, _) => sut.SelectedHotkeyBehaviorOption = null;
+            Loc.Instance.CurrentLanguage = "en";
+            Assert.Equal(Loc.Instance["Profiles.HotkeyPromptActionRequired"], sut.SaveValidationMessage);
+            sut.EditIsEnabled = false;
+            Assert.Null(sut.SaveValidationMessage);
+            sut.EditName = "";
+            sut.SaveProfileCommand.Execute(null);
+            Assert.Equal(Loc.Instance["Profiles.NameRequired"], sut.SaveValidationMessage);
+            sut.SelectedProfile = service.Profiles.Single(profile => profile.Id == "taken");
+            Assert.Null(sut.SaveValidationMessage);
+        }
+        finally
+        {
+            Loc.Instance.CurrentLanguage = previous;
+        }
+    }
+
+    [Fact]
     public void SaveProfile_MalformedBindingDoesNotUpdateAndShowsFeedback()
     {
         var existing = CreateEditableProfile(hotkeyData: "Alt+F8");
@@ -1119,6 +1399,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
         Assert.Equal("Alt+F8", Assert.Single(profiles.Object.Profiles).HotkeyData);
         Assert.Equal("Ctrl+NoSuchKey", sut.EditHotkeyData);
         Assert.False(string.IsNullOrWhiteSpace(sut.HotkeyValidationMessage));
+        Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
     }
 
     [Fact]
@@ -1203,6 +1484,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
 
         profiles.Verify(service => service.UpdateProfile(It.IsAny<Profile>()), Times.Never);
         Assert.False(string.IsNullOrWhiteSpace(sut.HotkeyValidationMessage));
+        Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
     }
 
     [Fact]
@@ -1242,6 +1524,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
         profiles.Verify(service => service.UpdateProfile(It.IsAny<Profile>()), Times.Never);
         Assert.Null(existing.HotkeyData);
         Assert.False(string.IsNullOrWhiteSpace(sut.HotkeyValidationMessage));
+        Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
     }
 
     [Theory]
@@ -1292,6 +1575,7 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
 
         profiles.Verify(service => service.UpdateProfile(It.IsAny<Profile>()), Times.Never);
         Assert.False(string.IsNullOrWhiteSpace(sut.HotkeyValidationMessage));
+        Assert.Equal(sut.HotkeyValidationMessage, sut.SaveValidationMessage);
     }
 
     [Fact]
@@ -1847,6 +2131,21 @@ public sealed class ProfilesSectionViewModelTests : IDisposable
     private ProfileService CreateProfileService()
     {
         return new ProfileService(Path.Join(_tempDir, "profiles.json"));
+    }
+
+    private ProfilesSectionViewModel CreateViewModel(IProfileService profiles, PluginManager pluginManager)
+    {
+        return new ProfilesSectionViewModel(
+            profiles,
+            CreateActiveWindowService().Object,
+            pluginManager,
+            new PromptActionService(Path.Join(_tempDir, "prompt-actions.json")),
+            _hotkeys,
+            Mock.Of<IDetectionFailureTracker>(),
+            new GnomeWindowCallsSetupHelper(),
+            new BrowserAccessibilitySetupHelper(),
+            _uiOperations
+        );
     }
 
     private static Profile CreateEditableProfile(string? hotkeyData = null)

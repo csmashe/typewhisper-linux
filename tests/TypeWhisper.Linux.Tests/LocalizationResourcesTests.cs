@@ -81,6 +81,76 @@ public sealed partial class LocalizationResourcesTests
         }
     }
 
+    [Theory]
+    [InlineData("en")]
+    [InlineData("de")]
+    [InlineData("es")]
+    [InlineData("ru")]
+    [InlineData("ja")]
+    [InlineData("zh")]
+    public void DictionaryCsvReportsHaveTranslatedReasonsAndCounts(string language)
+    {
+        var english = Load("en");
+        var catalog = Load(language);
+        foreach (var reason in Enum.GetNames<TypeWhisper.Core.Models.DictionaryCsvSkip>())
+            Assert.Contains("{0}", catalog[$"Dictionary.CsvSkip{reason}"]);
+        foreach (var error in Enum.GetNames<TypeWhisper.Core.Models.DictionaryCsvError>())
+            Assert.False(string.IsNullOrWhiteSpace(catalog[$"Dictionary.Csv{error}"]));
+        Assert.Contains("{0}", catalog["Dictionary.CsvInvalidHeader"]);
+        Assert.Contains("{1}", catalog["Dictionary.CsvInvalidHeader"]);
+        Assert.Contains("{0}", catalog["Dictionary.CsvSummary"]);
+        Assert.Contains("{1}", catalog["Dictionary.CsvSummary"]);
+        Assert.Contains("UTF-8", catalog["Dictionary.CsvEncoding"]);
+        Assert.Contains("UTF-16", catalog["Dictionary.CsvEncoding"]);
+        if (language == "en")
+            return;
+
+        foreach (var key in english.Keys.Where(key => key.StartsWith("Dictionary.Csv", StringComparison.Ordinal)))
+            Assert.NotEqual(english[key], catalog[key]);
+    }
+
+    [Theory]
+    [InlineData(CanonicalLanguage)]
+    [MemberData(nameof(NonCanonicalLanguages))]
+    public void AccelerationReady_NamesTheBackendWithoutPredictingCpuUse(string language)
+    {
+        var catalog = Load(language);
+        var cuda = catalog["Dictation.AccelCudaReady"];
+        var vulkan = catalog["Dictation.AccelVulkanReady"];
+        Assert.Contains("CUDA", cuda, StringComparison.Ordinal);
+        Assert.Contains("Vulkan", vulkan, StringComparison.Ordinal);
+        foreach (var text in new[] { cuda, vulkan })
+        {
+            Assert.DoesNotContain("CPU", text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("ЦП", text, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void GermanDashboardAndProfiles_UseUmlautsAndThePluginDisplayName()
+    {
+        var german = Load("de");
+        Assert.Contains("Schreibaktivität", german["Dashboard.StatisticsHint"]);
+        Assert.Contains("zurück", german["Dashboard.Subtitle"]);
+        Assert.Contains("für", german["Profiles.ProcessNamesHint"]);
+        Assert.Contains("Wähle", german["ProfilesContext.SelectProfileFirst"]);
+        Assert.Contains("übernehmen", german["ProfilesContext.UseCurrentApp"]);
+        Assert.Contains("übernehmen", german["ProfilesContext.UseCurrentDomain"]);
+        Assert.Contains("Parakeet-CTC-Wortschatz", german["Dictionary.AcousticBoostingHint"]);
+        Assert.Contains("Parakeet-CTC-Wortschatz", german["Dictionary.AcousticBoostingStatusNoPlugin"]);
+    }
+
+    [Fact]
+    public void GermanProfilePrompts_UseInformalAddress()
+    {
+        foreach (var (key, text) in Load("de"))
+        {
+            if (key.StartsWith("Profiles.Browser", StringComparison.Ordinal)
+                || key is "Profiles.CleanupOverrideHint" or "Profiles.HotkeyMalformed" or "Profiles.HotkeyPromptActionRequired")
+                Assert.DoesNotMatch(@"\b(Sie|Ihnen|Ihr(?:e|en|em|er|es)?)\b", text);
+        }
+    }
+
     [Fact]
     public void CanonicalCatalogLoadsAndIsNonEmpty()
     {
@@ -246,9 +316,16 @@ public sealed partial class LocalizationResourcesTests
     public void Catalogs_HaveSelectedProviderFailureStringsWithRequiredPlaceholder(string language)
     {
         var catalog = Load(language);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.NoProviderConfigure"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.ProviderWarning"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.SelectedProviderDisabled"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.SelectedProviderUnavailable"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.SelectedModelMissing"]);
         var keys = new[]
         {
             "Prompts.ProviderUnavailableFormat",
+            "Prompts.ProviderDisabledFormat",
+            "Prompts.SelectedProviderDisabled",
             "Prompts.SelectedProviderMissing",
             "Prompts.SelectedModelMissing",
             "Prompts.SelectedProviderUnavailable",

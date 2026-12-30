@@ -62,9 +62,11 @@ public sealed class ParakeetCtcSelectionTests
     [InlineData("re sharper", "ReSharper", false)]
     [InlineData("MyKestrel hosts", "Kestrel", false)]
     [InlineData("(C++) hosts", "C++", true)]
+    [InlineData("Kestrel² hosts", "Kestrel", false)]
+    [InlineData("ⅧKestrel", "Kestrel", false)]
     public void ContainsTermRequiresWholeWord(string original, string term, bool expected)
     {
-        Assert.Equal(expected, ParakeetCtcPlugin.WindowAlreadyContainsTerm(original, term));
+        Assert.Equal(expected, ParakeetCtcPlugin.ExactTermStarts(original, term).Any());
     }
 
     [Fact]

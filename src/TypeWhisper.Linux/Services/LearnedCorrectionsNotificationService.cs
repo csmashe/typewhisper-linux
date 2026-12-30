@@ -203,8 +203,13 @@ public sealed class LearnedCorrectionsNotificationService : IDisposable
         uint? shownId = null;
         try
         {
+            // Some daemons (such as mako) offer actions without showing buttons.
+            var loc = Loc.Instance;
+            var body = feedback.ShowUndo
+                ? loc.GetString("Feedback.CorrectionUndoHint", loc["Feedback.Undo"], loc["Nav.Dictionary"])
+                : string.Empty;
             shownId = await _channel
-                .ShowAsync(replacesId, feedback.Text, feedback.ShowUndo)
+                .ShowAsync(replacesId, feedback.Text, body, feedback.ShowUndo)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -335,7 +340,7 @@ public sealed class LearnedCorrectionsNotificationService : IDisposable
         ///     <paramref name="replacesId" /> is 0 a new popup is created; otherwise the
         ///     existing one is updated in place.
         /// </summary>
-        Task<uint> ShowAsync(uint replacesId, string summary, bool withUndoAction);
+        Task<uint> ShowAsync(uint replacesId, string summary, string body, bool withUndoAction);
 
         Task CloseAsync(uint id);
     }
@@ -411,7 +416,7 @@ public sealed class LearnedCorrectionsNotificationService : IDisposable
         public event Action<uint, string>? ActionInvoked;
         public event Action<uint, uint>? Closed;
 
-        public async Task<uint> ShowAsync(uint replacesId, string summary, bool withUndoAction)
+        public async Task<uint> ShowAsync(uint replacesId, string summary, string body, bool withUndoAction)
         {
             var conn = await EnsureConnectedAsync().ConfigureAwait(false);
 
@@ -429,7 +434,7 @@ public sealed class LearnedCorrectionsNotificationService : IDisposable
                 writer.WriteUInt32(replacesId); // replaces_id
                 writer.WriteString(string.Empty); // app_icon: this feedback toast carries no icon
                 writer.WriteString(summary); // summary
-                writer.WriteString(string.Empty); // body
+                writer.WriteString(body);
 
                 // actions: ["undo", <label>] pairs the action key with its display label.
                 var actions = writer.WriteArrayStart(DBusType.String);

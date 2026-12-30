@@ -308,6 +308,65 @@ public sealed class WelcomeWizardViewModelTests
     }
 
     [Fact]
+    public void ExtensionRow_FollowsCatalogLanguageAndFallsBackToManifest()
+    {
+        var language = Loc.Instance.CurrentLanguage;
+        var plugin = new FakeTranscriptionPlugin();
+        var directory = Directory.CreateTempSubdirectory("tw-wizard-");
+        try
+        {
+            var catalog = directory.CreateSubdirectory("Localization");
+            File.WriteAllText(Path.Join(catalog.FullName, "de.json"),
+                """{"Manifest.Name":"Authentifizierte CLIs","Manifest.Description":"Lokale Werkzeuge"}""");
+            var loaded = TestPluginManagerFactory.CreateLoadedPlugin(directory.FullName, plugin.PluginId, plugin);
+            Loc.Instance.CurrentLanguage = "de";
+            using var harness = CreateHarness(plugin, loadedPlugins: [loaded]);
+            var row = Assert.Single(harness.ViewModel.ExtensionPlugins);
+            Assert.Equal("Authentifizierte CLIs", row.Name);
+            Assert.Equal("Lokale Werkzeuge", row.Description);
+
+            Loc.Instance.CurrentLanguage = "en";
+            Assert.Equal(plugin.PluginName, Assert.Single(harness.ViewModel.ExtensionPlugins).Name);
+            Assert.Equal("", Assert.Single(harness.ViewModel.ExtensionPlugins).Description);
+        }
+        finally
+        {
+            Loc.Instance.CurrentLanguage = language;
+            directory.Delete(true);
+        }
+    }
+
+    [Theory]
+    [InlineData(null, "   ")]
+    [InlineData("  ", null)]
+    public void ExtensionRow_BlankCatalogEntriesUseManifest(string? name, string? description)
+    {
+        var plugin = new FakeTranscriptionPlugin();
+        var directory = Directory.CreateTempSubdirectory("tw-blank-manifest-");
+        try
+        {
+            var catalog = directory.CreateSubdirectory("Localization");
+            var entries = new Dictionary<string, string?>
+            {
+                ["Manifest.Name"] = name,
+                ["Manifest.Description"] = description,
+            };
+            File.WriteAllText(Path.Join(catalog.FullName, "en.json"), System.Text.Json.JsonSerializer.Serialize(entries));
+            var loaded = TestPluginManagerFactory.CreateLoadedPlugin(directory.FullName, plugin.PluginId, plugin);
+            loaded = loaded with { Manifest = loaded.Manifest with { Description = "Original description" } };
+            using var harness = CreateHarness(plugin, loadedPlugins: [loaded]);
+
+            var row = Assert.Single(harness.ViewModel.ExtensionPlugins);
+            Assert.Equal(plugin.PluginName, row.Name);
+            Assert.Equal("Original description", row.Description);
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [Fact]
     public void ExtensionRow_UsesNormalizedDescriptorMetadata()
     {
         var plugin = new FakeTranscriptionPlugin();

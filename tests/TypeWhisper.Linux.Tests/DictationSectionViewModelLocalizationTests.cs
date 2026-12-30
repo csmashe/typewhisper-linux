@@ -5,12 +5,97 @@ using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels.Sections;
+using TypeWhisper.PluginSDK.Models;
 using Xunit;
 
 namespace TypeWhisper.Linux.Tests;
 
 public sealed class DictationSectionViewModelLocalizationTests
 {
+    private static readonly string[] s_languages = ["de", "es", "ja", "ru", "zh", "en"];
+
+    [Theory]
+    [InlineData("en")]
+    [InlineData("de")]
+    [InlineData("es")]
+    [InlineData("ja")]
+    [InlineData("ru")]
+    [InlineData("zh")]
+    public void LoadedCpuStatus_TranslatesStandardLabelAndPreservesCustomProviderText(string language)
+    {
+        var previous = Loc.Instance.CurrentLanguage;
+        try
+        {
+            Loc.Instance.CurrentLanguage = language;
+            var status = new TranscriptionAccelerationStatus(
+                TranscriptionAccelerationBackend.Cpu, "Using CPU", "detail", RequiresRestart: true);
+            Assert.Equal(Loc.Instance["Dictation.AccelCpuActive"] + " — detail "
+                + Loc.Instance["Dictation.RestartToApply"], DictationSectionViewModel.FormatAccelerationStatus(status));
+            Assert.Equal("Using CPU", status.DisplayText);
+            var custom = new TranscriptionAccelerationStatus(TranscriptionAccelerationBackend.Cpu, "Provider label");
+            Assert.Equal("Provider label", DictationSectionViewModel.FormatAccelerationStatus(custom));
+        }
+        finally
+        {
+            Loc.Instance.CurrentLanguage = previous;
+        }
+    }
+
+    [Theory]
+    [InlineData("en")]
+    [InlineData("de")]
+    [InlineData("es")]
+    [InlineData("ja")]
+    [InlineData("ru")]
+    [InlineData("zh")]
+    public void BundledAcceleration_GpuLabelsPreserveDeviceNames(string language)
+    {
+        var previous = Loc.Instance.CurrentLanguage;
+        try
+        {
+            Loc.Instance.CurrentLanguage = language;
+            var cuda = new TranscriptionAccelerationStatus(TranscriptionAccelerationBackend.NvidiaCuda, "Using NVIDIA CUDA");
+            var vulkan = new TranscriptionAccelerationStatus(TranscriptionAccelerationBackend.Vulkan, "Using Vulkan", "Device 42");
+            Assert.Equal(Loc.Instance["Dictation.AccelCudaActive"], DictationSectionViewModel.FormatAccelerationStatus(cuda));
+            Assert.Equal(Loc.Instance["Dictation.AccelVulkanActive"] + " — Device 42",
+                DictationSectionViewModel.FormatAccelerationStatus(vulkan));
+            Assert.Equal("Using Vulkan", vulkan.DisplayText);
+            Assert.Equal("Custom Vulkan — Device 42", DictationSectionViewModel.FormatAccelerationStatus(
+                vulkan with { DisplayText = "Custom Vulkan" }));
+        }
+        finally
+        {
+            Loc.Instance.CurrentLanguage = previous;
+        }
+    }
+
+    [Theory]
+    [InlineData("Dictation.AccelGpuFallback",
+        "The engine stopped unexpectedly on the graphics card, so TypeWhisper switched it to the CPU. "
+        + "Change the acceleration setting to try the graphics card again.")]
+    [InlineData("Dictation.AccelQwenCpuOnly", "Qwen3-ASR always runs on the CPU; a graphics card does not make it faster.")]
+    public void BundledAcceleration_OnlyTranslatesExactCpuDetails(string key, string detail)
+    {
+        var previous = Loc.Instance.CurrentLanguage;
+        try
+        {
+            var status = new TranscriptionAccelerationStatus(TranscriptionAccelerationBackend.Cpu, "Using CPU", detail);
+            foreach (var language in s_languages)
+            {
+                Loc.Instance.CurrentLanguage = language;
+                Assert.Equal(Loc.Instance["Dictation.AccelCpuActive"] + " — " + Loc.Instance[key],
+                    DictationSectionViewModel.FormatAccelerationStatus(status));
+                Assert.Equal(detail, status.Detail);
+                var custom = status with { Detail = detail + " (provider note)" };
+                Assert.EndsWith(custom.Detail, DictationSectionViewModel.FormatAccelerationStatus(custom));
+            }
+        }
+        finally
+        {
+            Loc.Instance.CurrentLanguage = previous;
+        }
+    }
+
     [Fact]
     public void LanguageChange_RefreshesEngineAndModelStatusLabels()
     {

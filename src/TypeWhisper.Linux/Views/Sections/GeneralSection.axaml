@@ -293,6 +293,7 @@
                               ColumnSpacing="16">
                             <StackPanel>
                                 <TextBlock Text="{Binding CliStatusText}"
+                                           TextWrapping="Wrap"
                                            FontWeight="SemiBold" />
                                 <TextBlock Text="{Binding CliBundledPathText}"
                                            FontSize="12"
@@ -305,7 +306,7 @@
                                         Spacing="8">
                                 <Button Content="{loc:Str Common.Refresh}"
                                         Command="{Binding RefreshCliStateCommand}" />
-                                <Button Content="{loc:Str Common.Install}"
+                                <Button Content="{Binding CliInstallButtonText}"
                                         Command="{Binding InstallCliCommand}"
                                         IsVisible="{Binding CliBundledAvailable}" />
                             </StackPanel>

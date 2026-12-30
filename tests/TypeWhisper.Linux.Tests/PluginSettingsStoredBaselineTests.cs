@@ -114,7 +114,8 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
         await vm.SaveSettingsCommand.ExecuteAsync(row);
 
         Assert.Equal("false", plugin.Values["streaming"]);
-        Assert.Equal(Loc.Instance["Plugins.SettingsSaveFailed"], row.Status);
+        Assert.StartsWith(
+            Loc.Instance.GetString("Plugins.SettingSaveUnconfirmed", Field(row, "timeout").Label), row.Status);
         Assert.Equal(["false", "secret", "soon"], row.SettingFields.Select(field => field.Value));
         Assert.True(row.HasUnsavedSettings);
 
@@ -138,7 +139,8 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
         Field(row, "streaming").Value = "true";
         Field(row, "timeout").Value = "300";
         Assert.True(row.HasUnsavedSettings);
-        Assert.Equal(Loc.Instance["Plugins.SettingsSaveFailed"], row.Status);
+        Assert.StartsWith(
+            Loc.Instance.GetString("Plugins.SettingSaveUnconfirmed", Field(row, "timeout").Label), row.Status);
     }
 
     [Theory]

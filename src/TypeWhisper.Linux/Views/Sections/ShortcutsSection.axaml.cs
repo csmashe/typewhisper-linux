@@ -2,6 +2,8 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 using System.Diagnostics;
 using TypeWhisper.Linux.Services.Hotkey;
 using TypeWhisper.Linux.ViewModels.Sections;
@@ -49,6 +51,13 @@ public partial class ShortcutsSection : UserControl
         _recorder = new HotkeyChordRecorder();
     }
 
+    // Wait for the command and layout so the message also fits when Apply was at the bottom.
+    private void OnApplyShortcutClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button button && button.FindAncestorOfType<Border>() is { } row)
+            Dispatcher.UIThread.Post(() => row.BringIntoView(), DispatcherPriority.Background);
+    }
+
     private void OnStartHotkeyCaptureClick(object? sender, RoutedEventArgs e)
     {
         if (_wired?.CanStartHotkeyCapture != true) return;
@@ -66,6 +75,8 @@ public partial class ShortcutsSection : UserControl
         if (_wired is not { IsCapturingHotkey: true } vm) return;
         e.Handled = true;
         var result = _recorder.Handle(e.Key, e.KeyModifiers, pressed);
+        if (result is { Unsupported: true } or { NeedsModifier: true } or { Chord: not null })
+            Dispatcher.UIThread.Post(() => MainHotkeyRow.BringIntoView(), DispatcherPriority.Background);
         if (result.Cancelled) CancelCapture();
         else if (result.Unsupported) vm.ReportUnsupportedHotkey();
         else if (result.NeedsModifier) vm.ReportHotkeyNeedsModifier();

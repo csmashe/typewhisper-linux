@@ -1,9 +1,11 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Logging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Linux;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.ViewModels;
 using TypeWhisper.Linux.ViewModels.Sections;
@@ -73,6 +75,71 @@ public sealed class PluginActionConfirmationTests(UiSession ui)
         }, CancellationToken.None);
     }
 
+    [Theory]
+    [InlineData(1200, 780)]
+    [InlineData(960, 640)]
+    public async Task RefusedSave_ShowsOneReasonBesideSaveAndKeepsTheDraft(int width, int height)
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            const string reason = "Script '(unnamed)': name is required.";
+            var plugin = new UiSettingsPlugin { SaveRefusal = reason };
+            Seed(plugin);
+            var main = ui.Services.GetRequiredService<MainWindowViewModel>();
+            var plugins = ui.Services.GetRequiredService<PluginsSectionViewModel>();
+            var window = new MainWindow(main) { Width = width, Height = height };
+            window.Show();
+            try
+            {
+                main.SelectedItem = main.NavItems.Single(item => ReferenceEquals(item.Content, plugins));
+                MainWindowRenderTests.Settle();
+                Assert.Equal(PluginRevealResult.Revealed,
+                    Await(plugins.RevealPluginAsync(plugin.PluginId, Task.CompletedTask, Task.CompletedTask)));
+                var row = Assert.Single(plugins.EnabledGroups.SelectMany(group => group.Plugins));
+                var collection = Assert.Single(row.Collections);
+                collection.AddItemCommand.Execute(null);
+                collection.AddItemCommand.Execute(null);
+                var draft = collection.Items.Last().Fields.Single(field => field.Key == "command");
+                draft.Value = "keep this draft";
+                MainWindowRenderTests.Settle();
+
+                var save = Assert.IsType<Button>(VisibleButton(window, plugins.SaveSettingsCommand));
+                var viewport = save.FindAncestorOfType<ScrollViewer>()!;
+                save.BringIntoView();
+                MainWindowRenderTests.Settle();
+                Assert.True(viewport.Offset.Y > viewport.Viewport.Height);
+                Click(save);
+                WaitUntil(() => !plugins.SaveSettingsCommand.IsRunning);
+
+                var message = Assert.Single(window.GetVisualDescendants().OfType<TextBlock>(),
+                    block => block is { IsEffectivelyVisible: true, Text: reason });
+                var top = message.TranslatePoint(default, viewport)!.Value.Y;
+                var buttonTop = save.TranslatePoint(default, viewport)!.Value.Y;
+                Assert.InRange(top, 0, viewport.Viewport.Height - message.Bounds.Height);
+                Assert.InRange(buttonTop, 0, viewport.Viewport.Height - save.Bounds.Height);
+                Assert.InRange(Math.Abs(buttonTop - top), 0, save.Bounds.Height);
+                Assert.Same(collection, Assert.Single(row.Collections));
+                Assert.Equal("keep this draft", draft.Value);
+                Assert.True(row.HasUnsavedSettings);
+
+                draft.Value = "new draft";
+                MainWindowRenderTests.Settle();
+                Assert.DoesNotContain(window.GetVisualDescendants().OfType<TextBlock>(),
+                    block => block is { IsEffectivelyVisible: true, Text: reason });
+                plugin.SaveRefusal = null;
+                Click(save);
+                WaitUntil(() => !plugins.SaveSettingsCommand.IsRunning);
+                Assert.Equal(Loc.Instance["Plugins.SettingsSaved"], row.Status);
+                Assert.False(row.HasUnsavedSettings);
+            }
+            finally
+            {
+                window.Close();
+                Unseed();
+            }
+        }, CancellationToken.None);
+    }
+
     private static Button? ConfirmButton(Window window, PluginsSectionViewModel plugins) =>
         VisibleButton(window, plugins.ConfirmSettingsActionCommand);
 
@@ -91,24 +158,24 @@ public sealed class PluginActionConfirmationTests(UiSession ui)
         MainWindowRenderTests.Settle();
     }
 
-    private void Seed(ConfirmablePlugin plugin)
+    private void Seed(ITypeWhisperPlugin plugin)
     {
-        var directory = Path.Join(UiEnvironment.Root, "plugins", ConfirmablePlugin.Id);
+        var directory = Path.Join(UiEnvironment.Root, "plugins", plugin.PluginId);
         Directory.CreateDirectory(directory);
         var manifest = new PluginManifest
         {
-            Id = ConfirmablePlugin.Id,
+            Id = plugin.PluginId,
             Name = plugin.PluginName,
             Version = plugin.PluginVersion,
-            AssemblyName = "ui-confirmable.dll",
-            PluginClass = typeof(ConfirmablePlugin).FullName!,
+            AssemblyName = plugin.GetType().Assembly.ManifestModule.Name,
+            PluginClass = plugin.GetType().FullName!,
             NetworkAccess = PluginNetworkAccess.Local,
             Categories = [PluginCategory.Utility],
         };
         PluginManagerTestAccess.SetLoadedPlugins(
             ui.Services.GetRequiredService<PluginManager>(),
             [new LoadedPlugin(manifest, plugin, new PluginAssemblyLoadContext(directory), directory, PluginLoader.ResolveMetadata(manifest))],
-            [ConfirmablePlugin.Id]);
+            [plugin.PluginId]);
         MainWindowRenderTests.Settle();
     }
 

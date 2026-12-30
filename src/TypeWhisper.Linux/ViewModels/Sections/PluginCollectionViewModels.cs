@@ -31,6 +31,8 @@ public partial class PluginCollectionRow : ObservableObject
         {
             Items.Add(CreateItemRow(item));
         }
+
+        Items.CollectionChanged += (_, _) => OwnerRow.CollectionEdited();
     }
 
     public string Key { get; }
@@ -302,20 +304,11 @@ public partial class PluginCollectionItemRow : ObservableObject
         foreach (var field in Fields)
         {
             field.ResetUserModifiedState();
+            field.PropertyChanged += OnFieldChanged;
         }
 
-        if (string.IsNullOrEmpty(itemLabelFieldKey))
-        {
-            return;
-        }
-
-        {
+        if (!string.IsNullOrEmpty(itemLabelFieldKey))
             _labelField = Fields.FirstOrDefault(f => f.Key == itemLabelFieldKey);
-            if (_labelField is not null)
-            {
-                _labelField.PropertyChanged += OnLabelFieldChanged;
-            }
-        }
     }
 
     public ObservableCollection<PluginSettingFieldRow> Fields { get; } = [];
@@ -415,12 +408,14 @@ public partial class PluginCollectionItemRow : ObservableObject
         OnPropertyChanged(nameof(HeaderText));
     }
 
-    private void OnLabelFieldChanged(object? sender, PropertyChangedEventArgs e)
+    private void OnFieldChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(PluginSettingFieldRow.Value))
-        {
+        if (e.PropertyName != nameof(PluginSettingFieldRow.Value))
+            return;
+
+        OwnerCollection?.OwnerRow.CollectionEdited();
+        if (ReferenceEquals(sender, _labelField))
             OnPropertyChanged(nameof(HeaderText));
-        }
     }
 }
 

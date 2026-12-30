@@ -185,6 +185,35 @@ public interface ITranscriptionEngineRole
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    ///     Whether loading <paramref name="modelId" /> with <paramref name="preference" /> (never <c>Auto</c>)
+    ///     would first download GPU files. The host then calls <see cref="DownloadAccelerationFilesAsync" />
+    ///     before the load, so other models keep working and the user sees progress and can cancel. Only
+    ///     inspects files: no download and no driver probe. Default: <c>false</c>.
+    /// </summary>
+    // ReSharper disable UnusedParameter.Global
+    bool NeedsAccelerationDownload(string modelId, TranscriptionAccelerationPreference preference) => false;
+
+    /// <summary>
+    ///     Downloads the GPU files that <see cref="NeedsAccelerationDownload" /> reported missing, reporting
+    ///     progress 0.0–1.0. Throws when the GPU can't be used or the download fails. May run while this
+    ///     engine transcribes with another model.
+    /// </summary>
+    Task DownloadAccelerationFilesAsync(
+        string modelId,
+        TranscriptionAccelerationPreference preference,
+        IProgress<double>? progress,
+        CancellationToken ct
+    ) => Task.CompletedTask;
+
+    /// <summary>
+    ///     Called before each load of a downloadable model. A non-null <paramref name="reason" /> says why
+    ///     <see cref="DownloadAccelerationFilesAsync" /> just failed: the load must use the CPU and report it
+    ///     in <see cref="AccelerationStatus" /> instead of trying the download again. Null clears it.
+    /// </summary>
+    void SetAccelerationDownloadFailure(string? reason) { }
+    // ReSharper restore UnusedParameter.Global
+
     /// <summary>Acceleration preference last requested by the host. Default: Auto.</summary>
     // ReSharper disable once UnusedMember.Global
     TranscriptionAccelerationPreference AccelerationPreference =>

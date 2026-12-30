@@ -632,6 +632,7 @@ public class ModelManagerServiceTests
         Assert.Equal(0, fake.DownloadCallCount);
         Assert.Equal(1, fake.LoadCallCount);
         Assert.Equal(0, fake.SelectModelCallCount);
+        Assert.Equal(1, fake.UnloadCount);
         Assert.Null(sut.ActiveModelId);
         Assert.Equal(ModelStatusType.Ready, sut.GetStatus(fullModelId).Type);
     }
@@ -736,6 +737,242 @@ public class ModelManagerServiceTests
 
         Assert.True(await sut.EnsureModelLoadedAsync(fullModelId));
         Assert.True(sut.IsAutoUnloadArmed);
+    }
+
+    [Fact]
+    public async Task IdleEngines_ManualUnloadReleasesEachLocalOnceAndSkipsUnusedOrCloudEngines()
+    {
+        var first = new FakeTranscriptionPlugin("first", true, null, true);
+        var second = new FakeTranscriptionPlugin("second", true, null, true);
+        var unused = new FakeTranscriptionPlugin("unused", true, null, true);
+        var cloud = new FakeTranscriptionPlugin("cloud", true, null);
+        _settings.SetupGet(s => s.Current).Returns(new AppSettings { ModelAutoUnloadSeconds = 0 });
+        using var sut = new ModelManagerService(CreatePluginManager(first, second, unused, cloud), _settings.Object);
+        sut.CudaRuntimePreflight = () => (false, "test");
+
+        await sut.LoadModelAsync("plugin:first:whisper");
+        await sut.LoadModelAsync("plugin:cloud:whisper");
+        await sut.LoadModelAsync("plugin:second:whisper");
+        await sut.LoadModelAsync("plugin:first:parakeet");
+        Assert.False(sut.IsAutoUnloadArmed);
+        Assert.Equal(0, first.UnloadCount);
+        Assert.Equal(0, second.UnloadCount);
+
+        await sut.UnloadModelAsync();
+        Assert.Equal(1, first.UnloadCount);
+        Assert.Equal(1, second.UnloadCount);
+        Assert.Equal(0, unused.UnloadCount);
+        Assert.Equal(0, cloud.UnloadCount);
+        Assert.Null(sut.ActiveModelId);
+        Assert.Equal(ModelUnloadOutcome.NothingLoaded, (await sut.TryUnloadModelAsync()).Outcome);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IdleEngines_TargetedUnloadOnlyReleasesTheNamedEngine(bool targetActive)
+    {
+        using var sut = CreateServiceForModelSwitch(out var firstId, out var secondId, out var second);
+        var first = Assert.IsType<FakeTranscriptionPlugin>(sut.GetTranscriptionPlugin(firstId));
+        await sut.LoadModelAsync(firstId);
+        await sut.LoadModelAsync(secondId);
+        var result = await sut.TryUnloadModelAsync(targetActive ? second : first);
+
+        Assert.Equal(ModelUnloadOutcome.Unloaded, result.Outcome);
+        Assert.Equal(targetActive ? secondId : firstId, result.ModelId);
+        Assert.Equal(targetActive ? null : secondId, sut.ActiveModelId);
+        Assert.Equal(targetActive ? 0 : 1, first.UnloadCount);
+        Assert.Equal(targetActive ? 1 : 0, second.UnloadCount);
+        Assert.True(sut.IsAutoUnloadArmed);
+        Assert.Equal(ModelUnloadOutcome.Unloaded, (await sut.TryUnloadModelAsync()).Outcome);
+        Assert.Equal(1, first.UnloadCount);
+        Assert.Equal(1, second.UnloadCount);
+    }
+
+    [Fact]
+    public async Task IdleEngines_TeardownFailureIsRetryableAndDoesNotSkipTheOtherEngine()
+    {
+        using var sut = CreateServiceForModelSwitch(out var firstId, out var secondId, out var second);
+        var first = Assert.IsType<FakeTranscriptionPlugin>(sut.GetTranscriptionPlugin(firstId));
+        await sut.LoadModelAsync(firstId);
+        await sut.LoadModelAsync(secondId);
+        first.UnloadGate = new TaskCompletionSource();
+        first.UnloadGate.SetException(new InvalidOperationException("still busy"));
+
+        Assert.Equal(ModelUnloadOutcome.Failed, (await sut.TryUnloadModelAsync()).Outcome);
+        Assert.Null(sut.ActiveModelId);
+        Assert.Equal(1, second.UnloadCount);
+        first.UnloadGate = null;
+        Assert.Equal((ModelUnloadOutcome.Unloaded, firstId), await sut.TryUnloadModelAsync());
+        Assert.Equal(2, first.UnloadCount);
+        Assert.Equal(1, second.UnloadCount);
+    }
+
+    [Fact]
+    public async Task IdleEngines_KeepWarmLeaseProtectsOnlyItsEngine()
+    {
+        using var sut = CreateServiceForModelSwitch(out var firstId, out var secondId, out var second);
+        var first = Assert.IsType<FakeTranscriptionPlugin>(sut.GetTranscriptionPlugin(firstId));
+        _settings.SetupGet(s => s.Current).Returns(new AppSettings { ModelAutoUnloadSeconds = 1 });
+        await sut.LoadModelAsync(firstId);
+        await using (await sut.AcquireTranscriptionAsync(secondId, keepModelWarm: true))
+        {
+            Assert.Equal(ModelUnloadOutcome.Busy, (await sut.TryUnloadModelAsync()).Outcome);
+            Assert.Equal(0, first.UnloadCount);
+        }
+
+        await first.UnloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(secondId, sut.ActiveModelId);
+        Assert.Equal(0, second.UnloadCount);
+    }
+
+    [Fact]
+    public async Task IdleEngines_ReplacingAPluginDoesNotUnloadItsReplacement()
+    {
+        using var sut = CreateServiceForModelSwitch(out var firstId, out var secondId, out var second);
+        var first = Assert.IsType<FakeTranscriptionPlugin>(sut.GetTranscriptionPlugin(firstId));
+        await sut.LoadModelAsync(firstId);
+        await sut.LoadModelAsync(secondId);
+        var replacement = new FakeTranscriptionPlugin(first.PluginId, true, null, true);
+        SetPrivateField(sut.PluginManager, "_transcriptionEngines", new List<ITranscriptionEngineRole> { replacement, second });
+
+        await sut.UnloadModelAsync();
+
+        Assert.Equal(0, replacement.UnloadCount);
+        Assert.Equal(1, second.UnloadCount);
+    }
+
+    [Fact]
+    public async Task IdleEngines_ReactivatedSelectionNeedsItsOwnLoadAndTeardown()
+    {
+        using var sut = CreateServiceWithLoadableModel(out var id, out var original);
+        await sut.LoadModelAsync(id);
+        var replacement = new FakeTranscriptionPlugin(original.PluginId, true, original.SelectedModelId, true);
+        SetPrivateField(sut.PluginManager, "_transcriptionEngines", new List<ITranscriptionEngineRole> { replacement });
+
+        await using (var preview = await sut.TryAcquireTranscriptionAsync(id))
+        {
+            Assert.Null(preview);
+        }
+        Assert.False(sut.ActiveEngineSelectionIsCurrent);
+        Assert.Equal(0, replacement.LoadCallCount);
+        await using (var lease = await sut.AcquireTranscriptionAsync(id))
+        {
+            Assert.Same(replacement, lease.Plugin);
+            Assert.Equal(1, replacement.LoadCallCount);
+        }
+
+        Assert.Equal(ModelUnloadOutcome.Unloaded, (await sut.TryUnloadModelAsync(replacement)).Outcome);
+        Assert.Equal(1, replacement.UnloadCount);
+        Assert.Equal(0, ((FakeTranscriptionPlugin)original).UnloadCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task IdleEngines_CancelledReplacementLoadReleasesOnlyTheNewWorker(bool switchModel)
+    {
+        using var sut = CreateServiceWithLoadableModel(out var id, out var original);
+        await sut.LoadModelAsync(id);
+        var replacement = new FakeTranscriptionPlugin(original.PluginId, true, original.SelectedModelId, true)
+        {
+            LoadObservesCancellation = false,
+            LoadGate = new TaskCompletionSource(),
+        };
+        SetPrivateField(sut.PluginManager, "_transcriptionEngines", new List<ITranscriptionEngineRole> { replacement });
+        using var cancellation = new CancellationTokenSource();
+        var target = switchModel ? ModelManagerService.GetPluginModelId(original.PluginId, "whisper") : id;
+        var load = sut.LoadModelAsync(target, cancellation.Token);
+        await replacement.LoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+        await cancellation.CancelAsync();
+        replacement.LoadGate.SetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => load);
+
+        Assert.Equal(1, replacement.UnloadCount);
+        Assert.Equal(0, ((FakeTranscriptionPlugin)original).UnloadCount);
+        Assert.Null(sut.ActiveModelId);
+        Assert.Equal(ModelUnloadOutcome.NothingLoaded, (await sut.TryUnloadModelAsync()).Outcome);
+    }
+
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(false, 0)]
+    [InlineData(false, 60)]
+    public async Task IdleEngines_RecheckPolicyAfterAwaitingAnUnload(bool dispose, int seconds)
+    {
+        using var sut = CreateServiceForModelSwitch(out var firstId, out var secondId, out var second, modelAutoUnloadSeconds: 1);
+        var first = Assert.IsType<FakeTranscriptionPlugin>(sut.GetTranscriptionPlugin(firstId));
+        first.UnloadGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await sut.LoadModelAsync(firstId);
+        await sut.LoadModelAsync(secondId);
+        // Both deadlines must have passed before the first unload completes.
+        await Task.WhenAll(first.UnloadStarted.Task, Task.Delay(TimeSpan.FromSeconds(1)))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        if (dispose)
+        {
+            // ReSharper disable once DisposeOnUsingVariable -- exercise disposal while the first unload is pending.
+            sut.Dispose();
+        }
+        else
+        {
+            ChangeAutoUnload(seconds);
+        }
+
+        // Queue behind the timer to observe the completed sweep without starting another load.
+        var barrier = sut.EnsureModelLoadedAsync(secondId);
+        first.UnloadGate.SetResult();
+        await barrier.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, second.UnloadCount);
+        Assert.Equal(1, second.LoadCallCount);
+        Assert.Equal(!dispose && seconds > 0, sut.IsAutoUnloadArmed);
+    }
+
+    [Fact]
+    public async Task IdleEngines_CudaCleanupAbortsBeforeRemovingAnyFilesWhenIdleTeardownFails()
+    {
+        using var sut = CreateServiceForModelSwitch(out var firstId, out var secondId, out var second);
+        var first = Assert.IsType<FakeTranscriptionPlugin>(sut.GetTranscriptionPlugin(firstId));
+        first.ProvisionsCudaRuntimeOnDemand = second.ProvisionsCudaRuntimeOnDemand = true;
+        await sut.LoadModelAsync(firstId);
+        await sut.LoadModelAsync(secondId);
+        first.UnloadGate = new TaskCompletionSource();
+        first.UnloadGate.SetException(new InvalidOperationException("still busy"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.ClearCudaRuntimeCacheAsync());
+        Assert.False(first.ClearCudaRuntimeCalled);
+        Assert.False(second.ClearCudaRuntimeCalled);
+        Assert.Equal(1, second.UnloadCount);
+    }
+
+    [Fact]
+    public async Task IdleEngines_DeletingIdleModelForgetsItWithoutDisturbingTheActiveEngine()
+    {
+        using var sut = CreateServiceForModelSwitch(out var firstId, out var secondId, out var second);
+        var first = Assert.IsType<FakeTranscriptionPlugin>(sut.GetTranscriptionPlugin(firstId));
+        await sut.LoadModelAsync(firstId);
+        await sut.LoadModelAsync(secondId);
+        Assert.Equal(ModelDeleteOutcome.Loaded, await sut.TryDeleteModelAsync(firstId, CancellationToken.None));
+        Assert.Equal(0, first.UnloadCount);
+        await sut.DeleteModelAsync(firstId);
+
+        Assert.Equal(1, first.UnloadCount);
+        Assert.Equal(secondId, sut.ActiveModelId);
+        Assert.Equal(0, second.UnloadCount);
+        await sut.UnloadModelAsync();
+        Assert.Equal(1, first.UnloadCount);
+        Assert.Equal(1, second.UnloadCount);
+    }
+
+    [Fact]
+    public async Task IdleEngines_EnablingAutoUnloadReachesAlreadyWarmEngines()
+    {
+        using var sut = CreateServiceForModelSwitch(out var firstId, out var secondId, out var second, modelAutoUnloadSeconds: 0);
+        var first = Assert.IsType<FakeTranscriptionPlugin>(sut.GetTranscriptionPlugin(firstId));
+        await sut.LoadModelAsync(firstId);
+        await sut.LoadModelAsync(secondId);
+        ChangeAutoUnload(1);
+
+        await Task.WhenAll(first.UnloadStarted.Task, second.UnloadStarted.Task).WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [Fact]
@@ -1864,10 +2101,18 @@ public class ModelManagerServiceTests
         return service;
     }
 
+    private void ChangeAutoUnload(int seconds)
+    {
+        var settings = _settings.Object.Current with { ModelAutoUnloadSeconds = seconds };
+        _settings.SetupGet(s => s.Current).Returns(settings);
+        _settings.Raise(s => s.SettingsChanged += null, settings);
+    }
+
     private ModelManagerService CreateServiceForModelSwitch(
         out string oldModelId,
         out string newModelId,
-        out FakeTranscriptionPlugin newPlugin
+        out FakeTranscriptionPlugin newPlugin,
+        int modelAutoUnloadSeconds = 60
     )
     {
         const string oldPluginId = "com.typewhisper.old";
@@ -1879,7 +2124,7 @@ public class ModelManagerServiceTests
             .Returns(new AppSettings
             {
                 SelectedModelId = oldModelId,
-                ModelAutoUnloadSeconds = 60,
+                ModelAutoUnloadSeconds = modelAutoUnloadSeconds,
             });
 
         var oldPlugin = new FakeTranscriptionPlugin(oldPluginId, true, null, true);
@@ -1909,6 +2154,149 @@ public class ModelManagerServiceTests
 
         SetPrivateField(pluginManager, "_transcriptionEngines", transcriptionEngines.ToList());
         return pluginManager;
+    }
+
+    private (ModelManagerService Sut, string GpuModel, string OtherModel) CreateAccelerationDownload(
+        FakeTranscriptionPlugin gpu, string acceleration = AppSettings.LocalModelAccelerationNvidiaCuda)
+    {
+        var other = new FakeTranscriptionPlugin("com.test.other", true, null, true)
+        {
+            SupportedAccelerationBackends = [TranscriptionAccelerationBackend.Cpu],
+        };
+        var gpuModel = ModelManagerService.GetPluginModelId(gpu.PluginId, "whisper");
+        _settings.Setup(s => s.Current).Returns(new AppSettings
+        {
+            SelectedModelId = gpuModel, LocalModelAcceleration = acceleration,
+        });
+        var sut = new ModelManagerService(CreatePluginManager(gpu, other), _settings.Object)
+        {
+            CudaRuntimePreflight = () => (false, "no system CUDA"),
+        };
+        return (sut, gpuModel, ModelManagerService.GetPluginModelId(other.PluginId, "parakeet"));
+    }
+
+    private static FakeTranscriptionPlugin MissingGpuFiles(
+        TranscriptionAccelerationPreference preference = TranscriptionAccelerationPreference.NvidiaCuda,
+        bool gated = false, bool staysMissing = false) =>
+        new("com.test.gpu", true, null, true)
+        {
+            ProvisionsCudaRuntimeOnDemand = true,
+            SupportedAccelerationBackends =
+            [
+                TranscriptionAccelerationBackend.Cpu, TranscriptionAccelerationBackend.NvidiaCuda,
+                TranscriptionAccelerationBackend.Vulkan,
+            ],
+            MissingAcceleration = preference,
+            AccelerationDownloadGate = gated ? new TaskCompletionSource() : null,
+            AccelerationDownloadLeavesFilesMissing = staysMissing,
+        };
+
+    [Theory]
+    [InlineData(AppSettings.LocalModelAccelerationNvidiaCuda, TranscriptionAccelerationPreference.NvidiaCuda)]
+    [InlineData(AppSettings.LocalModelAccelerationVulkan, TranscriptionAccelerationPreference.Vulkan)]
+    public async Task GpuFileDownload_LeavesOtherModelsUsable(string setting, TranscriptionAccelerationPreference preference)
+    {
+        var gpu = MissingGpuFiles(preference, gated: true);
+        var (sut, gpuModel, otherModel) = CreateAccelerationDownload(gpu, setting);
+        using var _ = sut;
+
+        var load = sut.LoadModelAsync(gpuModel);
+        await gpu.AccelerationDownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(sut.IsDownloading(gpuModel));
+        Assert.Equal(ModelStatusType.Downloading, sut.GetStatus(gpuModel).Type);
+        await using (await sut.AcquireTranscriptionAsync(otherModel).WaitAsync(TimeSpan.FromSeconds(10)))
+        {
+            Assert.Equal(otherModel, sut.ActiveModelId);
+        }
+
+        Assert.Equal(0, gpu.LoadCallCount);
+        gpu.AccelerationDownloadGate!.SetResult();
+        await load.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(gpuModel, sut.ActiveModelId);
+        Assert.Equal(ModelStatusType.Ready, sut.GetStatus(gpuModel).Type);
+        Assert.Null(gpu.AccelerationFailureAtLoad);
+    }
+
+    [Fact]
+    public async Task GpuFileDownload_KeepsItsProgressWhenTheModelIsUnloaded()
+    {
+        var gpu = MissingGpuFiles(gated: true);
+        var (sut, gpuModel, _) = CreateAccelerationDownload(gpu, AppSettings.LocalModelAccelerationCpu);
+        using var disposed = sut;
+        await sut.LoadModelAsync(gpuModel);
+        _settings.Setup(s => s.Current).Returns(new AppSettings
+        {
+            SelectedModelId = gpuModel, LocalModelAcceleration = AppSettings.LocalModelAccelerationNvidiaCuda,
+        });
+        var reload = sut.EnsureModelLoadedAsync(gpuModel);
+        await gpu.AccelerationDownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // As the idle timer does.
+        await sut.UnloadModelAsync();
+
+        Assert.Null(sut.ActiveModelId);
+        Assert.Equal(ModelStatusType.Downloading, sut.GetTrackedStatus(gpuModel)?.Type);
+        gpu.AccelerationDownloadGate!.SetResult();
+        Assert.True(await reload.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task GpuFileDownload_CanBeCanceledAndThenLoadsNothing()
+    {
+        var gpu = MissingGpuFiles(gated: true);
+        var (sut, gpuModel, _) = CreateAccelerationDownload(gpu);
+        using var disposed = sut;
+        var load = sut.DownloadAndLoadModelAsync(gpuModel);
+        await gpu.AccelerationDownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(sut.CancelDownload(gpuModel));
+
+        await Assert.ThrowsAsync<ModelDownloadCanceledException>(() => load.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(0, gpu.LoadCallCount);
+        Assert.False(sut.IsDownloading(gpuModel));
+        Assert.Null(sut.GetTrackedStatus(gpuModel));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GpuFileDownload_ThatFailsLoadsOnceWithTheReasonAndIsRetriedByTheNextLoad(bool staysMissing)
+    {
+        var gpu = MissingGpuFiles(staysMissing: staysMissing);
+        gpu.AccelerationDownloadFault = staysMissing ? null : new HttpRequestException("offline");
+        var (sut, gpuModel, _) = CreateAccelerationDownload(gpu);
+        using var disposed = sut;
+
+        Assert.True(await sut.EnsureModelLoadedAsync(gpuModel).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Contains(staysMissing ? "incomplete" : "offline", gpu.AccelerationFailureAtLoad);
+
+        // The loaded model is used as it is, so a dictation doesn't wait for another attempt.
+        await using (await sut.AcquireTranscriptionAsync(gpuModel).WaitAsync(TimeSpan.FromSeconds(10)))
+        {
+            Assert.Equal(1, gpu.AccelerationDownloadCount);
+        }
+
+        gpu.AccelerationDownloadFault = null;
+        await sut.LoadModelAsync(gpuModel).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, gpu.AccelerationDownloadCount);
+        Assert.Equal(staysMissing, gpu.AccelerationFailureAtLoad is not null);
+    }
+
+    [Theory]
+    [InlineData(AppSettings.LocalModelAccelerationCpu)]
+    [InlineData(AppSettings.LocalModelAccelerationAuto)]
+    public async Task GpuFiles_AreNotDownloadedForALoadOnTheCpu(string acceleration)
+    {
+        var gpu = MissingGpuFiles();
+        var (sut, gpuModel, _) = CreateAccelerationDownload(gpu, acceleration);
+        using var disposed = sut;
+
+        await sut.LoadModelAsync(gpuModel);
+
+        Assert.Equal(0, gpu.AccelerationDownloadCount);
+        Assert.Equal(TranscriptionAccelerationPreference.Cpu, gpu.AccelerationPreferenceAtLoad);
     }
 
     private static void SetPrivateField(object target, string fieldName, object value)
@@ -1991,6 +2379,36 @@ public class ModelManagerServiceTests
             [TranscriptionAccelerationBackend.Cpu, TranscriptionAccelerationBackend.NvidiaCuda];
 
         public bool ProvisionsCudaRuntimeOnDemand { get; set; }
+
+        /// <summary>The preference whose GPU files are missing.</summary>
+        public TranscriptionAccelerationPreference? MissingAcceleration { get; set; }
+
+        public bool AccelerationDownloadLeavesFilesMissing { get; init; }
+        public int AccelerationDownloadCount { get; private set; }
+        public TaskCompletionSource AccelerationDownloadStarted { get; } = new();
+        public TaskCompletionSource? AccelerationDownloadGate { get; init; }
+        public Exception? AccelerationDownloadFault { get; set; }
+        public string? AccelerationFailureAtLoad { get; private set; }
+        private string? _accelerationFailure;
+
+        public bool NeedsAccelerationDownload(string modelId, TranscriptionAccelerationPreference preference) =>
+            MissingAcceleration == preference;
+
+        public async Task DownloadAccelerationFilesAsync(
+            string modelId, TranscriptionAccelerationPreference preference, IProgress<double>? progress, CancellationToken ct)
+        {
+            AccelerationDownloadCount++;
+            progress?.Report(0.5);
+            AccelerationDownloadStarted.TrySetResult();
+            if (AccelerationDownloadGate is not null)
+                await AccelerationDownloadGate.Task.WaitAsync(ct);
+            if (AccelerationDownloadFault is not null)
+                throw AccelerationDownloadFault;
+            if (!AccelerationDownloadLeavesFilesMissing)
+                MissingAcceleration = null;
+        }
+
+        public void SetAccelerationDownloadFailure(string? reason) => _accelerationFailure = reason;
 
         /// <summary>Last preference passed to <see cref="SetAccelerationPreference" />.</summary>
         private TranscriptionAccelerationPreference? LastAccelerationPreference { get; set; }
@@ -2095,10 +2513,14 @@ public class ModelManagerServiceTests
             LastLoadedModelId = modelId;
             SelectedModelId = modelId;
             AccelerationPreferenceAtLoad = LastAccelerationPreference;
+            AccelerationFailureAtLoad = _accelerationFailure;
         }
+
+        public int UnloadCount { get; private set; }
 
         public async Task UnloadModelAsync()
         {
+            UnloadCount++;
             UnloadStarted.TrySetResult();
             if (UnloadGate is not null)
             {

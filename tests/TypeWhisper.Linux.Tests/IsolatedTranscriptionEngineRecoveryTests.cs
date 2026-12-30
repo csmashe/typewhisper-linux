@@ -258,6 +258,7 @@ public sealed class IsolatedTranscriptionEngineRecoveryTests
     ) : ITranscriptionWorkerConnection
     {
         public TranscriptionAccelerationPreference Acceleration { get; } = acceleration;
+        public string AssetDirectory => "";
         public int ProcessId => 1;
         public bool IsAlive { get; private set; } = true;
 
@@ -275,7 +276,8 @@ public sealed class IsolatedTranscriptionEngineRecoveryTests
         public Task<TranscriptionWorkerMessage> SendAsync(
             TranscriptionWorkerMessage request,
             ReadOnlyMemory<byte> payload,
-            CancellationToken ct
+            CancellationToken ct,
+            IProgress<double>? progress = null
         )
         {
             try

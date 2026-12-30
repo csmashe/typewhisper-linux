@@ -77,6 +77,9 @@
             <Setter Property="BorderThickness" Value="0" />
             <Setter Property="Padding" Value="0" />
         </Style>
+        <Style Selector="ListBox.profile-list ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+            <Setter Property="Background" Value="Transparent" />
+        </Style>
         <Style Selector="ListBox.profile-list ListBoxItem:selected Border.profile-tile">
             <Setter Property="Background" Value="{DynamicResource TwSurfaceStrongBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource TwBorderAccentSubtleBrush}" />
@@ -111,30 +114,28 @@
                 <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="models:Profile">
                         <Border Classes="profile-tile">
-                            <Grid ColumnDefinitions="4,*,Auto"
+                            <Grid ColumnDefinitions="4,*,Auto" RowDefinitions="Auto,Auto" RowSpacing="4"
                                   ColumnSpacing="10">
-                                <Border Grid.Column="0"
+                                <Border Grid.Column="0" Grid.RowSpan="2"
                                         Background="{DynamicResource TwAccentBrush}"
                                         CornerRadius="2"
                                         Margin="0,2,0,2" />
-                                <StackPanel Grid.Column="1"
-                                            Spacing="4"
-                                            VerticalAlignment="Center">
-                                    <TextBlock Text="{Binding Name}"
-                                               Classes="card-title"
-                                               ToolTip.Tip="{Binding Name}" />
-                                    <TextBlock Classes="card-subtitle">
-                                        <ToolTip.Tip>
-                                            <MultiBinding Converter="{x:Static converters:ProfileSummaryConverter.Instance}">
-                                                <Binding />
-                                                <Binding Path="CurrentLanguage" Source="{x:Static loc:Loc.Instance}" />
-                                            </MultiBinding>
-                                        </ToolTip.Tip>
-                                        <Run Text="{Binding ProcessNames.Count, Converter={x:Static loc:LocFormatConverter.Instance}, ConverterParameter=Profiles.AppRulesCount}" />
-                                        <Run Text=" · " />
-                                        <Run Text="{Binding UrlPatterns.Count, Converter={x:Static loc:LocFormatConverter.Instance}, ConverterParameter=Profiles.UrlRulesCount}" />
-                                    </TextBlock>
-                                </StackPanel>
+                                <TextBlock Grid.Column="1" Text="{Binding Name}"
+                                           VerticalAlignment="Center"
+                                           Classes="card-title"
+                                           ToolTip.Tip="{Binding Name}" />
+                                <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
+                                           Classes="card-subtitle" TextTrimming="None" TextWrapping="Wrap">
+                                    <ToolTip.Tip>
+                                        <MultiBinding Converter="{x:Static converters:ProfileSummaryConverter.Instance}">
+                                            <Binding />
+                                            <Binding Path="CurrentLanguage" Source="{x:Static loc:Loc.Instance}" />
+                                        </MultiBinding>
+                                    </ToolTip.Tip>
+                                    <Run Text="{Binding ProcessNames.Count, Converter={x:Static loc:LocFormatConverter.Instance}, ConverterParameter=Profiles.AppRulesCount}" />
+                                    <Run Text=" · " />
+                                    <Run Text="{Binding UrlPatterns.Count, Converter={x:Static loc:LocFormatConverter.Instance}, ConverterParameter=Profiles.UrlRulesCount}" />
+                                </TextBlock>
                                 <!-- ReSharper disable once Xaml.PossibleNullReferenceException — compiled-binding path is null-safe at runtime; analyzer cannot prove non-null -->
                                 <ToggleSwitch Grid.Column="2"
                                               AutomationProperties.Name="{loc:Str Profiles.Enabled}"
@@ -268,7 +269,7 @@
                                              KeyDown="OnProcessNameKeyDown" />
                                     <Button Grid.Row="1"
                                             Content="{loc:Str Profiles.CaptureCurrent}"
-                                            Command="{Binding CaptureCurrentProcessNameCommand}" />
+                                            Command="{Binding AddCurrentProcessRuleCommand}" />
                                 </Grid>
                                 <TextBlock
                                     Text="{loc:Str Profiles.ProcessNamesHint}"
@@ -278,27 +279,21 @@
                                 <StackPanel>
                                     <TextBlock Text="{loc:Str Profiles.UrlPatterns}"
                                                Classes="field-label" />
-                                    <ItemsControl ItemsSource="{Binding UrlPatternChips}"
+                                    <ItemsControl ItemsSource="{Binding WebsiteRules}"
                                                   Margin="0,0,0,6">
-                                        <ItemsControl.ItemsPanel>
-                                            <ItemsPanelTemplate>
-                                                <WrapPanel />
-                                            </ItemsPanelTemplate>
-                                        </ItemsControl.ItemsPanel>
                                         <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <Border Classes="chip">
-                                                    <StackPanel Orientation="Horizontal"
-                                                                Spacing="6">
-                                                        <TextBlock Text="{Binding}"
+                                            <DataTemplate x:DataType="vm:WebsiteRuleChip">
+                                                <Border Classes="chip" HorizontalAlignment="Left">
+                                                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                                        <TextBlock Text="{Binding Label}" TextWrapping="Wrap"
                                                                    FontSize="11" />
                                                         <!-- ReSharper disable once Xaml.PossibleNullReferenceException — compiled-binding path is null-safe at runtime; analyzer cannot prove non-null -->
-                                                        <Button Content="×"
+                                                        <Button Grid.Column="1" Content="×"
                                                                 Classes="chip-remove"
-                                                                AutomationProperties.Name="{Binding Converter={x:Static loc:LocFormatConverter.Instance}, ConverterParameter=Profiles.RemoveChipName}"
+                                                                AutomationProperties.Name="{Binding Label, Converter={x:Static loc:LocFormatConverter.Instance}, ConverterParameter=Profiles.RemoveChipName}"
                                                                 Command="{Binding $parent[ItemsControl].((vm:ProfilesSectionViewModel)DataContext).RemoveUrlPatternChipCommand}"
-                                                                CommandParameter="{Binding}" />
-                                                    </StackPanel>
+                                                                CommandParameter="{Binding Value}" />
+                                                    </Grid>
                                                 </Border>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
@@ -313,7 +308,7 @@
                                                  KeyDown="OnUrlPatternKeyDown" />
                                         <Button Grid.Row="1"
                                                 Content="{loc:Str Profiles.CaptureCurrent}"
-                                                Command="{Binding CaptureCurrentUrlPatternCommand}" />
+                                                Command="{Binding AddCurrentUrlRuleCommand}" />
                                     </Grid>
                                     <TextBlock Text="{loc:Str Profiles.UrlPatternsHint}"
                                                Classes="page-subtitle" />
@@ -812,6 +807,12 @@
                         Padding="18,16">
                     <StackPanel Spacing="10">
                         <TextBlock Text="{loc:Str Profiles.SaveHint}"
+                                   IsVisible="{Binding SaveValidationMessage, Converter={x:Static StringConverters.IsNullOrEmpty}}"
+                                   Classes="page-subtitle" />
+                        <TextBlock Text="{Binding SaveValidationMessage}"
+                                   IsVisible="{Binding SaveValidationMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                   AutomationProperties.LiveSetting="Assertive"
+                                   Foreground="{DynamicResource TwWarningTextBrush}"
                                    Classes="page-subtitle" />
                         <WrapPanel HorizontalAlignment="Right"
                                    ItemsAlignment="End"
@@ -825,6 +826,7 @@
                                 Padding="12,8" />
                         <Button Content="{loc:Str Common.Save}"
                                 Command="{Binding SaveProfileCommand}"
+                                AutomationProperties.HelpText="{Binding SaveValidationMessage}"
                                 Padding="16,8"
                                 Background="{DynamicResource TwAccentBrush}"
                                 BorderBrush="{DynamicResource TwAccentBrush}"

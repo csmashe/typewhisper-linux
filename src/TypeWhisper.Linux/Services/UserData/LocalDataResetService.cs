@@ -4,6 +4,7 @@ using System.Runtime.Versioning;
 using System.Text.Json;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Linux.Services.Ipc;
 
 namespace TypeWhisper.Linux.Services.UserData;
 
@@ -527,7 +528,7 @@ public sealed partial class LocalDataResetService
 
         private Decision TopLevelDecision(string name, bool isDirectory)
         {
-            if (name is PendingMarkerName or RestoreLockFileName or ManagedArtifactsFolderName)
+            if (name is PendingMarkerName or RestoreLockFileName or GuiInstance.LockFileName or ManagedArtifactsFolderName)
             {
                 return Decision.Keep;
             }

@@ -305,6 +305,11 @@ public partial class AboutSectionViewModel : ObservableObject
             SetBackupStatus("About.BackupCreated", result.FileCount);
             return result;
         }
+        catch
+        {
+            SetBackupStatus("About.BackupFailed");
+            throw;
+        }
         finally
         {
             IsBackupBusy = false;
@@ -325,6 +330,11 @@ public partial class AboutSectionViewModel : ObservableObject
             var result = await Task.Run(() => _settingsBackup.StageRestore(path));
             SetBackupStatus("About.BackupStaged", result.FileCount);
             return result;
+        }
+        catch
+        {
+            SetBackupStatus("About.RestoreFailed");
+            throw;
         }
         finally
         {

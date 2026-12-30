@@ -2,12 +2,12 @@ using System.Text.Json.Serialization;
 
 namespace TypeWhisper.Core.Models;
 
-/// <summary>Selects native output, legacy high-confidence passes, or full local fallback rules.</summary>
+/// <summary>Selects native output, high-confidence commands, or full local fallback rules.</summary>
 public enum SpokenFormattingStrategy
 {
     /// <summary>Preserves engine output without local spoken formatting.</summary>
     NativeOnly,
-    /// <summary>Runs the legacy line-break and question/exclamation passes.</summary>
+    /// <summary>Converts line breaks and question/exclamation marks in English and the resolved language.</summary>
     Automatic,
     /// <summary>Runs local rules for the resolved language, falling back to Automatic when no rules exist.</summary>
     FallbackOnly,

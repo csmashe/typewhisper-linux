@@ -67,25 +67,9 @@ internal sealed partial class ControlSocketOwnership : IDisposable
         SafeFileHandle? handle = OpenLockFile(lockPath);
         try
         {
-            SetOwnerOnlyMode(handle, lockPath);
-            while (flock(handle, LockExclusive | LockNonBlocking) != 0)
+            if (!TryLock(handle, lockPath))
             {
-                var error = Marshal.GetLastPInvokeError();
-                // ReSharper disable once ConvertIfStatementToSwitchStatement -- errno guard chain inside the retry loop; a switch would obscure the continue/return/throw split.
-                if (error == ErrorInterrupted)
-                {
-                    continue;
-                }
-
-                if (error == ErrorTryAgain)
-                {
-                    return false;
-                }
-
-                throw new IOException(
-                    $"Could not acquire control socket ownership lock {lockPath}.",
-                    new Win32Exception(error)
-                );
+                return false;
             }
 
             ownership = new ControlSocketOwnership(socketPath, lockPath, handle);
@@ -211,7 +195,32 @@ internal sealed partial class ControlSocketOwnership : IDisposable
         _lockHandle.Dispose();
     }
 
-    private static SafeFileHandle OpenLockFile(string lockPath)
+    internal static bool TryLock(SafeFileHandle handle, string lockPath)
+    {
+        while (flock(handle, LockExclusive | LockNonBlocking) != 0)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            // ReSharper disable once ConvertIfStatementToSwitchStatement -- errno guard chain inside the retry loop; a switch would obscure the continue/return/throw split.
+            if (error == ErrorInterrupted)
+            {
+                continue;
+            }
+
+            if (error == ErrorTryAgain)
+            {
+                return false;
+            }
+
+            throw new IOException(
+                $"Could not acquire control socket ownership lock {lockPath}.",
+                new Win32Exception(error)
+            );
+        }
+
+        return true;
+    }
+
+    internal static SafeFileHandle OpenLockFile(string lockPath)
     {
         while (true)
         {
@@ -224,7 +233,17 @@ internal sealed partial class ControlSocketOwnership : IDisposable
             {
                 // Native open has no managed sharing policy, so every contender reaches
                 // the explicit nonblocking flock below.
-                return new SafeFileHandle(fd, ownsHandle: true);
+                var handle = new SafeFileHandle(fd, ownsHandle: true);
+                try
+                {
+                    SetOwnerOnlyMode(handle, lockPath);
+                    return handle;
+                }
+                catch
+                {
+                    handle.Dispose();
+                    throw;
+                }
             }
 
             var error = Marshal.GetLastPInvokeError();

@@ -496,6 +496,25 @@ public sealed class PluginSettingsActionsViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task RefreshCatalog_RefusalBelongsToTheDraftTakenBeforeSavingFlatFields()
+    {
+        var plugin = new FakeCatalogPlugin { HoldFlatSave = true };
+        var (vm, row) = await CreateExpandedAsync(plugin);
+        var name = row.Collections.Single().Items.Single().Fields.Single(field => field.Key == "name");
+        name.Value = "";
+        var refresh = vm.RefreshModelCatalogCommand.ExecuteAsync(row);
+        await plugin.SaveStarted.Task.WaitAsync(s_hangGuard);
+        name.Value = "corrected";
+        plugin.SaveRelease.SetResult();
+        await refresh.WaitAsync(s_hangGuard);
+
+        Assert.Equal(0, plugin.RefreshCount);
+        Assert.False(row.IsSaveRefused);
+        Assert.Equal("corrected", name.Value);
+        Assert.True(row.HasUnsavedSettings);
+    }
+
+    [Fact]
     public async Task RefreshCatalog_EditsMadeDuringTheSaveStayUnsaved()
     {
         var plugin = new FakeCatalogPlugin { HoldSave = true };
@@ -743,6 +762,8 @@ public sealed class PluginSettingsActionsViewModelTests : IDisposable
             SaveStarted.TrySetResult();
             if (HoldSave)
                 await SaveRelease.Task.WaitAsync(ct);
+            if (string.IsNullOrEmpty(items.Single().Values["name"]))
+                return new PluginSettingsValidationResult(false, "Name required");
             CollectionKey = items.Single().Values["api-key"] ?? CollectionKey;
             CollectionValue = items.Single().Values["name"] ?? "";
             return new PluginSettingsValidationResult(true, SaveMessage);
