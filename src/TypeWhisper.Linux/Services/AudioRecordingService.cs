@@ -773,6 +773,7 @@ public sealed partial class AudioRecordingService : IDisposable
         }
     }
 
+    /// <summary>Starts the microphone level preview; false when it could not start.</summary>
     /// <param name="deviceTableIsFresh">
     ///     Skips the device-table refresh that follow-default mode does first, when PortAudio has just
     ///     been initialized.

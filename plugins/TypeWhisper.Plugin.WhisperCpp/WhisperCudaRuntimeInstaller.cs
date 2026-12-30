@@ -3,6 +3,7 @@
 // and JSON settings binding; the analyzer cannot see those consumers, so these .Global inspections misfire.
 
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using TypeWhisper.Plugins.Shared.Net;
 
@@ -185,6 +186,30 @@ internal class WhisperCudaRuntimeInstaller
         finally
         {
             _gate.Release();
+        }
+    }
+
+    /// <summary>
+    ///     Loads the libraries Whisper.net will load for this <see cref="LibraryPath" /> and keeps
+    ///     them loaded. Returns why that failed, or null.
+    /// </summary>
+    internal static string? TryLoadLibraries(string libraryPath)
+    {
+        var directory = Path.Join(Path.GetDirectoryName(libraryPath), "runtimes", "cuda", "linux-x64");
+        var loaded = new Stack<IntPtr>();
+        try
+        {
+            foreach (var file in s_coreRuntimeFiles)
+                loaded.Push(NativeLibrary.Load(Path.Join(directory, file)));
+
+            return null;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
+        {
+            while (loaded.TryPop(out var handle))
+                NativeLibrary.Free(handle);
+
+            return ex.Message;
         }
     }
 

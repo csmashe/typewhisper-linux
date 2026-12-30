@@ -85,7 +85,12 @@ public partial class SnippetsSection : UserControl
 
             var imported = viewModel.ImportFromJson(await File.ReadAllTextAsync(path));
             var dialog = new MessageDialogWindow();
-            await dialog.ShowMessageAsync("Import snippets", $"Imported {imported} snippet(s).");
+            await dialog.ShowMessageAsync(
+                Loc.Instance["Dialog.ImportSnippets"],
+                imported == 1
+                    ? Loc.Instance["Snippets.ImportedOne"]
+                    : Loc.Instance.GetString("Snippets.Imported", imported)
+            );
         }
         catch (Exception ex)
         {

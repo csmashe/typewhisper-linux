@@ -41,6 +41,9 @@ public enum InsertionFailureReason
     WtypeXWaylandTarget,
     NonAsciiTypingUnavailable,
     WtypeGtk3PasteTarget,
+    TextTooLongToType,
+    WtypeTargetUnverified,
+    SessionLocked,
 }
 
 public sealed record TextInsertionRequest(
@@ -68,6 +71,14 @@ public sealed record TextInsertionRequest(
 public sealed class TextInsertionService
 {
     private const int PasteAttemptCount = 3;
+
+    // Characters typed between two focus checks, so the most that reach a window the user switches to
+    // is about 0.1 s of xdotool typing (twice that where the check overlaps the typing).
+    private const int TypingPieceLength = 20;
+
+    // How long typing waits for a held modifier: 100 polls are two seconds.
+    private const int MaxModifierPolls = 100;
+    private static readonly TimeSpan s_modifierPollDelay = TimeSpan.FromMilliseconds(20);
     private const string ClipboardNonTextCouldNotRestoreMessage =
         "Clipboard preservation skipped: the previous clipboard offered a non-text format (e.g. an image or file list) that cannot be captured as plain text, so it was replaced and could not be restored.";
     // Both call sites reach here after the dictated text is already on the clipboard, so the
@@ -146,7 +157,7 @@ public sealed class TextInsertionService
         Func<bool>? preserveClipboard = null
     )
         : this(
-            new LinuxTextInsertionPlatform(commands, processRunner),
+            new LinuxTextInsertionPlatform(commands, processRunner, inputAllowed),
             errorLog,
             pasteConfirmation,
             isAnotherSessionRecording,
@@ -189,8 +200,8 @@ public sealed class TextInsertionService
     public InsertionFailureReason LastFailureReason { get; private set; } =
         InsertionFailureReason.None;
 
-    // Whether the last direct-typing attempt aborted mid-sequence after already
-    // delivering part of the text. Both the clipboard-fallback suppression and the
+    // Whether the last direct-typing attempt may have delivered part of the text
+    // before aborting. Both the clipboard-fallback suppression and the
     // orchestrator's completion message key on this fact rather than on
     // LastFailureReason: a structural reason (e.g. ydotool socket unreachable) can be
     // recorded before the partial-delivery abort, so the reason value alone can't tell
@@ -199,57 +210,73 @@ public sealed class TextInsertionService
 
     // true = restored and still eligible; false = the field cannot be restored (callers fall back);
     // null = consent was withdrawn while the restore was in flight (callers proceed as if no field had been locked).
-    private async Task<bool?> RestoreLockedFocusAsync(LockedFocusTarget lockedTarget, string? targetWindowId)
+    private async Task<bool?> RestoreLockedFocusAsync(
+        LockedFocusTarget lockedTarget, string? targetWindowId, bool allowGrab = true)
     {
         if (!_learningConsent())
         {
             return null;
         }
 
-        if (_atSpiClient is null)
-        {
+        if (_atSpiClient?.IsRunning != true)
             return false;
-        }
 
         if (lockedTarget.Element is not { } target)
         {
             return lockedTarget.WindowOnly ? await IsWindowFallbackSafeAsync(lockedTarget, targetWindowId) : false;
         }
 
-        // Consent can be withdrawn at any point while the restore is in flight (a window-focus wait
-        // precedes it, and every AT-SPI call below awaits), so it is re-read before each call that
-        // touches the element; a withdrawal turns the restore into "no field was locked".
-        var focused = await _atSpiClient.IsElementFocusedAsync(target) == true;
-        if (!_learningConsent())
-        {
-            return null;
-        }
-
-        // The field's role and state can change between capture and paste (a password toggle, a
-        // control turning read-only), so eligibility is checked again on the field that is about to
-        // receive text — on the already-focused path and after a grab has settled.
-        if (focused)
-        {
-            return await IsLockableIfConsentedAsync(target);
-        }
-
-        if (_isRecording() || !await _atSpiClient.TryGrabFocusAsync(target))
-        {
+        if (!target.IsValid)
             return false;
-        }
+
+        var focused = await _atSpiClient.IsElementFocusedAsync(target);
+        if (!_learningConsent())
+            return null;
+
+        if (!_atSpiClient.IsRunning || focused is null)
+            return false;
+
+        // A field in a hidden browser tab can still claim focus. Only try to
+        // restore a field that explicitly lost it, never one that disagrees
+        // with a newer event despite reporting itself focused.
+        if (focused.Value)
+            return await IsLockableIfConsentedAsync(target);
+
+        if (!allowGrab || _isRecording() || !await _atSpiClient.TryGrabFocusAsync(target))
+            return false;
 
         await _platform.DelayAsync(s_focusDelay);
         if (!_learningConsent())
-        {
             return null;
-        }
 
-        if (await _atSpiClient.IsElementFocusedAsync(target) != true)
+        if (!IsTrackedFocus(target) || await _atSpiClient.IsElementFocusedAsync(target) != true)
+            return false;
+
+        return _learningConsent() ? await IsLockableIfConsentedAsync(target) : null;
+    }
+
+    private bool IsTrackedFocus(AtSpiElementRef target) =>
+        _atSpiClient?.IsRunning == true && _atSpiClient.CurrentFocusedElement == target;
+
+    // Retries and Enter may follow a long wait. The user may have switched
+    // fields meanwhile, so never grab focus again for these later keystrokes.
+    private async Task<bool> CanContinueInputAsync(LockedFocusTarget? lockedTarget, string? targetWindowId) =>
+        lockedTarget is null || await RestoreLockedFocusAsync(lockedTarget, targetWindowId, allowGrab: false) is not false;
+
+    // The window check comes last because the user can switch windows during the field reads. It can wait too,
+    // so the listener must still be running and the focused field unchanged after it.
+    private async Task<bool> CanSendEnterAsync(
+        LockedFocusTarget? lockedTarget, string? targetWindowId, Func<Task<bool>>? targetStillFocused)
+    {
+        var focused = _atSpiClient?.CurrentFocusedElement;
+        if (!await CanContinueInputAsync(lockedTarget, targetWindowId))
         {
             return false;
         }
 
-        return _learningConsent() ? await IsLockableIfConsentedAsync(target) : null;
+        return await IsStillTargetedAsync(targetStillFocused)
+               && (lockedTarget is null || !_learningConsent()
+                   || (_atSpiClient?.IsRunning == true && _atSpiClient.CurrentFocusedElement == focused));
     }
 
     // No field was found at recording start, so its window stands in for one: a field focused in it
@@ -292,17 +319,22 @@ public sealed class TextInsertionService
     // between the two AT-SPI reads.
     private async Task<bool?> IsLockableIfConsentedAsync(AtSpiElementRef target)
     {
-        if (await _atSpiClient!.IsPasswordFieldAsync(target) != false)
-        {
+        if (!IsTrackedFocus(target))
             return false;
-        }
 
+        // An unsafe or unknown verdict still rules out input if consent was
+        // withdrawn during the call. Never issue a further read after withdrawal.
+        if (await _atSpiClient!.IsPasswordFieldAsync(target) != false)
+            return false;
         if (!_learningConsent())
-        {
             return null;
-        }
+        if (!IsTrackedFocus(target))
+            return false;
 
-        return await _atSpiClient.IsElementEditableAsync(target) == true;
+        if (await _atSpiClient.IsElementEditableAsync(target) != true)
+            return false;
+
+        return _learningConsent() ? IsTrackedFocus(target) : null;
     }
 
     public async Task<InsertionResult> InsertTextAsync(
@@ -362,6 +394,7 @@ public sealed class TextInsertionService
     {
         LastFailureReason = InsertionFailureReason.None;
         LastTypingDeliveredPartialText = false;
+        request = request with { TargetStillFocused = LatchOnceLeft(request.TargetStillFocused) };
 
         var text = request.Text;
         var autoPaste = request.AutoPaste;
@@ -397,6 +430,15 @@ public sealed class TextInsertionService
             autoPaste && targetIsTerminal && ContainsLineBreak(text);
         var pasteShortcut = targetIsTerminal ? "Ctrl+Shift+V" : "Ctrl+V";
 
+        // Decide for the entire insertion before typing even the first line. A forced
+        // typing preference must not turn a long dictation into a paste or an Enter.
+        var tooLongToType = text.Length > _platform.MaxDirectTypingLength;
+        if (tooLongToType && autoPaste && strategy is TextInsertionStrategy.DirectTyping)
+        {
+            LastFailureReason = InsertionFailureReason.TextTooLongToType;
+            return await CopyInsteadOfTypingAsync(text);
+        }
+
         if (autoPaste && !_platform.IsPasteAvailable)
         {
             LastFailureReason = InsertionFailureReason.NoWaylandTypingTool;
@@ -405,6 +447,7 @@ public sealed class TextInsertionService
 
         var shouldTypeDirectly =
             autoPaste
+            && !tooLongToType
             // Shift+Return is still Return in ordinary terminal protocols, so direct-typing
             // multiline text can submit each partial line as a shell command — overriding
             // even an explicit DirectTyping preference.
@@ -431,8 +474,8 @@ public sealed class TextInsertionService
 
         if (shouldTypeDirectly)
         {
-            // ydotool exits 0 after dropping non-ASCII, so such text never goes to it, even under an
-            // explicit DirectTyping preference; Auto pastes instead if the other backends fail.
+            // Both xdotool and ydotool can drop characters and still exit successfully.
+            // Restrict the entire request before any prefix or line break can be typed.
             var unicodeBackendsOnly = !IsAsciiSafe(text);
             var directResult = await TypeTextAsync(
                 text,
@@ -442,37 +485,34 @@ public sealed class TextInsertionService
                 unicodeBackendsOnly,
                 request.TargetStillFocused
             );
+            var copyWithoutPaste = LastFailureReason is InsertionFailureReason.WtypeXWaylandTarget
+                or InsertionFailureReason.WtypeTargetUnverified or InsertionFailureReason.SessionLocked
+                || (strategy is TextInsertionStrategy.DirectTyping
+                    && LastFailureReason is InsertionFailureReason.YdotoolSocketUnreachable);
             if (
-                strategy is TextInsertionStrategy.DirectTyping
-                && unicodeBackendsOnly
+                (copyWithoutPaste || (strategy is TextInsertionStrategy.DirectTyping && unicodeBackendsOnly))
                 && directResult is InsertionResult.Failed
                 && !LastTypingDeliveredPartialText
                 && LastFailureReason
                     is not (InsertionFailureReason.FocusFailed or InsertionFailureReason.LockedFieldUnavailable)
             )
             {
-                // Nothing was typed. The platform's reason varies (None when it only skipped ydotool
-                // for this text), so only this service's focus failures opt out. Copy rather than
-                // paste, since the user chose typing over a paste shortcut.
-                if (_platform.HasAsciiOnlyTypingBackend)
+                // Nothing was typed. Preserve specific diagnostics, including a stale ydotool
+                // socket when wtype was skipped. Copy rather than paste, since the user chose
+                // typing over a paste shortcut.
+                if (!copyWithoutPaste && _platform.HasAsciiOnlyTypingBackend)
                 {
                     LastFailureReason = InsertionFailureReason.NonAsciiTypingUnavailable;
                 }
 
-                LogInsertionFallback("Direct typing fell back to clipboard: no backend typed the non-ASCII text.");
-                if (!_platform.IsClipboardSetAvailable)
-                {
-                    return InsertionResult.MissingClipboardTool;
-                }
-
-                return await _platform.SetClipboardTextAsync(text)
-                    ? InsertionResult.CopiedToClipboard
-                    : InsertionResult.Failed;
+                LogInsertionFallback("Direct typing fell back to clipboard: no suitable typing backend.");
+                return await CopyInsteadOfTypingAsync(text);
             }
 
             if (
                 strategy is TextInsertionStrategy.DirectTyping
                 || directResult is not InsertionResult.Failed
+                || LastFailureReason == InsertionFailureReason.LockedFieldUnavailable
                 // Partial delivery already happened under the failed backend; falling
                 // through would clipboard-paste the complete text again and duplicate
                 // the prefix that's already in the target app. (Keyed on the delivery
@@ -513,7 +553,8 @@ public sealed class TextInsertionService
         var previousClipboard = await _platform.TryGetClipboardTextAsync();
         var previousClipboardHasNonTextFormats =
             await _platform.ClipboardHasNonTextFormatsAsync();
-        var previousRichFormats = autoPaste && previousClipboard is not null && previousClipboardHasNonTextFormats
+        // An X11 owner can offer an image or HTML without any plain-text target.
+        var previousRichFormats = autoPaste && previousClipboardHasNonTextFormats
             ? await _platform.TryCaptureRichClipboardAsync()
             : null;
         if (!await _platform.SetClipboardTextAsync(text))
@@ -579,7 +620,7 @@ public sealed class TextInsertionService
             LogInsertionFallback(
                 "Auto paste fell back to clipboard: the field focused at recording start could not be restored."
             );
-            return requiresSafeTerminalPaste
+            return requiresSafeTerminalPaste && await IsStillTargetedAsync(request.TargetStillFocused)
                 ? await HandleTerminalMultilinePasteFailureAsync(
                     text,
                     previousClipboard,
@@ -614,13 +655,15 @@ public sealed class TextInsertionService
         var watchHandedOff = false;
         try
         {
-            if (!await TrySendPasteAsync(targetIsTerminal, request.TargetStillFocused))
+            if (!await TrySendPasteAsync(
+                    targetIsTerminal, request.TargetStillFocused, request.LockedFocusTarget, targetWindowId))
             {
                 // ReSharper disable once SwitchStatementMissingSomeEnumCasesNoDefault -- a platform's specific reason stays as it is.
                 switch (LastFailureReason)
                 {
+                    // A target the user left keeps the dictation on the clipboard, multiline terminal text included.
                     case InsertionFailureReason.FocusFailed:
-                        LogInsertionFallback($"Auto paste fell back to clipboard: focus left the target before a {pasteShortcut} retry.");
+                        LogInsertionFallback($"Auto paste fell back to clipboard: focus left the target before {pasteShortcut}.");
                         return InsertionResult.CopiedToClipboard;
                     // Prefer the platform's diagnostic (e.g. "compositor unsupported")
                     // over the generic retries-exhausted reason.
@@ -629,9 +672,9 @@ public sealed class TextInsertionService
                         break;
                 }
 
-                LogInsertionFallback(
-                    $"Auto paste fell back to clipboard: {pasteShortcut} could not be sent after retries."
-                );
+                LogInsertionFallback(LastFailureReason == InsertionFailureReason.LockedFieldUnavailable
+                    ? "Auto paste fell back to clipboard: the locked field lost focus before the paste."
+                    : $"Auto paste fell back to clipboard: {pasteShortcut} could not be sent after retries.");
                 return requiresSafeTerminalPaste
                     ? await HandleTerminalMultilinePasteFailureAsync(
                         text,
@@ -653,7 +696,7 @@ public sealed class TextInsertionService
                     $"enter gate: {(deliveryConfirmed.Value ? "confirmed" : "floor")} after {stopwatch?.ElapsedMilliseconds ?? 0} ms"
                 );
 
-                if (!await IsStillTargetedAsync(request.TargetStillFocused))
+                if (!await CanSendEnterAsync(request.LockedFocusTarget, targetWindowId, request.TargetStillFocused))
                 {
                     LogInsertionFallback($"Auto paste sent {pasteShortcut}, but Enter was skipped: focus left the target.");
                 }
@@ -734,7 +777,8 @@ public sealed class TextInsertionService
         Action? throwIfCanceled = null
     )
     {
-        if (IsTerminalApp(targetProcessName) && ContainsLineBreak(text))
+        if (text.Length > _platform.MaxDirectTypingLength
+            || (IsTerminalApp(targetProcessName) && ContainsLineBreak(text)))
         {
             return (false, false);
         }
@@ -859,6 +903,22 @@ public sealed class TextInsertionService
 
         await _platform.SetClipboardTextAsync(previousClipboard!);
         return string.Equals(afterCopy, sentinel, StringComparison.Ordinal) ? "" : afterCopy;
+    }
+
+    // Once the user has left, a later check that can't read the window must not let the insertion go on.
+    private static Func<Task<bool>>? LatchOnceLeft(Func<Task<bool>>? targetStillFocused)
+    {
+        if (targetStillFocused is null)
+        {
+            return null;
+        }
+
+        var left = false;
+        return async () =>
+        {
+            left = left || !await targetStillFocused();
+            return !left;
+        };
     }
 
     private static async Task<bool> IsStillTargetedAsync(Func<Task<bool>>? targetStillFocused)
@@ -1035,7 +1095,7 @@ public sealed class TextInsertionService
         bool? deliveryConfirmed
     )
     {
-        if (previousClipboard is null)
+        if (previousClipboard is null && previousRichFormats is not { Count: > 0 })
         {
             if (previousClipboardHasNonTextFormats && _preserveClipboard())
             {
@@ -1087,7 +1147,7 @@ public sealed class TextInsertionService
 
             if (previousClipboardHasNonTextFormats)
             {
-                if (previousRichFormats is null)
+                if (previousRichFormats is not { Count: > 0 })
                 {
                     LogInsertionFallback(ClipboardRichRestoreSkippedMessage);
                     return;
@@ -1123,7 +1183,10 @@ public sealed class TextInsertionService
 
             try
             {
-                await _platform.SetClipboardTextAsync(previousClipboard);
+                if (previousClipboard is not null)
+                {
+                    await _platform.SetClipboardTextAsync(previousClipboard);
+                }
             }
             catch
             {
@@ -1180,23 +1243,37 @@ public sealed class TextInsertionService
         return confirmed;
     }
 
-    private async Task<bool> TrySendPasteAsync(bool useTerminalShortcut, Func<Task<bool>>? targetStillFocused)
+    private async Task<bool> TrySendPasteAsync(
+        bool useTerminalShortcut,
+        Func<Task<bool>>? targetStillFocused,
+        LockedFocusTarget? lockedTarget,
+        string? targetWindowId)
     {
         for (var attempt = 1; attempt <= PasteAttemptCount; attempt++)
         {
             if (attempt > 1)
             {
                 await _platform.DelayAsync(s_pasteRetryDelay);
-                if (!await IsStillTargetedAsync(targetStillFocused))
-                {
-                    LastFailureReason = InsertionFailureReason.FocusFailed;
-                    return false;
-                }
             }
 
-            if (await _platform.SendPasteAsync(useTerminalShortcut))
+            // Beginning the confirmation watch can also observe a newer focus event.
+            if ((attempt > 1 && !await CanContinueInputAsync(lockedTarget, targetWindowId))
+                || (lockedTarget?.Element is { } field && _learningConsent() && !IsTrackedFocus(field)))
+            {
+                LastFailureReason = InsertionFailureReason.LockedFieldUnavailable;
+                return false;
+            }
+
+            if (await _platform.SendPasteAsync(useTerminalShortcut, () => IsStillTargetedAsync(targetStillFocused)))
             {
                 return true;
+            }
+
+            // Asked again because the new window itself can make the platform skip its backends.
+            if (!await IsStillTargetedAsync(targetStillFocused))
+            {
+                LastFailureReason = InsertionFailureReason.FocusFailed;
+                return false;
             }
 
             // If the platform identified a structural reason on the
@@ -1210,7 +1287,9 @@ public sealed class TextInsertionService
                 or InsertionFailureReason.YdotoolSocketUnreachable
                 or InsertionFailureReason.NoWaylandTypingTool
                 or InsertionFailureReason.WtypeXWaylandTarget
-                or InsertionFailureReason.WtypeGtk3PasteTarget)
+                or InsertionFailureReason.WtypeGtk3PasteTarget
+                or InsertionFailureReason.WtypeTargetUnverified
+                or InsertionFailureReason.SessionLocked)
             )
             {
                 continue;
@@ -1229,6 +1308,16 @@ public sealed class TextInsertionService
         }
 
         return false;
+    }
+
+    private async Task<InsertionResult> CopyInsteadOfTypingAsync(string text)
+    {
+        if (!_platform.IsClipboardSetAvailable)
+            return InsertionResult.MissingClipboardTool;
+
+        return await _platform.SetClipboardTextAsync(text)
+            ? InsertionResult.CopiedToClipboard
+            : InsertionResult.Failed;
     }
 
     private async Task<InsertionResult> TypeTextAsync(
@@ -1253,40 +1342,66 @@ public sealed class TextInsertionService
             LogInsertionFallback(
                 "Auto paste fell back to clipboard: the field focused at recording start could not be restored."
             );
-            if (!_platform.IsClipboardSetAvailable)
-            {
-                return InsertionResult.MissingClipboardTool;
-            }
-
-            return await _platform.SetClipboardTextAsync(text)
-                ? InsertionResult.CopiedToClipboard
-                : InsertionResult.Failed;
+            return await CopyInsteadOfTypingAsync(text);
         }
 
-        if (!await IsStillTargetedAsync(targetStillFocused))
+        Task<bool>? check = null;
+        var checkWhileTyping = false;
+        var typed = 0;
+        while (typed < text.Length)
         {
-            LastFailureReason = InsertionFailureReason.FocusFailed;
-            LogInsertionFallback("Direct typing fell back to clipboard: focus left the target.");
-            if (!_platform.IsClipboardSetAvailable)
+            // A held modifier is a shortcut in progress, such as Alt+Tab. xdotool would release it and press it
+            // again after the piece, breaking the shortcut and leaving the key down if the user let go meanwhile.
+            for (var polls = 0; targetStillFocused is not null && _platform.IsModifierHeld; polls++)
             {
-                return InsertionResult.MissingClipboardTool;
+                if (polls == MaxModifierPolls)
+                {
+                    LogInsertionFallback("Direct typing fell back to clipboard: a modifier key stayed held.");
+                    return await CopyUntypedTextAsync(text, typed);
+                }
+
+                await _platform.DelayAsync(s_modifierPollDelay);
             }
 
-            return await _platform.SetClipboardTextAsync(text)
-                ? InsertionResult.CopiedToClipboard
-                : InsertionResult.Failed;
-        }
-
-        if (!await _platform.TypeTextAsync(text, unicodeBackendsOnly))
-        {
-            if (_platform.LastFailureReason != InsertionFailureReason.None)
+            check ??= IsStillTargetedAsync(targetStillFocused);
+            if (typed == 0)
             {
-                LastFailureReason = _platform.LastFailureReason;
+                // xdotool answers at once. A compositor query can take as long as a piece, so later ones run while it's typed.
+                checkWhileTyping = !check.IsCompleted;
             }
 
-            LastTypingDeliveredPartialText = _platform.LastTypingDeliveredPartialText;
-            LogInsertionFallback("Direct typing failed.");
-            return InsertionResult.Failed;
+            if (!await check)
+            {
+                LastFailureReason = InsertionFailureReason.FocusFailed;
+                LogInsertionFallback("Direct typing fell back to clipboard: focus left the target.");
+                return await CopyUntypedTextAsync(text, typed);
+            }
+
+            var end = targetStillFocused is null ? text.Length : TypingPieceEnd(text, typed);
+            check = checkWhileTyping && end < text.Length ? IsStillTargetedAsync(targetStillFocused) : null;
+            if (!await _platform.TypeTextAsync(text[typed..end], unicodeBackendsOnly))
+            {
+                var delivered = _platform.LastTypingDeliveredPartialText;
+                var focusLeft = (check is not null && !await check) || !await IsStillTargetedAsync(targetStillFocused);
+                if (focusLeft)
+                {
+                    LastFailureReason = InsertionFailureReason.FocusFailed;
+                }
+                else if (_platform.LastFailureReason != InsertionFailureReason.None)
+                {
+                    LastFailureReason = _platform.LastFailureReason;
+                }
+
+                LogInsertionFallback("Direct typing failed.");
+                // A failed piece may already have delivered a prefix of unknown length.
+                // Only copy the suffix when we know exactly where typing stopped.
+                LastTypingDeliveredPartialText = delivered;
+                return !delivered && (typed > 0 || focusLeft)
+                    ? await CopyUntypedTextAsync(text, typed)
+                    : InsertionResult.Failed;
+            }
+
+            typed = end;
         }
 
         if (!autoEnter)
@@ -1294,7 +1409,7 @@ public sealed class TextInsertionService
             return InsertionResult.Typed;
         }
 
-        if (!await IsStillTargetedAsync(targetStillFocused))
+        if (!await CanSendEnterAsync(lockedTarget, targetWindowId, targetStillFocused))
         {
             LogInsertionFallback("Direct typing succeeded, but Enter was skipped: focus left the target.");
         }
@@ -1304,6 +1419,30 @@ public sealed class TextInsertionService
         }
 
         return InsertionResult.Typed;
+    }
+
+    // Only the rest, so that pasting it after the part already typed completes the dictation.
+    private async Task<InsertionResult> CopyUntypedTextAsync(string text, int typed)
+    {
+        LastTypingDeliveredPartialText = typed > 0;
+        if (!_platform.IsClipboardSetAvailable)
+        {
+            return InsertionResult.MissingClipboardTool;
+        }
+
+        return await _platform.SetClipboardTextAsync(text[typed..])
+            ? InsertionResult.CopiedToClipboard
+            : InsertionResult.Failed;
+    }
+
+    // Keeps CRLF (one line break) and surrogate pairs (one character) in one piece.
+    private static int TypingPieceEnd(string text, int start)
+    {
+        var end = Math.Min(start + TypingPieceLength, text.Length);
+        return end < text.Length
+               && ((text[end - 1] == '\r' && text[end] == '\n') || char.IsSurrogatePair(text[end - 1], text[end]))
+            ? end + 1
+            : end;
     }
 
     private async Task<InsertionResult> SendEnterOnlyAsync(
@@ -1481,6 +1620,10 @@ internal interface ITextInsertionPlatform
     bool IsClipboardSetAvailable { get; }
     bool IsPasteAvailable { get; }
     bool IsKdePlasma { get; }
+    int MaxDirectTypingLength => int.MaxValue;
+
+    /// <summary>True while the user holds a modifier key, where the platform can tell.</summary>
+    bool IsModifierHeld => false;
 
     /// <summary>
     ///     True when the platform should default to direct typing for any
@@ -1496,14 +1639,14 @@ internal interface ITextInsertionPlatform
     /// <summary>True when the platform has a typing backend that can type non-ASCII text.</summary>
     bool CanTypeNonAscii => true;
 
-    /// <summary>True when the chain has a backend that unicode-only typing skips (ydotool).</summary>
+    /// <summary>True when the chain has a backend that Unicode-only typing skips.</summary>
     bool HasAsciiOnlyTypingBackend => false;
 
     InsertionFailureReason LastFailureReason { get; }
 
     /// <summary>
-    ///     True when the most recent typing attempt aborted mid-sequence after at least
-    ///     one segment had already reached the target. The caller must then suppress the
+    ///     True when some text may have reached the target before typing failed,
+    ///     even if the first process timed out. The caller must then suppress the
     ///     clipboard fallback — a full re-paste would duplicate the delivered prefix —
     ///     regardless of which failure reason was recorded.
     /// </summary>
@@ -1543,12 +1686,12 @@ internal interface ITextInsertionPlatform
         Task.FromResult<IReadOnlyList<ClipboardFormatData>?>(null);
 
     /// <summary>
-    ///     Owns the clipboard with <paramref name="text" /> plus every captured format. Where the
+    ///     Owns the clipboard with every captured format and any original plain text. Where the
     ///     write needs setup first (Wayland), <paramref name="stillOwnsClipboard" /> is asked again
     ///     right before it (null: unknown); a newer copy is left alone.
     /// </summary>
     Task<RichClipboardRestoreResult> TryRestoreRichClipboardAsync(
-        string text,
+        string? text,
         IReadOnlyList<ClipboardFormatData> formats,
         Func<Task<bool?>> stillOwnsClipboard
     ) =>
@@ -1564,6 +1707,14 @@ internal interface ITextInsertionPlatform
     ///     otherwise Ctrl+V.
     /// </summary>
     Task<bool> SendPasteAsync(bool useTerminalShortcut = false);
+
+    /// <summary>
+    ///     Asks <paramref name="maySend" /> right before the chord, after anything that can take time, and sends
+    ///     nothing when it says no.
+    /// </summary>
+    async Task<bool> SendPasteAsync(bool useTerminalShortcut, Func<Task<bool>> maySend) =>
+        await maySend() && await SendPasteAsync(useTerminalShortcut);
+
     Task<bool> TypeTextAsync(string text);
 
     /// <summary>
@@ -1634,8 +1785,8 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         ["/libxul.so", "/icudtl.dat", "/libQt5Core.so", "/libQt6Core.so"];
 
     private readonly IProcessRunner _ioRunner;
-    private readonly Func<Task<bool>> _focusedWindowIsXWayland;
-    private readonly Func<Task<bool>> _focusedWindowIsGtk3;
+    private readonly Func<bool, Task<InsertionFailureReason>> _wtypeRestriction;
+    private readonly Func<bool>? _inputAllowed;
     private readonly bool _isWayland;
     private readonly Func<Task<bool>> _waylandRichRestoreAvailable;
     private readonly TimeSpan _waylandCaptureBudget = s_clipboardOperationTimeout;
@@ -1656,9 +1807,10 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
     public LinuxTextInsertionPlatform(
         SystemCommandAvailabilityService commands,
-        IProcessRunner? processRunner = null
+        IProcessRunner? processRunner = null,
+        Func<bool>? inputAllowed = null
     )
-        : this(commands.GetSnapshot(), processRunner ?? new ProcessRunner())
+        : this(commands.GetSnapshot(), processRunner ?? new ProcessRunner(), inputAllowed: inputAllowed)
     {
         _commands = commands;
         // Rebuild chain in place whenever the snapshot refreshes (e.g. after ydotool setup).
@@ -1715,8 +1867,13 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         _snapshot = snapshot;
         _processRunner = processRunner;
         _processRunnerWithStderr = processRunnerWithStderr;
-        _focusedWindowIsXWayland = focusedWindowIsXWayland ?? (() => Task.FromResult(false));
-        _focusedWindowIsGtk3 = focusedWindowIsGtk3 ?? (() => Task.FromResult(false));
+        _wtypeRestriction = async paste =>
+        {
+            if (focusedWindowIsXWayland is not null && await focusedWindowIsXWayland())
+                return InsertionFailureReason.WtypeXWaylandTarget;
+            return paste && focusedWindowIsGtk3 is not null && await focusedWindowIsGtk3()
+                ? InsertionFailureReason.WtypeGtk3PasteTarget : InsertionFailureReason.None;
+        };
         _waylandRichRestoreAvailable = WaylandDataControlClipboard.IsAvailableAsync;
         _isWayland = snapshot.SessionType == "Wayland";
         _chain = BuildChain(snapshot);
@@ -1727,15 +1884,17 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         IProcessRunner processRunner,
         Func<Task<bool>>? waylandRichRestoreAvailable = null,
         TimeSpan? waylandCaptureBudget = null,
-        TimeProvider? waylandCaptureClock = null
+        TimeProvider? waylandCaptureClock = null,
+        Func<Task<uint?>>? readXInputFocus = null,
+        Func<bool>? inputAllowed = null
     )
     {
         _ioRunner = processRunner;
+        _inputAllowed = inputAllowed;
         _snapshot = snapshot;
         _processRunner = DefaultProcessRunnerWithEnv;
         _processRunnerWithStderr = DefaultProcessRunnerWithStderr;
-        _focusedWindowIsXWayland = IsHyprlandFocusedWindowXWaylandAsync;
-        _focusedWindowIsGtk3 = IsSwayFocusedWindowGtk3Async;
+        _wtypeRestriction = paste => GetWtypeRestrictionAsync(paste, readXInputFocus ?? XWaylandInputFocus.ReadAsync);
         _waylandRichRestoreAvailable = waylandRichRestoreAvailable ?? WaylandDataControlClipboard.IsAvailableAsync;
         _waylandCaptureBudget = waylandCaptureBudget ?? s_clipboardOperationTimeout;
         _waylandCaptureClock = waylandCaptureClock ?? TimeProvider.System;
@@ -1749,6 +1908,12 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     public bool IsPasteAvailable => _chain.Count > 0;
 
     public bool IsKdePlasma => _snapshot.Compositor == "kde";
+
+    public bool IsModifierHeld => !_isWayland && X11HeldModifiers.AnyHeld();
+
+    // At 8 ms per character, 2,048 characters budget about 16 s of the
+    // injector's 60 s limit. Leave headroom for a busy X server and scheduler.
+    public int MaxDirectTypingLength => _isWayland ? int.MaxValue : 2048;
 
     // On Wayland, unknown targets must be typed (not pasted): Ctrl+V is rejected by
     // terminals (readline quoted-insert), misread by vim normal mode, and treated as
@@ -1767,7 +1932,10 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     public bool CanTypeNonAscii =>
         !_snapshot.CompositorRejectsWtype && _chain.Contains(InputBackend.Wtype);
 
-    public bool HasAsciiOnlyTypingBackend => _chain.Contains(InputBackend.Ydotool);
+    public bool HasAsciiOnlyTypingBackend => _chain.Exists(IsAsciiOnly);
+
+    private static bool IsAsciiOnly(InputBackend backend) =>
+        backend is InputBackend.Xdotool or InputBackend.Ydotool;
 
     public InsertionFailureReason LastFailureReason { get; private set; } = InsertionFailureReason.None;
 
@@ -2017,7 +2185,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
     // The Wayland snapshot already holds the owner's own text encodings, so it is served as captured.
     public async Task<RichClipboardRestoreResult> TryRestoreRichClipboardAsync(
-        string text,
+        string? text,
         IReadOnlyList<ClipboardFormatData> formats,
         Func<Task<bool?>> stillOwnsClipboard
     )
@@ -2027,9 +2195,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
             return await WaylandDataControlClipboard.TrySetAsync(formats, stillOwnsClipboard).ConfigureAwait(false);
         }
 
-        return await RichClipboardWriter.TrySetAsync(text, formats).ConfigureAwait(false)
-            ? RichClipboardRestoreResult.Restored
-            : RichClipboardRestoreResult.Failed;
+        return await RichClipboardWriter.TrySetAsync(text, formats, stillOwnsClipboard).ConfigureAwait(false);
     }
 
     // Captures every listed type wl-paste can read exactly, text encodings included: the Wayland
@@ -2222,11 +2388,16 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                == 0;
     }
 
-    public async Task<bool> SendPasteAsync(bool useTerminalShortcut = false)
+    public Task<bool> SendPasteAsync(bool useTerminalShortcut = false)
+    {
+        return SendPasteAsync(useTerminalShortcut, static () => Task.FromResult(true));
+    }
+
+    public async Task<bool> SendPasteAsync(bool useTerminalShortcut, Func<Task<bool>> maySend)
     {
         // ydotool goes first for the chord: GTK3 native-Wayland windows drop wtype's
         // Ctrl+V (its uploaded keymap misses GTK3's key bindings) while wtype exits 0.
-        return await WalkChainAsync(async backend =>
+        return await WalkChainAsync(async backend => await maySend() && IsSessionInputAllowed() &&
             backend switch
             {
                 InputBackend.Wtype => useTerminalShortcut
@@ -2268,7 +2439,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         // paste path is unaffected (pasted multiline text does not submit).
         return WalkChainAsync(
             backend => TypeWithNewlinesAsync(backend, text, throwIfCanceled),
-            unicodeBackendsOnly ? InputBackend.Ydotool : null
+            unicodeBackendsOnly
         );
     }
 
@@ -2322,7 +2493,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         // in a terminal). Stop the chain instead of risking a silent duplicate.
         bool FailPartway(bool hasDelivered)
         {
-            if (!hasDelivered)
+            if (!hasDelivered && !LastTypingDeliveredPartialText)
             {
                 return false;
             }
@@ -2461,7 +2632,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
     private async Task<bool> WalkChainAsync(
         Func<InputBackend, Task<bool>> attempt,
-        InputBackend? skip = null,
+        bool unicodeBackendsOnly = false,
         bool preferYdotool = false,
         bool isPasteChord = false
     )
@@ -2478,8 +2649,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         }
 
         var anyAttempted = false;
-        var skippedWtypeForXWayland = false;
-        var skippedWtypeForGtk3 = false;
+        var wtypeRestriction = InsertionFailureReason.None;
         var skippedBackendForThisText = false;
         // ReSharper disable once ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator -- body awaits and mutates state; the explicit disabled-backend guard is clearer than a LINQ Where
         foreach (var backend in chain)
@@ -2489,7 +2659,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                 continue;
             }
 
-            if (backend == skip)
+            if (unicodeBackendsOnly && IsAsciiOnly(backend))
             {
                 skippedBackendForThisText = true;
                 continue;
@@ -2497,19 +2667,18 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
             // XWayland ignores wtype's uploaded keymap: typed text arrives as unrelated
             // keys and chords are dropped, yet wtype still exits 0.
-            // ReSharper disable once ConvertIfStatementToSwitchStatement -- independent awaited guards read clearer than a switch
-            if (backend == InputBackend.Wtype && await _focusedWindowIsXWayland())
+            if (backend == InputBackend.Wtype)
             {
-                skippedWtypeForXWayland = true;
-                continue;
+                wtypeRestriction = await _wtypeRestriction(isPasteChord);
+                if (wtypeRestriction != InsertionFailureReason.None)
+                    continue;
             }
 
-            // GTK3 widgets ignore the modifier on wtype's chord, so nothing is pasted, yet
-            // wtype still exits 0. Typing reaches them, so only the paste chord skips wtype.
-            if (backend == InputBackend.Wtype && isPasteChord && await _focusedWindowIsGtk3())
+            // A compositor or X server probe may have waited through a session lock.
+            // Check again for every backend, including ydotool after skipping wtype.
+            if (!IsSessionInputAllowed())
             {
-                skippedWtypeForGtk3 = true;
-                continue;
+                return false;
             }
 
             anyAttempted = true;
@@ -2524,27 +2693,65 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
             }
         }
 
-        // A working backend left out only for this text (ydotool for non-ASCII) is no
-        // setup gap, so neither setup hint applies.
+        // Skipping a working backend for this text does not indicate a setup problem.
         if (!anyAttempted && !skippedBackendForThisText)
         {
-            LastFailureReason = skippedWtypeForXWayland
-                ? InsertionFailureReason.WtypeXWaylandTarget
-                : skippedWtypeForGtk3
-                    ? InsertionFailureReason.WtypeGtk3PasteTarget
-                    : InsertionFailureReason.NoWaylandTypingTool;
+            LastFailureReason = wtypeRestriction == InsertionFailureReason.None
+                ? InsertionFailureReason.NoWaylandTypingTool
+                : wtypeRestriction;
         }
 
         return false;
     }
 
-    private async Task<bool> IsSwayFocusedWindowGtk3Async()
+    private bool IsSessionInputAllowed()
     {
-        if (!_isWayland || _snapshot.Compositor != "sway")
+        if (_inputAllowed?.Invoke() != false)
         {
-            return false;
+            return true;
         }
 
+        LastFailureReason = InsertionFailureReason.SessionLocked;
+        // An unlock before the next backend must not let this input go on.
+        _abortChainAfterAttempt = true;
+        return false;
+    }
+
+    private async Task<InsertionFailureReason> GetWtypeRestrictionAsync(bool paste, Func<Task<uint?>> readXInputFocus)
+    {
+        if (!_isWayland)
+            return InsertionFailureReason.None;
+
+        if (_snapshot.Compositor is not ("labwc" or "sway"))
+            return await IsHyprlandFocusedWindowXWaylandAsync().ConfigureAwait(false)
+                ? InsertionFailureReason.WtypeXWaylandTarget : InsertionFailureReason.None;
+
+        if (_snapshot.Compositor != "sway" || await ReadSwayFocusAsync().ConfigureAwait(false) is not { } focus)
+        {
+            // labwc has no Sway tree. Also use this when swaymsg is unavailable.
+            // None and PointerRoot are not focused X clients. A remembered active
+            // window alone cannot establish which surface has keyboard focus now.
+            return await readXInputFocus().ConfigureAwait(false) switch
+            {
+                0 or 1 => InsertionFailureReason.None,
+                null => InsertionFailureReason.WtypeTargetUnverified,
+                _ => InsertionFailureReason.WtypeXWaylandTarget,
+            };
+        }
+
+        if (focus.XWayland)
+            return InsertionFailureReason.WtypeXWaylandTarget;
+
+        // A native GTK3 widget only drops wtype's paste chord. Use the
+        // same tree snapshot for both checks, including floating windows.
+        if (paste && focus.NativePid is { } pid
+            && await IsGtk3OrUnverifiableTargetAsync(() => File.ReadAllLinesAsync($"/proc/{pid}/maps")).ConfigureAwait(false))
+            return InsertionFailureReason.WtypeGtk3PasteTarget;
+        return InsertionFailureReason.None;
+    }
+
+    private async Task<(bool XWayland, int? NativePid)?> ReadSwayFocusAsync()
+    {
         try
         {
             var result = await _ioRunner.RunAsync(
@@ -2552,21 +2759,14 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                 ["-t", "get_tree", "-r"],
                 timeout: s_focusedWindowProbeTimeout
             ).ConfigureAwait(false);
-            if (!result.Succeeded || string.IsNullOrWhiteSpace(result.StandardOutput))
-            {
-                return false;
-            }
-
-            return FindSwayFocusedNativePid(result.StandardOutput) is { } pid
-                   && await IsGtk3OrUnverifiableTargetAsync(
-                       () => File.ReadAllLinesAsync($"/proc/{pid}/maps")
-                   ).ConfigureAwait(false);
+            return result.Succeeded && !string.IsNullOrWhiteSpace(result.StandardOutput)
+                ? FindSwayFocus(result.StandardOutput) : null;
         }
         catch (Exception ex)
             when (ex is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException)
         {
-            Trace.WriteLine($"[TextInsertionService] sway focused-window probe failed: {ex.Message}");
-            return false;
+            Trace.WriteLine($"[TextInsertionService] sway focused-window probe failed: {ex.GetType().Name}");
+            return null;
         }
     }
 
@@ -2585,12 +2785,12 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         }
     }
 
-    internal static int? FindSwayFocusedNativePid(string treeJson)
+    internal static (bool XWayland, int? NativePid)? FindSwayFocus(string treeJson)
     {
         using var doc = JsonDocument.Parse(treeJson);
         return FindFocused(doc.RootElement);
 
-        static int? FindFocused(JsonElement node)
+        static (bool XWayland, int? NativePid)? FindFocused(JsonElement node)
         {
             if (node.ValueKind != JsonValueKind.Object)
             {
@@ -2599,14 +2799,15 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
             if (node.TryGetProperty("focused", out var focused) && focused.ValueKind == JsonValueKind.True)
             {
-                return node.TryGetProperty("shell", out var shell)
-                       && shell.ValueKind == JsonValueKind.String
-                       && shell.GetString() == "xdg_shell"
-                       && node.TryGetProperty("pid", out var pid)
-                       && pid.TryGetInt32(out var value)
-                       && value > 0
-                    ? value
-                    : null;
+                if (!node.TryGetProperty("shell", out var shell) || shell.ValueKind != JsonValueKind.String)
+                    return null;
+                if (shell.ValueEquals("xwayland"))
+                    return (true, null);
+                if (shell.ValueEquals("xdg_shell"))
+                    return (false, node.TryGetProperty("pid", out var pid)
+                        && pid.ValueKind == JsonValueKind.Number && pid.TryGetInt32(out var value)
+                        && value > 0 ? value : null);
+                return null;
             }
 
             foreach (var children in (string[])["nodes", "floating_nodes"])
@@ -2717,8 +2918,7 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
             // xdotool is never added on Wayland: XTEST reaches only XWayland
             // surfaces and can exit 0 even when the native-Wayland target received
-            // nothing — and only Hyprland (see IsHyprlandFocusedWindowXWaylandAsync)
-            // tells us whether the focused surface is XWayland.
+            // nothing. The XWayland probe only excludes unsuitable wtype calls.
         }
         else if (snapshot.HasXdotool)
         {
@@ -2888,6 +3088,12 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
             ).ConfigureAwait(false);
             if (result.TimedOut)
             {
+                // Killing xdotool mid-run can leave an unknown prefix in the target,
+                // even on the first segment. Never retry that text via a paste.
+                if (result.Started && fileName == "xdotool"
+                    && args is ["type", ..] or ["key", "--clearmodifiers", "shift+Return"])
+                    LastTypingDeliveredPartialText = true;
+
                 Trace.WriteLine(
                     $"[TextInsertionService] {fileName} timed out after {s_injectorProcessTimeout.TotalSeconds:0} seconds and was killed."
                 );

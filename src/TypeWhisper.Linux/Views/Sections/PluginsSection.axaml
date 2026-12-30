@@ -149,6 +149,8 @@
                                                       Margin="0,0,2,0"
                                                       VerticalAlignment="Center"
                                                       IsChecked="{Binding IsEnabled, Mode=OneWay}"
+                                                      IsEnabled="{Binding !IsToggling}"
+                                                      AutomationProperties.HelpText="{Binding ToggleMessage}"
                                                       AutomationProperties.Name="{Binding Name, Converter={x:Static loc:LocFormatConverter.Instance}, ConverterParameter=Plugins.EnabledToggleName}"
                                                       Command="{Binding Owner.ToggleEnabledCommand}"
                                                       CommandParameter="{Binding}" />
@@ -161,6 +163,7 @@
                                                 VerticalAlignment="Center"
                                                 Background="Transparent"
                                                 BorderThickness="0"
+                                                IsEnabled="{Binding !IsToggling}"
                                                 Command="{Binding Owner.ToggleExpandedCommand}"
                                                 CommandParameter="{Binding}"
                                                 AutomationProperties.Name="{Binding ExpanderAccessibleName}"
@@ -173,7 +176,17 @@
                                         </Button>
                                     </Grid>
 
+                                    <StackPanel Spacing="5"
+                                                IsVisible="{Binding ToggleMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                                        <ProgressBar Height="3" IsIndeterminate="{Binding IsToggling}"
+                                                     IsVisible="{Binding IsToggling}" />
+                                        <TextBlock Text="{Binding ToggleMessage}" TextWrapping="Wrap"
+                                                   AutomationProperties.LiveSetting="Assertive"
+                                                   Foreground="{DynamicResource TwTextPrimaryBrush}" />
+                                    </StackPanel>
+
                                     <Border IsVisible="{Binding IsExpanded}"
+                                            IsEnabled="{Binding !IsToggling}"
                                             Background="{DynamicResource TwSurfaceSunkenBrush}"
                                             BorderBrush="{DynamicResource TwBorderSubtleBrush}"
                                             BorderThickness="1"
@@ -443,27 +456,35 @@
                                                         CommandParameter="{Binding}" />
                                             </Grid>
 
-                                            <StackPanel Orientation="Horizontal"
-                                                        HorizontalAlignment="Right"
-                                                        Spacing="8"
-                                                        Margin="0,0,0,14">
+                                            <Grid ColumnDefinitions="*,Auto,Auto,Auto"
+                                                  ColumnSpacing="8"
+                                                  Margin="0,0,0,14">
+                                                <TextBlock Text="{Binding Status}"
+                                                           IsVisible="{Binding IsSaveRefused}"
+                                                           TextWrapping="Wrap"
+                                                           VerticalAlignment="Center"
+                                                           Foreground="{DynamicResource TwWarningTextBrush}"
+                                                           AutomationProperties.LiveSetting="Polite" />
                                                 <!-- ReSharper disable once Xaml.PossibleNullReferenceException (compiled-binding path is null-safe at runtime; analyzer cannot prove non-null) -->
-                                                <Button Content="{loc:Str Common.Refresh}"
+                                                <Button Grid.Column="1"
+                                                        Content="{loc:Str Common.Refresh}"
                                                         Command="{Binding Owner.RefreshModelCatalogCommand}"
                                                         CommandParameter="{Binding}"
                                                         IsEnabled="{Binding CanRefreshModels}"
                                                         IsVisible="{Binding HasModelCatalogProvider}" />
                                                 <!-- ReSharper disable once Xaml.PossibleNullReferenceException (compiled-binding path is null-safe at runtime; analyzer cannot prove non-null) -->
-                                                <Button Content="{loc:Str Common.Save}"
+                                                <Button Grid.Column="2"
+                                                        Content="{loc:Str Common.Save}"
                                                         Command="{Binding Owner.SaveSettingsCommand}"
                                                         CommandParameter="{Binding}"
                                                         IsEnabled="{Binding CanSave}" />
                                                 <!-- ReSharper disable once Xaml.PossibleNullReferenceException (compiled-binding path is null-safe at runtime; analyzer cannot prove non-null) -->
-                                                <Button Content="{loc:Str Plugins.Validate}"
+                                                <Button Grid.Column="3"
+                                                        Content="{loc:Str Plugins.Validate}"
                                                         Command="{Binding Owner.ValidateSettingsCommand}"
                                                         CommandParameter="{Binding}"
                                                         IsEnabled="{Binding CanValidate}" />
-                                            </StackPanel>
+                                            </Grid>
                                         </StackPanel>
                                     </Border>
                                 </StackPanel>
@@ -537,6 +558,7 @@
         </Style>
     </UserControl.Styles>
 
+    <Grid RowDefinitions="*,Auto">
     <ScrollViewer VerticalScrollBarVisibility="Auto"
                   HorizontalScrollBarVisibility="Disabled">
         <StackPanel Margin="28"
@@ -642,4 +664,15 @@
             </Border>
         </StackPanel>
     </ScrollViewer>
+
+    <Border Grid.Row="1" Margin="28,8,28,16" MaxWidth="980" Padding="14,10"
+            Background="{DynamicResource TwWarningSubtleBrush}" CornerRadius="12"
+            IsVisible="{Binding ToggleSaveWarning, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+        <ScrollViewer MaxHeight="140" HorizontalScrollBarVisibility="Disabled">
+            <TextBlock Text="{Binding ToggleSaveWarning}" TextWrapping="Wrap"
+                       AutomationProperties.LiveSetting="Assertive"
+                       Foreground="{DynamicResource TwWarningTextBrush}" />
+        </ScrollViewer>
+    </Border>
+    </Grid>
 </UserControl>

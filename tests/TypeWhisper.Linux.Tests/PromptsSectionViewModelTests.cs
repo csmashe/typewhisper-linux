@@ -5,6 +5,8 @@ using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
+using TypeWhisper.Linux.Services.Plugins;
+using TypeWhisper.Tests;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
@@ -637,9 +639,180 @@ public sealed class PromptsSectionViewModelTests : IDisposable
     }
 
     [Theory]
+    [InlineData("com.typewhisper.openai-compatible", "OpenAI Compatible")]
+    [InlineData("openai-compatible-bbbb", "Second server")]
+    public async Task SwitchedOffProvider_NamesTheExtensionWithoutCallingIt(string roleId, string name)
+    {
+        const string owner = "com.typewhisper.openai-compatible";
+        var saved = $"plugin:{roleId}:mistral:small";
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings
+        {
+            DefaultLlmProvider = saved,
+            SpokenCommandLlmProvider = saved,
+            PluginEnabledState = new Dictionary<string, bool> { [owner] = false },
+        });
+        var plugin = new Mock<ILlmProviderPlugin>(MockBehavior.Strict);
+        plugin.As<IAdditionalLlmProvidersProvider>();
+        plugin.SetupGet(p => p.PluginName).Returns("OpenAI Compatible");
+        plugin.SetupGet(p => p.PluginVersion).Returns("1.0.0");
+        plugin.Setup(p => p.Dispose());
+        var loaded = TestPluginManagerFactory.CreateLoadedPlugin(_tempDir, owner, plugin.Object,
+            categories: [PluginCategory.Llm]);
+        plugin.Invocations.Clear();
+        var directory = Directory.CreateDirectory(Path.Join(_tempDir, owner));
+        var file = Path.Join(directory.FullName, "settings.json");
+        const string data = """
+            {"secret:apiKey":"never display","additionalProfiles":[null,{"Id":"openai-compatible-aaaa","Name":"Other"},
+              {"Id":"openai-compatible-bbbb","Name":" Second server ","BaseUrl":"https://private.example"}]}
+            """;
+        await File.WriteAllTextAsync(file, data);
+        await using var bus = new PluginEventBus();
+        using var manager = new PluginManager(new PluginLoader(_tempDir), bus, Mock.Of<IActiveWindowService>(),
+            _profiles, settings.Object, []);
+        PluginManagerTestAccess.SetLoadedPlugins(manager, [loaded], []);
+        var prompts = new PromptActionService(Path.Join(_tempDir, "prompt-actions.json"));
+        var action = new PromptAction { Id = "test", Name = "Test", SystemPrompt = "x", ProviderOverride = saved };
+        prompts.AddAction(action);
+        var vm = new PromptsSectionViewModel(prompts, _profiles, _hotkeys, manager, settings.Object)
+        {
+            SelectedAction = action,
+        };
+
+        foreach (var option in new[] { vm.SelectedEditProvider, vm.SelectedDefaultLlmProvider, vm.SelectedSpokenCommandProvider })
+        {
+            Assert.NotNull(option);
+            Assert.True(option.IsUnavailable);
+            Assert.Equal(saved, option.Value);
+            Assert.Equal($"{name} / mistral:small (switched off)", option.Label);
+        }
+
+        var processing = new PromptProcessingService(manager, settings.Object, new MemoryService(manager));
+        var expected = Loc.Instance.GetString("Prompts.SelectedProviderDisabled", "OpenAI Compatible");
+        Assert.Equal(expected, processing.TryDescribeSelectedProviderProblem());
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() => processing.ProcessAsync(action, "private"));
+        Assert.Equal(expected, error.Message);
+        Assert.False(error.IsTransient);
+        Assert.Equal(Loc.Instance.GetString("Prompts.SelectedProviderMissing", "openai-compatible-gone · model"),
+            processing.TryDescribeSelectedProviderProblem("plugin:openai-compatible-gone:model"));
+        Assert.Equal(data, await File.ReadAllTextAsync(file));
+
+        // Enabled in preferences but absent from the active index (e.g. startup failed).
+        settings.Object.Update(current => current with
+        {
+            PluginEnabledState = new Dictionary<string, bool> { [owner] = true },
+        });
+        Assert.Equal(Loc.Instance.GetString("Prompts.SelectedProviderUnavailable", name),
+            processing.TryDescribeSelectedProviderProblem(saved));
+
+        const string damaged = """{"additionalProfiles":[{"Id":"private"}""";
+        await File.WriteAllTextAsync(file, damaged);
+        Assert.Equal(Loc.Instance.GetString("Prompts.SelectedProviderMissing", "openai-compatible-bbbb · model"),
+            processing.TryDescribeSelectedProviderProblem("plugin:openai-compatible-bbbb:model"));
+        Assert.Equal(damaged, await File.ReadAllTextAsync(file));
+        Assert.Empty(plugin.Invocations);
+    }
+
+    [Theory]
+    [InlineData("activating")]
+    [InlineData("activated")]
+    [InlineData("disabled")]
+    public async Task ProviderTransitions_ReflectCurrentStateBeforeSettingsCatchUp(string phase)
+    {
+        const string id = "test.provider";
+        const string saved = "plugin:test.provider:model";
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings
+        {
+            DefaultLlmProvider = saved,
+            PluginEnabledState = new Dictionary<string, bool> { [id] = false },
+        });
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var plugin = new FakeLlmProviderPlugin(id, "Sample", "model") { Activation = gate.Task };
+        var loaded = TestPluginManagerFactory.CreateLoadedPlugin(_tempDir, id, plugin);
+        await using var bus = new PluginEventBus();
+        using var manager = new PluginManager(new PluginLoader(_tempDir), bus, Mock.Of<IActiveWindowService>(),
+            _profiles, settings.Object, []);
+        PluginManagerTestAccess.SetLoadedPlugins(manager, [loaded], []);
+        var processing = new PromptProcessingService(manager, settings.Object, new MemoryService(manager));
+        var unavailable = Loc.Instance.GetString("Prompts.SelectedProviderUnavailable", "Sample");
+        if (phase == "activated")
+        {
+            // The startup pass publishes the index only after all plugins have activated.
+            PluginManagerTestAccess.SetLoadedPlugins(manager, [loaded], [id]);
+            Assert.Equal(unavailable, processing.TryDescribeSelectedProviderProblem());
+            return;
+        }
+
+        var enabling = manager.EnablePluginAsync(id);
+        var duringActivation = processing.TryDescribeSelectedProviderProblem();
+        gate.SetResult();
+        await enabling.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(processing.TryDescribeSelectedProviderProblem());
+        if (phase == "activating")
+        {
+            Assert.Equal(unavailable, duringActivation);
+            return;
+        }
+
+        string? duringNotification = null;
+        manager.PluginStateChanged += (_, _) => duringNotification = processing.TryDescribeSelectedProviderProblem();
+        await manager.DisablePluginAsync(id);
+        var disabled = Loc.Instance.GetString("Prompts.SelectedProviderDisabled", "Sample");
+        Assert.Equal(disabled, duringNotification);
+        Assert.Equal(disabled, processing.TryDescribeSelectedProviderProblem());
+    }
+
+    [Theory]
+    [InlineData("com.typewhisper.github-copilot", "github-copilot", "Extension")]
+    [InlineData("com.typewhisper.github-copilot", "github-copilot-profile-second", "Extension · Second account")]
+    [InlineData("com.typewhisper.authenticated-cli", "authenticated-cli-codex", "Codex CLI")]
+    [InlineData("com.typewhisper.authenticated-cli", "authenticated-cli-profile-work", "Work")]
+    public void DisabledAdditionalRole_UsesTheOwningExtension(string owner, string role, string expected)
+    {
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings
+        {
+            DefaultLlmProvider = $"plugin:{role}:model",
+        });
+        var plugin = new Mock<ITypeWhisperPlugin>();
+        plugin.As<IAdditionalLlmProvidersProvider>();
+        plugin.SetupGet(p => p.PluginName).Returns("Extension");
+        plugin.SetupGet(p => p.PluginVersion).Returns("1.0.0");
+        var loaded = TestPluginManagerFactory.CreateLoadedPlugin(_tempDir, owner, plugin.Object, categories: [PluginCategory.Llm]);
+        var directory = Directory.CreateDirectory(Path.Join(_tempDir, owner));
+        File.WriteAllText(Path.Join(directory.FullName, "settings.json"), """
+            {"configuration.v1":{"Profiles":[
+               {"Id":"second","Name":"Second account","Account":{"Host":"https://github.com","Login":"test"}},
+               {"Id":"bad_id","Name":"Invalid","Account":{"Host":"https://github.com","Login":"test"}},
+               {"Id":"empty","Name":"No account"}]},
+             "cliProfiles.v1":[
+               {"Id":"work","Name":"Work","Provider":"codex","Environment":{"CODEX_HOME":"/tmp/example"}},
+               {"Id":"bad_id","Name":"Invalid","Provider":"codex"},
+               {"Id":"empty","Name":"No provider"}]}
+            """);
+        using var bus = new PluginEventBus();
+        using var manager = new PluginManager(new PluginLoader(_tempDir), bus, Mock.Of<IActiveWindowService>(),
+            _profiles, settings.Object, []);
+        PluginManagerTestAccess.SetLoadedPlugins(manager, [loaded], []);
+        var processing = new PromptProcessingService(manager, settings.Object, new MemoryService(manager));
+        Assert.Equal(Loc.Instance.GetString("Prompts.SelectedProviderDisabled", "Extension"),
+            processing.TryDescribeSelectedProviderProblem());
+
+        var prompts = new PromptActionService(Path.Join(_tempDir, "prompt-actions.json"));
+        var vm = new PromptsSectionViewModel(prompts, _profiles, _hotkeys, manager, settings.Object);
+        Assert.Equal($"{expected} / model (switched off)", vm.SelectedDefaultLlmProvider?.Label);
+        var prefix = owner == "com.typewhisper.github-copilot" ? "github-copilot-profile-" : "authenticated-cli-profile-";
+        foreach (var missing in new[] { owner, prefix + "bad_id", prefix + "empty", prefix + "deleted" })
+        {
+            Assert.Equal(Loc.Instance.GetString("Prompts.SelectedProviderMissing", $"{missing} · model"),
+                processing.TryDescribeSelectedProviderProblem($"plugin:{missing}:model"));
+        }
+        vm.EditProviderOverride = $"plugin:{role}:";
+        Assert.Equal($"{role} ·  (unavailable)", vm.SelectedEditProvider?.Label);
+    }
+
+    [Theory]
     [InlineData("alias", "Cerebras / alias", true)]
     [InlineData("retired", "Cerebras / retired (not in the model list, GPT-OSS 120B is used)", true)]
-    [InlineData("retired", "com.typewhisper.cerebras · retired (unavailable)", false)]
+    [InlineData("retired", "Cerebras / retired (unavailable)", false)]
     public void DefaultProvider_MissingFromTheList_NamesTheModelInUse(string saved, string label, bool available)
     {
         var provider = new FakeLlmProviderPlugin(
@@ -1064,10 +1237,8 @@ public sealed class PromptsSectionViewModelTests : IDisposable
         public Func<string, string?>? Substitute { get; init; }
         public string? ModelForUnlistedSelection(string modelId) => Substitute?.Invoke(modelId);
 
-        public Task ActivateAsync(IPluginHostServices host)
-        {
-            return Task.CompletedTask;
-        }
+        public Task Activation { get; init; } = Task.CompletedTask;
+        public Task ActivateAsync(IPluginHostServices host) => Activation;
 
         public Task DeactivateAsync()
         {

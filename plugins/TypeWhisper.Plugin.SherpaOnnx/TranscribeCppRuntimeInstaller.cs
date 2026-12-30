@@ -56,7 +56,7 @@ internal class TranscribeCppRuntimeInstaller
     public string RuntimeDirectory => Path.Join(_runtimeRoot, "native");
 
     // A cache whose contract.json no longer validates is reinstalled, or every load would fall back to CPU.
-    private bool IsInstalled
+    public bool IsInstalled
     {
         get
         {

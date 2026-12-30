@@ -1,6 +1,7 @@
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Core.Services.SpokenFormatting;
 
 namespace TypeWhisper.Core.Tests.Services;
 
@@ -8,6 +9,46 @@ namespace TypeWhisper.Core.Tests.Services;
 public class PostProcessingPipelineTests
 {
     private readonly PostProcessingPipeline _sut = new();
+
+    [Fact]
+    public async Task AutomaticFormatting_KeepsBothStagesAndTheirPriorities()
+    {
+        var formatter = new SpokenFormattingService(new SpokenFormattingRulesLoader());
+        string? afterBreaks = null;
+        const string input = "A neue Zeile B Fragezeichen. C newline D exclamation point!";
+        var result = await _sut.ProcessAsync(input, new PipelineOptions
+        {
+            NormalizeSpokenLineBreaks = true,
+            NormalizeSpokenPunctuation = true,
+            AutomaticSpokenFormatter = (text, category) => formatter.NormalizeAutomatic(text, "de", category),
+            PluginPostProcessors = [new PluginPostProcessor(55, (text, _) =>
+            {
+                afterBreaks = text;
+                return Task.FromResult(text);
+            })],
+        });
+
+        Assert.Equal("A\nB Fragezeichen. C\nD exclamation point!", afterBreaks);
+        Assert.Equal("A\nB? C\nD!", result.Text);
+        Assert.Equal(["SpokenCommands", "Plugin(55)", "SpokenPunctuation"], result.Steps.Take(3).Select(step => step.Name));
+    }
+
+    [Theory]
+    [InlineData("de", "Der Punkt ist klar Komma Doppelpunkt Tabulator Ausrufezeichenwort")]
+    [InlineData("es", "punto coma tabulador abrir comillas")]
+    [InlineData("ru", "точка запятая табуляция открыть скобку")]
+    public async Task AutomaticFormatting_LeavesOtherRuleCategoriesAlone(string language, string input)
+    {
+        var formatter = new SpokenFormattingService(new SpokenFormattingRulesLoader());
+        var result = await _sut.ProcessAsync(input, new PipelineOptions
+        {
+            NormalizeSpokenLineBreaks = true,
+            NormalizeSpokenPunctuation = true,
+            AutomaticSpokenFormatter = (text, category) => formatter.NormalizeAutomatic(text, language, category),
+        });
+
+        Assert.Equal(input, result.Text);
+    }
 
     [Fact]
     public async Task SpokenFormatter_ReplacesLegacyPassesAtPriority50()
@@ -1107,6 +1148,49 @@ public class PostProcessingPipelineTests
         Assert.Equal(result.Steps.Select(step => step.Succeeded), completed.Select(step => step.Succeeded));
         Assert.Contains(completed, step => step is { Name: "Plugin(20)", Succeeded: false });
         Assert.All(completed, step => Assert.True(step.Elapsed >= TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task ProcessAsync_ReportedFailureKeepsTheTextAndFailsOnlyThatStep()
+    {
+        string? reported = null;
+        var completed = new List<(string Name, bool Succeeded)>();
+
+        var result = await _sut.ProcessAsync("hello", new PipelineOptions
+        {
+            PluginPostProcessors =
+            [
+                new PluginPostProcessor(10, (text, _) =>
+                {
+                    reported = "script failed";
+                    return Task.FromResult(text + "!");
+                }),
+                new PluginPostProcessor(20, (_, _) =>
+                {
+                    reported = "script failed";
+                    throw new InvalidOperationException("boom");
+                }),
+                new PluginPostProcessor(30, (text, _) => Task.FromResult(text + "?")),
+            ],
+            TakeReportedFailure = () =>
+            {
+                var failure = reported;
+                reported = null;
+                return failure;
+            },
+            StepCompleted = (name, _, succeeded) => completed.Add((name, succeeded)),
+        });
+
+        Assert.Equal("hello!?", result.Text);
+        Assert.Equal(
+            [
+                new PostProcessingStepResult("Plugin(10)", true, false, "script failed"),
+                new PostProcessingStepResult("Plugin(20)", false, false, "boom"),
+                new PostProcessingStepResult("Plugin(30)", true),
+            ],
+            result.Steps.Where(step => step.Name.StartsWith(PostProcessingStepNames.PluginPrefix, StringComparison.Ordinal)));
+        Assert.Contains(("Plugin(10)", false), completed);
+        Assert.Contains(("Plugin(30)", true), completed);
     }
 
     [Fact]

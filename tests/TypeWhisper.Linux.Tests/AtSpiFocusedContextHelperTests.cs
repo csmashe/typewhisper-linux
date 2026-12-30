@@ -144,6 +144,7 @@ public sealed class AtSpiFocusedContextHelperTests
     [Theory]
     [InlineData("QA Window", "QA Window", false)] // identical titles: either window could be focused
     [InlineData("QA Window <2>", "QA Window", false)] // KWin numbered the duplicate caption
+    [InlineData("QA Window", "QA Window (Incognito)", false)]
     [InlineData("QA Window", "QA Window private", true)] // distinct title is a different window
     [InlineData("QA Window", "", true)] // untitled sibling cannot be the recorded window
     public void Harvest_WindowConfirmation_RejectsWhenAnotherAppWindowHasTheSameTitle(

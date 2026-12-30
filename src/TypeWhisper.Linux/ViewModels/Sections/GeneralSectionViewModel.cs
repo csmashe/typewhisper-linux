@@ -130,7 +130,7 @@ public partial class GeneralSectionViewModel : ObservableObject
                 CliStatusText = cliState.StatusText;
             }
 
-            ApplyCliPathText(cliState);
+            RefreshCliLabels(cliState);
         };
         _api.StateChanged += () =>
             Dispatcher.UIThread.Post(() => ApiStatusText = _api.StatusText);
@@ -281,11 +281,15 @@ public partial class GeneralSectionViewModel : ObservableObject
         _cliStatusIsState = true;
         CliBundledAvailable = state.BundledCliAvailable;
         CliInstalled = state.Installed;
-        ApplyCliPathText(state);
+        RefreshCliLabels(state);
     }
 
-    private void ApplyCliPathText(CliInstallState state)
+    public string CliInstallButtonText =>
+        Loc.Instance[_cliState?.UpdateAvailable == true ? "General.CliUpdate" : "Common.Install"];
+
+    private void RefreshCliLabels(CliInstallState state)
     {
+        OnPropertyChanged(nameof(CliInstallButtonText));
         CliBundledPathText = state.BundledPath is null
             ? Loc.Instance.GetString("General.CliInstallerTarget", state.LauncherPath)
             : Loc.Instance.GetString(

@@ -40,6 +40,99 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("Ask Jonson for the key")]
+    [InlineData("Ask Jonson for the key ")]
+    [InlineData("Ask Jonson for the key! ")]
+    [InlineData("Ask Jonson for the keys ")]
+    public async Task Relearning_RevertAfterIdleRemovesTheNewRule(string reverted)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, TextToReturn = "Ask Jonson for the key" };
+        using var service = CreateService(client, enabled: true);
+        await service.ArmAsync("Ask Jonson for the key ");
+        client.TextToReturn = "Ask Johnson for the key ";
+        client.RaiseText(s_field);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        Assert.Single(_dictionary.Entries);
+
+        client.TextToReturn = reverted;
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.DoesNotContain(new DictionaryService(_dictionaryPath).Entries, entry => entry.Original == "Jonson");
+    }
+
+    [Theory]
+    [InlineData("Jonson")]
+    [InlineData("jonson")]
+    public async Task Relearning_RestoringOneOfTwoWordsRemovesOnlyItsRule(string restored)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, TextToReturn = "Ask Jonson about sharepont today" };
+        using var service = CreateService(client, enabled: true);
+        await service.ArmAsync(client.TextToReturn);
+        client.TextToReturn = "Ask Johnson about SharePoint today";
+        client.RaiseText(s_field);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        Assert.Equal(2, _dictionary.Entries.Count);
+
+        client.TextToReturn = $"Ask {restored} about SharePoint today";
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("sharepont", Assert.Single(_dictionary.Entries).Original);
+    }
+
+    [Theory]
+    [InlineData("Jonson")]
+    [InlineData("Johnston")]
+    public async Task Relearning_RevertingAnIdleRevisionRestoresTheEarlierMapping(string correction)
+    {
+        _dictionary.LearnCorrections([new CorrectionSuggestion("Jonson", "Johnson")]);
+        var trace = new DictionaryCorrectionTrace();
+        var text = _dictionary.ApplyCorrections("Ask Jonson today", trace);
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, TextToReturn = text };
+        using var service = CreateService(client, enabled: true);
+        var notifications = 0;
+        service.CorrectionsLearned += _ => notifications++;
+        await service.ArmAsync(text, trace);
+        client.TextToReturn = $"Ask {correction} today";
+        client.RaiseText(s_field);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        Assert.Equal(correction, new DictionaryService(_dictionaryPath).PreviewCorrections("Jonson"));
+        Assert.Equal(correction == "Jonson" ? 0 : 1, notifications);
+
+        client.TextToReturn = text;
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        var restored = Assert.Single(new DictionaryService(_dictionaryPath).Entries);
+        Assert.Equal("Jonson", restored.Original);
+        Assert.Equal("Johnson", restored.Replacement);
+    }
+
+    [Fact]
+    public async Task Relearning_ManualEditBetweenIdleAndFinalWins()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, TextToReturn = "Ask Jonson today" };
+        using var service = CreateService(client, enabled: true);
+        await service.ArmAsync(client.TextToReturn);
+        client.TextToReturn = "Ask Johnson today";
+        client.RaiseText(s_field);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        _dictionary.UpsertCorrection("Jonson", "My choice", false);
+        client.TextToReturn = "Ask Johnston today";
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("My choice", Assert.Single(new DictionaryService(_dictionaryPath).Entries).Replacement);
+    }
+
     [Fact]
     public async Task Arm_ThenEdit_ThenFocusOut_LearnsCorrectionSilently()
     {
@@ -100,6 +193,330 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         // Nothing armed: no text-changed lease was taken and no baseline read happened.
         Assert.Equal(0, client.AcquireCount);
         Assert.Equal(0, client.TextReadCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Arm_FocusProof_StaleFieldIsNeverRead(bool? focused)
+    {
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            FocusProvider = _ => focused,
+            TextToReturn = "private field",
+        };
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("new dictation");
+
+        Assert.Equal(0, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+        Assert.Equal(1, client.BootstrapCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Arm_FocusProof_StaleFieldRecoversTheFirstDictationViaFreshScan(bool? staleFocus)
+    {
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_otherAppField,
+            FocusProvider = field => field == s_field ? true : staleFocus,
+            BootstrapResult = s_field,
+            TextToReturn = "Ask Jonson",
+        };
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("Ask Jonson");
+        Assert.Equal([s_field], client.TextReads);
+        Assert.Equal(1, client.BootstrapCalls);
+        Assert.Equal(1, client.ActiveAcquisitions);
+
+        client.TextToReturn = "Ask Johnson";
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+        Assert.Equal("Johnson", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_PokeEventSupersedesTheStaleCache()
+    {
+        var poke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_otherAppField,
+            FocusProvider = field => field == s_field,
+            PokeGate = poke,
+            TextToReturn = "new dictation",
+        };
+        using var service = CreateService(client, enabled: true);
+
+        var arm = service.ArmAsync("new dictation");
+        Assert.Equal(1, client.PokeCalls);
+        Assert.False(arm.IsCompleted);
+        client.RaiseFocus(s_field);
+        poke.SetResult();
+        await arm.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal([s_field], client.TextReads);
+        Assert.Equal(1, client.ActiveAcquisitions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Arm_FocusProof_RecentSiblingAlsoNeedsPositiveFocus(bool? siblingFocus)
+    {
+        var pane = new AtSpiElementRef("app", "/pane");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = pane,
+            FocusProvider = field => field == pane ? true : siblingFocus,
+            TextProvider = field => field == s_field ? "new dictation" : null,
+        };
+        client.RecentFocusedElements.AddRange([pane, s_field]);
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("new dictation");
+
+        Assert.DoesNotContain(s_field, client.TextReads);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Arm_FocusProof_ColdScanResultStillNeedsFocus(bool? focused)
+    {
+        var client = new FakeAtSpiEventClient
+        {
+            BootstrapResult = s_field,
+            FocusProvider = _ => focused,
+            TextToReturn = "new dictation",
+        };
+        using var service = CreateService(client, enabled: true);
+        await service.ArmAsync("new dictation");
+
+        Assert.Equal(0, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Arm_FocusProof_RechecksBeforeEveryRetry(bool? afterFirst)
+    {
+        var focused = (bool?)true;
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            FocusProvider = _ => focused,
+            TextProvider = _ =>
+            {
+                focused = afterFirst;
+                return "partial";
+            },
+        };
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("partial dictation");
+
+        Assert.Equal(1, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_DisablingDuringFocusReadStopsTheTextRead()
+    {
+        var settings = new FakeSettingsService(AppSettings.Default with { TargetAppCorrectionLearningEnabled = true });
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            TextToReturn = "new dictation",
+            FocusProvider = _ =>
+            {
+                settings.Save(AppSettings.Default with { TargetAppCorrectionLearningEnabled = false });
+                return true;
+            },
+        };
+        using var service = CreateService(client, settings);
+
+        await service.ArmAsync("new dictation");
+
+        Assert.Equal(0, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_StalledPokeStillAllowsABoundedFreshScan()
+    {
+        var poke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_otherAppField,
+            FocusProvider = field => field == s_field,
+            PokeGate = poke,
+            BootstrapResult = s_field,
+            TextToReturn = "new dictation",
+        };
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("new dictation").WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal([s_field], client.TextReads);
+        Assert.Equal(1, client.ActiveAcquisitions);
+        poke.SetResult();
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_RechecksPasswordBeforeRetrying()
+    {
+        var password = false;
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            PasswordProvider = _ => password,
+            TextProvider = _ =>
+            {
+                password = true;
+                return "partial";
+            },
+        };
+        using var service = CreateService(client, enabled: true);
+
+        await service.ArmAsync("partial dictation");
+
+        Assert.Equal(1, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_OptOutDuringSiblingRoleReadStopsBeforeItsText()
+    {
+        var settings = new FakeSettingsService(AppSettings.Default with { TargetAppCorrectionLearningEnabled = true });
+        var pane = new AtSpiElementRef("app", "/pane");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = pane,
+            PasswordProvider = field =>
+            {
+                if (field == s_field)
+                    settings.Save(AppSettings.Default with { TargetAppCorrectionLearningEnabled = false });
+                return false;
+            },
+            TextProvider = field => field == s_field ? "new dictation" : null,
+        };
+        client.RecentFocusedElements.Add(s_field);
+        using var service = CreateService(client, settings);
+
+        await service.ArmAsync("new dictation");
+
+        Assert.Equal([pane], client.TextReads);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_FocusChangeDuringBaselineReadPreventsTracking()
+    {
+        var read = new ReadGate();
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, NextReadGate = read };
+        using var service = CreateService(client, enabled: true);
+        var arm = service.ArmAsync("new dictation");
+        await read.Reached.WaitAsync(TimeSpan.FromSeconds(5));
+
+        client.RaiseFocus(s_otherAppField);
+        read.Release("new dictation");
+        await arm.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal([s_field], client.TextReads);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Theory]
+    [InlineData("focus")]
+    [InlineData("role")]
+    [InlineData("consent")]
+    public async Task Arm_FocusProof_RechecksBeforeGetTextAfterCharacterCount(string lost)
+    {
+        var settings = new FakeSettingsService(AppSettings.Default with { TargetAppCorrectionLearningEnabled = true });
+        var counted = false;
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_field,
+            TextToReturn = "new dictation",
+            FocusProvider = _ => !counted || lost != "focus",
+            PasswordProvider = _ => counted && lost == "role",
+            AfterCharacterCount = () =>
+            {
+                counted = true;
+                if (lost == "consent")
+                    settings.Save(AppSettings.Default with { TargetAppCorrectionLearningEnabled = false });
+            },
+        };
+        using var service = CreateService(client, settings);
+
+        await service.ArmAsync("new dictation");
+
+        Assert.Equal(0, client.TextReadCalls);
+        Assert.True(counted);
+        Assert.Equal(0, client.AcquireCount);
+    }
+
+    [Theory]
+    [InlineData("42", 1)]
+    [InlineData("99", 0)]
+    public async Task Arm_FocusProof_RecoveryStaysInTheWindowThatReceivedTheDictation(
+        string currentHandle, int expectedReads)
+    {
+        var frames = new FakeWindowFrameLocator { FocusedHandle = "42" };
+        var poke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = s_otherAppField,
+            FocusProvider = field => field == s_field,
+            PokeGate = poke,
+            BootstrapResult = s_field,
+            TextToReturn = "new dictation",
+        };
+        using var service = CreateService(client, enabled: true, frames);
+        var arm = service.ArmAsync("new dictation");
+        Assert.Equal(1, client.PokeCalls);
+        frames.FocusedHandle = currentHandle;
+        poke.SetResult();
+        await arm.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(expectedReads, client.TextReadCalls);
+        Assert.Equal(expectedReads, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task Arm_FocusProof_RapidOptOutAndBackInCannotReviveAPendingArm()
+    {
+        var settings = new FakeSettingsService(AppSettings.Default with { TargetAppCorrectionLearningEnabled = true });
+        var poke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new FakeAtSpiEventClient
+        {
+            PokeGate = poke,
+            BootstrapResult = s_field,
+            TextToReturn = "new dictation",
+        };
+        using var service = CreateService(client, settings);
+        service.Initialize();
+        await service.LastListenTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        var arm = service.ArmAsync("new dictation");
+        Assert.False(arm.IsCompleted);
+
+        settings.Save(settings.Current with { TargetAppCorrectionLearningEnabled = false });
+        settings.Save(settings.Current with { TargetAppCorrectionLearningEnabled = true });
+        await service.LastListenTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        poke.SetResult();
+        await arm.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(0, client.TextReadCalls);
+        Assert.Equal(0, client.AcquireCount);
     }
 
     [Fact]
@@ -600,6 +1017,28 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         Assert.Empty(_dictionary.GetCorrections());
     }
 
+    [Theory]
+    [InlineData("15", "16")]
+    [InlineData("2025", "2026")]
+    [InlineData("Monday", "Sunday")]
+    [InlineData("Tuesday", "Thursday")]
+    [InlineData("now", "not")]
+    public async Task Commit_ChangedNumberDateOrSmallWord_LearnsNothing(string dictated, string edited)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateService(client, enabled: true);
+
+        client.TextToReturn = $"the plan was {dictated} for us";
+        await service.ArmAsync($"the plan was {dictated} for us");
+
+        client.TextToReturn = $"the plan was {edited} for us";
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
     [Fact]
     public async Task Arm_IdleCommit_ThenMoreWordsTyped_DoesNotWidenReplacement()
     {
@@ -806,38 +1245,75 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         Assert.Empty(_dictionary.GetCorrections());
     }
 
-    [Fact]
-    public async Task Arm_PhraseEditWithUnchangedConnector_StaysAtomic_ThenRejectedAsUnsafeMultiWord()
+    [Theory]
+    [InlineData(
+        "The postgress server and the redus cache work",
+        "The Postgres server and the Redis cache work",
+        "postgress=Postgres,redus=Redis"
+    )]
+    [InlineData(
+        "we deploy kubernets in cluster now",
+        "we deploy Kubernetes in clusters now",
+        "kubernets=Kubernetes,cluster=clusters"
+    )]
+    // Punctuation, words that change together, and unrelated edits don't hide a clean fix.
+    [InlineData("postgress, then redus.", "Postgres, then Redis.", "postgress=Postgres,redus=Redis")]
+    [InlineData(
+        "ask type whisper to restart the redus cache",
+        "ask TypeWhisper to restart the Redis cache",
+        "redus=Redis"
+    )]
+    [InlineData(
+        "please restart postgress and the redus cache today",
+        "restart Postgres and also the Redis cache today",
+        "postgress=Postgres,redus=Redis"
+    )]
+    // A correction that repeats its neighbour isn't mistaken for the unchanged neighbour.
+    [InlineData(
+        "kubernets Kubernetes cluster",
+        "Kubernetes Kubernetes clusters",
+        "kubernets=Kubernetes,cluster=clusters"
+    )]
+    public async Task Arm_WordsFixedInOneEdit_LearnsEachSeparately(
+        string dictated,
+        string edited,
+        string expected
+    )
     {
-        // Same as above but with an unchanged connector word ("in") inside the changed span. The
-        // connector must NOT act as a split point (de-fusing keeps the phrase atomic, never per-word
-        // rules like "cluster" -> "clusters"), so the batch carries ONE
-        // "kubernets in cluster" -> "Kubernetes in clusters" pair — which the Core token-safety
-        // filter then rejects as a space-containing multi-word token. Nothing is learned.
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
         using var service = CreateService(client, enabled: true);
 
-        client.TextToReturn = "we deploy kubernets in cluster now";
-        await service.ArmAsync("we deploy kubernets in cluster now");
+        client.TextToReturn = dictated;
+        await service.ArmAsync(dictated);
 
-        client.TextToReturn = "we deploy Kubernetes in clusters now";
+        client.TextToReturn = edited;
         client.RaiseText(s_field);
         client.RaiseFocus(s_otherAppField);
         await AwaitCommit(service);
 
-        Assert.Empty(_dictionary.GetCorrections());
+        Assert.Equal(
+            expected.Split(',').Order(),
+            _dictionary.GetCorrections().Select(c => $"{c.Original}={c.Replacement}").Order()
+        );
     }
 
-    [Fact]
-    public async Task Arm_LearnedWordAdjacentToFreshPhrase_KeepsPhraseAtomic()
+    // Far apart: the span between the words is longer than the largest edit still taken as a fix.
+    [Theory]
+    [InlineData(
+        "postgress is the server that sits behind the redus cache",
+        "Postgres is the server that sits behind the redus cache",
+        "Postgres is the server that sits behind the Redis cache",
+        "postgress=Postgres,redus=Redis"
+    )]
+    // The learned word now reads like the word next to it.
+    [InlineData("a cashe cache results", "a cache cache results", "a cache caches results", "cashe=cache,cache=caches")]
+    public async Task Arm_SecondWordFixedAfterIdleCommit_LearnsBoth(
+        string dictated,
+        string firstEdit,
+        string secondEdit,
+        string expected
+    )
     {
-        // A learned word (kharrington -> Carrington) is de-fused off the span, but the adjacent NEW
-        // edit is itself a phrase with an unchanged connector ("in"). De-fusing must not also split
-        // that phrase into per-word rules ("kubernets" -> "Kubernetes" / "cluster" -> "clusters"):
-        // it stays the single atomic "kubernets in cluster" -> "Kubernetes in clusters" pair, which
-        // the Core token-safety filter then rejects as multi-word. So only kharrington -> Carrington
-        // persists; the fact that no "kubernets"/"cluster" per-word entries appear proves the phrase
-        // was kept atomic (had it been split, both are safe single-word tokens and WOULD be learned).
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
         using var service = CreateService(
             client,
@@ -847,15 +1323,48 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             idleCommitDelay: TimeSpan.FromMilliseconds(50)
         );
 
-        client.TextToReturn = "the note about kharrington kubernets in cluster is here";
-        await service.ArmAsync("the note about kharrington kubernets in cluster is here");
+        client.TextToReturn = dictated;
+        await service.ArmAsync(dictated);
 
-        client.TextToReturn = "the note about Carrington kubernets in cluster is here";
+        client.TextToReturn = firstEdit;
+        client.RaiseText(s_field);
+        await AwaitScheduledCommit(service);
+        Assert.Single(_dictionary.GetCorrections());
+
+        client.TextToReturn = secondEdit;
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal(
+            expected.Split(',').Order(),
+            _dictionary.GetCorrections().Select(c => $"{c.Original}={c.Replacement}").Order()
+        );
+    }
+
+    [Fact]
+    public async Task Arm_LearnedWordAdjacentToFreshPhrase_KeepsPhraseAtomic()
+    {
+        // The learned word (kharrington -> Carrington) is dropped from the span; the two neighbouring
+        // words changed together afterwards must not become per-word rules.
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            idleCommitDelay: TimeSpan.FromMilliseconds(50)
+        );
+
+        client.TextToReturn = "the note about kharrington kubernets cluster is here";
+        await service.ArmAsync("the note about kharrington kubernets cluster is here");
+
+        client.TextToReturn = "the note about Carrington kubernets cluster is here";
         client.RaiseText(s_field);
         await AwaitScheduledCommit(service);
         Assert.Equal("Carrington", Assert.Single(_dictionary.GetCorrections()).Replacement);
 
-        client.TextToReturn = "the note about Carrington Kubernetes in clusters is here";
+        client.TextToReturn = "the note about Carrington Kubernetes clusters is here";
         client.RaiseText(s_field);
         client.RaiseFocus(s_otherAppField);
         await AwaitCommit(service);
@@ -1358,6 +1867,207 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Fact]
+    public async Task ChatField_SentRightAfterTheLastLetter_LearnsTheSentText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock());
+
+        client.Delete(0, client.TextToReturn!.Length);
+        await RunSnapshotAsync(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+        Assert.Equal(0, client.ActiveAcquisitions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChatField_NextMessageTypedRightAfterSending_LearnsTheSentText(bool switchApp)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        var clock = new ManualClock();
+        using var service = await ArmAndFixWordAsync(client, clock);
+
+        client.Delete(0, client.TextToReturn!.Length);
+        clock.Advance(10);
+        client.Insert(0, "o");
+        client.Insert(1, "k");
+        if (switchApp)
+        {
+            client.RaiseFocus(s_otherAppField);
+            await AwaitCommit(service);
+        }
+        else
+        {
+            await RunSnapshotAsync(service);
+        }
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+        Assert.Equal(0, client.ActiveAcquisitions);
+    }
+
+    [Theory]
+    [InlineData("I deployed to Kubernetes")]
+    [InlineData(" I deployed to Kubernetes")]
+    public async Task TypingOverTheWholeText_DoesNotLearnTheReplacedText(string retyped)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock(), "Kubernete");
+
+        client.Delete(0, client.TextToReturn!.Length);
+        client.Insert(0, retyped[..1]);
+        client.Insert(1, retyped[1..]);
+        await RunSnapshotAsync(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+        Assert.Equal(1, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task ChatField_NextMessageStartsWithEmoji_LearnsTheSentText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        var clock = new ManualClock();
+        using var service = await ArmAndFixWordAsync(client, clock);
+
+        client.Delete(0, client.TextToReturn!.Length);
+        clock.Advance(10);
+        client.Insert(0, "😀");
+        client.TextToReturn = "😀k";
+        client.RaiseText(s_field, new AtSpiTextEdit(IsInsertion: true, Offset: 1, "k"));
+        await RunSnapshotAsync(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task ClearingAndRetypingTheDictation_LearnsTheRetypedText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        var clock = new ManualClock();
+        using var service = await ArmAndFixWordAsync(client, clock, "Kubernete");
+
+        client.Delete(0, client.TextToReturn!.Length);
+        clock.Advance(50);
+        client.Insert(0, "I deployed to Kubernetes");
+        await RunSnapshotAsync(service);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Fact]
+    public async Task ClearingARichTextFieldByHand_IsNotTakenAsSending()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock(), "Kubernete");
+
+        // Browsers put a line break into a rich text field that the user emptied.
+        client.Delete(0, client.TextToReturn!.Length);
+        client.Insert(0, "\n");
+        await RunSnapshotAsync(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+        Assert.Equal(1, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task DeletingTheStartOfTheText_IsNotTakenAsSending()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock());
+
+        // The deleted part alone would read as "kubernets" -> "Kubernete".
+        client.Delete(0, client.TextToReturn!.Length - 1);
+        await RunSnapshotAsync(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+        Assert.Equal(1, client.ActiveAcquisitions);
+    }
+
+    [Fact]
+    public async Task ErasingTheTextPieceByPiece_LearnsNothing()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock());
+
+        client.Delete(client.TextToReturn!.Length - 1, 1);
+        client.Delete(client.TextToReturn!.Length - 1, 1);
+        client.Delete(0, client.TextToReturn!.Length);
+        await RunSnapshotAsync(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Theory]
+    [InlineData("s")]
+    [InlineData("😀")]
+    public async Task ChatField_FixEndingInBackspaceThenSent_LearnsTheSentText(string erased)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        using var service = await ArmAndFixWordAsync(client, new ManualClock(), "Kubernetes" + erased);
+
+        client.Delete(client.TextToReturn!.Length - erased.Length, erased.Length);
+        client.Delete(0, client.TextToReturn!.Length);
+        await RunSnapshotAsync(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ok")]
+    public async Task ChatField_LearnedFixUndoneAndSentBeforeFinalCommit_RemovesTheRule(string nextDraft)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        var clock = new ManualClock();
+        using var service = await ArmAndFixWordAsync(client, clock);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        Assert.Single(_dictionary.GetCorrections());
+
+        client.Delete(14, "Kubernetes".Length);
+        client.Insert(14, "kubernets");
+        client.Delete(0, client.TextToReturn!.Length);
+        clock.Advance(10);
+        if (nextDraft.Length > 0)
+        {
+            client.Insert(0, nextDraft);
+        }
+
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Fact]
+    public async Task DictationClearedAndRetypedWithAnotherFirstLetter_LearnsTheRetypedText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, TextToReturn = "cubernetes" };
+        var clock = new ManualClock();
+        using var service = CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            idleCommitDelay: Timeout.InfiniteTimeSpan,
+            textSnapshotDelay: Timeout.InfiniteTimeSpan,
+            timeProvider: clock
+        );
+        await service.ArmAsync("cubernetes");
+
+        client.Delete(0, client.TextToReturn!.Length);
+        clock.Advance(50);
+        client.Insert(0, "Kubernetes");
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
     }
 
     [Fact]
@@ -2069,7 +2779,8 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         TimeSpan? trackingWindow = null,
         TimeSpan? idleCommitDelay = null,
         IWindowFrameLocator? windowFrames = null,
-        TimeSpan? textSnapshotDelay = null
+        TimeSpan? textSnapshotDelay = null,
+        TimeProvider? timeProvider = null
     )
     {
         // Snapshots default to effectively off so tests that count reads stay deterministic;
@@ -2083,7 +2794,8 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             idleCommitDelay ?? TimeSpan.FromSeconds(3),
             TimeSpan.FromMilliseconds(1),
             textSnapshotDelay ?? TimeSpan.FromSeconds(30),
-            windowFrames
+            windowFrames,
+            timeProvider
         );
     }
 
@@ -2099,6 +2811,35 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             ),
             textSnapshotDelay: textSnapshotDelay ?? TimeSpan.FromMilliseconds(10)
         );
+    }
+
+    // Arms on "I deployed to kubernets" and types the fix, with no snapshot taken yet.
+    private async Task<TargetAppCorrectionLearningService> ArmAndFixWordAsync(
+        FakeAtSpiEventClient client,
+        ManualClock clock,
+        string replacement = "Kubernetes"
+    )
+    {
+        var service = CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            idleCommitDelay: Timeout.InfiniteTimeSpan,
+            textSnapshotDelay: Timeout.InfiniteTimeSpan,
+            timeProvider: clock
+        );
+        client.TextToReturn = "I deployed to kubernets";
+        await service.ArmAsync("I deployed to kubernets");
+        client.Delete(14, 9);
+        client.Insert(14, replacement);
+        return service;
+    }
+
+    private static async Task RunSnapshotAsync(TargetAppCorrectionLearningService service)
+    {
+        service.RunSnapshotForTest();
+        await service.LastSnapshotTask!.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     private static async Task RaiseTextAndAwaitSnapshot(
@@ -2121,6 +2862,17 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
     private static CompositorWindowFrame Frame(int x, int y, int width, int height)
     {
         return new CompositorWindowFrame(new AtSpiScreenRect(x, y, width, height), new AtSpiScreenRect(0, 0, 2560, 800));
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private long _ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => _ticks;
+
+        public void Advance(int milliseconds) => _ticks += TimeSpan.FromMilliseconds(milliseconds).Ticks;
     }
 
     private sealed class ReadGate
@@ -2215,7 +2967,8 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         public AtSpiElementRef? CurrentFocusedElement { get; set; }
         public List<AtSpiElementRef> RecentFocusedElements { get; } = [];
         public int EnsureStartedCalls { get; private set; }
-        public int TextReadCalls { get; private set; }
+        public List<AtSpiElementRef> TextReads { get; } = [];
+        public int TextReadCalls => TextReads.Count;
         public int StopCalls { get; private set; }
 
         // When set, EnsureStartedAsync blocks on this until released — lets a test hold a start
@@ -2223,7 +2976,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         public TaskCompletionSource? StartGate { get; init; }
 
         public event Action<AtSpiElementRef>? FocusChanged;
-        public event Action<AtSpiElementRef>? TextChanged;
+        public event Action<AtSpiElementRef, AtSpiTextEdit?>? TextChanged;
 
         public bool IsRunning { get; private set; }
 
@@ -2264,17 +3017,27 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             return [.. RecentFocusedElements];
         }
 
+        public TaskCompletionSource? PokeGate { get; init; }
         public int PokeCalls { get; private set; }
 
         public Task PokeAccessibilityTreesAsync()
         {
             PokeCalls++;
-            return Task.CompletedTask;
+            return PokeGate?.Task ?? Task.CompletedTask;
         }
 
         // What a cold-start bootstrap scan "finds"; null models a scan that located nothing.
         public AtSpiElementRef? BootstrapResult { get; init; }
         public int BootstrapCalls { get; private set; }
+
+        public void DiscardStaleFocus(AtSpiElementRef element)
+        {
+            if (CurrentFocusedElement != element)
+                return;
+
+            CurrentFocusedElement = null;
+            RecentFocusedElements.Remove(element);
+        }
 
         public Task<AtSpiElementRef?> TryBootstrapFocusAsync()
         {
@@ -2303,9 +3066,18 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             AtSpiElementRef element, int contextLength, CancellationToken cancellationToken) =>
             Task.FromResult<DictationInsertionContext?>(null);
 
+        public Action? AfterCharacterCount { get; init; }
+
+        public Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength, Func<Task<bool>>? beforeGetText)
+        {
+            AfterCharacterCount?.Invoke();
+            return AtSpiEventClient.ReadAfterCountAsync(maxLength, maxLength, beforeGetText,
+                end => TryReadTextAsync(element, end));
+        }
+
         public Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength)
         {
-            TextReadCalls++;
+            TextReads.Add(element);
             if (NextReadGate is not { } gate)
             {
                 return Task.FromResult(TextProvider is not null ? TextProvider(element) : TextToReturn);
@@ -2321,7 +3093,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             remove { }
         }
 
-        private static bool? FocusedResult => true;
+        public Func<AtSpiElementRef, bool?>? FocusProvider { get; init; }
         private static bool? EditableResult => true;
         private static bool GrabFocusResult => true;
         private int FocusReadCount { get; set; }
@@ -2332,7 +3104,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         public Task<bool?> IsElementFocusedAsync(AtSpiElementRef element)
         {
             FocusReadCount++;
-            return Task.FromResult(FocusedResult);
+            return Task.FromResult(FocusProvider is null ? true : FocusProvider(element));
         }
 
         public Task<bool?> IsElementEditableAsync(AtSpiElementRef element)
@@ -2367,9 +3139,23 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             FocusChanged?.Invoke(element);
         }
 
-        public void RaiseText(AtSpiElementRef element)
+        public void RaiseText(AtSpiElementRef element, AtSpiTextEdit? edit = null)
         {
-            TextChanged?.Invoke(element);
+            TextChanged?.Invoke(element, edit);
+        }
+
+        // Applies the edit to TextToReturn and reports it, as an app does for each keystroke.
+        public void Insert(int offset, string text)
+        {
+            TextToReturn = TextToReturn!.Insert(offset, text);
+            RaiseText(s_field, new AtSpiTextEdit(IsInsertion: true, offset, text));
+        }
+
+        public void Delete(int offset, int length)
+        {
+            var text = TextToReturn!.Substring(offset, length);
+            TextToReturn = TextToReturn.Remove(offset, length);
+            RaiseText(s_field, new AtSpiTextEdit(IsInsertion: false, offset, text));
         }
 
         // Idempotent, mirroring the real handle: a double-dispose must not double-decrement.

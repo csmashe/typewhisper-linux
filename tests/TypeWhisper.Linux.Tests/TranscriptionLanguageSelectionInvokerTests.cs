@@ -159,6 +159,21 @@ public sealed class TranscriptionLanguageSelectionInvokerTests
         Assert.Equal("de-DE", TranscriptionLanguageSelectionInvoker.ResolveSupportedTag(null, "de-DE"));
     }
 
+    [Theory]
+    [InlineData(true, 0, 1.25)]
+    [InlineData(false, 0, 1.25)]
+    [InlineData(true, 3.5, 3.5)]
+    public async Task MissingDurationUsesTheAudioLength(bool splitting, double reported, double expected)
+    {
+        var role = new FakeRole { SupportsHostSplitting = splitting, Duration = reported };
+        var wav = WavEncoder.Encode(new float[20_000]);
+
+        var result = await role.TranscribeAsync(wav, LanguageSelection.Automatic, false, null, CancellationToken.None);
+
+        Assert.Equal(expected, result.DurationSeconds);
+        Assert.Single(role.Uploads);
+    }
+
     [Fact]
     public async Task TranscribeAsync_TransientFailure_RetriesTheUpload()
     {
@@ -238,6 +253,7 @@ public sealed class TranscriptionLanguageSelectionInvokerTests
         public bool SupportsTranslation => false;
         public IReadOnlyList<string> SupportedLanguages { get; init; } = [];
         public bool SupportsLanguageHints { get; init; }
+        public double Duration { get; init; }
         public bool SupportsHostRetry { get; init; } = true;
         public bool SupportsHostSplitting { get; init; } = true;
         public IReadOnlyList<string>? LastHints { get; private set; }
@@ -263,7 +279,7 @@ public sealed class TranscriptionLanguageSelectionInvokerTests
             if (Reject?.Invoke(SingleCalls, wavAudio) is { } failure)
                 throw failure;
             Uploads.Add((wavAudio, prompt));
-            return Task.FromResult(new PluginTranscriptionResult($"text{Uploads.Count}", language, 0, null));
+            return Task.FromResult(new PluginTranscriptionResult($"text{Uploads.Count}", language, Duration, null));
         }
 
         public Task<IStreamingSession> StartStreamingAsync(string? language, CancellationToken ct)

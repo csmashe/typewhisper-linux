@@ -223,6 +223,9 @@ internal static class TranscriptionWorkerMessageTypes
 
     /// <summary>Sent by the worker with the request id while that request runs; carries nothing else.</summary>
     internal const string Heartbeat = "heartbeat";
+
+    /// <summary>Sent by the worker with the request id and <see cref="TranscriptionWorkerMessage.Progress" /> while it downloads.</summary>
+    internal const string Progress = "progress";
 }
 
 /// <summary><see cref="TranscriptionWorkerMessage.Purpose" /> values; null is <see cref="TranscriptionPurpose.Verbatim" />.</summary>
@@ -235,6 +238,9 @@ internal static class TranscriptionWorkerCommands
 {
     internal const string Load = "load";
     internal const string Transcribe = "transcribe";
+
+    /// <summary>Downloads the GPU files a load of the model would need.</summary>
+    internal const string DownloadAcceleration = "download-acceleration";
     internal const string Shutdown = "shutdown";
 }
 
@@ -259,6 +265,10 @@ internal sealed record TranscriptionWorkerMessage
     /// <summary>In a transcription request: <see cref="TranscriptionWorkerPurposes.Dictation" /> for a dictation, otherwise null.</summary>
     public string? Purpose { get; init; }
 
+    /// <summary>In a load request: why the GPU files could not be downloaded, so the load uses the CPU.</summary>
+    public string? AccelerationDownloadFailure { get; init; }
+
+    public double? Progress { get; init; }
     public TranscriptionWorkerResult? Result { get; init; }
     public TranscriptionWorkerError? Error { get; init; }
     public TranscriptionWorkerState? State { get; init; }

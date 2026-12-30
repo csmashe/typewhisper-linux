@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Text.Json;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.Services.Plugins.TranscriptionWorkers;
@@ -12,6 +13,7 @@ using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.PluginSDK.Processes;
 using TypeWhisper.ProcessTestChild;
+using TypeWhisper.Tests;
 using TypeWhisper.TranscriptionWorkerProbe;
 using Xunit;
 
@@ -183,6 +185,80 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
             s_audio, ["de", "en"], false, null, _ => true, CancellationToken.None);
         Assert.Equal("hints:de,en", Fields(streamed)["language"]);
         Assert.Equal(fields["pid"], Fields(hinted)["pid"]);
+    }
+
+    [Fact]
+    public async Task GpuFilesDownloadInTheirOwnWorkerWhileTheEngineTranscribes()
+    {
+        var engine = Engine();
+        var pid = Fields(await engine.TranscribeAsync(s_audio, "en", false, null, CancellationToken.None))["pid"];
+        var progress = new RecordedProgress();
+        using var cancellation = new CancellationTokenSource();
+
+        var download = engine.DownloadAccelerationFilesAsync(
+            "large", TranscriptionAccelerationPreference.NvidiaCuda, progress, cancellation.Token);
+        Assert.Equal(0.5, await progress.First.Task.WaitAsync(TimeSpan.FromSeconds(30), CancellationToken.None));
+
+        var during = await engine.TranscribeAsync(s_audio, "en", false, null, CancellationToken.None);
+        Assert.Equal(pid, Fields(during)["pid"]);
+        Assert.False(download.IsCompleted);
+        var downloader = await WaitForLoggedProcessIdAsync("downloading for large with NvidiaCuda in ");
+        Assert.NotEqual(pid, downloader.ToString(CultureInfo.InvariantCulture));
+
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download);
+        await WaitUntilGoneAsync(downloader);
+        Assert.Equal(pid, engine.WorkerProcessId?.ToString(CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public async Task AFailedGpuFileDownloadIsReportedAndItsReasonReachesTheLoad()
+    {
+        var engine = Engine();
+
+        var error = await Assert.ThrowsAsync<IOException>(() => engine.DownloadAccelerationFilesAsync(
+            "broken", TranscriptionAccelerationPreference.NvidiaCuda, null, CancellationToken.None));
+        Assert.Equal("The probe download failed.", error.Message);
+
+        engine.SetAccelerationDownloadFailure(error.Message);
+        await engine.LoadModelAsync("small", CancellationToken.None);
+        await WaitForLogAsync("download failure: The probe download failed.");
+    }
+
+    [Fact]
+    public async Task OnlyAGpuFileDownloadWithoutProgressHitsTheDeadline()
+    {
+        var engine = Engine(Launch() with { RequestTimeout = TimeSpan.FromSeconds(1.5) });
+
+        // Takes three seconds, twice the deadline, but keeps reporting progress.
+        await engine.DownloadAccelerationFilesAsync(
+            "steady", TranscriptionAccelerationPreference.NvidiaCuda, null, CancellationToken.None);
+
+        await Assert.ThrowsAsync<TranscriptionWorkerRequestTimeoutException>(() => engine.DownloadAccelerationFilesAsync(
+            "stuck", TranscriptionAccelerationPreference.NvidiaCuda, null, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ClearingTheGpuFilesStopsTheirDownloadFirst()
+    {
+        var engine = Engine();
+        var progress = new RecordedProgress();
+        var download = engine.DownloadAccelerationFilesAsync(
+            "large", TranscriptionAccelerationPreference.NvidiaCuda, progress, CancellationToken.None);
+        await progress.First.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        await engine.ClearCudaRuntimeAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => download);
+        await engine.DownloadAccelerationFilesAsync(
+            "small", TranscriptionAccelerationPreference.NvidiaCuda, null, CancellationToken.None);
+    }
+
+    private sealed class RecordedProgress : IProgress<double>
+    {
+        internal TaskCompletionSource<double> First { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Report(double value) => First.TrySetResult(value);
     }
 
     [Fact]
@@ -406,6 +482,62 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
         Assert.Equal(processId, engine.WorkerProcessId);
         var result = await engine.TranscribeAsync(s_audio, null, false, null, CancellationToken.None);
         Assert.Equal(processId?.ToString(CultureInfo.InvariantCulture), Fields(result)["pid"]);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    public async Task SwitchingLocalEnginesReleasesBothWorkersOnManualOrIdleUnload(int seconds, bool downloadable)
+    {
+        var first = LocalEngine("first", downloadable);
+        var second = LocalEngine("second", downloadable);
+        using var manager = PluginManager(new TranscriptionIsolation(null, new HashSet<string>(), () => SocketDirectory));
+        PluginManagerTestAccess.SetTranscriptionEngines(manager, [first, second]);
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { ModelAutoUnloadSeconds = seconds });
+        using var models = new ModelManagerService(manager, settings.Object);
+
+        var firstPid = await UseEngineAsync(models, first);
+        var secondPid = await UseEngineAsync(models, second);
+        Assert.NotEqual(firstPid, secondPid);
+        if (seconds == 0)
+        {
+            Assert.True(IsRunning(firstPid));
+            Assert.Equal(ModelUnloadOutcome.Unloaded, (await models.TryUnloadModelAsync()).Outcome);
+        }
+
+        await WaitUntilGoneAsync(secondPid);
+        await WaitUntilGoneAsync(firstPid);
+    }
+
+    // Two host-side identities launch separate processes running the same probe package.
+    private IsolatedTranscriptionEngine LocalEngine(string id, bool downloadable)
+    {
+        var metadata = new Moq.Mock<ITranscriptionEngineRole>();
+        metadata.SetupGet(e => e.PluginId).Returns(id);
+        metadata.SetupGet(e => e.IsConfigured).Returns(true);
+        metadata.SetupGet(e => e.TranscriptionModels).Returns(_inner.TranscriptionModels);
+        metadata.SetupGet(e => e.SupportsModelDownload).Returns(downloadable);
+        metadata.SetupGet(e => e.SupportedAccelerationBackends).Returns([TranscriptionAccelerationBackend.Cpu]);
+        metadata.SetupGet(e => e.SelectedModelId).Returns("small");
+        var engine = IsolatedTranscriptionEngine.Create(metadata.Object, _runner, Launch(), Log);
+        _engines.Add(engine);
+        return engine;
+    }
+
+    private static async Task<int> UseEngineAsync(ModelManagerService models, IsolatedTranscriptionEngine engine)
+    {
+        await models.LoadModelAsync($"plugin:{engine.PluginId}:small");
+        if (engine.SupportsModelDownload)
+            return engine.WorkerProcessId!.Value;
+
+        // Without a managed download or explicit load, first use starts the worker.
+        Assert.Null(engine.WorkerProcessId);
+        await using var lease = await models.TryAcquireTranscriptionAsync($"plugin:{engine.PluginId}:small");
+        Assert.NotNull(lease);
+        await lease.Plugin.TranscribeAsync(s_audio, null, false, null, CancellationToken.None);
+        return engine.WorkerProcessId!.Value;
     }
 
     [Fact]
@@ -753,6 +885,288 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
         Assert.NotSame(engine, Assert.IsType<IsolatedTranscriptionEngine>(Assert.Single(manager.TranscriptionEngines)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MovingStorageReplacesAnIdleWorkerEvenForTheSameModel(bool explicitLoad)
+    {
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { LocalModelAcceleration = "cpu" }).Object;
+        var isolation = new TranscriptionIsolation(
+            new ProcessCommand(AppExecutable, [TranscriptionWorkerServer.Argument]),
+            new HashSet<string> { WorkerProbePlugin.Id },
+            () => SocketDirectory
+        );
+        using var manager = PluginManager(isolation, settings);
+        Assert.True(await manager.LoadPluginFromDirectoryAsync(PackageDirectory, activate: true));
+        var engine = Assert.IsType<IsolatedTranscriptionEngine>(Assert.Single(manager.TranscriptionEngines));
+        using var models = new ModelManagerService(manager, settings);
+        var id = ModelManagerService.GetPluginModelId(WorkerProbePlugin.Id, "small");
+        Assert.True(await models.EnsureModelLoadedAsync(id));
+
+        var original = Path.Join(PluginDataRoot, WorkerProbePlugin.Id);
+        Assert.Equal(original, await TranscribeAsync());
+        var initialPid = engine.WorkerProcessId!.Value;
+
+        var target = Path.Join(_root, "new storage");
+        var storage = new LocalModelStorageService(settings,
+            defaultModelStoragePath: Path.Join(_root, "models"), defaultPluginDataPath: PluginDataRoot);
+        await storage.MoveDownloadsAndUsePathAsync(target);
+        engine.SelectModel("small");
+        Assert.False(models.ActiveEngineSelectionIsCurrent);
+        await using var warm = await models.TryAcquireTranscriptionAsync(id);
+        Assert.Null(warm);
+        if (explicitLoad)
+        {
+            Assert.True(await models.EnsureModelLoadedAsync(id));
+            Assert.NotEqual(initialPid, engine.WorkerProcessId);
+        }
+
+        var moved = Path.Join(target, "PluginData", WorkerProbePlugin.Id);
+        Assert.Equal(moved, await TranscribeAsync());
+        Assert.True(models.ActiveEngineSelectionIsCurrent);
+        await WaitUntilGoneAsync(initialPid);
+        var movedPid = engine.WorkerProcessId!.Value;
+        Assert.NotEqual(initialPid, movedPid);
+        // An unplugged drive must not break an already loaded model when the setting is unchanged.
+        Directory.Delete(target, recursive: true);
+        Assert.Equal(moved, await TranscribeAsync());
+        Assert.Equal(movedPid, engine.WorkerProcessId);
+
+        storage.ResetToDefault();
+        Assert.Equal(original, await TranscribeAsync());
+        await WaitUntilGoneAsync(movedPid);
+        return;
+
+        async Task<string> TranscribeAsync()
+        {
+            var fields = Fields(await engine.TranscribeAsync(s_audio, null, false, null, CancellationToken.None));
+            Assert.Equal("small", fields["model"]);
+            return Uri.UnescapeDataString(fields["assets"]);
+        }
+    }
+
+    [Fact]
+    public async Task AChangedStorageSettingDownloadsTheActiveModelWithoutBlockingOtherModels()
+    {
+        var storage = "custom";
+        var downloaded = true;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inner = new Moq.Mock<ITranscriptionEngineRole>();
+        inner.SetupGet(e => e.PluginId).Returns("test.isolated");
+        inner.SetupGet(e => e.IsConfigured).Returns(true);
+        inner.SetupGet(e => e.TranscriptionModels).Returns(_inner.TranscriptionModels);
+        inner.SetupGet(e => e.SelectedModelId).Returns("small");
+        inner.SetupGet(e => e.SupportedAccelerationBackends).Returns([TranscriptionAccelerationBackend.Cpu]);
+        inner.SetupGet(e => e.SupportsModelDownload).Returns(true);
+        // ReSharper disable once AccessToModifiedClosure -- the test changes it between calls.
+        inner.Setup(e => e.IsModelDownloaded("small")).Returns(() => downloaded);
+        inner.Setup(e => e.DownloadModelAsync("small", Moq.It.IsAny<IProgress<double>>(), Moq.It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                started.TrySetResult();
+                await finish.Task;
+                downloaded = true;
+            });
+        var engine = new IsolatedTranscriptionEngine(
+            inner.Object,
+            async (acceleration, backend, ct) => await TranscriptionWorkerProcess.StartAsync(
+                _runner, Launch() with { AssetDirectory = AssetDirectory() }, acceleration, backend, Log, ct),
+            Log,
+            assetDirectory: AssetDirectory);
+        _engines.Add(engine);
+        using var manager = TestPluginManagerFactory.Create(transcriptionEngines: [engine, ActiveEngine().Object]);
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { LocalModelAcceleration = "cpu" }).Object;
+        using var models = new ModelManagerService(manager, settings);
+        const string id = "plugin:test.isolated:small";
+        Assert.True(await models.EnsureModelLoadedAsync(id));
+
+        // The unchanged storage has gone away: the loaded model stays usable.
+        downloaded = false;
+        await using (await models.AcquireTranscriptionAsync(id).WaitAsync(TimeSpan.FromSeconds(10)))
+        {
+        }
+        Assert.False(started.Task.IsCompleted);
+
+        storage = "default";
+        var load = models.EnsureModelLoadedAsync(id);
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await using var other = await models.AcquireTranscriptionAsync("plugin:test.active:small")
+                .WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("test.active", other.Plugin.PluginId);
+        }
+        finally
+        {
+            finish.TrySetResult();
+        }
+
+        Assert.True(await load.WaitAsync(TimeSpan.FromSeconds(30)));
+        Assert.Equal(id, models.ActiveModelId);
+        Assert.True(models.ActiveEngineSelectionIsCurrent);
+        return;
+
+        // ReSharper disable once AccessToModifiedClosure -- the test changes the storage between calls.
+        string AssetDirectory() => Path.Join(_root, storage);
+    }
+
+    private Moq.Mock<ITranscriptionEngineRole> ActiveEngine()
+    {
+        var active = new Moq.Mock<ITranscriptionEngineRole>();
+        active.SetupGet(e => e.PluginId).Returns("test.active");
+        active.SetupGet(e => e.IsConfigured).Returns(true);
+        active.SetupGet(e => e.TranscriptionModels).Returns(_inner.TranscriptionModels);
+        active.SetupGet(e => e.SelectedModelId).Returns("small");
+        active.SetupGet(e => e.SupportedAccelerationBackends).Returns([TranscriptionAccelerationBackend.Cpu]);
+        active.SetupGet(e => e.SupportsModelDownload).Returns(true);
+        active.Setup(e => e.IsModelDownloaded("small")).Returns(true);
+        return active;
+    }
+
+    [Fact]
+    public async Task StorageMovePreservesFilesAndSettingsWhenTheActiveEngineCannotUnload()
+    {
+        var active = ActiveEngine();
+        active.Setup(e => e.UnloadModelAsync()).Returns(Task.FromException(new IOException("still in use")));
+        using var manager = TestPluginManagerFactory.Create(transcriptionEngines: [active.Object]);
+        const string id = "plugin:test.active:small";
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { SelectedModelId = id }).Object;
+        using var models = new ModelManagerService(manager, settings);
+        Assert.True(await models.EnsureModelLoadedAsync(id));
+        var root = Directory.CreateDirectory(Path.Join(_root, "models")).FullName;
+        var source = Path.Join(root, "marker");
+        var target = Path.Join(_root, "moved");
+        await File.WriteAllTextAsync(source, "present");
+        var storage = new LocalModelStorageService(settings, defaultModelStoragePath: root, defaultPluginDataPath: PluginDataRoot);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => models.MoveModelStorageAsync(storage, target));
+
+        active.Verify(e => e.UnloadModelAsync(), Moq.Times.Once);
+        Assert.Equal(id, models.ActiveModelId);
+        Assert.Equal(id, settings.Current.SelectedModelId);
+        Assert.Null(settings.Current.LocalModelStoragePath);
+        Assert.Equal("present", await File.ReadAllTextAsync(source));
+        Assert.False(File.Exists(Path.Join(target, "marker")));
+
+        active.Setup(e => e.UnloadModelAsync()).Returns(Task.CompletedTask);
+        await models.MoveModelStorageAsync(storage, target).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(target, settings.Current.LocalModelStoragePath);
+        Assert.Equal("present", await File.ReadAllTextAsync(Path.Join(target, "marker")));
+    }
+
+    [Fact]
+    public async Task StorageMoveChecksForDownloadsAfterWaitingForTheTranscriptionLease()
+    {
+        var active = ActiveEngine();
+        var downloading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        active.Setup(e => e.DownloadModelAsync("large", Moq.It.IsAny<IProgress<double>>(), Moq.It.IsAny<CancellationToken>()))
+            .Returns(downloading.Task);
+        using var manager = TestPluginManagerFactory.Create(transcriptionEngines: [active.Object]);
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings()).Object;
+        using var models = new ModelManagerService(manager, settings);
+        var storage = new LocalModelStorageService(settings,
+            defaultModelStoragePath: Path.Join(_root, "models"), defaultPluginDataPath: PluginDataRoot);
+        Task move;
+        Task download;
+        await using (await models.AcquireTranscriptionAsync("plugin:test.active:small"))
+        {
+            move = models.MoveModelStorageAsync(storage, Path.Join(_root, "target"));
+            download = models.DownloadModelAsync("plugin:test.active:large");
+            Assert.True(models.IsAnyModelDownloading);
+        }
+
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => move.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Null(settings.Current.LocalModelStoragePath);
+            Assert.Equal("plugin:test.active:small", models.ActiveModelId);
+            active.Verify(e => e.UnloadModelAsync(), Moq.Times.Never);
+        }
+        finally
+        {
+            downloading.TrySetResult();
+            await download;
+        }
+    }
+
+    [Fact]
+    public async Task ADownloadAdmittedDuringTheMoveStartsOnlyAtTheNewPath()
+    {
+        var active = ActiveEngine();
+        var unloading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        active.Setup(e => e.UnloadModelAsync()).Returns(unloading.Task);
+        using var manager = TestPluginManagerFactory.Create(transcriptionEngines: [active.Object]);
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings()).Object;
+        using var models = new ModelManagerService(manager, settings);
+        var storage = new LocalModelStorageService(settings,
+            defaultModelStoragePath: Path.Join(_root, "models"), defaultPluginDataPath: PluginDataRoot);
+        var target = Path.Join(_root, "target");
+        var paths = new List<string?>();
+        active.Setup(e => e.IsModelDownloaded("large")).Returns(() => paths.Count != 0);
+        active.Setup(e => e.DownloadModelAsync("large", Moq.It.IsAny<IProgress<double>>(), Moq.It.IsAny<CancellationToken>()))
+            .Callback(() => paths.Add(settings.Current.LocalModelStoragePath)).Returns(Task.CompletedTask);
+        Assert.True(await models.EnsureModelLoadedAsync("plugin:test.active:small"));
+
+        var move = models.MoveModelStorageAsync(storage, target);
+        var load = models.EnsureModelLoadedAsync("plugin:test.active:large");
+        var startedEarly = paths.Count != 0;
+        unloading.SetResult();
+        await Task.WhenAll(move, load).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(startedEarly);
+        Assert.Equal(target, Assert.Single(paths));
+    }
+
+    [Fact]
+    public async Task StorageMoveWaitsForTheLeaseAndStopsBothActiveAndIdleWorkers()
+    {
+        var idle = Engine();
+        await idle.LoadModelAsync("small", CancellationToken.None);
+        var idlePid = idle.WorkerProcessId!.Value;
+
+        // A second engine runs the same probe in its own process.
+        var other = new Moq.Mock<ITranscriptionEngineRole>();
+        other.SetupGet(e => e.PluginId).Returns("test.other");
+        other.SetupGet(e => e.IsConfigured).Returns(true);
+        other.SetupGet(e => e.TranscriptionModels).Returns(_inner.TranscriptionModels);
+        other.SetupGet(e => e.SelectedModelId).Returns("small");
+        other.SetupGet(e => e.SupportedAccelerationBackends).Returns([TranscriptionAccelerationBackend.Cpu]);
+        var active = IsolatedTranscriptionEngine.Create(other.Object, _runner, Launch(), Log);
+        _engines.Add(active);
+        using var manager = TestPluginManagerFactory.Create(transcriptionEngines: [idle, active]);
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { LocalModelAcceleration = "cpu" }).Object;
+        using var models = new ModelManagerService(manager, settings);
+        var root = Directory.CreateDirectory(Path.Join(_root, "models")).FullName;
+        var target = Path.Join(_root, "moved");
+        await File.WriteAllTextAsync(Path.Join(root, "marker"), "present");
+        var storage = new LocalModelStorageService(settings, defaultModelStoragePath: root, defaultPluginDataPath: PluginDataRoot);
+
+        Task moving;
+        int activePid;
+        await using (var lease = await models.AcquireTranscriptionAsync("plugin:test.other:small"))
+        {
+            Assert.Same(active, lease.Plugin);
+            await lease.Plugin.TranscribeAsync(s_audio, null, false, null, CancellationToken.None);
+            activePid = active.WorkerProcessId!.Value;
+            moving = models.MoveModelStorageAsync(storage, target);
+            Assert.False(moving.IsCompleted);
+            Assert.Null(settings.Current.LocalModelStoragePath);
+            Assert.True(IsRunning(idlePid));
+            Assert.True(IsRunning(activePid));
+        }
+
+        await moving.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Null(models.ActiveModelId);
+        Assert.Null(idle.WorkerProcessId);
+        Assert.Null(active.WorkerProcessId);
+        await WaitUntilGoneAsync(idlePid);
+        await WaitUntilGoneAsync(activePid);
+        Assert.Equal(target, settings.Current.LocalModelStoragePath);
+        Assert.Equal("present", await File.ReadAllTextAsync(Path.Join(target, "marker")));
+    }
+
     [Fact]
     public async Task EnginesStayInProcessWhenIsolationIsOffOrNotSelected()
     {
@@ -790,7 +1204,7 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
         Assert.False(TranscriptionIsolation.CreateDefault().IsEnabled);
     }
 
-    private PluginManager PluginManager(TranscriptionIsolation isolation)
+    private PluginManager PluginManager(TranscriptionIsolation isolation, ISettingsService? settings = null)
     {
         var profiles = new Moq.Mock<IProfileService>();
         profiles.SetupGet(service => service.Profiles).Returns([]);
@@ -799,7 +1213,7 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
             new PluginEventBus(),
             new Moq.Mock<IActiveWindowService>().Object,
             profiles.Object,
-            TestPluginManagerFactory.CreateSettings(new AppSettings()).Object,
+            settings ?? TestPluginManagerFactory.CreateSettings(new AppSettings()).Object,
             [],
             transcriptionIsolation: isolation
         );
@@ -815,18 +1229,20 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
         }
     }
 
-    private async Task<int> WaitForSpawnedAsync()
+    private Task<int> WaitForSpawnedAsync() => WaitForLoggedProcessIdAsync("spawned ");
+
+    private async Task<int> WaitForLoggedProcessIdAsync(string prefix)
     {
         var stopwatch = Stopwatch.StartNew();
         while (true)
         {
-            var spawned = Logs().FirstOrDefault(line => line.StartsWith("spawned ", StringComparison.Ordinal));
-            if (spawned is not null)
+            var line = Logs().FirstOrDefault(line => line.StartsWith(prefix, StringComparison.Ordinal));
+            if (line is not null)
             {
-                return int.Parse(spawned["spawned ".Length..], CultureInfo.InvariantCulture);
+                return int.Parse(line[prefix.Length..], CultureInfo.InvariantCulture);
             }
 
-            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), "The probe did not start its process.");
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(10), $"No log line starting with '{prefix}' arrived.");
             await Task.Delay(50);
         }
     }
@@ -912,6 +1328,11 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
         Assert.Equal(
             TimeSpan.FromMinutes(10),
             launch.TimeoutFor(new TranscriptionWorkerMessage { Command = TranscriptionWorkerCommands.Load }, 0)
+        );
+        Assert.Equal(
+            TimeSpan.FromMinutes(10),
+            launch.TimeoutFor(
+                new TranscriptionWorkerMessage { Command = TranscriptionWorkerCommands.DownloadAcceleration }, 0)
         );
         Assert.Equal(
             Timeout.InfiniteTimeSpan,

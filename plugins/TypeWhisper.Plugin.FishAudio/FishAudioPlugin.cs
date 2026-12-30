@@ -82,13 +82,13 @@ public sealed class FishAudioPlugin
 
     internal string Mode { get; private set; } = FishAudioModes.Live;
 
-    /// <remarks>One model: live dictations use Transcribe Stream 2 in the Live mode.</remarks>
+    /// <summary>Only Transcribe 2 Pro; live dictations use Transcribe Stream 2 in the Live mode.</summary>
     public IReadOnlyList<PluginModelInfo> TranscriptionModels => s_models;
 
     public string SelectedModelId => FishAudioModels.BatchModelId;
     public bool SupportsTranslation => false;
 
-    /// <remarks>Only the Live mode streams, so After recording pays for no live session.</remarks>
+    /// <summary>Only the Live mode streams, so After recording pays for no live session.</summary>
     public bool SupportsStreaming => Mode == FishAudioModes.Live;
 
     public bool SupportsStructuredDictionaryTerms => true;
@@ -120,11 +120,11 @@ public sealed class FishAudioPlugin
             throw new ArgumentException($"Unknown model: {modelId}", nameof(modelId));
     }
 
-    /// <remarks>A live session takes fewer and shorter terms than Transcribe 2 Pro, so a larger dictionary keeps its terms through the recording.</remarks>
+    /// <summary>Whether the prompt's terms fit a live session, which takes fewer and shorter ones than Transcribe 2 Pro.</summary>
     public bool SupportsStreamingForPrompt(string? prompt) =>
         SupportsStreaming && FishAudioKeyterms.FitLiveSession(FishAudioKeyterms.Terms(prompt));
 
-    /// <remarks>Such a dictation still shows live text; its final text comes from the complete recording with the terms Transcribe 2 Pro takes.</remarks>
+    /// <summary>Whether live text is only a preview: the terms don't fit a live session, so the final text comes from the complete recording.</summary>
     public bool SupportsStreamingPreviewForPrompt(string? prompt) =>
         SupportsStreaming && !SupportsStreamingForPrompt(prompt);
 
@@ -164,7 +164,7 @@ public sealed class FishAudioPlugin
         }
     }
 
-    /// <remarks>Recordings, files and dictations without a live session use Transcribe 2 Pro.</remarks>
+    /// <summary>Recordings, files and dictations without a live session use Transcribe 2 Pro.</summary>
     public Task<PluginTranscriptionResult> TranscribeAsync(
         byte[] wavAudio,
         string? language,
@@ -173,7 +173,7 @@ public sealed class FishAudioPlugin
         CancellationToken ct) =>
         TranscribeCoreAsync(wavAudio, FishAudioModels.LanguageCode(language), translate, prompt, ct);
 
-    /// <remarks>Transcribe 2 Pro takes one language; several hints leave the choice to its detection.</remarks>
+    /// <summary>Transcribe 2 Pro takes one language; several hints leave the choice to its detection.</summary>
     public Task<PluginTranscriptionResult> TranscribeWithLanguageHintsAsync(
         byte[] wavAudio,
         IReadOnlyList<string> languageHints,

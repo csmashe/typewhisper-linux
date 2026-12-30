@@ -1127,6 +1127,12 @@ public partial class HistoryRecordRow : ObservableObject
         OnPropertyChanged(nameof(TimeLabel));
         OnPropertyChanged(nameof(RawVsFinalDiff));
         OnPropertyChanged(nameof(InspectorCalls));
+        // A retry can add the first captured prompt to an already expanded row.
+        OnPropertyChanged(nameof(HasLlmCalls));
+        OnPropertyChanged(nameof(ShowRawVsFinal));
+        OnPropertyChanged(nameof(HasInspectorContent));
+        OnPropertyChanged(nameof(ShowInspectorToggle));
+        OnPropertyChanged(nameof(ShowInspector));
     }
 
     // Older entries have no timings or LLM details, so those rows are left out.
@@ -1267,11 +1273,6 @@ public partial class HistoryRecordRow : ObservableObject
         OnPropertyChanged(nameof(HasProfileName));
         OnPropertyChanged(nameof(HasAppProcessName));
         OnPropertyChanged(nameof(HasCorrectionSuggestions));
-        // Editing changes the final text, so raw≠final and the diff can change.
-        OnPropertyChanged(nameof(ShowRawVsFinal));
-        OnPropertyChanged(nameof(HasInspectorContent));
-        OnPropertyChanged(nameof(ShowInspectorToggle));
-        OnPropertyChanged(nameof(RawVsFinalDiff));
     }
 
     [RelayCommand]

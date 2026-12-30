@@ -24,7 +24,7 @@ public sealed partial class HistoryService
         var l = labels ?? ExportLabels.Default;
         var sb = new StringBuilder();
         sb.AppendLine(l.Header);
-        sb.AppendLine($"{l.Exported}: {DateTime.Now:dd.MM.yyyy HH:mm}");
+        sb.AppendLine(CultureInfo.CurrentCulture, $"{l.Exported}: {DateTime.Now:dd.MM.yyyy HH:mm}");
         sb.AppendLine($"{l.Entries}: {records.Count}");
         sb.AppendLine(new string('─', 60));
         sb.AppendLine();
@@ -32,7 +32,8 @@ public sealed partial class HistoryService
         foreach (var r in records)
         {
             sb.AppendLine(
-                $"[{r.Timestamp:dd.MM.yyyy HH:mm}] {r.AppProcessName ?? "–"} ({r.DurationSeconds.ToString("F1", CultureInfo.InvariantCulture)}s)"
+                CultureInfo.CurrentCulture,
+                $"[{r.Timestamp.ToLocalTime():dd.MM.yyyy HH:mm}] {r.AppProcessName ?? "–"} ({r.DurationSeconds.ToString("F1", CultureInfo.InvariantCulture)}s)"
             );
             sb.AppendLine(r.FinalText);
             sb.AppendLine();
@@ -67,7 +68,7 @@ public sealed partial class HistoryService
                 string.Join(
                     ',',
                     Csv.Escape(
-                        r.Timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                        r.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
                     ),
                     Csv.Escape(r.AppProcessName ?? ""),
                     Csv.Escape(r.FinalText),
@@ -91,7 +92,7 @@ public sealed partial class HistoryService
         var sb = new StringBuilder();
         sb.AppendLine($"# {l.Header}");
         sb.AppendLine();
-        sb.AppendLine($"- **{l.Exported}:** {DateTime.Now:dd.MM.yyyy HH:mm}");
+        sb.AppendLine(CultureInfo.CurrentCulture, $"- **{l.Exported}:** {DateTime.Now:dd.MM.yyyy HH:mm}");
         sb.AppendLine($"- **{l.Entries}:** {records.Count}");
         sb.AppendLine();
         sb.AppendLine("---");
@@ -99,7 +100,7 @@ public sealed partial class HistoryService
 
         foreach (var r in records)
         {
-            sb.AppendLine($"## {r.Timestamp:dd.MM.yyyy HH:mm}");
+            sb.AppendLine(CultureInfo.CurrentCulture, $"## {r.Timestamp.ToLocalTime():dd.MM.yyyy HH:mm}");
             sb.AppendLine();
             if (!string.IsNullOrEmpty(r.AppProcessName))
             {

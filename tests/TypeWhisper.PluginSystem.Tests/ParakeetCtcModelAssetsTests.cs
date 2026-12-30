@@ -1,5 +1,6 @@
 using System.Formats.Tar;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
@@ -95,7 +96,238 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
         Assert.Equal(1024, new CtcTokenizer(Path.Join(Model, "tokens.txt")).BlankId);
         await Create(client, archive).EnsureAsync(Model, CancellationToken.None);
         Assert.Equal(2, requests);
-        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging-*"));
+        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging*"));
+    }
+
+    [Theory]
+    [InlineData("/model")]
+    [InlineData("/tokenizer")]
+    public async Task InterruptedSetupResumesTheInterruptedFileAndReusesAVerifiedArchive(string interrupted)
+    {
+        var archive = ValidArchive();
+        var requests = new List<(string Path, long? From)>();
+        using var client = new HttpClient(new Handler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var from = request.Headers.Range?.Ranges.Single().From;
+            var first = requests.All(r => r.Path != path);
+            requests.Add((path, from));
+            var bytes = path == "/model" ? archive : s_tokenizer;
+            if (path == interrupted && first)
+            {
+                var truncated = Response(bytes[..10]);
+                truncated.Content.Headers.ContentLength = bytes.Length;
+                return Task.FromResult(truncated);
+            }
+
+            if (from is null)
+                return Task.FromResult(Response(bytes));
+
+            var resumed = Response(bytes[(int)from.Value..]);
+            resumed.StatusCode = HttpStatusCode.PartialContent;
+            resumed.Content.Headers.ContentRange = new ContentRangeHeaderValue(from.Value, bytes.Length - 1, bytes.Length);
+            return Task.FromResult(resumed);
+        }));
+
+        var failure = await Assert.ThrowsAsync<IOException>(() => Create(client, archive).EnsureAsync(Model, CancellationToken.None));
+        Assert.False(Directory.Exists(Model));
+        await Create(client, archive).EnsureAsync(Model, CancellationToken.None);
+
+        Assert.Equal([null, 10L], requests.Where(r => r.Path == interrupted).Select(r => r.From));
+        Assert.Equal(3, requests.Count);
+        Assert.Contains("Parakeet CTC Vocabulary", failure.Message);
+        Assert.Equal(1024, new CtcTokenizer(Path.Join(Model, "tokens.txt")).BlankId);
+        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging*"));
+    }
+
+    [Fact]
+    public async Task InterruptedStageRenameDoesNotBlockSetupOrRemoveUnmarkedDirectories()
+    {
+        var pending = Path.Join(_root, ".ctc-staging-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(pending);
+        await File.WriteAllTextAsync(Path.Join(pending, ".typewhisper-ctc"), "");
+        var unrelated = Path.Join(_root, ".ctc-staging-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(unrelated);
+        var archive = ValidArchive();
+        using var client = new HttpClient(new Handler((request, _) =>
+            Task.FromResult(Response(request.RequestUri!.AbsolutePath == "/model" ? archive : s_tokenizer))));
+
+        await Create(client, archive).EnsureAsync(Model, CancellationToken.None);
+
+        Assert.True(File.Exists(Path.Join(Model, "verified-assets.json")));
+        Assert.False(Directory.Exists(pending));
+        Assert.True(Directory.Exists(unrelated));
+        Assert.False(Directory.Exists(Path.Join(_root, ".ctc-staging-current")));
+    }
+
+    [Fact]
+    public async Task VerifiedInstallClearsOnlyRecognizableAbandonedStages()
+    {
+        var archive = ValidArchive();
+        var requests = 0;
+        using var client = new HttpClient(new Handler((request, _) =>
+        {
+            requests++;
+            return Task.FromResult(Response(request.RequestUri!.AbsolutePath == "/model" ? archive : s_tokenizer));
+        }));
+        await Create(client, archive).EnsureAsync(Model, CancellationToken.None);
+
+        var download = LegacyStage();
+        var extraction = LegacyStage();
+        await File.WriteAllTextAsync(Path.Join(download, "model.archive.partial"), "unfinished");
+        await File.WriteAllTextAsync(Path.Join(extraction, "model.archive"), "complete");
+        await File.WriteAllTextAsync(Path.Join(extraction, "model.archive.tar"), "unfinished");
+        await File.WriteAllTextAsync(Path.Join(extraction, "model", "tokens.txt"), "unfinished");
+        var custom = LegacyStage();
+        await File.WriteAllTextAsync(Path.Join(custom, "model.archive.partial"), "preserve");
+        await File.WriteAllTextAsync(Path.Join(custom, "model", "my-notes"), "preserve");
+        var unrelated = Directory.CreateDirectory(Path.Join(_root, ".ctc-staging-notes")).FullName;
+        await File.WriteAllTextAsync(Path.Join(unrelated, "model.archive.partial"), "preserve");
+        var link = Path.Join(_root, ".ctc-staging-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateSymbolicLink(link, unrelated);
+
+        await Create(client, archive).EnsureAsync(Model, CancellationToken.None);
+
+        Assert.False(Directory.Exists(download));
+        Assert.False(Directory.Exists(extraction));
+        Assert.Equal(2, requests);
+        Assert.Equal(unrelated, new DirectoryInfo(link).LinkTarget);
+        Assert.Equal("preserve", await File.ReadAllTextAsync(Path.Join(unrelated, "model.archive.partial")));
+        Assert.Equal("preserve", await File.ReadAllTextAsync(Path.Join(custom, "model", "my-notes")));
+        Assert.Equal("preserve", await File.ReadAllTextAsync(Path.Join(custom, "model.archive.partial")));
+    }
+
+    private string LegacyStage()
+    {
+        var path = Path.Join(_root, ".ctc-staging-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Join(path, "model"));
+        return path;
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BothTimeoutsKeepThePartialAndLetTheNextAttemptResume(bool stalled)
+    {
+        var archive = ValidArchive();
+        long? resumedAt = null;
+        using var client = new HttpClient(new Handler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/tokenizer")
+                return Task.FromResult(Response(s_tokenizer));
+
+            if (request.Headers.Range is null)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new StalledStream(archive[..10])),
+                });
+
+            resumedAt = request.Headers.Range.Ranges.Single().From;
+            var response = Response(archive[10..]);
+            response.StatusCode = HttpStatusCode.PartialContent;
+            response.Content.Headers.ContentRange = new ContentRangeHeaderValue(10, archive.Length - 1, archive.Length);
+            return Task.FromResult(response);
+        }));
+
+        var defaults = Create(client, archive);
+        Assert.Equal(TimeSpan.FromHours(2), defaults.DownloadTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(60), defaults.IdleTimeout);
+        var shortLimit = TimeSpan.FromMilliseconds(200);
+        var installer = new CtcModelAssets(client, Source("model", archive), Source("tokenizer", s_tokenizer))
+        {
+            DownloadTimeout = stalled ? defaults.DownloadTimeout : shortLimit,
+            IdleTimeout = stalled ? shortLimit : defaults.IdleTimeout,
+        };
+        var error = await Assert.ThrowsAsync<TimeoutException>(() =>
+            installer.EnsureAsync(Model, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Contains("Parakeet CTC Vocabulary", error.Message);
+        Assert.False(Directory.Exists(Model));
+
+        await defaults.EnsureAsync(Model, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(10, resumedAt);
+        Assert.True(File.Exists(Path.Join(Model, "verified-assets.json")));
+    }
+
+    [Theory]
+    [InlineData("unmarked")]
+    [InlineData("linked-root")]
+    [InlineData("linked-model")]
+    [InlineData("linked-partial")]
+    public async Task UnownedOrLinkedStagingIsNeverUsedOrRemoved(string kind)
+    {
+        var unrelated = Directory.CreateDirectory(Path.Join(_root, "unrelated")).FullName;
+        var userFile = Path.Join(unrelated, "keep");
+        await File.WriteAllTextAsync(userFile, "personal");
+        var stage = Path.Join(_root, ".ctc-staging-current");
+        if (kind == "linked-root")
+            Directory.CreateSymbolicLink(stage, unrelated);
+        else
+        {
+            Directory.CreateDirectory(stage);
+            if (kind != "unmarked")
+                await File.WriteAllTextAsync(Path.Join(stage, ".typewhisper-ctc"), "");
+            switch (kind)
+            {
+                case "linked-model":
+                    Directory.CreateSymbolicLink(Path.Join(stage, "model"), unrelated);
+                    break;
+                case "linked-partial":
+                    File.CreateSymbolicLink(Path.Join(stage, "model.archive.partial"), userFile);
+                    break;
+            }
+        }
+
+        using var client = new HttpClient(new Handler((_, _) => throw new InvalidOperationException("Unexpected request")));
+        await Assert.ThrowsAsync<IOException>(() => Create(client, ValidArchive()).EnsureAsync(Model, CancellationToken.None));
+
+        Assert.True(Directory.Exists(stage));
+        Assert.Equal("personal", await File.ReadAllTextAsync(userFile));
+        Assert.False(Directory.Exists(Model));
+    }
+
+    [Fact]
+    public async Task SetupWaitsForTheLockThenRechecksTheArchiveAndRebuildsInterruptedExtraction()
+    {
+        var archive = ValidArchive();
+        var stage = Directory.CreateDirectory(Path.Join(_root, ".ctc-staging-current")).FullName;
+        await File.WriteAllTextAsync(Path.Join(stage, ".typewhisper-ctc"), "");
+        await File.WriteAllTextAsync(Path.Join(stage, "model.archive"), "bad checksum");
+        await File.WriteAllTextAsync(Path.Join(stage, "model.archive.tar"), "incomplete");
+        var ready = Directory.CreateDirectory(Path.Join(stage, "model")).FullName;
+        var unfinished = Path.Join(ready, "model.int8.onnx");
+        await File.WriteAllTextAsync(unfinished, "partial");
+        var requests = new List<string>();
+        using var client = new HttpClient(new Handler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add(path);
+            return Task.FromResult(Response(path == "/model" ? archive : s_tokenizer));
+        }));
+
+        await using (new FileStream(Path.Join(_root, ".ctc-assets.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            using var cancellation = new CancellationTokenSource();
+            var waiting = Create(client, archive).EnsureAsync(Model, cancellation.Token);
+            await cancellation.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
+            Assert.Empty(requests);
+            Assert.Equal("partial", await File.ReadAllTextAsync(unfinished, CancellationToken.None));
+        }
+
+        await Create(client, archive).EnsureAsync(Model, CancellationToken.None);
+        Assert.Equal(["/model", "/tokenizer"], requests);
+        Assert.Equal(new byte[] { 1, 2, 3 }, await File.ReadAllBytesAsync(Path.Join(Model, "model.int8.onnx")));
+        Assert.False(Directory.Exists(stage));
+    }
+
+    private sealed class StalledStream(byte[] prefix) : MemoryStream(prefix)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position == Length)
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            return await base.ReadAsync(buffer, cancellationToken);
+        }
     }
 
     [Fact]
@@ -123,7 +355,7 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
             Create(client, archive).EnsureAsync(Model, CancellationToken.None)
         );
         Assert.Equal("previous assets", await File.ReadAllTextAsync(prior));
-        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging-*"));
+        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging*"));
         corrupt = false;
         await Create(client, archive).EnsureAsync(Model, CancellationToken.None);
         Assert.True(File.Exists(Path.Join(Model, "verified-assets.json")));
@@ -154,7 +386,7 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
         await cancellation.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
         Assert.False(Directory.Exists(Model));
-        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging-*"));
+        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging*"));
     }
 
     [Theory]
@@ -220,7 +452,7 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
         );
         Assert.InRange(served.BytesRead, maximum, maximum + 1024 * 1024);
         Assert.False(Directory.Exists(Model));
-        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging-*"));
+        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging*"));
     }
 
     [Fact]
@@ -349,6 +581,56 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
         foreach (var field in new[] { "ArchiveHash", "TokenizerHash", "Files" })
             Assert.Equal(legacy[field]!.ToJsonString(), upgraded[field]!.ToJsonString());
         Assert.Empty(Directory.GetFiles(_root, ".ctc-receipt-*"));
+    }
+
+    [Fact]
+    public async Task ModelStorageMovedAfterActivationLoadsFromTheNewFolder()
+    {
+        var archive = ValidArchive();
+        using var client = new HttpClient(
+            new Handler(
+                (request, _) =>
+                    Task.FromResult(
+                        Response(
+                            request.RequestUri!.AbsolutePath == "/model" ? archive : s_tokenizer
+                        )
+                    )
+            )
+        );
+        var host = new Mock<IPluginHostServices>();
+        host.Setup(h => h.GetSetting<string>("ModelDirectory")).Returns((string?)null);
+        host.SetupGet(h => h.PluginAssetDirectory).Returns(_root);
+        string? loaded = null;
+        using var plugin = new ParakeetCtcPlugin(
+            client,
+            modelFactory: path =>
+            {
+                loaded = path;
+                throw new InvalidDataException("not a real model");
+            },
+            assetsFactory: http => Create(http, archive)
+        );
+        await plugin.ActivateAsync(host.Object);
+
+        var storage = Path.Join(_root, "moved");
+        host.SetupGet(h => h.PluginAssetDirectory).Returns(storage);
+        Directory.CreateDirectory(storage);
+        Directory.Move(Model, Path.Join(storage, "model"));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            plugin.RescoreAsync(
+                new VocabularyRescoreRequest(
+                    Guid.NewGuid(),
+                    "a",
+                    ReadOnlyMemory<float>.Empty,
+                    16000,
+                    [],
+                    []
+                ),
+                CancellationToken.None
+            )
+        );
+
+        Assert.Equal(Path.Join(storage, "model", "model.int8.onnx"), loaded);
     }
 
     [Fact]
@@ -536,7 +818,7 @@ public sealed class ParakeetCtcModelAssetsTests : IDisposable
         Assert.StartsWith("Not enough disk space for the dictionary boosting model:", ex.Message);
         Assert.Equal(["/model"], requests);
         Assert.Equal("previous assets", await File.ReadAllTextAsync(prior));
-        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging-*"));
+        Assert.Empty(Directory.GetDirectories(_root, ".ctc-staging*"));
         Assert.Empty(Directory.GetDirectories(_root, "model.previous-*"));
     }
 

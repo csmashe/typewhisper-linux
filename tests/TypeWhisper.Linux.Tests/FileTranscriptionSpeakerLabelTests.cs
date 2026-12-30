@@ -331,6 +331,8 @@ public sealed class FileTranscriptionSpeakerLabelTests
             }
         );
         var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(d => d.PreviewSegmentCorrections(It.IsAny<IReadOnlyList<string>>()))
+            .Returns((IReadOnlyList<string> texts) => texts);
         dictionary
             .SetupGet(d => d.Entries)
             .Returns([new DictionaryEntry { Id = "term", Original = "TypeWhisper", EntryType = DictionaryEntryType.Term }]);

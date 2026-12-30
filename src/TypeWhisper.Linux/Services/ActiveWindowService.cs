@@ -126,18 +126,18 @@ public sealed class ActiveWindowService : IActiveWindowService
         // know; a report without a URL means the tab shows no website.
         return GetBrowserExtensionReport(snapshot) is { } report
             ? report.Url
-            : ReadAddressBarUrl(snapshot, isPolling);
+            : ReadAddressBarUrl(snapshot, isPolling).Url;
     }
 
     /// <summary>The address-bar read behind <see cref="GetBrowserUrlForSnapshot" />, ignoring extension reports.</summary>
-    internal string? ReadAddressBarUrl(ActiveWindowSnapshot? snapshot, bool isPolling = false)
+    internal (string? Url, bool Inferred) ReadAddressBarUrl(ActiveWindowSnapshot? snapshot, bool isPolling = false)
     {
         // Without the owner's PID the AT-SPI walk could only match by name and title, which can
-        // read another instance's address bar. Unknown or rejected ownership leaves the
-        // window unidentified, so the title isn't used to guess a URL either.
+        // read another instance's address bar. Unresolved ownership or ambiguous
+        // same-title windows must also rule out guessing a URL from the title.
         if (snapshot is { ProcessIdUnresolved: true })
         {
-            return null;
+            return default;
         }
 
         var atSpiUrl = _atSpiUrlExtractor.TryGetBrowserUrl(
@@ -147,9 +147,11 @@ public sealed class ActiveWindowService : IActiveWindowService
             isPolling,
             snapshot?.ProcessId,
             snapshot?.WindowId,
-            out var rejectedAnotherInstance
+            out var unverifiedWindow
         );
-        return atSpiUrl ?? (rejectedAnotherInstance ? null : TryInferBrowserUrlFromTitle(snapshot?.Title));
+        return atSpiUrl is not null || unverifiedWindow
+            ? (atSpiUrl, false)
+            : (TryInferBrowserUrlFromTitle(snapshot?.Title), true);
     }
 
     public string? GetFocusedScreenContext(

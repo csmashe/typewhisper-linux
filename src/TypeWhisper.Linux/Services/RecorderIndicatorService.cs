@@ -13,6 +13,9 @@ public sealed class RecorderIndicatorService : IDisposable
     private readonly RecorderService _recorder;
     private readonly IProcessRunner _runner;
     private readonly TrayIconService _tray;
+    private readonly Lock _gate = new();
+    private Task<DesktopNotification.Handle?>? _apiNotice;
+    private Task _pendingCloses = Task.CompletedTask;
     private bool _initialized;
 
     public RecorderIndicatorService(RecorderService recorder, TrayIconService tray, IProcessRunner runner)
@@ -35,47 +38,90 @@ public sealed class RecorderIndicatorService : IDisposable
 
     public void Dispose()
     {
-        if (!_initialized)
+        lock (_gate)
         {
-            return;
-        }
+            if (!_initialized)
+                return;
 
-        _initialized = false;
-        _recorder.Changed -= OnRecorderChanged;
-        _recorder.RecordingStarted -= OnRecordingStarted;
+            _initialized = false;
+            _recorder.Changed -= OnRecorderChanged;
+            _recorder.RecordingStarted -= OnRecordingStarted;
+            DismissNoticeLocked();
+        }
     }
 
     public void Initialize()
     {
-        if (_initialized)
+        lock (_gate)
         {
-            return;
+            if (_initialized)
+                return;
+
+            _initialized = true;
+            _recorder.Changed += OnRecorderChanged;
+            _recorder.RecordingStarted += OnRecordingStarted;
         }
 
-        _initialized = true;
-        _recorder.Changed += OnRecorderChanged;
-        _recorder.RecordingStarted += OnRecordingStarted;
         OnRecorderChanged();
     }
 
-    // The state is read on the UI thread, so posts that arrive out of order still settle on the current one.
     private void OnRecorderChanged()
     {
+        // Observe the transition before posting. A pause and resume can both happen before
+        // the UI thread runs, and the notice belongs only to the initial capture.
+        lock (_gate)
+        {
+            if (_recorder.State != RecorderState.Recording)
+                DismissNoticeLocked();
+        }
+
+        // The tray always reflects the current state, even when posts arrive out of order.
         _postToUiThread(() => _tray.SetRecorderRecording(_recorder.State == RecorderState.Recording));
     }
 
     private void OnRecordingStarted(RecorderStartedEventArgs args)
     {
         if (args.Source != RecorderStartSource.Api)
-        {
             return;
-        }
 
-        _ = DesktopNotification.SendAsync(
-            _runner,
-            Loc.Instance["Recorder.ApiStartedTitle"],
-            Loc.Instance["Recorder.ApiStartedBody"],
-            "RecorderIndicator"
-        );
+        lock (_gate)
+        {
+            if (!_initialized)
+                return;
+
+            _apiNotice = DesktopNotification.SendTrackedAsync(
+                _runner,
+                Loc.Instance["Recorder.ApiStartedTitle"],
+                Loc.Instance["Recorder.ApiStartedBody"],
+                "RecorderIndicator"
+            );
+        }
+    }
+
+    private void DismissNoticeLocked()
+    {
+        if (_apiNotice is not { } notice)
+            return;
+
+        // Detach before awaiting its ID. A late reply can only close its own notice,
+        // even if another API recording has already started.
+        _apiNotice = null;
+        var close = CloseWhenReadyAsync(notice);
+        _pendingCloses = _pendingCloses.IsCompleted ? close : Task.WhenAll(_pendingCloses, close);
+    }
+
+    private async Task CloseWhenReadyAsync(Task<DesktopNotification.Handle?> notice)
+    {
+        if (await notice.ConfigureAwait(false) is { } handle)
+            await DesktopNotification.CloseAsync(_runner, handle.Id, handle.Owner).ConfigureAwait(false);
+    }
+
+    internal Task PendingCloses
+    {
+        get
+        {
+            lock (_gate)
+                return _pendingCloses;
+        }
     }
 }

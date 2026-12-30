@@ -42,7 +42,47 @@
             <Setter Property="FontSize" Value="12.5" />
             <Setter Property="FontWeight" Value="SemiBold" />
             <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="TextWrapping" Value="Wrap" />
         </Style>
+        <!-- Keep the model and acceleration pickers usable beside long translated actions.
+             Move the label above the controls first, then give the action its own row. -->
+        <Style Selector="Grid.model-choice">
+            <Setter Property="ColumnSpacing" Value="10" />
+        </Style>
+        <Style Selector="Grid.model-choice > :is(ComboBox)">
+            <Setter Property="Grid.Column" Value="1" />
+            <Setter Property="Width" Value="320" />
+        </Style>
+        <Style Selector="Grid.model-choice > Button">
+            <Setter Property="Grid.Column" Value="2" />
+        </Style>
+        <ContainerQuery Name="ModelChoice" Query="max-width:780">
+            <Style Selector="Grid.model-choice">
+                <Setter Property="ColumnSpacing" Value="0" />
+            </Style>
+            <Style Selector="Grid.model-choice > TextBlock">
+                <Setter Property="Grid.ColumnSpan" Value="3" />
+                <Setter Property="Margin" Value="0,0,0,8" />
+            </Style>
+            <Style Selector="Grid.model-choice > :is(ComboBox)">
+                <Setter Property="Grid.Row" Value="1" />
+                <Setter Property="Grid.Column" Value="0" />
+                <Setter Property="Grid.ColumnSpan" Value="2" />
+                <Setter Property="Width" Value="NaN" />
+            </Style>
+            <Style Selector="Grid.model-choice > Button">
+                <Setter Property="Grid.Row" Value="1" />
+                <Setter Property="Margin" Value="8,0,0,0" />
+            </Style>
+        </ContainerQuery>
+        <ContainerQuery Name="ModelChoice" Query="max-width:500">
+            <Style Selector="Grid.model-choice > Button">
+                <Setter Property="Grid.Row" Value="2" />
+                <Setter Property="Grid.Column" Value="0" />
+                <Setter Property="Grid.ColumnSpan" Value="3" />
+                <Setter Property="Margin" Value="0,8,0,0" />
+            </Style>
+        </ContainerQuery>
         <Style Selector="TextBlock.row-value">
             <Setter Property="FontSize" Value="12.5" />
             <Setter Property="VerticalAlignment" Value="Center" />
@@ -107,21 +147,13 @@
                        Classes="group-title" />
             <Border Classes="settings-panel">
                 <Grid RowDefinitions="Auto,1,Auto,1,Auto,1,Auto,Auto">
-                    <Border Grid.Row="0"
-                            Classes="row">
-                        <!-- The model list shrinks before the label in narrow windows and with long
-                             translations of the delete button; it never grows past 320. -->
-                        <Grid ColumnSpacing="10">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" MinWidth="150" />
-                                <ColumnDefinition Width="2*" MaxWidth="320" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
+                    <Border Grid.Row="0" Classes="row"
+                            Container.Name="ModelChoice" Container.Sizing="Width">
+                        <Grid Classes="model-choice" ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto,Auto">
                             <TextBlock Text="{loc:Str Dictation.DefaultModel}"
                                        Classes="row-label"
                                        TextWrapping="Wrap" />
-                            <controls:SearchableComboBox Grid.Column="1"
-                                                         AutomationProperties.Name="{loc:Str Dictation.DefaultModel}"
+                            <controls:SearchableComboBox AutomationProperties.Name="{loc:Str Dictation.DefaultModel}"
                                                          ItemsSource="{Binding ModelOptions}"
                                                          SelectedItem="{Binding SelectedModel}"
                                                          DropDownOpened="OnModelDropDownOpened"
@@ -133,8 +165,7 @@
                                     </DataTemplate>
                                 </controls:SearchableComboBox.ItemTemplate>
                             </controls:SearchableComboBox>
-                            <Button Grid.Column="2"
-                                    Content="{loc:Str Dictation.DeleteModelFiles}"
+                            <Button Content="{loc:Str Dictation.DeleteModelFiles}"
                                     IsEnabled="{Binding CanDeleteSelectedModel}"
                                     Click="OnDeleteSelectedModel" />
                         </Grid>
@@ -199,14 +230,12 @@
                     <Border Grid.Row="5"
                             Background="{DynamicResource TwFillBrush}" />
 
-                    <Border Grid.Row="6"
-                            Classes="row">
-                        <Grid ColumnDefinitions="*,320,Auto"
-                              ColumnSpacing="10">
+                    <Border Grid.Row="6" Classes="row"
+                            Container.Name="ModelChoice" Container.Sizing="Width">
+                        <Grid Classes="model-choice" ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto,Auto">
                             <TextBlock Text="{loc:Str Dictation.LocalModelAcceleration}"
                                        Classes="row-label" />
-                            <ComboBox Grid.Column="1"
-                                      AutomationProperties.Name="{loc:Str Dictation.LocalModelAcceleration}"
+                            <ComboBox AutomationProperties.Name="{loc:Str Dictation.LocalModelAcceleration}"
                                       ItemsSource="{Binding AccelerationOptions}"
                                       SelectedItem="{Binding SelectedAccelerationOption}"
                                       HorizontalAlignment="Stretch">
@@ -216,16 +245,13 @@
                                     </DataTemplate>
                                 </ComboBox.ItemTemplate>
                             </ComboBox>
-                            <Button Grid.Column="2"
-                                    Content="{Binding CudaLibraryPathActionText}"
+                            <Button Content="{Binding CudaLibraryPathActionText}"
                                     Command="{Binding AddCudaLibraryPathToShellProfileCommand}"
                                     IsVisible="{Binding ShowCudaLibraryPathAction}" />
-                            <Button Grid.Column="2"
-                                    Content="{Binding DownloadCudaRuntimeText}"
+                            <Button Content="{Binding DownloadCudaRuntimeText}"
                                     Command="{Binding DownloadCudaRuntimeCommand}"
                                     IsVisible="{Binding ShowDownloadCudaRuntimeAction}" />
-                            <Button Grid.Column="2"
-                                    Content="{Binding ClearGpuRuntimeText}"
+                            <Button Content="{Binding ClearGpuRuntimeText}"
                                     Command="{Binding ClearGpuRuntimeCommand}"
                                     IsVisible="{Binding ShowClearGpuRuntimeAction}" />
                         </Grid>
@@ -463,7 +489,7 @@
                                            Classes="row-label" />
                                 <TextBlock Text="{loc:Str Dictation.MicTestHint}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            TextWrapping="Wrap" />
                                 <TextBlock Text="{Binding MicrophoneTestStatus}"
                                            AutomationProperties.LiveSetting="Polite"
@@ -471,12 +497,12 @@
                                 <TextBlock Text="{Binding MicrophoneTestDevice}"
                                            IsVisible="{Binding MicrophoneTestDevice, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            TextWrapping="Wrap" />
                                 <TextBlock Text="{Binding MicrophoneTestDetail}"
                                            IsVisible="{Binding MicrophoneTestDetail, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            TextWrapping="Wrap" />
                             </StackPanel>
                             <Button Grid.Column="1"
@@ -525,7 +551,7 @@
                                        Text="{loc:Str Dictation.LanguageTextOnlyHint}"
                                        IsVisible="{Binding LanguageIsTextOnly}"
                                        FontSize="11"
-                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       Foreground="{DynamicResource TwTextMutedBrush}"
                                        TextWrapping="Wrap"
                                        Margin="0,8,0,0" />
                         </Grid>
@@ -541,7 +567,7 @@
                                            Classes="row-label" />
                                 <TextBlock Text="{loc:Str Dictation.AdditionalLanguagesHint}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            TextWrapping="Wrap" />
                                 <ItemsControl ItemsSource="{Binding AdditionalLanguages}"
                                               IsVisible="{Binding HasAdditionalLanguages}">
@@ -632,7 +658,7 @@
                                            Classes="row-label" />
                                 <TextBlock Text="{loc:Str Dictation.EnglishOutputVariantHint}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            TextWrapping="Wrap" />
                             </StackPanel>
                             <ComboBox Grid.Column="1"
@@ -659,7 +685,7 @@
                                            Classes="row-label" />
                                 <TextBlock Text="{loc:Str Dictation.GermanOutputVariantHint}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            TextWrapping="Wrap" />
                             </StackPanel>
                             <ComboBox Grid.Column="1"
@@ -682,7 +708,7 @@
                             <StackPanel Spacing="4">
                                 <TextBlock Text="{loc:Str Dictation.SpokenFormatting}" Classes="row-label" />
                                 <TextBlock Text="{loc:Str Dictation.SpokenFormattingHint}" FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                           Foreground="{DynamicResource TwTextMutedBrush}" TextWrapping="Wrap" />
                             </StackPanel>
                             <ComboBox Grid.Column="1" ItemsSource="{Binding SpokenFormattingStrategyOptions}"
                                       AutomationProperties.Name="{loc:Str Dictation.SpokenFormatting}"
@@ -754,7 +780,7 @@
                                 <TextBlock Text="{loc:Str Dictation.LockPasteToFocusedFieldHint}"
                                            TextWrapping="Wrap"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TwTextMutedBrush}" />
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1"
                                           AutomationProperties.Name="{loc:Str Dictation.LockPasteToFocusedField}"
@@ -775,7 +801,7 @@
                                 <TextBlock Text="{loc:Str Dictation.PreserveClipboardHint}"
                                            TextWrapping="Wrap"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TwTextMutedBrush}" />
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1"
                                           AutomationProperties.Name="{loc:Str Dictation.PreserveClipboard}"
@@ -858,7 +884,7 @@
                                 <TextBlock
                                     Text="{loc:Str Dictation.AutoLearnCorrectionsHint}"
                                     FontSize="11"
-                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                    Foreground="{DynamicResource TwTextMutedBrush}"
                                     TextWrapping="Wrap" />
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1"
@@ -881,7 +907,7 @@
                                     <TextBlock
                                         Text="{loc:Str Dictation.TargetAppCorrectionLearningHint}"
                                         FontSize="11"
-                                        Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                        Foreground="{DynamicResource TwTextMutedBrush}"
                                         TextWrapping="Wrap" />
                                 </StackPanel>
                                 <ToggleSwitch Grid.Column="1"
@@ -944,7 +970,7 @@
                                                    Classes="row-label" />
                                         <TextBlock Text="{loc:Str Dictation.FitDictationToCursorContextHint}"
                                                    FontSize="11"
-                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                                    TextWrapping="Wrap" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1"
@@ -958,7 +984,7 @@
                                                    Classes="row-label" />
                                         <TextBlock Text="{loc:Str Dictation.StripFinalPeriodFromStandaloneValuesHint}"
                                                    FontSize="11"
-                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                                    TextWrapping="Wrap" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1"
@@ -1030,7 +1056,7 @@
                                            Classes="row-label" />
                                 <TextBlock Text="{Binding SoundFeedbackUnavailableReason}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            IsVisible="{Binding ShowSoundFeedbackUnavailableReason}"
                                            TextWrapping="Wrap" />
                             </StackPanel>
@@ -1101,7 +1127,7 @@
                                 <TextBlock
                                     Text="{loc:Str Dictation.LiveTranscriptionPreviewHint}"
                                     FontSize="11"
-                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                    Foreground="{DynamicResource TwTextMutedBrush}"
                                     TextWrapping="Wrap" />
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1"
@@ -1123,7 +1149,7 @@
                                 <TextBlock
                                     Text="{loc:Str Dictation.OnlineBatchLivePreviewHint}"
                                     FontSize="11"
-                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                    Foreground="{DynamicResource TwTextMutedBrush}"
                                     TextWrapping="Wrap" />
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1"
@@ -1146,7 +1172,7 @@
                                 <TextBlock
                                     Text="{loc:Str Dictation.RealtimeStreamingLivePreviewHint}"
                                     FontSize="11"
-                                    Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                    Foreground="{DynamicResource TwTextMutedBrush}"
                                     TextWrapping="Wrap" />
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1"
@@ -1168,7 +1194,7 @@
                                            Classes="row-label" />
                                 <TextBlock Text="{loc:Str Dictation.NormalizeNumbersHint}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            TextWrapping="Wrap" />
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1"
@@ -1188,7 +1214,7 @@
                                            Classes="row-label" />
                                 <TextBlock Text="{loc:Str Dictation.ShortUtterancePunctuationHint}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            TextWrapping="Wrap" />
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1"
@@ -1213,7 +1239,7 @@
                                            Classes="row-label" />
                                 <TextBlock Text="{Binding AudioDuckingUnavailableReason}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            IsVisible="{Binding ShowAudioDuckingUnavailableReason}"
                                            TextWrapping="Wrap" />
                             </StackPanel>
@@ -1260,7 +1286,7 @@
                                            Classes="row-label" />
                                 <TextBlock Text="{Binding MediaPauseUnavailableReason}"
                                            FontSize="11"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                           Foreground="{DynamicResource TwTextMutedBrush}"
                                            IsVisible="{Binding ShowMediaPauseUnavailableReason}"
                                            TextWrapping="Wrap" />
                             </StackPanel>
@@ -1281,7 +1307,7 @@
                         <StackPanel Spacing="4" Margin="0,0,16,0">
                             <TextBlock Text="{loc:Str Dictation.RecoveryRetention}" Classes="row-label" />
                             <TextBlock Text="{loc:Str Dictation.RecoveryRetentionHint}" TextWrapping="Wrap"
-                                       FontSize="11" Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                       FontSize="11" Foreground="{DynamicResource TwTextMutedBrush}" />
                         </StackPanel>
                         <TextBox Grid.Column="1" Width="80" VerticalAlignment="Center"
                                  AutomationProperties.Name="{loc:Str Dictation.RecoveryRetention}"

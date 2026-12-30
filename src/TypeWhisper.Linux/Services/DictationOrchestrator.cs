@@ -40,6 +40,8 @@ internal sealed record RecordingContext(
     CancellationToken CancelToken
 )
 {
+    // Only the final dictionary pass of this recording can supply learning evidence.
+    public DictionaryCorrectionTrace? CorrectionTrace { get; set; }
     public string? ScreenContext { get; init; }
     public string? ClipboardContext { get; init; }
 
@@ -893,6 +895,18 @@ public sealed partial class DictationOrchestrator : IDisposable
                 goto StartupComplete;
             }
 
+            // An app or website match can still override the default after capture starts.
+            // A forced profile, on the other hand, already determines the effective model.
+            var startupModel = startupForcedMatch?.Profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId;
+            if (_models.GetDisabledSpeechPlugin(startupModel) is { } disabled
+                && (startupForcedMatch is not null || !HasAutomaticModelOverride()))
+            {
+                var message = disabled.Message;
+                ReportStatus(message);
+                ShowFeedback(message, true);
+                goto StartupComplete;
+            }
+
             // Same for a translate task the forced profile's model cannot run; an ordinary
             // start is checked once its profile settles.
             var startupTranslationRejection = startupForcedMatch is null
@@ -1135,7 +1149,6 @@ public sealed partial class DictationOrchestrator : IDisposable
                 ActiveWindowSnapshot? initialSnap = null;
                 string? appProcess = null;
                 string? appTitle = null;
-                string? appUrl = null;
                 var initialMatch = MatchResult.NoMatch;
                 Profile? matchedProfile = null;
                 // Applied before the snapshot attempt: a manual override bypasses window/URL
@@ -1164,6 +1177,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                     initialSnap = await _activeWindow
                         .GetActiveWindowSnapshotAsync(initialCts.Token)
                         .ConfigureAwait(false);
+                    if (initialCts.IsCancellationRequested)
+                        initialSnap = null;
                     appProcess = initialSnap?.ProcessName;
                     appTitle = initialSnap?.Title;
                     if (matchedProfile is null)
@@ -1209,7 +1224,6 @@ public sealed partial class DictationOrchestrator : IDisposable
                         _recordingLockedField = lockedField;
                         _recordingAppProcess = appProcess;
                         _recordingAppTitle = appTitle;
-                        _recordingAppUrl = appUrl;
                         _recordingTargetWindow = initialSnap;
                         _recordingTargetField = initialFocusedElement;
                         _recordingProfile = matchedProfile;
@@ -1236,192 +1250,87 @@ public sealed partial class DictationOrchestrator : IDisposable
                     new RecordingStartedEvent { AppName = appTitle, AppProcessName = appProcess }
                 );
 
-                // Reference-context capture (Feature 03): capture only the sources the matched
-                // profile enables AND when a Medium/High LLM cleanup will run. Only a browser
-                // window can be re-matched to a different (URL-specific) profile by the walk
-                // below, so:
-                //   - non-browser windows: capture NOW, concurrent with the (instant) URL
-                //     early-return — the matched profile is already final.
-                //   - browser windows: DEFER until after the URL rematch, so a URL-specific
-                //     profile can still turn a source OFF before we ever read it (honoring the
-                //     opt-out, not just dropping the data afterward).
-                // Either way the task is awaited before the snapshot task returns, so the stop
-                // ceiling covers it. Zero cost when both toggles are off (the common case).
-                // Read once: a report arriving later must not turn a window already captured as a
-                // non-browser into one whose URL rematch could have disabled that capture.
-                var extensionReport = _activeWindow.GetBrowserExtensionReport(initialSnap);
-                var isBrowserWindow = ActiveWindowService.IsSupportedBrowserWindow(initialSnap)
-                    || extensionReport is not null;
-                // A report decides alone, and only a browser window can show a website.
+                // Only a browser can change profiles after the address-bar walk. An extension
+                // report without an address still identifies a browser, including unlisted ones.
+                var report = _activeWindow.GetBrowserExtensionReport(initialSnap);
+                var browser = ActiveWindowService.IsSupportedBrowserWindow(initialSnap) || report is not null;
+                var captureProfile = matchedProfile;
+                var websiteUnknown = browser || IsUnidentifiedWindow(initialSnap);
+                // Only a browser window can show a website, and a report without an address decides alone.
                 var appKnown = !string.IsNullOrWhiteSpace(appProcess);
-                var websiteKnown = appKnown && (extensionReport is not null || !isBrowserWindow);
-                var finalProfile = matchedProfile;
-                liveTarget.WindowMatched(matchedProfile, appProcess, forcedProfileId is null);
-                Task? contextCaptureTask = null;
-                if (!isBrowserWindow)
+                var profileFinal = appKnown
+                    && (!browser || (report is not null && string.IsNullOrWhiteSpace(report.Url)));
+                liveTarget.WindowMatched(matchedProfile, appProcess, initialMatch.Kind != MatchKind.ManualOverride);
+                if (browser && initialSnap is not null)
                 {
-                    var needs = EvaluateReferenceCaptureNeeds(matchedProfile);
-                    if (needs.Screen || needs.Clipboard)
+                    try
                     {
-                        contextCaptureTask = CaptureReferenceContextAsync(
-                            sessionId,
-                            needs.Screen,
-                            needs.Clipboard,
-                            appProcess,
-                            appTitle,
-                            initialSnap?.ProcessId,
-                            initialSnap?.ProcessIdUnresolved == true
-                        );
-                    }
-                }
-
-                try
-                {
-                    // AT-SPI URL walks can take 2+ seconds on a busy Gmail tree.
-                    // The timeout must exceed the walker's budget so a valid URL
-                    // isn't discarded on a close race. Dictation is done; user
-                    // isn't waiting.
-                    using var deferredCts = new CancellationTokenSource(
-                        TimeSpan.FromMilliseconds(4000)
-                    );
-                    // Bound to the recording-start snapshot so the title fallback can't
-                    // come from a window focused later.
-                    var deferredUrl = initialSnap is null
-                        ? null
-                        : extensionReport is not null
-                            ? extensionReport.Url
-                            : await Task.Run(
-                                    () => _activeWindow.ReadAddressBarUrl(initialSnap),
-                                    deferredCts.Token
-                                )
-                                .ConfigureAwait(false);
-
-                    if (initialSnap is not null && !string.IsNullOrWhiteSpace(deferredUrl))
-                    {
-                        // The walk reads the live address bar: commit only if the recording-start tab is still in front.
-                        ActiveWindowSnapshot? verifySnap = null;
-                        try
+                        using var deferredCts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                        var (url, uncertain) = await ReadVerifiedBrowserUrlAsync(initialSnap, report, deferredCts.Token)
+                            .ConfigureAwait(false);
+                        if (url is not null)
                         {
-                            // 500ms matches the initial-snapshot budget; 50ms was
-                            // too tight for xdotool's multi-subprocess chain.
-                            using var verifyCts = new CancellationTokenSource(
-                                TimeSpan.FromMilliseconds(500)
-                            );
-                            verifySnap = await _activeWindow
-                                .GetActiveWindowSnapshotAsync(verifyCts.Token)
-                                .ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                            // Verification snapshot is best-effort; fall through to the initial snapshot.
-                        }
-
-                        if (!IsSameWindowAndTab(initialSnap, verifySnap, allowUntitled: extensionReport is not null))
-                        {
-                            Trace.WriteLine(
-                                "[Dictation] Deferred URL discarded — focused window or tab changed mid-capture."
-                            );
-                            websiteKnown = false;
-                            _activeWindow.ForgetBrowserUrl(initialSnap, deferredUrl);
-                        }
-                        else
-                        {
-                            websiteKnown = appKnown;
-                            // Commit the URL for history/diagnostics regardless of whether
-                            // it changes the profile match. Gate the rematch on a tier upgrade
-                            // to avoid churn/downgrade.
+                            var rematch = initialMatch.Kind == MatchKind.ManualOverride
+                                ? null : _profiles.MatchProfile(appProcess, url);
+                            var upgrade = rematch is not null && (int)rematch.Kind < (int)initialMatch.Kind
+                                ? rematch.Profile : null;
                             lock (_recordingSessionLock)
                             {
                                 if (_recordingSession != sessionId)
-                                {
                                     return;
-                                }
-
-                                _recordingAppUrl = deferredUrl;
+                                _recordingAppUrl = url;
+                                if (upgrade is not null)
+                                    _recordingProfile = captureProfile = upgrade;
                             }
 
-                            // A forced profile must not be overridden by a URL
-                            // rematch (ManualOverride is the highest MatchKind,
-                            // but an ungated Website rematch could displace it).
-                            if (forcedProfileId is null)
+                            if (upgrade is not null)
                             {
-                                var rematch = _profiles.MatchProfile(appProcess, deferredUrl);
-                                if (
-                                    rematch.Profile is not null
-                                    && (int)rematch.Kind < (int)initialMatch.Kind
-                                )
-                                {
-                                    lock (_recordingSessionLock)
-                                    {
-                                        if (_recordingSession != sessionId)
-                                        {
-                                            return;
-                                        }
-
-                                        _recordingProfile = rematch.Profile;
-                                    }
-
-                                    finalProfile = rematch.Profile;
-
-                                    SetOverlayState(overlayToken, state =>
-                                        state with { ActiveProfileName = rematch.Profile.Name }
-                                    );
-
-                                    _audio.TrySetWhisperMode(
-                                        captureSession,
-                                        rematch.Profile.WhisperModeOverride
-                                        ?? _settings.Current.WhisperModeEnabled
-                                    );
-                                }
+                                SetOverlayState(overlayToken, state =>
+                                    state with { ActiveProfileName = upgrade.Name }
+                                );
+                                _audio.TrySetWhisperMode(
+                                    captureSession,
+                                    upgrade.WhisperModeOverride ?? _settings.Current.WhisperModeEnabled
+                                );
                             }
+
+                            profileFinal = appKnown;
+                            websiteUnknown = uncertain || IsUnidentifiedWindow(initialSnap)
+                                || !Uri.TryCreate(url, UriKind.Absolute, out var address)
+                                || address.Scheme is not ("http" or "https");
                         }
                     }
-                }
-                catch (OperationCanceledException) { }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine($"[Dictation] Deferred URL re-match failed: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}");
-                }
-
-                if (websiteKnown)
-                {
-                    liveTarget.WebsiteMatched(finalProfile);
-                }
-
-                // Browser windows deferred their capture to here so the URL rematch's final
-                // profile (which may enable OR disable a source) is honored before any read.
-                if (isBrowserWindow)
-                {
-                    Profile? finalCaptureProfile;
-                    lock (_recordingSessionLock)
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex)
                     {
-                        if (_recordingSession != sessionId)
-                        {
-                            return;
-                        }
-
-                        finalCaptureProfile = _recordingProfile;
-                    }
-
-                    var needs = EvaluateReferenceCaptureNeeds(finalCaptureProfile);
-                    if (needs.Screen || needs.Clipboard)
-                    {
-                        contextCaptureTask = CaptureReferenceContextAsync(
-                            sessionId,
-                            needs.Screen,
-                            needs.Clipboard,
-                            appProcess,
-                            appTitle,
-                            initialSnap?.ProcessId,
-                            initialSnap?.ProcessIdUnresolved == true
-                        );
+                        Trace.WriteLine($"[Dictation] Deferred URL re-match failed: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message)}");
                     }
                 }
 
-                // Awaited before the snapshot task returns so the capture's results are committed
-                // (under the session-id guard) while AwaitRecordingSnapshotAsync's ceiling covers
-                // it. For non-browser windows the read overlapped the instant URL early-return.
-                await AwaitContextCaptureAsync(contextCaptureTask).ConfigureAwait(false);
+                lock (_recordingSessionLock)
+                {
+                    if (_recordingSession != sessionId)
+                        return;
+                }
+
+                if (profileFinal)
+                {
+                    liveTarget.WebsiteMatched(captureProfile);
+                }
+
+                var needs = EvaluateReferenceCaptureNeeds(captureProfile, websiteUnknown);
+                if (needs.Screen || needs.Clipboard)
+                {
+                    await AwaitContextCaptureAsync(CaptureReferenceContextAsync(
+                        sessionId,
+                        needs.Screen,
+                        needs.Clipboard,
+                        appProcess,
+                        appTitle,
+                        initialSnap?.ProcessId,
+                        initialSnap?.ProcessIdUnresolved == true
+                    )).ConfigureAwait(false);
+                }
             });
             _recordingSnapshotTask = recordingSnapshotTask;
             // However the matching ended, held live audio must not wait for it any longer.
@@ -2224,6 +2133,16 @@ public sealed partial class DictationOrchestrator : IDisposable
             : promptProcessing.TryDescribeSelectedProviderProblem(action.ProviderOverride);
     }
 
+    private bool HasAutomaticModelOverride()
+    {
+        // MatchProfile excludes hotkey-only profiles from the global fallback.
+        return _profiles.Profiles.Any(profile =>
+            profile is { IsEnabled: true, TranscriptionModelOverride: { Length: > 0 } choice }
+            && (profile is { ProcessNames.Count: > 0 } or { UrlPatterns.Count: > 0 }
+                || string.IsNullOrWhiteSpace(profile.HotkeyData))
+            && _models.GetDisabledSpeechPlugin(choice) is null);
+    }
+
     /// <summary>
     ///     The localized refusal for a translate task (the profile's, else the global one) on
     ///     the effective model, or null when the task is transcribe or the model can run it.
@@ -2444,23 +2363,24 @@ public sealed partial class DictationOrchestrator : IDisposable
         var effectiveModelId = _models.ResolveCurrentModelId(
             DictationLiveTarget.ResolveModelId(context.Profile, _settings.Current));
 
-        // The task and model are only final once the profile has settled, so an ordinary start
-        // can only be refused here, before the model loads. The capture stays in history for retry.
-        if (context.TranscriptionTaskUsed == "translate"
-            && _models.GetTranslationRejection(effectiveModelId) is { } translationRejection)
+        // Recheck after the profile settles and keep the recording for retry.
+        var disabled = _models.GetDisabledSpeechPlugin(effectiveModelId);
+        var rejection = disabled?.Message
+            ?? (context.TranscriptionTaskUsed == "translate" ? _models.GetTranslationRejection(effectiveModelId) : null);
+        if (rejection is not null)
         {
             CommitOutcome(context);
-            Trace.WriteLine($"[Dictation] Model '{effectiveModelId}' cannot translate; transcription refused.");
+            Trace.WriteLine($"[Dictation] Transcription refused for model '{effectiveModelId}': {rejection}");
             var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
-                translationRejection, _models.GetTranscriptionPlugin(effectiveModelId)?.ProviderId ?? "unknown",
-                effectiveModelId);
-            ReportStatus(context, translationRejection);
-            ShowFeedback(context, translationRejection, true);
+                rejection, disabled?.Name ?? _models.GetTranscriptionPlugin(effectiveModelId)?.ProviderId ?? "unknown",
+                disabled?.Model ?? effectiveModelId);
+            ReportStatus(context, rejection);
+            ShowFeedback(context, rejection, true);
             if (!savedToHistory)
             {
                 ShowHistorySaveFailure(context);
             }
-            PublishSessionTerminal(context.SessionId, "failed", translationRejection);
+            PublishSessionTerminal(context.SessionId, "failed", rejection);
             return;
         }
 
@@ -3143,7 +3063,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                             context.AppTitle,
                             autoEnter,
                             insertionStrategy,
-                            context.LockedFocusField
+                            context.LockedFocusField,
+                            TargetStillFocusedCheck(context)
                         )
                     );
                 }
@@ -3256,7 +3177,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     // the memory-extraction hook below — never blocks the dictation path.
                     // ReSharper disable once MethodSupportsCancellation -- background arm; not tied to the dictation token.
                     FireAndLog(
-                        () => _targetAppLearning.ArmAsync(insertionText),
+                        () => _targetAppLearning.ArmAsync(insertionText, context.CorrectionTrace),
                         "target-app correction learning"
                     );
                 }
@@ -4219,7 +4140,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 context.AppTitle,
                 false,
                 strategy,
-                context.LockedFocusField
+                context.LockedFocusField,
+                TargetStillFocusedCheck(context)
             )
         );
 
@@ -4358,16 +4280,34 @@ public sealed partial class DictationOrchestrator : IDisposable
         }
     }
 
-    /// <summary>
-    ///     Which reference-context sources to capture for a profile: each enabled toggle,
-    ///     but only when a Medium/High LLM cleanup will consume them. Evaluated once for the
-    ///     initial match and again for any URL-rematched profile so per-URL opt-ins still fire.
-    /// </summary>
-    private (bool Screen, bool Clipboard) EvaluateReferenceCaptureNeeds(Profile? profile)
+    private (bool Screen, bool Clipboard) EvaluateReferenceCaptureNeeds(Profile? profile, bool websiteUnknown)
     {
-        return !_sessionActivityMonitor.IsInputAllowed || !WillLlmCleanupRun(profile)
-            ? (false, false)
-            : (ResolveScreenContextEnabled(profile), ResolveClipboardContextEnabled(profile));
+        if (!_sessionActivityMonitor.IsInputAllowed || !WillLlmCleanupRun(profile))
+            return (false, false);
+
+        var screen = ResolveScreenContextEnabled(profile);
+        var clipboard = ResolveClipboardContextEnabled(profile);
+        if (!websiteUnknown || !(screen || clipboard))
+            return (screen, clipboard);
+
+        // The app/global match cannot overrule a possible website opt-out. Gate each source
+        // before reading it, including when an extension reports a tab without an address.
+        return _profiles.TryGetProfiles(out var profiles)
+            ? RespectWebsiteOptOuts(profiles, _settings.Current, screen, clipboard)
+            : (false, false);
+    }
+
+    internal static (bool Screen, bool Clipboard) RespectWebsiteOptOuts(
+        IReadOnlyList<Profile> profiles, AppSettings settings, bool screen, bool clipboard)
+    {
+        foreach (var website in profiles)
+        {
+            if (!website.IsEnabled || website.UrlPatterns.Count == 0)
+                continue;
+            screen &= website.ScreenContextOverride ?? settings.ScreenContextEnabled;
+            clipboard &= website.ClipboardContextOverride ?? settings.ClipboardContextEnabled;
+        }
+        return (screen, clipboard);
     }
 
     /// <summary>
@@ -4745,6 +4685,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 Localization.Loc.Instance["TextInsertion.CompositorClipboardFallback"],
             InsertionFailureReason.YdotoolSocketUnreachable =>
                 Localization.Loc.Instance["TextInsertion.YdotoolSocketClipboardFallback"],
+            InsertionFailureReason.WtypeTargetUnverified =>
+                Localization.Loc.Instance["TextInsertion.WtypeTargetUnverifiedClipboardFallback"],
             InsertionFailureReason.WtypeXWaylandTarget =>
                 Localization.Loc.Instance["TextInsertion.WtypeXWaylandClipboardFallback"],
             InsertionFailureReason.WtypeGtk3PasteTarget =>
@@ -4754,6 +4696,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                     "TextInsertion.ClipboardFallbackWithHint", _commands.GetSnapshot().PasteToolInstallHint),
             InsertionFailureReason.LockedFieldUnavailable =>
                 Localization.Loc.Instance["Dictation.LockedFieldGone"],
+            InsertionFailureReason.TextTooLongToType =>
+                Localization.Loc.Instance["TextInsertion.LongTypingClipboardFallback"],
             InsertionFailureReason.NonAsciiTypingUnavailable =>
                 Localization.Loc.Instance["TextInsertion.NonAsciiTypingClipboardFallback"],
             InsertionFailureReason.FocusFailed =>
@@ -5345,24 +5289,143 @@ public sealed partial class DictationOrchestrator : IDisposable
             return true;
         }
 
-        ActiveWindowSnapshot? current = null;
-        try
-        {
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-            current = await _activeWindow.GetActiveWindowSnapshotAsync(cts.Token).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            Trace.WriteLine($"[Dictation] Target window re-check failed: {ex.GetType().Name}");
-        }
-
-        if (!HasTargetWindowChanged(context.TargetWindow, current))
+        if (!HasTargetWindowChanged(context.TargetWindow, await ReadActiveWindowAsync().ConfigureAwait(false)))
         {
             return true;
         }
 
         Trace.WriteLine("[Dictation] Auto paste fell back to clipboard: focus moved off the recording's window.");
         return false;
+    }
+
+    private async Task<ActiveWindowSnapshot?> ReadActiveWindowAsync()
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+            return await _activeWindow.GetActiveWindowSnapshotAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[Dictation] Target window re-check failed: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    // Asked while the text is being inserted, so only a certain switch counts: unlike HasTargetWindowChanged,
+    // an unreadable window or one reported by another provider doesn't. Null when there is nothing to compare.
+    private Func<Task<bool>>? TargetStillFocusedCheck(RecordingContext context)
+    {
+        if (context is { IsWaylandSession: false, WindowId: { Length: > 0 } windowId })
+        {
+            return () => Task.FromResult(_activeWindow.GetActiveWindowId() is not { } activeId || activeId == windowId);
+        }
+
+        if (string.IsNullOrWhiteSpace(context.TargetWindow?.WindowId))
+        {
+            return null;
+        }
+
+        return async () => await ReadActiveWindowAsync().ConfigureAwait(false) is not { } current
+                           || string.IsNullOrWhiteSpace(current.WindowId)
+                           || !string.Equals(context.TargetWindow.Source, current.Source, StringComparison.Ordinal)
+                           || string.Equals(context.TargetWindow.WindowId, current.WindowId, StringComparison.Ordinal);
+    }
+
+    internal static bool IsUnidentifiedWindow(ActiveWindowSnapshot? snapshot) =>
+        snapshot is null || snapshot.ProcessIdUnresolved
+        || (string.IsNullOrWhiteSpace(snapshot.ProcessName) && string.IsNullOrWhiteSpace(snapshot.AppId));
+
+    private async Task<(string? Url, bool Uncertain)> ReadVerifiedBrowserUrlAsync(
+        ActiveWindowSnapshot initial, BrowserExtensionReport? report, CancellationToken ct)
+    {
+        var (url, inferred) = report is not null
+            ? (report.Url, false)
+            : await Task.Run(() => _activeWindow.ReadAddressBarUrl(initial), ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(url))
+            return default;
+
+        var accepted = false;
+        ActiveWindowSnapshot? check = null;
+        string? repeated = null;
+        try
+        {
+            check = await VerificationSnapshotAsync(ct).ConfigureAwait(false);
+            if (check is null || !IsSameWindow(initial, check) || !ReportStillAgrees(check))
+                return default;
+            // Extension reports are stored per window. A different tab may already have
+            // taken focus before both snapshots, while its report is still on the way.
+            var missingTitle = string.IsNullOrWhiteSpace(initial.Title) || string.IsNullOrWhiteSpace(report?.Title);
+            var titlesAgree = report is null || missingTitle || MatchesTabTitle(initial, report.Title!);
+            // The extension store permits partial identity for profile matching. It
+            // cannot establish consent when only one side knows the owner or window.
+            var uncertain = report is not null && (missingTitle
+                || report.ProcessId != initial.ProcessId || report.WindowId != initial.WindowId);
+            if (IsSameWindowAndTab(initial, check, allowUntitled: report is not null) && titlesAgree)
+            {
+                accepted = true;
+                return (url, inferred || uncertain);
+            }
+
+            // A timer or a tab switch may have changed the title. Only an extension report naming the tab
+            // recording started in can tell whose address this is.
+            if (report is null || !titlesAgree || uncertain
+                || string.IsNullOrWhiteSpace(initial.WindowId) || string.IsNullOrWhiteSpace(check.Title))
+                return default;
+
+            var second = await Task.Run(() => _activeWindow.ReadAddressBarUrl(check), ct).ConfigureAwait(false);
+            repeated = second.Url;
+            if (second.Inferred || repeated != url)
+                return default;
+
+            var final = await VerificationSnapshotAsync(ct).ConfigureAwait(false);
+            if (final is null || !IsSameWindowAndTab(check, final) || !ReportStillAgrees(final))
+                return default;
+
+            accepted = true;
+            return (url, false);
+        }
+        finally
+        {
+            // Polling must not reuse a live address read while another tab was taking focus.
+            if (!accepted)
+            {
+                _activeWindow.ForgetBrowserUrl(initial, url);
+                if (check is not null && repeated is not null)
+                    _activeWindow.ForgetBrowserUrl(check, repeated);
+            }
+        }
+
+        bool ReportStillAgrees(ActiveWindowSnapshot current)
+        {
+            var latest = _activeWindow.GetBrowserExtensionReport(current);
+            return latest is null ? report is null
+                : latest.Url == url && (report is null || latest.ClientId == report.ClientId);
+        }
+    }
+
+    private async Task<ActiveWindowSnapshot?> VerificationSnapshotAsync(CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromMilliseconds(500));
+        var result = await _activeWindow.GetActiveWindowSnapshotAsync(limit.Token).ConfigureAwait(false);
+        return limit.IsCancellationRequested ? null : result;
+    }
+
+    private static bool MatchesTabTitle(ActiveWindowSnapshot window, string tabTitle)
+    {
+        if (window.Title == tabTitle)
+            return true;
+        // Accept a browser suffix, not another page whose title starts with the same words.
+        if (window.Title is not { } title || !title.StartsWith(tabTitle, StringComparison.Ordinal)
+            || title.AsSpan(tabTitle.Length) is not [' ', '—' or '–' or '-', ' ', ..])
+            return false;
+
+        var suffix = title[(tabTitle.Length + 3)..];
+        var browser = ActiveWindowService.ResolveBrowserDescriptor(window);
+        return browser is not null
+            ? browser.WindowIdentityAliases.Contains(suffix, StringComparer.OrdinalIgnoreCase)
+            : string.Equals(suffix, window.ProcessName?.Replace('-', ' '), StringComparison.OrdinalIgnoreCase);
     }
 
     // A tab switch keeps the window ID, so the title is the only tab signal the snapshot has;
@@ -5380,26 +5443,11 @@ public sealed partial class DictationOrchestrator : IDisposable
         return sameTab && IsSameWindow(a, b);
     }
 
-    private static bool IsSameWindow(ActiveWindowSnapshot? a, ActiveWindowSnapshot? b)
-    {
-        if (
-            a is null
-            || b is null
-            // Same window ID can't vouch for a window whose owner changed.
-            || (a.ProcessId is > 0 && b.ProcessId is > 0 && a.ProcessId != b.ProcessId)
-        )
-        {
-            return false;
-        }
-
-        if (a.WindowId is not null && b.WindowId is not null)
-        {
-            return string.Equals(a.WindowId, b.WindowId, StringComparison.Ordinal);
-        }
-
-        return string.Equals(a.ProcessName, b.ProcessName, StringComparison.OrdinalIgnoreCase)
-               && string.Equals(a.AppId, b.AppId, StringComparison.OrdinalIgnoreCase);
-    }
+    private static bool IsSameWindow(ActiveWindowSnapshot? a, ActiveWindowSnapshot? b) =>
+        a is { ProcessIdUnresolved: false } && b is { ProcessIdUnresolved: false }
+        && a.Source == b.Source && a.WindowId == b.WindowId && a.ProcessId == b.ProcessId
+        && string.Equals(a.ProcessName, b.ProcessName, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(a.AppId, b.AppId, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     ///     <see cref="ReportStatus(string)" /> variant that suppresses overlay/status updates
@@ -5922,16 +5970,16 @@ public sealed partial class DictationOrchestrator : IDisposable
         // the plugin's StartStreamingAsync would still fire after the recording
         // had ended. Owning a startup CTS here lets teardown cancel the
         // connect at any point in its lifecycle.
-        var startupCts = new CancellationTokenSource();
+        CancellationTokenSource startupCts;
         lock (_recordingSessionLock)
         {
             // A held stream opens in the background, so its recording may be over.
             if (_disposed || _recordingSession != sessionId || !_audio.IsRecordingOwnedBy(captureSession))
             {
-                startupCts.Dispose();
                 return false;
             }
 
+            startupCts = new CancellationTokenSource();
             _streamingStartupCts = startupCts;
             _streamingCoordinator = coordinator;
             // Capture the engine identity bound to this streaming session so the
@@ -6074,15 +6122,8 @@ public sealed partial class DictationOrchestrator : IDisposable
 
         try
         {
-            // Cover the deferred URL re-match's full background pipeline:
-            //   - initial snapshot          up to 500 ms
-            //   - AT-SPI URL walker         up to 2 500 ms (WalkBudget)
-            //   - verification snapshot     up to 500 ms (matches initial)
-            //   - supplementary ref capture up to ~1 000 ms (only when a URL rematch enables a
-            //                               reference-context source the initial pass didn't;
-            //                               runs after the walk, so it's additive to the tail)
-            //   - rematch + lock overhead   small
-            // Worst case ~4.5 s, so 5 s gives margin without being absurd.
+            // Keep the same stop ceiling even when the title changed and verification
+            // needs a second address-bar walk. Late results cannot enter another session.
             // Without this, any dictation shorter than the walker's runtime
             // would advance _recordingSession before the late URL write
             // lands, and the session-id guard would drop the write —

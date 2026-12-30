@@ -36,6 +36,8 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
     internal Exception? Failure { get; set; }
     /// <summary>When set, answers every streamed request instead of the scripted deltas.</summary>
     internal Func<CancellationToken, IAsyncEnumerable<string>>? StreamSource { get; set; }
+    internal Exception? FailureAfterDeltas { get; set; }
+    internal ConcurrentQueue<(string System, string User)> Prompts { get; } = new();
 
     internal void EnqueueStream(params string[] deltas)
     {
@@ -50,6 +52,7 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
     )
     {
         ct.ThrowIfCancellationRequested();
+        Prompts.Enqueue((systemPrompt, userText));
         Interlocked.Increment(ref _batchCalls);
         BeforeBatchResponse?.Invoke();
         if (Failure is { } failure)
@@ -67,6 +70,7 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
         CancellationToken ct
     )
     {
+        Prompts.Enqueue((systemPrompt, userText));
         Interlocked.Increment(ref _streamCalls);
         if (Failure is { } failure)
             throw failure;
@@ -100,6 +104,8 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
             if (OnStreamDisposed is { } onStreamDisposed)
                 await onStreamDisposed();
         }
+        if (FailureAfterDeltas is { } interrupted)
+            throw interrupted;
     }
 }
 
