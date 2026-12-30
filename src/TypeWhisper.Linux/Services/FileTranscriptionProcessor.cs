@@ -34,6 +34,7 @@ public sealed record FileTranscriptionProcessProgress(
     string StatusText
 );
 
+/// <summary>The outcome of transcribing and post-processing one file.</summary>
 /// <param name="SpeakerLabelWarning">Says that requested speaker labels are missing, in part or entirely, and why; else null.</param>
 public sealed record FileTranscriptionProcessResult(
     TranscriptionResult RawResult,

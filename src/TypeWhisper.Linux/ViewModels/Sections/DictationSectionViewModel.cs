@@ -2732,6 +2732,7 @@ public partial class DictationSectionViewModel : ObservableObject
     }
 }
 
+/// <summary>A choice in the default model picker.</summary>
 /// <param name="IsUnlisted">The saved default, missing from its provider's model list.</param>
 public sealed record DictationModelOption(string ModelId, string DisplayName, string EngineName, bool IsUnlisted = false)
 {
