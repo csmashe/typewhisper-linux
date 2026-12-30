@@ -12,6 +12,12 @@ using TypeWhisper.Linux.Services.Localization;
 
 namespace TypeWhisper.Linux.Controls;
 
+/// <summary>A choice whose label can change on refresh. A null value identifies the default option.</summary>
+internal interface IKeyedChoice
+{
+    string? Value { get; }
+}
+
 /// <summary>
 ///     A ComboBox whose drop-down gets a search field once it has <see cref="ChoiceSearch.Threshold" />
 ///     or more choices. The drop-down shows its own list, so filtering never touches the bound items or selection.
@@ -168,11 +174,16 @@ public class SearchableComboBox : ComboBox
             if (!IsDropDownOpen)
                 return;
             var searching = SearchBox?.IsFocused == true;
+            // Replacing the rows detaches the focused container. Keep keyboard navigation
+            // on the same choice even when the provider rebuilt or reordered its list.
+            var navigating = ResultsList?.IsKeyboardFocusWithin == true;
             UpdateSearchable();
-            ApplyFilter();
+            ApplyFilter(preserveHighlight: navigating);
             if (ItemCount == 0)
                 SetCurrentValue(IsDropDownOpenProperty, false);
-            else if (searching && !IsSearchable)
+            else if (navigating && IsSearchable && VisibleChoices.Count == 0)
+                SearchBox?.Focus(NavigationMethod.Directional);
+            else if (navigating || (searching && !IsSearchable))
                 FocusHighlighted();
         });
     }
@@ -183,18 +194,29 @@ public class SearchableComboBox : ComboBox
 
     private void OnSearchTextChanged(object? sender, TextChangedEventArgs e) => ApplyFilter();
 
-    private void ApplyFilter()
+    private static bool SameChoice(object item, object? previous) =>
+        item is IKeyedChoice current && previous is IKeyedChoice old
+            ? item.GetType() == previous.GetType() && current.Value == old.Value
+            : Equals(item, previous);
+
+    private void ApplyFilter(bool preserveHighlight = false)
     {
         if (ResultsList is null)
             return;
         var query = Query;
         var matches = ChoiceSearch.Filter(Items, query);
+        // Match against the new choices so a rebuilt list never commits a stale object.
+        var highlighted = preserveHighlight
+            ? matches.FirstOrDefault(item => SameChoice(item, ResultsList.SelectedItem))
+            : null;
+        if (highlighted is null && (preserveHighlight || query.Length == 0))
+            highlighted = matches.FirstOrDefault(item => SameChoice(item, SelectedItem));
+        if (query.Length > 0)
+            highlighted ??= matches.FirstOrDefault();
+
         ResultsList.ItemsSource = matches;
-        // With a search the best match is highlighted, so Enter takes it; otherwise the current choice.
-        ResultsList.SelectedItem = query.Length > 0
-            ? matches.FirstOrDefault()
-            : matches.FirstOrDefault(item => Equals(item, SelectedItem));
-        if (ResultsList.SelectedItem is { } highlighted)
+        ResultsList.SelectedItem = highlighted;
+        if (highlighted is not null)
             ResultsList.ScrollIntoView(highlighted);
         var empty = matches.Count == 0 && query.Length > 0;
         if (NoMatchesNotice is null || NoMatchesNotice.IsVisible == empty)

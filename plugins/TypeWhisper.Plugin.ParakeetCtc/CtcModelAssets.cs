@@ -17,6 +17,9 @@ public sealed class CtcModelAssets(
     Func<string, long?>? spaceProbe = null
 )
 {
+    internal TimeSpan DownloadTimeout { get; init; } = TimeSpan.FromHours(2);
+    internal TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(60);
+    private const string RetryHint = "Switch the Parakeet CTC Vocabulary plugin off and on to retry.";
     private const string SpaceDescription = "the dictionary boosting model";
 
     // The pinned archive expands to a ~132 MB tar holding the ~132 MB model, both
@@ -71,55 +74,54 @@ public sealed class CtcModelAssets(
         bool ignoreStamps = false
     )
     {
-        directory = Path.GetFullPath(directory);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromMinutes(10));
-        var ct = timeout.Token;
+        directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
         var parent = Path.GetDirectoryName(directory)!;
         Directory.CreateDirectory(parent);
-        await using var lease = await InterProcessFileLock
-            .AcquireAsync(Path.Join(parent, ".ctc-assets.lock"), ct)
-            .ConfigureAwait(false);
-        if (await IsVerifiedAsync(directory, ignoreStamps, ct).ConfigureAwait(false))
+        await using var lease = await AcquireSetupLockAsync(parent, cancellationToken).ConfigureAwait(false);
+        var installed = await IsVerifiedAsync(directory, ignoreStamps, cancellationToken).ConfigureAwait(false);
+        CtcStaging.CleanAbandoned(parent, directory, installed);
+        if (installed)
             return;
-        var staging = Path.Join(parent, ".ctc-staging-" + Guid.NewGuid().ToString("N"));
-        var ready = Path.Join(staging, "model");
-        Directory.CreateDirectory(ready);
+
+        var staging = CtcStaging.Prepare(parent);
+        var keepDownloads = false;
         try
         {
+            var ready = Path.Join(staging, "model");
+            Directory.CreateDirectory(ready);
             report?.Invoke("Downloading NVIDIA dictionary boosting model…");
             var archivePath = Path.Join(staging, "model.archive");
-            await DownloadAsync(_archive, archivePath, ArchiveExtractionBytes, ct)
+            await DownloadAsync(_archive, archivePath, ArchiveExtractionBytes, cancellationToken)
                 .ConfigureAwait(false);
             report?.Invoke("Verifying and extracting dictionary boosting model…");
-            await ExtractAsync(archivePath, ready, ct).ConfigureAwait(false);
+            await ExtractAsync(archivePath, ready, cancellationToken).ConfigureAwait(false);
             report?.Invoke("Downloading dictionary tokenizer…");
-            await DownloadAsync(_tokenizer, Path.Join(ready, "tokenizer.json"), 0, ct)
-                .ConfigureAwait(false);
+            var tokenizerPath = Path.Join(staging, "tokenizer.json");
+            await DownloadAsync(_tokenizer, tokenizerPath, 0, cancellationToken).ConfigureAwait(false);
+            File.Move(tokenizerPath, Path.Join(ready, "tokenizer.json"));
             if (new CtcTokenizer(Path.Join(ready, "tokens.txt")).BlankId != 1024)
                 throw new InvalidDataException(
                     "The downloaded tokenizer does not match the CTC model."
                 );
             var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var name in s_required)
-                hashes[name] = await HashAsync(Path.Join(ready, name), ct).ConfigureAwait(false);
+                hashes[name] = await HashAsync(Path.Join(ready, name), cancellationToken).ConfigureAwait(false);
             await File.WriteAllTextAsync(
                     Path.Join(ready, "verified-assets.json"),
                     JsonSerializer.Serialize(
                         new Receipt(_archive.Sha256, _tokenizer.Sha256, hashes)
                     ),
-                    ct
+                    cancellationToken
                 )
                 .ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
             Publish(ready, directory, report);
             report?.Invoke("Dictionary boosting assets are ready.");
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is OperationCanceledException or TimeoutException)
         {
-            throw new TimeoutException(
-                "Dictionary boosting setup timed out. Check your connection and enable vocabulary rescoring again to retry."
-            );
+            keepDownloads = true;
+            throw new TimeoutException($"Dictionary boosting setup timed out. Check your connection. {RetryHint}", ex);
         }
         catch (Exception ex)
             when (DownloadSpace.TranslateWriteFailure(ex, parent, SpaceDescription) is { } full)
@@ -131,16 +133,30 @@ public sealed class CtcModelAssets(
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
+            keepDownloads = !cancellationToken.IsCancellationRequested;
             throw new IOException(
-                "Dictionary boosting setup failed. Check your connection and available disk space, then enable vocabulary rescoring again to retry. "
-                    + ex.Message,
-                ex
-            );
+                $"Dictionary boosting setup failed. Check your connection and available disk space. {RetryHint} {ex.Message}", ex);
         }
         finally
         {
-            if (Directory.Exists(staging))
-                Directory.Delete(staging, true);
+            CtcStaging.Finish(staging, keepDownloads);
+        }
+    }
+
+    private static async Task<FileStream> AcquireSetupLockAsync(string parent, CancellationToken ct)
+    {
+        // A stalled owner must not block a second app forever. Waiting for the lock does
+        // not consume any of the next download's allowance.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromHours(2));
+        try
+        {
+            return await InterProcessFileLock.AcquireAsync(Path.Join(parent, ".ctc-assets.lock"), timeout.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Timed out waiting for another dictionary setup. {RetryHint}", ex);
         }
     }
 
@@ -284,18 +300,37 @@ public sealed class CtcModelAssets(
         }
     }
 
-    private Task DownloadAsync(
+    private async Task DownloadAsync(
         CtcAssetSource source,
         string destination,
         long extractionBytes,
         CancellationToken ct
-    ) =>
-        ResilientDownloader.DownloadToFileAsync(
+    )
+    {
+        // A tokenizer interruption can leave a complete archive. Recheck its pin
+        // and extraction space before trusting it on a subsequent activation.
+        if (File.Exists(destination))
+        {
+            try
+            {
+                VerifyAsset(destination, source);
+                DownloadSpace.EnsureAvailable(destination, extractionBytes, SpaceDescription, spaceProbe);
+                return;
+            }
+            catch (InvalidDataException)
+            {
+                File.Delete(destination);
+            }
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(DownloadTimeout);
+        await ResilientDownloader.DownloadToFileAsync(
             http,
             source.Url,
             destination,
             approxTotalBytes: null,
-            idleTimeout: TimeSpan.FromSeconds(60),
+            idleTimeout: IdleTimeout,
             allowResume: true,
             // ReSharper disable once ParameterOnlyUsedForPreconditionCheck.Local -- callback signature; the byte count is the only input.
             onBytesOnDisk: bytes =>
@@ -306,9 +341,10 @@ public sealed class CtcModelAssets(
                     );
             },
             verifyComplete: path => VerifyAsset(path, source),
-            ct,
+            timeout.Token,
             new DownloadSpaceRequirement(SpaceDescription, extractionBytes, spaceProbe)
-        );
+        ).ConfigureAwait(false);
+    }
 
     private static void VerifyAsset(string path, CtcAssetSource source)
     {

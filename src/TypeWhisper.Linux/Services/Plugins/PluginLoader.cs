@@ -99,6 +99,11 @@ public sealed class PluginLoader
     private static readonly JsonSerializerOptions s_manifestJsonOptions = new() { PropertyNameCaseInsensitive = true };
 
     private readonly List<PluginLoadFailure> _lastLoadFailures = [];
+    private readonly Dictionary<string, PluginLoadFailure> _deploymentFailures = new(StringComparer.Ordinal);
+
+    // Deployment runs before discovery. Keep the failures for that pass only.
+    internal void RecordDeploymentFailure(PluginLoadFailure failure) =>
+        _deploymentFailures[failure.PluginDirectory] = failure;
 
     public PluginLoader(string pluginDataRoot)
     {
@@ -149,6 +154,15 @@ public sealed class PluginLoader
             }
         }
 
+        // A previous installation may still work. If it also failed to load, show
+        // the deployment error once instead of two failures for the same folder.
+        if (_deploymentFailures.Count == 0)
+            return loaded;
+
+        _lastLoadFailures.RemoveAll(failure => _deploymentFailures.ContainsKey(failure.PluginDirectory));
+        _lastLoadFailures.AddRange(_deploymentFailures.Values);
+        _deploymentFailures.Clear();
+
         return loaded;
     }
 
@@ -177,6 +191,12 @@ public sealed class PluginLoader
                 )
             );
             Trace.WriteLine($"[PluginLoader] Failed to deserialize manifest in {pluginDir}");
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(manifest.Id))
+        {
+            _lastLoadFailures.Add(new PluginLoadFailure(pluginDir, "The plugin manifest requires a non-empty id."));
             return null;
         }
 

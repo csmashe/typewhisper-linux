@@ -4,6 +4,9 @@ using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Models;
 using TypeWhisper.Linux.Services;
+using TypeWhisper.Linux.Services.Plugins;
+using TypeWhisper.Plugin.Script;
+using TypeWhisper.Tests;
 using Xunit;
 
 namespace TypeWhisper.Integration.Tests;
@@ -44,6 +47,46 @@ public sealed class DictationOrchestratorAutoEnterTests
 
             Assert.Equal("hello there", result.Text);
             Assert.Equal(0, fixture.InsertionPlatform.EnterCount);
+        });
+    }
+
+    [Theory]
+    [InlineData("hello there", "exit 0", 1)]
+    [InlineData("hello there", "exit 1", 0)]
+    [InlineData("hello there press enter", "exit 1", 1)]
+    [Trait("Category", "Integration")]
+    public Task Always_DoesNotSubmitWhenAScriptFailed(string transcript, string secondScriptEnd, int expectedEnters)
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = CreateFixture(ProfileAutoEnterMode.Always);
+            await AddScriptsAsync(fixture, "sed s/hello/goodbye/", $"cat; {secondScriptEnd}");
+
+            var result = await DictateAsync(fixture, transcript);
+
+            Assert.Equal("goodbye there", result.Text);
+            Assert.Equal(expectedEnters, fixture.InsertionPlatform.EnterCount);
+        });
+    }
+
+    [Theory]
+    [InlineData("exit 0", true)]
+    [InlineData("exit 1", false)]
+    [Trait("Category", "Integration")]
+    public Task ProcessText_ReportsAFailedScriptAndKeepsTheText(string secondScriptEnd, bool expectedSucceeded)
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = CreateFixture(ProfileAutoEnterMode.Always);
+            await AddScriptsAsync(fixture, "sed s/hello/goodbye/", $"cat; {secondScriptEnd}");
+
+            var result = await fixture.Orchestrator.ProcessTextAsync(
+                new TextProcessingRequest("hello there", ProfileId: "chat"));
+
+            Assert.Equal("goodbye there", result.Text);
+            var step = Assert.Single(result.Steps, step => step.Name == "Plugin(400)");
+            Assert.True(step.Changed);
+            Assert.Equal(expectedSucceeded, step.Succeeded);
         });
     }
 
@@ -100,6 +143,19 @@ public sealed class DictationOrchestratorAutoEnterTests
             CleanupLevelOverride = cleanup,
         });
         return fixture;
+    }
+
+    private static async Task AddScriptsAsync(OrchestratorCompositionFixture fixture, params string[] commands)
+    {
+        var plugin = new ScriptPlugin();
+        await plugin.ActivateAsync(new PluginHostServices(
+            plugin.PluginId,
+            AppContext.BaseDirectory,
+            fixture.Provider.GetRequiredService<IActiveWindowService>(),
+            fixture.EventBus,
+            fixture.Provider.GetRequiredService<IProfileService>()));
+        plugin.Service!.ReplaceAll(commands.Select(command => new ScriptEntry { Name = command, Command = command }));
+        PluginManagerTestAccess.SetPostProcessors(fixture.PluginManager, [plugin]);
     }
 
     private static async Task<DictationSessionResult> DictateAsync(OrchestratorCompositionFixture fixture, string transcript)

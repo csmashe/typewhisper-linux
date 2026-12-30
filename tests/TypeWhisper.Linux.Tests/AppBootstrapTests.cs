@@ -11,6 +11,7 @@ public sealed class AppBootstrapTests
     public static TheoryData<string, string[]> ProductionStageFailures =>
         new()
         {
+            { App.BootstrapStageNames.AppImageAutostartRepair, [] },
             { App.BootstrapStageNames.HistoryLoad, [] },
             { App.BootstrapStageNames.HistorySearchIndex, [] },
             { App.BootstrapStageNames.SessionCleanup, [] },

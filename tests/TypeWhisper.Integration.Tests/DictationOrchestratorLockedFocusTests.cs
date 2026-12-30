@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
+using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Localization;
@@ -208,6 +209,90 @@ public sealed class DictationOrchestratorLockedFocusTests
             Assert.Empty(fixture.InsertionPlatform.Typed);
             Assert.Equal(0, fixture.InsertionPlatform.PasteAttemptCount);
             Assert.Equal(0, fixture.AtSpi.StartRequestCount);
+        });
+    }
+
+    [Theory]
+    [InlineData(TextInsertionStrategy.Auto)]
+    [InlineData(TextInsertionStrategy.DirectTyping)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste)]
+    [Trait("Category", "Integration")]
+    public Task TabLock_ChromeStillReportsTheHiddenFieldFocused(TextInsertionStrategy strategy)
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture(focusedApp: ("chrome", "Browser"));
+            fixture.Provider.GetRequiredService<TargetAppCorrectionLearningService>().Dispose();
+            fixture.Settings.Update(settings => settings with
+            {
+                LockPasteToFocusedField = true,
+                TargetAppCorrectionLearningEnabled = true,
+                AppInsertionStrategies = new Dictionary<string, TextInsertionStrategy> { ["chrome"] = strategy },
+            });
+            fixture.AtSpi.IsRunning = true;
+            fixture.AtSpi.CurrentFocusedElement = new AtSpiElementRef("browser", "/first-tab");
+            fixture.Plugin.EnqueueText("private message press enter");
+            var session = await BoundedTest.WaitAsync(fixture.Orchestrator.StartAsync());
+            await BoundedTest.WaitAsync(fixture.RecordingStarted.Task);
+            fixture.AtSpi.CurrentFocusedElement = new AtSpiElementRef("browser", "/address");
+            fixture.AtSpi.FocusedResult = true;
+            fixture.FeedNonSilentAudio();
+            var result = fixture.WaitForResultAsync(session);
+            await BoundedTest.WaitAsync(fixture.Orchestrator.StopAsync());
+
+            Assert.Equal("ready", (await BoundedTest.WaitAsync(result)).Status);
+            Assert.Equal(TextInsertionStatus.CopiedToClipboard, Assert.Single(fixture.History.Records).InsertionStatus);
+            Assert.Equal("private message ", fixture.InsertionPlatform.Clipboard);
+            Assert.Empty(fixture.InsertionPlatform.Typed);
+            Assert.Equal(0, fixture.InsertionPlatform.PasteAttemptCount);
+            Assert.Equal(0, fixture.InsertionPlatform.EnterCount);
+            Assert.Equal(0, fixture.AtSpi.GrabFocusCount);
+            Assert.Equal(InsertionFailureReason.LockedFieldUnavailable,
+                fixture.Provider.GetRequiredService<TextInsertionService>().LastFailureReason);
+        });
+    }
+
+    [Theory]
+    [InlineData(TextInsertionStrategy.DirectTyping, TextInsertionStatus.Typed)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, TextInsertionStatus.Pasted)]
+    [Trait("Category", "Integration")]
+    public Task TabLock_AnotherFieldOnTheSamePageCanReturnFocus(
+        TextInsertionStrategy strategy, TextInsertionStatus expected)
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture(focusedApp: ("chrome", "Browser"));
+            fixture.Provider.GetRequiredService<TargetAppCorrectionLearningService>().Dispose();
+            fixture.Settings.Update(settings => settings with
+            {
+                LockPasteToFocusedField = true,
+                TargetAppCorrectionLearningEnabled = true,
+                AppInsertionStrategies = new Dictionary<string, TextInsertionStrategy> { ["chrome"] = strategy },
+            });
+            var client = fixture.AtSpi;
+            var target = new AtSpiElementRef("browser", "/page/first");
+            client.IsRunning = true;
+            client.CurrentFocusedElement = target;
+            fixture.Plugin.EnqueueText("private message");
+            var session = await BoundedTest.WaitAsync(fixture.Orchestrator.StartAsync());
+            await BoundedTest.WaitAsync(fixture.RecordingStarted.Task);
+            client.CurrentFocusedElement = new AtSpiElementRef("browser", "/page/second");
+            client.FocusedResult = false;
+            client.OnGrabFocus = () =>
+            {
+                client.CurrentFocusedElement = target;
+                client.FocusedResult = true;
+            };
+            fixture.FeedNonSilentAudio();
+            var result = fixture.WaitForResultAsync(session);
+            await BoundedTest.WaitAsync(fixture.Orchestrator.StopAsync());
+
+            Assert.Equal("ready", (await BoundedTest.WaitAsync(result)).Status);
+            Assert.Equal(1, client.GrabFocusCount);
+            Assert.Equal(target, client.CurrentFocusedElement);
+            Assert.Equal(expected, Assert.Single(fixture.History.Records).InsertionStatus);
+            Assert.Equal(expected == TextInsertionStatus.Pasted ? 1 : 0, fixture.InsertionPlatform.PasteAttemptCount);
+            Assert.Equal(expected == TextInsertionStatus.Typed ? 1 : 0, fixture.InsertionPlatform.Typed.Count);
         });
     }
 

@@ -24,9 +24,11 @@ public sealed class CohereTranscribePluginTests : IDisposable
     private static readonly TimeSpan s_patience = TimeSpan.FromSeconds(10);
 
     private readonly string _root = Path.Join(Path.GetTempPath(), "cohere-transcribe-tests-" + Guid.NewGuid().ToString("N"));
+    private readonly HttpClient _failingHttp = new(new FailingHandler());
 
     public void Dispose()
     {
+        _failingHttp.Dispose();
         if (Directory.Exists(_root))
             Directory.Delete(_root, recursive: true);
     }
@@ -880,15 +882,16 @@ public sealed class CohereTranscribePluginTests : IDisposable
         InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
         var assets = Assets();
         var weights = assets.GetModelPaths(CohereModelCatalog.Transcribe2NanoQ8ModelId).Weights;
-        var held = new FileStream(Path.Join(_root, "data", "Models", $".{CohereModelCatalog.Transcribe2NanoQ8ModelId}.download.lock"), FileMode.OpenOrCreate,
-            FileAccess.ReadWrite, FileShare.None);
+        Task delete;
+        await using (new FileStream(Path.Join(_root, "data", "Models", $".{CohereModelCatalog.Transcribe2NanoQ8ModelId}.download.lock"), FileMode.OpenOrCreate,
+                         FileAccess.ReadWrite, FileShare.None))
+        {
+            delete = assets.DeleteModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
+            await Task.Delay(500);
+            Assert.False(delete.IsCompleted);
+            Assert.True(File.Exists(weights));
+        }
 
-        var delete = assets.DeleteModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, CancellationToken.None);
-        await Task.Delay(500);
-        Assert.False(delete.IsCompleted);
-        Assert.True(File.Exists(weights));
-
-        await held.DisposeAsync();
         await delete.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.False(File.Exists(weights));
     }
@@ -1085,7 +1088,7 @@ public sealed class CohereTranscribePluginTests : IDisposable
         return host;
     }
 
-    private CohereLocalAssets Assets() => new(Path.Join(_root, "data"), new HttpClient(new FailingHandler()));
+    private CohereLocalAssets Assets() => new(Path.Join(_root, "data"), _failingHttp);
 
     private async Task InstallRuntimeAsync(RuntimePackage package)
     {

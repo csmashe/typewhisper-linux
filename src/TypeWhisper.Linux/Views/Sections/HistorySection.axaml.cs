@@ -253,9 +253,9 @@ public partial class HistorySection : UserControl
         {
             var dialog = new MessageDialogWindow();
             var confirmed = await dialog.ShowConfirmationAsync(
-                "Clear all history",
-                "Delete all transcription history entries? This will also remove any session audio still attached to those records.",
-                "Clear all"
+                Loc.Instance["History.ClearAllTitle"],
+                Loc.Instance["History.ClearAllMessage"],
+                Loc.Instance["History.ClearAll"]
             );
 
             if (confirmed)
@@ -323,9 +323,9 @@ public partial class HistorySection : UserControl
         {
             var dialog = new MessageDialogWindow();
             var confirmed = await dialog.ShowConfirmationAsync(
-                "Delete history entry",
-                "Delete this history entry? Any session audio still attached to it will also be removed.",
-                "Delete"
+                Loc.Instance["History.DeleteEntryTitle"],
+                Loc.Instance["History.DeleteEntryMessage"],
+                Loc.Instance["Common.Delete"]
             );
 
             if (confirmed)

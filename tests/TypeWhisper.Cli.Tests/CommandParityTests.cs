@@ -102,7 +102,8 @@ public sealed class CommandParityTests
         Assert.Equal(2, missing.Code);
         await using (var stub = new UnixHttpStub { StallResponse = true })
         {
-            var timeout = await RunAsync(stub.SocketPath, args);
+            // Only a stalled server gets a short budget; a busy machine can exceed it on a normal reply.
+            var timeout = await RunAsync(stub.SocketPath, args, budgetMs: 150);
             Assert.Equal(2, timeout.Code);
             Assert.Contains(args.StartsWith("transcribe") ? "timed out" : "did not respond", timeout.Error);
             var cancelled = await RunAsync(stub.SocketPath, args, ct: new CancellationToken(true));
@@ -147,13 +148,13 @@ public sealed class CommandParityTests
     [InlineData("transcribe --no-corrections")]
     public void BoundaryFormsParse(string args) => Assert.Null(CliOptions.Parse(args.Split(' ')).ErrorMessage);
 
-    private static async Task<Result> RunAsync(string path, string args, bool validateServer = true, CancellationToken ct = default)
+    private static async Task<Result> RunAsync(string path, string args, bool validateServer = true, CancellationToken ct = default, int budgetMs = 4000)
     {
         var options = CliOptions.Parse(args.Split(' '));
         Assert.Null(options.ErrorMessage);
         var api = new ApiClient(path, null, _ => validateServer);
         using var stdin = new MemoryStream("RIFF....WAVEaudio"u8.ToArray());
-        var budget = TimeSpan.FromMilliseconds(150);
+        var budget = TimeSpan.FromMilliseconds(budgetMs);
         var originalOut = Console.Out;
         var originalError = Console.Error;
         await using var output = new StringWriter();

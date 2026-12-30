@@ -479,9 +479,12 @@ public sealed class DictationOrchestratorCompositionTests
         });
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(SpokenFormattingStrategy.Automatic)]
+    [InlineData(SpokenFormattingStrategy.FallbackOnly)]
     [Trait("Category", "Integration")]
-    public Task AutoOnlyEngineWithoutLanguageList_SavedLanguageDrivesSpokenCommandsButNotTheEngine()
+    public Task AutoOnlyEngineWithoutLanguageList_SavedLanguageDrivesSpokenCommandsButNotTheEngine(
+        SpokenFormattingStrategy strategy)
     {
         return BoundedTest.RunAsync(async () =>
         {
@@ -496,11 +499,7 @@ public sealed class DictationOrchestratorCompositionTests
             );
             PluginManagerTestAccess.SetTranscriptionEngines(fixture.PluginManager, [autoOnly]);
             AddSavedGermanProfile(fixture);
-            // The localized spoken-command rules run under this strategy.
-            fixture.Settings.Save(fixture.Settings.Current with
-            {
-                SpokenFormattingStrategy = SpokenFormattingStrategy.FallbackOnly,
-            });
+            fixture.Settings.Update(current => current with { SpokenFormattingStrategy = strategy });
             fixture.Plugin.EnqueueResult(_ =>
                 Task.FromResult(new PluginTranscriptionResult("Hallo, neue Zeile, Welt.", null, 1, null))
             );

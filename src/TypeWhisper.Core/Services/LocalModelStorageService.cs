@@ -129,11 +129,17 @@ public sealed class LocalModelStorageService
     /// path. The default folder clears the custom path.
     /// </summary>
     /// <returns>The files and folders that stayed in the old location.</returns>
-    public async Task<IReadOnlyList<string>> MoveDownloadsAndUsePathAsync(string targetPath, CancellationToken ct = default)
+    public Task<IReadOnlyList<string>> MoveDownloadsAndUsePathAsync(string targetPath, CancellationToken ct = default) =>
+        MoveDownloadsAndUsePathAsync(targetPath, UnloadActiveModelsAsync, ct);
+
+    internal async Task<IReadOnlyList<string>> MoveDownloadsAndUsePathAsync(
+        string targetPath,
+        Func<Task> beforeMove,
+        CancellationToken ct)
     {
         var targetRoot = PrepareWritableTarget(targetPath);
         var sourceRoot = ResolvedModelStoragePath;
-        var stayed = await RestoreDefaultLayoutAsync().ConfigureAwait(false);
+        var stayed = await RestoreDefaultLayoutAsync(beforeMove);
         if (PathsEqual(sourceRoot, targetRoot))
         {
             return stayed;
@@ -158,8 +164,8 @@ public sealed class LocalModelStorageService
         }
 
         return PathsEqual(targetRoot, _defaultModelStoragePath)
-            ? await MoveAsync(source, DefaultLayout, null, keepTargetFiles: false, ct).ConfigureAwait(false)
-            : [.. stayed, .. await MoveAsync(source, CustomLayout(targetRoot), targetRoot, keepTargetFiles: false, ct)
+            ? await MoveAsync(source, DefaultLayout, null, keepTargetFiles: false, beforeMove, ct).ConfigureAwait(false)
+            : [.. stayed, .. await MoveAsync(source, CustomLayout(targetRoot), targetRoot, keepTargetFiles: false, beforeMove, ct)
                 .ConfigureAwait(false)];
     }
 
@@ -168,7 +174,10 @@ public sealed class LocalModelStorageService
     /// inside it, where Reset lost them. Moves such downloads back to where the default looks.
     /// </summary>
     /// <returns>The files and folders that stayed.</returns>
-    public async Task<IReadOnlyList<string>> RestoreDefaultLayoutAsync()
+    public Task<IReadOnlyList<string>> RestoreDefaultLayoutAsync() =>
+        RestoreDefaultLayoutAsync(UnloadActiveModelsAsync);
+
+    private async Task<IReadOnlyList<string>> RestoreDefaultLayoutAsync(Func<Task> beforeMove)
     {
         if (IsUsingCustomPath)
         {
@@ -178,7 +187,7 @@ public sealed class LocalModelStorageService
         var source = CustomLayout(_defaultModelStoragePath);
         if (Directory.Exists(source.PluginData) || Directory.Exists(source.CudaRuntime))
         {
-            return await MoveAsync(source, DefaultLayout, null, keepTargetFiles: true, CancellationToken.None)
+            return await MoveAsync(source, DefaultLayout, null, keepTargetFiles: true, beforeMove, CancellationToken.None)
                 .ConfigureAwait(false);
         }
 
@@ -190,14 +199,21 @@ public sealed class LocalModelStorageService
         return [];
     }
 
+    private Task UnloadActiveModelsAsync()
+    {
+        _unloadActiveModels?.Invoke();
+        return Task.CompletedTask;
+    }
+
     private async Task<IReadOnlyList<string>> MoveAsync(
         StorageLayout source,
         StorageLayout target,
         string? newStoragePath,
         bool keepTargetFiles,
+        Func<Task> beforeMove,
         CancellationToken ct)
     {
-        _unloadActiveModels?.Invoke();
+        await beforeMove().ConfigureAwait(false);
 
         var migrated = new MigratedTargets();
         var entries = await Task.Run(() =>

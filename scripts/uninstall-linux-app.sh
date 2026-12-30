@@ -2,7 +2,7 @@
 # Remove TypeWhisper from the current user's profile.
 #
 # Usage:
-#   uninstall-linux-app.sh            Remove only recorded application artifacts.
+#   uninstall-linux-app.sh            Remove the app and its unchanged autostart entry.
 #   uninstall-linux-app.sh --purge    Also remove recordings, history, backups,
 #                                     plugin keys, models, and settings.
 set -euo pipefail
@@ -64,6 +64,7 @@ ma_register_adoption desktop desktop "$APP_DIR"
 ma_register_adoption icon icon "$DESKTOP_FILE"
 ma_register_adoption launcher link-into "$APP_DIR"
 ma_remove
+ma_remove_autostart "$APP_DIR"
 
 if [ "$PURGE" -eq 1 ]; then
   # --purge is the sole path that removes user-created data.

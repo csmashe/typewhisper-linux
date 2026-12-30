@@ -20,7 +20,14 @@ public static class Program
     // Boot-time profiling stopwatch. BootTrace.Stage(name) writes "+Xms: name";
     // lightweight enough to leave on in release builds.
     public static readonly Stopwatch BootStopwatch = Stopwatch.StartNew();
+    /// <summary>Why the data in <c>~/TypeWhisper</c> stays there unused, if it does.</summary>
+    internal static string? MisplacedProfileWarning { get; private set; }
+
     public static ServiceProvider Services { get; private set; } = null!;
+    // Root the advisory lock through all teardown, including service disposal.
+    // Linux releases it on process exit (also on a crash). It is close-on-exec.
+    internal static GuiInstance? Instance { get; private set; }
+
     public static bool StartMinimized { get; private set; }
 
     /// <summary>The <c>--page</c> destination for this launch, when it starts the GUI itself.</summary>
@@ -39,32 +46,27 @@ public static class Program
             return TranscriptionWorkerServer.Run(args);
         }
 
-        // Pipe Debug.WriteLine output to stdout so plugin + service logs are
-        // visible when the app runs from a terminal.
-        Trace.Listeners.Add(new ConsoleTraceListener());
-        BootTrace.Stage("Main entered");
-        AppRelauncher.WaitForPreviousInstance();
+        var relaunched = AppRelauncher.WaitForPreviousInstance();
 
-        TypeWhisperEnvironment.EnsureDirectories();
-        BootTrace.Initialize();
-        BootTrace.Stage("EnsureDirectories");
-
-        // EnsureDirectories runs before the boot trace exists, so re-report its one privacy-
-        // relevant outcome here.
-        if (!TypeWhisperEnvironment.AudioDirectoryIsOwnerOnly)
+        if (!Path.IsPathRooted(TypeWhisperEnvironment.BasePath))
         {
-            BootTrace.Stage(
-                $"WARNING: '{TypeWhisperEnvironment.AudioPath}' is not owner-only; "
-                + "recordings stored there may be readable by other local users"
-            );
+            return ReportUnusableDataFolder("HOME is not an absolute path.");
         }
 
-        // GNOME launches menu apps at nice 6 / ionice idle, which throttles cold start ~60×
-        // for a CPU+IO-heavy .NET app. Restore defaults so menu launch matches terminal launch.
-        var priorityResult = ProcessPriority.ResetToDefaults(new ProcessRunner());
-        BootTrace.Stage($"ProcessPriority reset ({priorityResult})");
+        // A profile that still has to move is moved below, once no running instance can be using it.
+        // Until then the data folder must not be created, or the move would never happen.
+        var misplacedProfile = MisplacedProfile.Find(TypeWhisperEnvironment.BasePath);
+        var canMoveProfile = misplacedProfile is { Obstacle: null };
+        if (canMoveProfile)
+        {
+            SocketPathResolver.UnmovedProfileFolder = misplacedProfile!.Folder;
+        }
+        else if (!TryCreateDataFolder())
+        {
+            return 1;
+        }
 
-        var action = CommandLineParser.Parse(args);
+        var action = CommandLineParser.Parse(args, relaunched);
         StartMinimized = action.StartMinimized;
         StartPage = action.Page;
 
@@ -91,61 +93,41 @@ public static class Program
                 break; // fall through to single-instance handling + GUI startup
         }
 
-        // Single-instance handling. Bare `typewhisper` sends `toggle` to a running instance
-        // and exits. `--page` hands its page to a running instance. Other argument-bearing GUI
-        // launches (--minimized etc.) use a side-effect-free probe and bail if an instance is
-        // found — they must NOT trigger a toggle just to check.
-        // The bind in App startup is the authoritative guard for the probe-then-bind race window.
+        // CLI commands never wait for a GUI startup or shutdown.
+        // A launcher that hands off to an existing process must leave its boot log intact.
+        Trace.Listeners.Add(new ConsoleTraceListener(useErrorStream: true));
+
         BootTrace.Stage($"CommandLineParser.Parse (kind={action.Kind})");
         try
         {
+            // The lock file moves with the profile, so launches from before and after the move share it.
             var socketPath = SocketPathResolver.ResolveControlSocketPath();
-            BootTrace.Stage("SocketPathResolver.ResolveControlSocketPath");
-            if (action.Kind == CliActionKind.BareToggle)
+            Instance = new GuiInstance(
+                socketPath,
+                canMoveProfile ? misplacedProfile!.Folder : TypeWhisperEnvironment.BasePath
+            );
+            if (Instance.ForwardOrStart(action) is { } exitCode)
             {
-                if (ControlSocketClient.TrySendToggle(socketPath, out var probeError))
+                LinuxStartupNotification.NotifyComplete();
+                return exitCode;
+            }
+
+            if (canMoveProfile)
+            {
+                // An older instance may have started without our XDG_RUNTIME_DIR.
+                var olderSocket = Path.Join(misplacedProfile!.Folder, "Runtime", "control.sock");
+                if (olderSocket != socketPath && GuiInstance.TryForward(olderSocket, action) is { } olderExitCode)
                 {
-                    // No window will map; clear the launcher's busy cursor.
                     LinuxStartupNotification.NotifyComplete();
-                    return 0;
+                    return olderExitCode;
                 }
 
-                if (!string.IsNullOrEmpty(probeError))
+                // A socket that survived the stale-socket probe may still be in use.
+                if (File.Exists(olderSocket))
                 {
-                    Trace.WriteLine($"[Program] Control socket probe: {probeError}");
                     StartupCancellation.NotifyUnverifiedInstance();
                     return 1;
                 }
-
-                BootTrace.Stage("ControlSocketClient.TrySendToggle (no live peer)");
-            }
-            else if (action.Page is { } page)
-            {
-                if (SettingsPageCommand.TryHandOff(socketPath, page, out var handOffExitCode))
-                {
-                    // The running instance raises its own window; clear the launcher's busy cursor.
-                    LinuxStartupNotification.NotifyComplete();
-                    return handOffExitCode;
-                }
-
-                // No peer answered. One that binds from here on is handed the page by App when
-                // this launch loses the bind, so skip the probe below that would exit without it.
-                BootTrace.Stage("SettingsPageCommand.TryHandOff (no live peer)");
-            }
-            else if (ControlSocketClient.IsLivePeer(socketPath))
-            {
-                Console.Error.WriteLine("TypeWhisper is already running.");
-                LinuxStartupNotification.NotifyComplete(); // clear launcher's busy cursor
-                return 0;
-            }
-            else if (File.Exists(socketPath))
-            {
-                StartupCancellation.NotifyUnverifiedInstance();
-                return 1;
-            }
-            else
-            {
-                BootTrace.Stage("ControlSocketClient.IsLivePeer (none)");
             }
         }
         catch (Exception ex)
@@ -154,6 +136,65 @@ public static class Program
             BootTrace.Stage($"control socket probe threw: {ex.GetType().Name}");
             StartupCancellation.NotifyUnverifiedInstance();
             return 1;
+        }
+
+        if (misplacedProfile is not null)
+        {
+            SocketPathResolver.UnmovedProfileFolder = null;
+            MisplacedProfileWarning = misplacedProfile.Move();
+            if (canMoveProfile && !TryCreateDataFolder())
+            {
+                return 1;
+            }
+
+            if (canMoveProfile && MisplacedProfileWarning is not null)
+            {
+                // The profile and its lock stayed behind; later launches lock the new data folder.
+                try
+                {
+                    var unmoved = Instance;
+                    Instance = new GuiInstance(
+                        SocketPathResolver.ResolveControlSocketPath(),
+                        TypeWhisperEnvironment.BasePath
+                    );
+                    unmoved.Dispose();
+                    if (Instance.ForwardOrStart(action) is { } exitCode)
+                    {
+                        LinuxStartupNotification.NotifyComplete();
+                        return exitCode;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine($"[Program] Could not lock the data folder: {ex.Message}");
+                    StartupCancellation.NotifyUnverifiedInstance();
+                    return 1;
+                }
+            }
+        }
+
+        BootTrace.Initialize();
+        BootTrace.Stage("Starting desktop instance");
+        if (!TypeWhisperEnvironment.AudioDirectoryIsOwnerOnly)
+        {
+            BootTrace.Stage(
+                $"WARNING: '{TypeWhisperEnvironment.AudioPath}' is not owner-only; "
+                + "recordings stored there may be readable by other local users"
+            );
+        }
+
+        // GNOME launches menu apps at nice 6 / ionice idle, which throttles cold start ~60×
+        // for a CPU+IO-heavy .NET app. Restore defaults so menu launch matches terminal launch.
+        var priorityResult = ProcessPriority.ResetToDefaults(new ProcessRunner());
+        BootTrace.Stage($"ProcessPriority reset ({priorityResult})");
+
+        if (misplacedProfile is not null)
+        {
+            BootTrace.Stage(
+                MisplacedProfileWarning is { } warning
+                    ? $"WARNING: {warning}"
+                    : $"'{misplacedProfile.Folder}' is now '{misplacedProfile.DataFolder}'"
+            );
         }
 
         if (!ApplyPendingReset())
@@ -342,6 +383,31 @@ public static class Program
         TypeWhisperEnvironment.EnsureDirectories();
         BootTrace.Initialize();
         BootTrace.Stage($"local data reset ({result.Status}, {result.RemainingCount} left)");
+        return true;
+    }
+
+    private static int ReportUnusableDataFolder(string reason)
+    {
+        Console.Error.WriteLine(
+            $"TypeWhisper could not create its data folder '{TypeWhisperEnvironment.BasePath}': "
+            + $"{reason} Startup was canceled."
+        );
+        LinuxStartupNotification.NotifyComplete();
+        return 1;
+    }
+
+    private static bool TryCreateDataFolder()
+    {
+        try
+        {
+            TypeWhisperEnvironment.EnsureDirectories();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ReportUnusableDataFolder(ex.Message);
+            return false;
+        }
+
         return true;
     }
 

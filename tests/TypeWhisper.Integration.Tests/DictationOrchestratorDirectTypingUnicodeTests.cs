@@ -8,14 +8,16 @@ using Xunit;
 
 namespace TypeWhisper.Integration.Tests;
 
-// Explicit Direct typing on a ydotool-only chain: ydotool drops non-ASCII yet exits 0.
+// Both xdotool and ydotool can silently drop non-ASCII characters.
 public sealed class DictationOrchestratorDirectTypingUnicodeTests
 {
     private const string UnicodeText = "QA café naïve — mañana, früh. 日本語テスト!";
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Integration")]
-    public Task Dictation_CopiesNonAsciiInsteadOfReportingTyped()
+    public Task Dictation_CopiesNonAsciiInsteadOfReportingTyped(bool x11)
     {
         return BoundedTest.RunAsync(async () =>
         {
@@ -25,7 +27,7 @@ public sealed class DictationOrchestratorDirectTypingUnicodeTests
                 Loc.Instance.Initialize(LocalizationDir());
                 Loc.Instance.CurrentLanguage = "en";
 
-                await using var fixture = CreateFixture();
+                await using var fixture = CreateFixture(x11);
                 fixture.Plugin.EnqueueText(UnicodeText);
                 var overlayStates = new ConcurrentQueue<DictationOverlayState>();
                 fixture.Orchestrator.OverlayStateChanged += (_, state) => overlayStates.Enqueue(state);
@@ -33,19 +35,21 @@ public sealed class DictationOrchestratorDirectTypingUnicodeTests
                 var result = await RunAsync(fixture);
 
                 var expectedMessage = Loc.Instance["TextInsertion.NonAsciiTypingClipboardFallback"];
-                Assert.Contains("ydotool", expectedMessage);
                 Assert.Equal("ready", result.Status);
                 Assert.Contains(
                     overlayStates,
                     state => state is { ShowFeedback: true, FeedbackIsError: false } && state.FeedbackText == expectedMessage
                 );
                 Assert.Empty(fixture.InsertionPlatform.Typed);
+                Assert.Equal(0, fixture.InsertionPlatform.EnterCount);
                 Assert.Equal(0, fixture.InsertionPlatform.PasteAttemptCount);
                 var history = Assert.Single(fixture.History.Records);
                 Assert.Equal(UnicodeText, history.FinalText);
                 // Insertion appends the usual trailing separator.
                 Assert.Equal(UnicodeText + " ", fixture.InsertionPlatform.Clipboard);
                 Assert.Equal(TextInsertionStatus.CopiedToClipboard, history.InsertionStatus);
+                Assert.Contains("Copied to clipboard", expectedMessage);
+                Assert.DoesNotContain("ydotool", expectedMessage);
             }
             finally
             {
@@ -77,14 +81,16 @@ public sealed class DictationOrchestratorDirectTypingUnicodeTests
         });
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Integration")]
-    public Task SpokenCommand_WithNonAsciiAfterAsciiChunk_DoesNotLeaveTruncatedText()
+    public Task SpokenCommand_WithNonAsciiAfterAsciiChunk_DoesNotLeaveTruncatedText(bool x11)
     {
         return BoundedTest.RunAsync(async () =>
         {
             // Streaming would type the ASCII chunk, then fail on the later one and skip the copy.
-            await using var fixture = CreateFixture();
+            await using var fixture = CreateFixture(x11);
             fixture.Settings.Save(fixture.Settings.Current with { CommandModeEnabled = true });
             const string firstDelta = "Steam curls above the morning cup, ";
             const string secondDelta = "café au lait — früh.";
@@ -99,13 +105,43 @@ public sealed class DictationOrchestratorDirectTypingUnicodeTests
             Assert.Equal(0, fixture.InsertionPlatform.PasteAttemptCount);
             Assert.Equal(firstDelta + secondDelta, fixture.InsertionPlatform.Clipboard);
             Assert.Equal(0, fixture.Llm.StreamCalls);
+            Assert.Equal(TextInsertionStatus.CopiedToClipboard, Assert.Single(fixture.History.Records).InsertionStatus);
         });
     }
 
-    private static OrchestratorCompositionFixture CreateFixture()
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task X11ClipboardFallback_DoesNotSendTheRequestedEnter()
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = CreateFixture(x11: true);
+            fixture.Plugin.EnqueueText("Müller läuft über die Straße press enter");
+
+            var result = await RunAsync(fixture);
+
+            Assert.Equal("Müller läuft über die Straße", result.Text);
+            Assert.Empty(fixture.InsertionPlatform.Typed);
+            Assert.Equal(0, fixture.InsertionPlatform.EnterCount);
+            Assert.Equal(0, fixture.InsertionPlatform.PasteAttemptCount);
+            Assert.Equal([result.Text + " "], fixture.InsertionPlatform.ClipboardWrites);
+        });
+    }
+
+    private static OrchestratorCompositionFixture CreateFixture(bool x11 = false)
     {
         var fixture = new OrchestratorCompositionFixture(focusedApp: ("python3", "twqa — integration"));
-        fixture.InsertionPlatform.CanTypeNonAscii = false;
+        if (x11)
+        {
+            var snapshot = new LinuxCapabilitySnapshot(
+                "X11", true, "xclip", true, false, false, false, null, false, false, false, false, false);
+            fixture.InsertionPlatform.TypingBackend = new LinuxTextInsertionPlatform(snapshot,
+                async (_, args) => await fixture.InsertionPlatform.TypeTextAsync(args[^1]) ? 0 : 1);
+        }
+        else
+        {
+            fixture.InsertionPlatform.CanTypeNonAscii = false;
+        }
         fixture.Settings.Save(
             fixture.Settings.Current with
             {

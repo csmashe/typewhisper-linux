@@ -17,6 +17,7 @@ using TypeWhisper.Linux.Cli.Commands;
 using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Hotkey.DeSetup;
+using TypeWhisper.Linux.Services.Hotkey.Evdev;
 using TypeWhisper.Linux.Services.Ipc;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
@@ -40,9 +41,20 @@ public class App : Application
 
     /// <summary>
     ///     Tray-menu Exit flips this; Close-button handler checks it to decide
-    ///     whether to actually quit or hide to the tray. Access is UI-thread-only.
+    ///     whether to actually quit or hide to the tray. Socket handlers also
+    ///     read it to reject a legacy toggle already in flight at shutdown.
     /// </summary>
-    private static bool ShuttingDown { get; set; }
+    internal static bool ShuttingDown
+    {
+        get => Volatile.Read(ref field);
+        private set
+        {
+            // Launchers must see the closing marker before a socket request can be refused.
+            if (value)
+                Program.Instance?.SetAccepting(false);
+            Volatile.Write(ref field, value);
+        }
+    }
 
     /// <summary>
     ///     While teardown runs, the Closing handler cancels closes (see the race
@@ -50,6 +62,9 @@ public class App : Application
     ///     desktop.Shutdown(). Access is UI-thread-only.
     /// </summary>
     private static bool ClosePermitted { get; set; }
+
+    // A manual reopen supersedes a close-time tray probe that is still in flight.
+    private static int s_windowRequest;
 
     /// <summary>Set by <see cref="RequestRestart" />; Program starts the app again once it has exited.</summary>
     internal static bool RestartRequested { get; private set; }
@@ -216,8 +231,7 @@ public class App : Application
 
             BootTrace.Stage("native dictation binding reconciled");
 
-            // Tray must be initialized before MainWindow so IsTrayAvailable is set when
-            // GeneralSection's close-to-tray binding latches (the probe raises no PropertyChanged).
+            // Set the initial availability before General binds to the close-to-tray switch.
             var tray = services.GetRequiredService<TrayIconService>();
             tray.Initialize();
             services.GetRequiredService<RecorderIndicatorService>().Initialize();
@@ -326,7 +340,7 @@ public class App : Application
 
             tray.ShowSettingsRequested += (_, _) =>
             {
-                ShowMainWindow(main);
+                BringMainWindowToFront(main);
                 (
                     main.DataContext as MainWindowViewModel
                 )?.Navigate<GeneralSectionViewModel>();
@@ -382,19 +396,21 @@ public class App : Application
             );
 
             // A second `typewhisper --page` lands here; a first launch takes the same path below.
+            // Acknowledge only after the UI has accepted the request. If shutdown
+            // won the race, the launcher sees the closed gate and retries instead.
             controlSocket.SettingsPageRequested += page =>
-                Dispatcher.UIThread.Post(() =>
+                Dispatcher.UIThread.Invoke(() =>
                 {
                     if (ShuttingDown)
                     {
                         return;
                     }
 
-                    ShowMainWindow(main);
+                    BringMainWindowToFront(main);
                     FireAndForget(
                         OpenSettingsPageAsync(main, page, pluginsReady, bootstrapFinished.Task)
                     );
-                });
+                }, DispatcherPriority.Send, CancellationToken.None, TimeSpan.FromMilliseconds(1500));
 
             // The bind doubles as the single-instance guard; AddressAlreadyInUse means
             // a live peer got here first — shut this instance down cleanly.
@@ -432,6 +448,13 @@ public class App : Application
                 Debug.WriteLine($"[App] Control socket start failed: {ex.Message}");
             }
 
+            // Wait for the UI to start accepting page requests. Even a non-fatal
+            // socket failure ends startup: subsequent launches can report it promptly.
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!ShuttingDown)
+                    Program.Instance?.SetAccepting(true, controlSocket.SocketPath);
+            });
             BootTrace.Stage("controlSocket.Start");
 
             if (Program.StartPage is { } startPage)
@@ -770,17 +793,18 @@ public class App : Application
                 );
             hotkey.TransformSelectionRequested += (_, _) => _ = transformSelection.ToggleAsync();
 
-            if (Program.StartMinimized)
+            // One-shot: restoring a hidden wlroots window raises Opened again.
+            void OnFirstOpen(object? sender, EventArgs e)
             {
-                // One-shot: wlroots restores via Show(), which raises Opened again.
-                void HideOnFirstOpen(object? sender, EventArgs e)
-                {
-                    main.Opened -= HideOnFirstOpen;
-                    FireAndForget(ApplyMinimizedStartupAsync(main, tray));
-                }
-
-                main.Opened += HideOnFirstOpen;
+                main.Opened -= OnFirstOpen;
+                WatchTrayWindow(main, tray, services.GetRequiredService<ISessionActivityMonitor>(),
+                    TrayHideUsesWindowHide(), () => ShuttingDown, token => WaitForHostAsync(tray, token));
+                tray.StartMonitoring();
+                if (Program.StartMinimized)
+                    HideToTray(main);
             }
+
+            main.Opened += OnFirstOpen;
 
             BootTrace.Stage("synchronous init complete; starting BootstrapDeferredAsync");
             var bootstrapTask = BootstrapDeferredAsync(services);
@@ -1004,8 +1028,9 @@ public class App : Application
         IServiceProvider services,
         IClassicDesktopStyleApplicationLifetime desktop)
     {
+        var request = ++s_windowRequest;
         var trayAvailable = await Task.Run(tray.RecheckAvailability);
-        if (ShuttingDown)
+        if (ShuttingDown || request != s_windowRequest)
         {
             return;
         }
@@ -1020,43 +1045,82 @@ public class App : Application
         await ShutdownAndExitAsync(services, desktop);
     }
 
+    // A host can disappear at login, on a panel restart or while GNOME extensions
+    // are suspended at lock. Require a full unlocked grace period for each loss.
+    internal static void WatchTrayWindow(Window window, TrayIconService tray, ISessionActivityMonitor session,
+        bool useHide, Func<bool> shuttingDown, Func<CancellationToken, Task<bool>> waitForHost)
+    {
+        CancellationTokenSource? pending = null;
+        var closed = false;
+        tray.AvailabilityChanged += OnChanged;
+        session.InputAllowedChanged += OnChanged;
+        window.PropertyChanged += OnWindowChanged;
+        window.Closed += (_, _) =>
+        {
+            closed = true;
+            pending?.Cancel();
+            tray.AvailabilityChanged -= OnChanged;
+            session.InputAllowedChanged -= OnChanged;
+            window.PropertyChanged -= OnWindowChanged;
+        };
+        return;
+
+        void OnChanged(object? sender, EventArgs e) => Dispatcher.UIThread.Post(Recheck);
+
+        void OnWindowChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+        {
+            if (e.Property == (useHide ? Visual.IsVisibleProperty : Window.ShowInTaskbarProperty))
+                Recheck();
+        }
+
+        bool NeedsRecovery() => !closed && !shuttingDown() && session.IsInputAllowed
+            && !tray.IsTrayAvailable && (useHide ? !window.IsVisible : !window.ShowInTaskbar);
+
+        void Recheck()
+        {
+            pending?.Cancel();
+            pending = null;
+            if (NeedsRecovery())
+                FireAndForget(RecoverAsync());
+        }
+
+        async Task RecoverAsync()
+        {
+            using var attempt = new CancellationTokenSource();
+            pending = attempt;
+            try
+            {
+                if (await waitForHost(attempt.Token) || attempt.IsCancellationRequested || !NeedsRecovery())
+                    return;
+
+                if (useHide)
+                    ShowMainWindow(window);
+                else
+                    window.ShowInTaskbar = true; // Stay minimized without stealing focus.
+            }
+            finally
+            {
+                if (ReferenceEquals(pending, attempt))
+                    pending = null;
+            }
+        }
+    }
+
     internal static bool IsOnScreen(bool isVisible, WindowState windowState, bool minimizePending)
     {
         return isVisible && windowState != WindowState.Minimized && !minimizePending;
     }
 
-    /// <summary>
-    ///     Hide to the tray; without a tray host, wait briefly for one still starting at login
-    ///     before bringing the window back within reach.
-    /// </summary>
-    private static async Task ApplyMinimizedStartupAsync(MainWindow window, TrayIconService tray)
+    private static async Task<bool> WaitForHostAsync(TrayIconService tray, CancellationToken token)
     {
-        HideToTray(window);
-        if (tray.IsTrayAvailable)
-        {
-            return;
-        }
-
-        using var deadline = new CancellationTokenSource(s_lateTrayHostTimeout);
-        var hostAppeared = await WaitForTrayHostAsync(
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(s_lateTrayHostTimeout);
+        return await WaitForTrayHostAsync(
             () => Task.Run(tray.TryConfirmLateHost, deadline.Token),
             s_lateTrayHostInterval,
             Task.Delay,
             deadline.Token
         );
-        if (hostAppeared || ShuttingDown)
-        {
-            return;
-        }
-
-        if (TrayHideUsesWindowHide())
-        {
-            ShowMainWindow(window);
-            return;
-        }
-
-        // Stay minimized, but with a taskbar entry to reopen it from.
-        window.ShowInTaskbar = true;
     }
 
     private static readonly TimeSpan s_lateTrayHostTimeout = TimeSpan.FromSeconds(10);
@@ -1090,8 +1154,9 @@ public class App : Application
         }
     }
 
-    private static void ShowMainWindow(MainWindow window)
+    private static void ShowMainWindow(Window window)
     {
+        s_windowRequest++;
         // Reverse HideToTray: ShowInTaskbar=true first (Mutter won't un-iconify a skip-taskbar
         // window), then un-minimize or Show() depending on which path was used to hide.
         window.ShowInTaskbar = true;
@@ -1111,6 +1176,20 @@ public class App : Application
         // GNOME Wayland may ignore an Activate() issued in the same UI turn
         // as the state change; re-issue it once the change has been applied.
         Dispatcher.UIThread.Post(window.Activate);
+    }
+
+    /// <summary>For direct user actions only: may take the focus from another app.</summary>
+    private static void BringMainWindowToFront(MainWindow window)
+    {
+        ShowMainWindow(window);
+        // Posted after ShowMainWindow's own Activate(), whose stale time GNOME can refuse.
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (window.TryGetPlatformHandle() is { Handle: var xid } && xid != IntPtr.Zero)
+            {
+                X11WindowActivation.BringToFront((nuint)xid);
+            }
+        });
     }
 
     private static async Task OpenSettingsPageAsync(
@@ -1294,6 +1373,22 @@ public class App : Application
     {
         try
         {
+            if (services.GetService<LocalDataExportService>() is { } exports)
+            {
+                await exports.StopAsync().WaitAsync(s_shutdownQuiesceBudget);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected when shutdown interrupted an export.
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"[App] Data export shutdown failed: {ex.GetType().Name}");
+        }
+
+        try
+        {
             services.GetRequiredService<SentryTelemetryService>().Shutdown();
         }
         catch (Exception ex)
@@ -1329,6 +1424,23 @@ public class App : Application
         catch (Exception ex)
         {
             Debug.WriteLine($"[App] Tray dispose failed: {ex.Message}");
+        }
+
+        // A native decoder may still hold the model lease after cancellation.
+        var watchFolderDrained = true;
+        try
+        {
+            if (services.GetService<WatchFolderService>() is { } watcher)
+            {
+                watchFolderDrained = await Task.Run(watcher.QuiesceAsync)
+                    .WaitAsync(s_shutdownQuiesceBudget)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            watchFolderDrained = false;
+            Debug.WriteLine($"[App] Watch folder shutdown failed: {ex.GetType().Name}");
         }
 
         var recorder = services.GetService<RecorderSectionViewModel>();
@@ -1399,6 +1511,21 @@ public class App : Application
             Debug.WriteLine($"[App] History search shutdown failed: {ex.GetType().Name}");
         }
 
+        // Recorder quiesce leaves an active capture alone. Once API starts have drained,
+        // give even a late notification ID a bounded chance to be withdrawn before exit.
+        try
+        {
+            if (services.GetService<RecorderIndicatorService>() is { } indicator)
+            {
+                indicator.Dispose();
+                await indicator.PendingCloses.WaitAsync(s_shutdownQuiesceBudget).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[App] Dismissing recorder notices failed: {ex.Message}");
+        }
+
         // After the HTTP quiesce: an admitted PUT /v1/profiles/toggle handler calls
         // into HotkeyService, so disposing it (or the control socket) before the
         // drain completes would let a live request touch a disposed service. Still
@@ -1457,17 +1584,17 @@ public class App : Application
             Debug.WriteLine($"[App] Playback dispose failed: {ex.Message}");
         }
 
-        var shutdownDecision = ApplyHttpApiDrainResult(httpApiDrained, recorderDrained);
+        var shutdownDecision = ApplyHttpApiDrainResult(httpApiDrained, recorderDrained, watchFolderDrained);
         if (!shutdownDecision.DisposeDependencies)
         {
-            // Fail fast into process exit after a recorder or HTTP drain failure and after
+            // Fail fast into process exit after a worker drain failure and after
             // reaping the default-device watcher and playback. Deliberately skip dictation,
             // audio, and model cleanup; Program observes SkipProviderDisposal and skips the
             // provider too, so those DI-owned dependencies are not disposed underneath the
-            // recorder workflow or admitted HTTP handler that outlived its drain budget.
+            // recorder, watch folder or HTTP handler that outlived its drain budget.
             // Audio and media are still restored: nothing else will.
             Debug.WriteLine(
-                "[App] Recorder or HTTP API drain failed; skipping dependent and provider disposal before process exit."
+                "[App] Recorder, watch folder or HTTP API drain failed; skipping dependent and provider disposal before process exit."
             );
             RestoreAudioAndMedia(services);
             return;
@@ -1558,10 +1685,11 @@ public class App : Application
 
     internal static ShutdownDisposalDecision ApplyHttpApiDrainResult(
         bool httpApiDrained,
-        bool recorderDrained
+        bool recorderDrained,
+        bool watchFolderDrained = true
     )
     {
-        var drainsSettled = httpApiDrained && recorderDrained;
+        var drainsSettled = httpApiDrained && recorderDrained && watchFolderDrained;
         var decision = new ShutdownDisposalDecision(
             DisposeDependencies: drainsSettled,
             SkipProviderDisposal: !drainsSettled
@@ -1646,6 +1774,12 @@ public class App : Application
         return
         [
             new(
+                BootstrapStageNames.AppImageAutostartRepair,
+                [],
+                StartupService.RepairAppImageEntryAsync,
+                Required: false
+            ),
+            new(
                 BootstrapStageNames.HistoryLoad,
                 [],
                 async () =>
@@ -1704,9 +1838,9 @@ public class App : Application
                 [],
                 async () =>
                 {
-                    _ = services.GetRequiredService<BundledPluginDeployer>();
+                    var deployer = services.GetRequiredService<BundledPluginDeployer>();
                     // Off the UI thread: a post-upgrade redeploy copies and fsyncs every bundled plugin.
-                    await Task.Run(BundledPluginDeployer.DeployIfMissing);
+                    await Task.Run(deployer.DeployIfMissing);
                     BootTrace.Stage("BundledPluginDeployer.DeployIfMissing");
                 },
                 Required: false
@@ -1906,6 +2040,7 @@ public class App : Application
 
     internal static class BootstrapStageNames
     {
+        public const string AppImageAutostartRepair = "AppImage autostart repair";
         public const string HistoryLoad = "History load";
         public const string HistorySearchIndex = "History search index";
         public const string SessionCleanup = "Session cleanup";

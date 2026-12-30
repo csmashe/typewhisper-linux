@@ -38,6 +38,33 @@ public sealed class SettingsBackupServiceTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CreateBackup_KeepsHistoryPrivateDuringAndAfterWriting(bool replacing)
+    {
+        var root = Path.Join(_tempDir, "data");
+        Write(Path.Join(root, "Data", "history.json"), "[]");
+        var destination = Path.Join(_tempDir, "backup.zip");
+        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        if (replacing)
+        {
+            Write(destination, "old");
+            File.SetUnixFileMode(destination, ownerOnly);
+        }
+
+        UnixFileMode? during = null;
+        var service = new SettingsBackupService(root, backupPreOpenObserver: _ =>
+            during = File.GetUnixFileMode(Assert.Single(Directory.GetFiles(_tempDir, "*.tmp"))));
+
+        service.CreateBackup(destination);
+
+        Assert.Equal(ownerOnly, File.GetUnixFileMode(destination));
+        Assert.Equal(ownerOnly, during);
+        using var archive = ZipFile.OpenRead(destination);
+        Assert.NotNull(archive.GetEntry("Data/history.json"));
+    }
+
     [Fact]
     public void CreateBackup_includes_settings_and_user_data_but_skips_generated_content()
     {
@@ -162,7 +189,7 @@ public sealed class SettingsBackupServiceTests : IDisposable
         Assert.Contains("PluginData/x/key-copy", exception.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(appData, exception.Message, StringComparison.Ordinal);
         Assert.Equal(originalArchive, File.ReadAllBytes(backupPath));
-        Assert.False(File.Exists(backupPath + ".tmp"));
+        AssertNoPartialBackup(backupPath);
         AssertArchiveDoesNotContain(backupPath, keyBytes);
     }
 
@@ -203,7 +230,7 @@ public sealed class SettingsBackupServiceTests : IDisposable
 
         Assert.Contains("protection key", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(originalArchive, File.ReadAllBytes(backupPath));
-        Assert.False(File.Exists(backupPath + ".tmp"));
+        AssertNoPartialBackup(backupPath);
         AssertArchiveDoesNotContain(backupPath, keyBytes);
     }
 
@@ -245,7 +272,7 @@ public sealed class SettingsBackupServiceTests : IDisposable
 
         Assert.Contains("quarantine", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(originalArchive, File.ReadAllBytes(backupPath));
-        Assert.False(File.Exists(backupPath + ".tmp"));
+        AssertNoPartialBackup(backupPath);
         AssertArchiveDoesNotContain(backupPath, secretBytes);
     }
 
@@ -303,7 +330,7 @@ public sealed class SettingsBackupServiceTests : IDisposable
         );
         Assert.Equal(keyBytes, File.ReadAllBytes(keyPath));
         Assert.False(File.Exists(backupPath));
-        Assert.False(File.Exists(backupPath + ".tmp"));
+        AssertNoPartialBackup(backupPath);
     }
 
     [Fact]
@@ -327,7 +354,7 @@ public sealed class SettingsBackupServiceTests : IDisposable
         );
 
         Assert.Equal(originalArchive, File.ReadAllBytes(backupPath));
-        Assert.False(File.Exists(backupPath + ".tmp"));
+        AssertNoPartialBackup(backupPath);
     }
 
     [Fact]
@@ -445,7 +472,7 @@ public sealed class SettingsBackupServiceTests : IDisposable
         Assert.True(swapped);
         Assert.Equal(keyBytes, File.ReadAllBytes(keyPath));
         Assert.False(File.Exists(backupPath));
-        Assert.False(File.Exists(backupPath + ".tmp"));
+        AssertNoPartialBackup(backupPath);
     }
 
     [Fact]
@@ -483,7 +510,7 @@ public sealed class SettingsBackupServiceTests : IDisposable
         Assert.Contains("Data/candidate.json", exception.Message, StringComparison.Ordinal);
         Assert.Equal(keyBytes, File.ReadAllBytes(keyPath));
         Assert.False(File.Exists(backupPath));
-        Assert.False(File.Exists(backupPath + ".tmp"));
+        AssertNoPartialBackup(backupPath);
     }
 
     [Fact]
@@ -635,7 +662,7 @@ public sealed class SettingsBackupServiceTests : IDisposable
 
         Assert.Contains("protected secret", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.False(File.Exists(backupPath));
-        Assert.False(File.Exists(backupPath + ".tmp"));
+        AssertNoPartialBackup(backupPath);
     }
 
     [Fact]
@@ -762,7 +789,7 @@ public sealed class SettingsBackupServiceTests : IDisposable
             new SettingsBackupService(appData).CreateBackup(backupPath)
         );
         Assert.False(File.Exists(backupPath));
-        Assert.False(File.Exists(backupPath + ".tmp"));
+        AssertNoPartialBackup(backupPath);
     }
 
     [Fact]
@@ -1644,6 +1671,9 @@ public sealed class SettingsBackupServiceTests : IDisposable
     [DllImport("libc", EntryPoint = "link", SetLastError = true)]
     private static extern int CreateHardLinkNative(nint existingPath, nint linkPath);
 #pragma warning restore SYSLIB1054
+
+    private static void AssertNoPartialBackup(string backupPath) =>
+        Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(backupPath)!, ".typewhisper-backup-*.tmp"));
 
     private static void Write(string path, string content)
     {
