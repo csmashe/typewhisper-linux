@@ -7,6 +7,7 @@
 // Public plugin-SDK surface. The per-item `disable once` directives below mark members
 // ReSharper/Qodana cannot see used from this project (they are consumed by external plugins/
 // the host). Per-item, not file-level, so a genuinely-unused member added later still surfaces.
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -139,7 +140,8 @@ public static class OpenAiChatHelper
         using var response = await SendWithOutputTokenRetryAsync(
             httpClient, baseUrl, apiKey, model, systemPrompt, userText, options, false, ct);
         var json = await response.Content.ReadAsStringAsync(ct);
-        return ParseChatCompletionResponse(json, options.ProviderName ?? "The provider");
+        return ParseChatCompletionResponse(
+            json, options.ProviderName ?? "The provider", httpClient, response.RequestMessage!);
     }
 
     /// <summary>
@@ -202,7 +204,7 @@ public static class OpenAiChatHelper
         var producedVisibleText = false;
         // A caller with an infinite client timeout limits the whole request itself (OpenAI Compatible).
         var limitSilence = httpClient.Timeout != Timeout.InfiniteTimeSpan;
-        await foreach (var delta in SseEventDecoder.ReadValidatedAsync(reader, new ChatCompletionSsePolicy(options.ProviderName ?? "The provider"), limitSilence, () => producedVisibleText, ct))
+        await foreach (var delta in SseEventDecoder.ReadValidatedAsync(reader, new ChatCompletionSsePolicy(options.ProviderName ?? "The provider", httpClient, response.RequestMessage!), limitSilence, () => producedVisibleText, ct))
         {
             foreach (var visible in filter.Push(delta))
             {
@@ -243,9 +245,12 @@ public static class OpenAiChatHelper
 
             try
             {
-                return await OpenAiApiHelper.SendWithErrorHandlingAsync(
+                var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
                     httpClient, request,
                     streaming ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, ct);
+                // Error messages inside the answer are cleaned with the request's credentials.
+                response.RequestMessage = request;
+                return response;
             }
             catch (PluginRequestException ex) when (attempt == 0
                 && ex.HttpStatusCode == 400
@@ -272,21 +277,18 @@ public static class OpenAiChatHelper
     // ReSharper disable once UnusedParameter.Global
     internal static string? ParseChatCompletionStreamDelta(string dataPayload)
     {
-        return ParseChatCompletionStreamDelta(dataPayload, out _);
+        using var doc = JsonDocument.Parse(dataPayload);
+        return ParseChatCompletionStreamDelta(dataPayload, doc.RootElement);
     }
 
     /// <summary>
-    ///     Extracts string content or typed text parts and reports whether <c>choices[0].finish_reason</c>
-    ///     carries a valid terminal value. Valid contentless frames return <c>null</c>.
+    ///     Extracts string content or typed text parts. Valid contentless frames return <c>null</c>.
     /// </summary>
     private static string? ParseChatCompletionStreamDelta(
         string dataPayload,
-        out string? terminalReason
+        JsonElement root
     )
     {
-        terminalReason = null;
-        using var doc = JsonDocument.Parse(dataPayload);
-        var root = doc.RootElement;
         if (root.ValueKind != JsonValueKind.Object
             || !root.TryGetProperty("choices", out var choices)
             || choices.ValueKind != JsonValueKind.Array
@@ -294,7 +296,6 @@ public static class OpenAiChatHelper
         {
             throw CreateInvalidResponseException(
                 dataPayload,
-                root,
                 "'choices' must be a non-empty array"
             );
         }
@@ -306,16 +307,9 @@ public static class OpenAiChatHelper
         {
             throw CreateInvalidResponseException(
                 dataPayload,
-                root,
                 "'choices[0].delta' must be an object"
             );
         }
-
-        // finish_reason is only ever null (still streaming) or a non-empty string
-        // ("stop", "length", ...); anything else must not mask a truncated stream.
-        terminalReason = firstChoice.TryGetProperty("finish_reason", out var finishReason)
-                          && finishReason.ValueKind == JsonValueKind.String
-                          ? finishReason.GetString() : null;
 
         if (!delta.TryGetProperty("content", out var content)
             || content.ValueKind == JsonValueKind.Null)
@@ -333,7 +327,6 @@ public static class OpenAiChatHelper
         {
             throw CreateInvalidResponseException(
                 dataPayload,
-                root,
                 "'choices[0].delta.content' must be a string"
             );
         }
@@ -342,53 +335,65 @@ public static class OpenAiChatHelper
     }
 
     /// <summary>
-    ///     Returns an error message when an SSE <c>data:</c> payload is a top-level
-    ///     <c>error</c> frame (OpenAI-compatible providers emit these mid-stream after a 200),
-    ///     otherwise <c>null</c>. A literal <c>"error": null</c> is not treated as failure.
-    ///     Reflection-free via <see cref="JsonDocument" />.
+    ///     Returns the failure for an error reported inside a successful answer or stream event,
+    ///     classified like the same error sent as an HTTP status, otherwise <c>null</c>.
     /// </summary>
-    // ReSharper disable once UnusedMember.Global
-    // ReSharper disable once UnusedParameter.Global
-    internal static string? ParseChatCompletionStreamError(string dataPayload)
+    private static PluginRequestException? TryCreateProviderErrorException(
+        JsonElement root, string providerName, HttpClient httpClient, HttpRequestMessage request)
     {
-        JsonDocument doc;
-        try
-        {
-            doc = JsonDocument.Parse(dataPayload);
-        }
-        catch (JsonException)
+        if (root.ValueKind != JsonValueKind.Object)
+            return null;
+
+        if (!TryGetError(root, out var error)
+            && !TryGetError(FirstChoice(root), out error)
+            && !(root.TryGetProperty("x_groq", out var groq) && TryGetError(groq, out error)))
         {
             return null;
         }
 
-        using (doc)
-        {
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                || !root.TryGetProperty("error", out var error)
-                || error.ValueKind == JsonValueKind.Null)
-            {
-                return null;
-            }
-
-            if (error.ValueKind == JsonValueKind.Object
-                && error.TryGetProperty("message", out var message)
-                && message.ValueKind == JsonValueKind.String)
-            {
-                return message.GetString() ?? "Streaming error.";
-            }
-
-            if (error.ValueKind == JsonValueKind.String)
-            {
-                return error.GetString() ?? "Streaming error.";
-            }
-
-            return "Streaming error.";
-        }
+        var message = error.ValueKind == JsonValueKind.String ? error.GetString() : GetText(error, "message");
+        return OpenAiApiHelper.CreateFailure(
+            message ?? $"{providerName} reported an error.", GetErrorStatus(error), httpClient, request);
     }
 
-    private sealed class ChatCompletionSsePolicy(string providerName) : ISseEventPolicy<string>
+    private static JsonElement FirstChoice(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object
+        && root.TryGetProperty("choices", out var choices)
+        && choices.ValueKind == JsonValueKind.Array
+        && choices.GetArrayLength() > 0
+            ? choices[0]
+            : default;
+
+    private static bool TryGetError(JsonElement owner, out JsonElement error)
     {
+        error = default;
+        return owner.ValueKind == JsonValueKind.Object
+               && owner.TryGetProperty("error", out error)
+               && (error.ValueKind == JsonValueKind.Object || GetText(owner, "error") is not null);
+    }
+
+    // Codes such as "server_error" have no HTTP equivalent, so they stay unclassified.
+    private static int? GetErrorStatus(JsonElement error)
+    {
+        if (error.ValueKind != JsonValueKind.Object || !error.TryGetProperty("code", out var code))
+            return null;
+
+        var status = 0;
+        var parsed = code.ValueKind switch
+        {
+            JsonValueKind.Number => code.TryGetInt32(out status),
+            JsonValueKind.String => int.TryParse(code.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out status),
+            _ => false,
+        };
+        return parsed && status is >= 400 and <= 599 ? status : null;
+    }
+
+    private sealed class ChatCompletionSsePolicy(
+        string providerName, HttpClient httpClient, HttpRequestMessage request) : ISseEventPolicy<string>
+    {
+        private bool _sawRefusal;
+        private bool _sawText;
+
         public string StreamName => "chat completion stream";
         public string ExpectedTerminal => "[DONE] or a non-empty finish_reason";
 
@@ -396,29 +401,46 @@ public static class OpenAiChatHelper
         {
             if (sseEvent.Data == "[DONE]")
             {
-                return new SsePolicyDecision<string>(
-                    AcceptTerminal: true,
-                    EndStream: true);
+                return IsRefusal
+                    ? new SsePolicyDecision<string>(Error: LlmResponseTruncationGuard.Refused(providerName))
+                    : new SsePolicyDecision<string>(AcceptTerminal: true, EndStream: true);
             }
 
-            if (ParseChatCompletionStreamError(sseEvent.Data) is { } error)
+            using var doc = JsonDocument.Parse(sseEvent.Data);
+            var root = doc.RootElement;
+            var choice = FirstChoice(root);
+            // finish_reason is only ever null (still streaming) or a non-empty string
+            // ("stop", "length", ...); anything else must not mask a truncated stream.
+            var finishReason = choice.ValueKind == JsonValueKind.Object
+                               && choice.TryGetProperty("finish_reason", out var reason)
+                               && reason.ValueKind == JsonValueKind.String
+                ? reason.GetString() : null;
+            var finished = !string.IsNullOrEmpty(finishReason);
+            var failure = TryCreateProviderErrorException(root, providerName, httpClient, request)
+                          ?? LlmResponseTruncationGuard.TryCreateChatIncompleteException(finishReason, providerName);
+            if (failure is not null)
+                return new SsePolicyDecision<string>(Error: failure);
+            if (root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("error", out var error)
+                && error.ValueKind != JsonValueKind.Null)
             {
-                return new SsePolicyDecision<string>(
-                    Error: new InvalidOperationException(error));
+                return new SsePolicyDecision<string>(Error: CreateInvalidResponseException(
+                    sseEvent.Data, "'error' must be an object or a non-blank string"));
             }
 
-            var delta = ParseChatCompletionStreamDelta(
-                sseEvent.Data,
-                out var finishReason);
-            if (LlmResponseTruncationGuard.IsTokenLimitReason(finishReason))
-                return new SsePolicyDecision<string>(Error: new PluginRequestException(
-                    $"{providerName} stopped the response at its output token limit.",
-                    PluginRequestFailureKind.OutputTruncated, isTransient: false));
+            var delta = ParseChatCompletionStreamDelta(sseEvent.Data, root);
+            _sawText |= !string.IsNullOrWhiteSpace(delta);
+            _sawRefusal |= GetText(choice.GetProperty("delta"), "refusal") is not null;
+            if (finished && IsRefusal)
+                return new SsePolicyDecision<string>(Error: LlmResponseTruncationGuard.Refused(providerName));
+
             return new SsePolicyDecision<string>(
                 HasDelta: delta is { Length: > 0 },
                 Delta: delta,
-                AcceptTerminal: !string.IsNullOrEmpty(finishReason));
+                AcceptTerminal: finished);
         }
+
+        private bool IsRefusal => _sawRefusal && !_sawText;
     }
 
     /// <summary>
@@ -428,10 +450,14 @@ public static class OpenAiChatHelper
     /// </summary>
     // ReSharper disable once UnusedMember.Global
     // ReSharper disable once UnusedParameter.Global
-    private static string ParseChatCompletionResponse(string json, string providerName)
+    private static string ParseChatCompletionResponse(
+        string json, string providerName, HttpClient httpClient, HttpRequestMessage request)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
+
+        if (TryCreateProviderErrorException(root, providerName, httpClient, request) is { } providerError)
+            throw providerError;
 
         if (root.ValueKind != JsonValueKind.Object
             || !root.TryGetProperty("choices", out var choices)
@@ -440,7 +466,6 @@ public static class OpenAiChatHelper
         {
             throw CreateInvalidResponseException(
                 json,
-                root,
                 "'choices' must be a non-empty array"
             );
         }
@@ -454,14 +479,22 @@ public static class OpenAiChatHelper
         {
             throw CreateInvalidResponseException(
                 json,
-                root,
                 "'choices[0].message' must be an object"
             );
         }
 
         var hasContent = message.TryGetProperty("content", out var content);
+        var rawContent = content.ValueKind switch
+        {
+            JsonValueKind.Array => ReadTextParts(content),
+            JsonValueKind.String => content.GetString() ?? "",
+            _ => "",
+        };
+        if (string.IsNullOrWhiteSpace(rawContent) && GetText(message, "refusal") is not null)
+            throw LlmResponseTruncationGuard.Refused(providerName);
+
         if ((!hasContent || content.ValueKind == JsonValueKind.Null)
-            && (HasReasoningText(message, "reasoning") || HasReasoningText(message, "reasoning_content")))
+            && (GetText(message, "reasoning") ?? GetText(message, "reasoning_content")) is not null)
         {
             throw new InvalidOperationException(ReasoningOnlyResponseMessage);
         }
@@ -470,14 +503,10 @@ public static class OpenAiChatHelper
         {
             throw CreateInvalidResponseException(
                 json,
-                root,
                 "'choices[0].message.content' must be a string"
             );
         }
 
-        var rawContent = content.ValueKind == JsonValueKind.Array
-            ? ReadTextParts(content)
-            : content.GetString() ?? "";
         var stripped = ThinkingBlockFilter.Strip(rawContent);
         var hasParts = content.ValueKind == JsonValueKind.Array ? content.GetArrayLength() > 0 : rawContent.Length > 0;
         if (hasParts && string.IsNullOrWhiteSpace(stripped))
@@ -503,40 +532,21 @@ public static class OpenAiChatHelper
         return text.ToString();
     }
 
-    private static bool HasReasoningText(JsonElement message, string propertyName) =>
-        message.TryGetProperty(propertyName, out var reasoning)
-        && reasoning.ValueKind == JsonValueKind.String
-        && !string.IsNullOrWhiteSpace(reasoning.GetString());
+    /// <summary>Returns a non-blank string property, otherwise <c>null</c>.</summary>
+    private static string? GetText(JsonElement element, string propertyName) =>
+        element.ValueKind == JsonValueKind.Object
+        && element.TryGetProperty(propertyName, out var property)
+        && property.ValueKind == JsonValueKind.String
+        && property.GetString() is { } text
+        && !string.IsNullOrWhiteSpace(text)
+            ? text
+            : null;
 
     private static InvalidOperationException CreateInvalidResponseException(
         string json,
-        JsonElement root,
         string requiredField
-    )
-    {
-        var providerError = TryGetProviderErrorMessage(root);
-        var providerErrorDetail = providerError is null
-            ? ""
-            : $" Provider error: {providerError}";
-        return new InvalidOperationException(
-            $"Invalid chat completion response: required field {requiredField}."
-            + $"{providerErrorDetail} Body: {GetBodySnippet(json)}"
-        );
-    }
-
-    private static string? TryGetProviderErrorMessage(JsonElement root)
-    {
-        if (root.ValueKind == JsonValueKind.Object
-            && root.TryGetProperty("error", out var error)
-            && error.ValueKind == JsonValueKind.Object
-            && error.TryGetProperty("message", out var message)
-            && message.ValueKind == JsonValueKind.String)
-        {
-            return message.GetString();
-        }
-
-        return null;
-    }
+    ) => new(
+        $"Invalid chat completion response: required field {requiredField}. Body: {GetBodySnippet(json)}");
 
     private static string GetBodySnippet(string json)
     {
