@@ -1959,17 +1959,18 @@ public partial class PluginRow : ObservableObject
 
     internal void SetSettingsBaseline(PluginSettingsDraftEntry[] draft)
     {
-        SettingsBaseline = draft;
+        SettingsBaseline = WithCurrentOptions(draft);
     }
 
     /// <summary>Re-baselines the flat fields only, keeping collection edits unsaved.</summary>
     internal void SetFlatSettingsBaseline(PluginSettingsDraftEntry[] draft)
     {
+        var current = WithCurrentOptions(draft);
         SettingsBaseline = SettingsBaseline is null
-            ? draft
+            ? current
             :
             [
-                .. draft.Where(entry => entry.Kind == PluginSettingsDraftEntryKind.FlatField),
+                .. current.Where(entry => entry.Kind == PluginSettingsDraftEntryKind.FlatField),
                 .. SettingsBaseline.Where(entry => entry.Kind != PluginSettingsDraftEntryKind.FlatField),
             ];
     }
@@ -1980,12 +1981,19 @@ public partial class PluginRow : ObservableObject
     /// </summary>
     internal void RelabelSettingsBaseline()
     {
-        SettingsBaseline = SettingsBaseline?
+        if (SettingsBaseline is { } baseline)
+        {
+            SettingsBaseline = WithCurrentOptions(baseline);
+        }
+    }
+
+    // A draft captured before a language change still holds the old option labels.
+    private PluginSettingsDraftEntry[] WithCurrentOptions(PluginSettingsDraftEntry[] draft) =>
+        draft
             .Select(entry => entry.SelectedOption is { } option && FindDraftField(entry)?.FindOption(option.Value) is { } relabeled
                 ? entry with { SelectedOption = relabeled }
                 : entry)
             .ToArray();
-    }
 
     private PluginSettingFieldRow? FindDraftField(PluginSettingsDraftEntry entry)
     {

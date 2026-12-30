@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using Avalonia.Automation;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -72,13 +73,70 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
             AssertNamesTheReplacement(page);
         });
 
-    private static void AssertNamesTheReplacement(DictationPage page)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReplacementItselfReplaced_NamesTheNewOneWithoutAPluginNotification(bool reopen) =>
+        await WithDictationPage((page, engine) =>
+        {
+            engine.Substitute = "new-model";
+            engine.ReplaceModels("new-model");
+            page.NotifyPluginsChanged();
+            AssertNamesTheReplacement(page);
+
+            engine.Substitute = "newest-model";
+            engine.ReplacementName = "Newest Model";
+            engine.ReplaceModels("newest-model");
+            if (reopen)
+            {
+                page.Reopen();
+            }
+            else
+            {
+                Assert.Equal("newest-model", page.ModelUsedByDictation());
+                MainWindowRenderTests.Settle();
+            }
+
+            AssertNamesTheReplacement(page, "Newest Model");
+        });
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("new-model")]
+    public async Task UnlistedModelWithTheSameReplacement_DoesNotRebuildTheList(string? substitute) =>
+        await WithDictationPage((page, engine) =>
+        {
+            engine.Substitute = substitute;
+            engine.ReplaceModels("new-model");
+            page.NotifyPluginsChanged();
+            Assert.True(page.ViewModel.SelectedModel?.IsUnlisted);
+            var changes = 0;
+            page.ViewModel.ModelOptions.CollectionChanged += CountChange;
+            try
+            {
+                Assert.Equal(substitute ?? "old-model", page.ModelUsedByDictation());
+                MainWindowRenderTests.Settle();
+                page.Reopen();
+
+                Assert.Equal(0, changes);
+            }
+            finally
+            {
+                page.ViewModel.ModelOptions.CollectionChanged -= CountChange;
+            }
+
+            return;
+
+            void CountChange(object? sender, NotifyCollectionChangedEventArgs e) => changes++;
+        });
+
+    private static void AssertNamesTheReplacement(DictationPage page, string name = "New Model")
     {
         Assert.Equal(
-            "Test server / " + Loc.Instance.GetString("Dictation.ModelReplacedFormat", "old-model", "New Model"),
+            "Test server / " + Loc.Instance.GetString("Dictation.ModelReplacedFormat", "old-model", name),
             page.ViewModel.SelectedModel?.DisplayLabel);
         Assert.Equal(
-            Loc.Instance.GetString("Dictation.StatusReplacedFormat", "New Model"), page.ViewModel.ModelStatusText);
+            Loc.Instance.GetString("Dictation.StatusReplacedFormat", name), page.ViewModel.ModelStatusText);
         Assert.Equal(FakeServerEngine.OldModel, page.SavedDefault);
     }
 
@@ -334,6 +392,7 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
         public bool SupportsTranslation => false;
         public bool RejectsUnlistedModels { get; set; }
         public string? Substitute { get; set; }
+        public string ReplacementName { get; set; } = "New Model";
         public string? SelectedModelId { get; private set; }
         public IReadOnlyList<string> SupportedLanguages => ["en", "de"];
 
@@ -342,7 +401,7 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
 
         public void ReplaceModels(params string[] ids)
         {
-            TranscriptionModels = [.. ids.Select(id => new PluginModelInfo(id, id == Substitute ? "New Model" : id))];
+            TranscriptionModels = [.. ids.Select(id => new PluginModelInfo(id, id == Substitute ? ReplacementName : id))];
             if (!ids.Contains(SelectedModelId))
                 SelectedModelId = null;
         }

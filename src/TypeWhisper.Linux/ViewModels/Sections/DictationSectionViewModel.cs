@@ -1086,14 +1086,10 @@ public partial class DictationSectionViewModel : ObservableObject
         var saved = ModelOptions.FirstOrDefault(option => option.ModelId == savedId);
         // A local engine can't run a model it doesn't list.
         if (saved is null && savedId is not null
-            && _pluginManager.TranscriptionEngines.FirstOrDefault(candidate => !candidate.SupportsModelDownload
-                && savedId.StartsWith(
-                    ModelManagerService.GetPluginModelId(candidate.GetTranscriptionSelectionId(), ""),
-                    StringComparison.Ordinal)) is { } engine)
+            && FindUnlistedModelEngine(savedId) is { } engine)
         {
             var modelId = ModelManagerService.ParsePluginModelId(savedId).ModelId;
-            var usedId = engine.TranscriptionModelForUnlistedSelection(modelId);
-            var usedName = engine.TranscriptionModels.FirstOrDefault(model => model.Id == usedId)?.DisplayName;
+            var usedName = FindReplacementName(engine, modelId);
             saved = new DictationModelOption(
                 savedId,
                 usedName is null
@@ -1117,13 +1113,35 @@ public partial class DictationSectionViewModel : ObservableObject
         }
     }
 
+    private ITranscriptionEngineRole? FindUnlistedModelEngine(string fullModelId) =>
+        _pluginManager.TranscriptionEngines.FirstOrDefault(candidate => !candidate.SupportsModelDownload
+            && fullModelId.StartsWith(
+                ModelManagerService.GetPluginModelId(candidate.GetTranscriptionSelectionId(), ""),
+                StringComparison.Ordinal));
+
+    private static string? FindReplacementName(ITranscriptionEngineRole engine, string modelId)
+    {
+        var usedId = engine.TranscriptionModelForUnlistedSelection(modelId);
+        return engine.TranscriptionModels.FirstOrDefault(model => model.Id == usedId)?.DisplayName;
+    }
+
     /// <summary>
-    ///     Reloads the list when the selected model left it without a plugin notification, as on a
-    ///     shutdown date.
+    ///     Reloads the list when the selected model left it, or its replacement changed, without a
+    ///     plugin notification, as on a shutdown date.
     /// </summary>
     public void RefreshDroppedModel()
     {
-        if (SelectedModel is { IsUnlisted: false } selected && !_models.IsListed(selected.ModelId))
+        if (SelectedModel is not { } selected)
+        {
+            return;
+        }
+
+        var isStale = selected.IsUnlisted
+            ? FindUnlistedModelEngine(selected.ModelId) is { } engine
+                && FindReplacementName(engine, ModelManagerService.ParsePluginModelId(selected.ModelId).ModelId)
+                    != selected.UsedInstead
+            : !_models.IsListed(selected.ModelId);
+        if (isStale)
         {
             RefreshModels();
         }

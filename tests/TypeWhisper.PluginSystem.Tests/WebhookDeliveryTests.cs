@@ -580,7 +580,9 @@ public sealed class WebhookDeliveryTests : IDisposable
         Assert.Contains("header", test.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("secret", test.Message);
         Assert.Equal(0, handler.CallCount);
-        Assert.All(plugin.Service.SnapshotDeliveryLog(), entry => Assert.False(entry.Success));
+        var log = plugin.Service.SnapshotDeliveryLog();
+        Assert.Equal([DeliveryOutcome.InvalidHeader, DeliveryOutcome.InvalidHeader], log.Select(entry => entry.Outcome));
+        Assert.All(log, entry => Assert.False(entry.Success));
     }
 
     [Fact]
