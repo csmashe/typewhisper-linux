@@ -45,6 +45,9 @@ public sealed class UpdateCheckService
     private static readonly TimeSpan s_failedCheckRetry = TimeSpan.FromHours(1);
     private static readonly TimeSpan s_recordingDeferral = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan s_minimumWait = TimeSpan.FromMinutes(1);
+
+    // Task.Delay doesn't count time asleep, so one long wait would end late after a suspend.
+    private static readonly TimeSpan s_maximumWait = TimeSpan.FromMinutes(15);
     internal static readonly TimeSpan s_snoozeDuration = TimeSpan.FromHours(24);
 
     private static readonly JsonSerializerOptions s_jsonOptions = new() { PropertyNameCaseInsensitive = true };
@@ -92,8 +95,10 @@ public sealed class UpdateCheckService
 
     /// <summary>
     ///     Checks at startup, then daily for the app's lifetime. Waits out recordings, retries a
-    ///     failed check after an hour, wakes when Later ends, and stops once the opt-out is set.
-    ///     <paramref name="announce" /> returns whether the notice was shown; a failed one is retried on the next wake.
+    ///     failed check after an hour, brings the banner back when Later ends, and stops once the opt-out is set.
+    ///     It compares wall-clock times in short steps; a step with nothing due does nothing.
+    ///     <paramref name="announce" /> returns whether the notice was shown; a failed one is retried
+    ///     after the next check or when Later ends.
     /// </summary>
     public async Task RunBackgroundChecksAsync(
         Func<bool> isRecording,
@@ -101,6 +106,9 @@ public sealed class UpdateCheckService
         CancellationToken cancellationToken = default
     )
     {
+        var firstPass = true;
+        DateTime? handledSnoozeEnd = null;
+
         while (_prefs.Current.CheckForUpdatesOnStartup)
         {
             if (isRecording())
@@ -109,8 +117,16 @@ public sealed class UpdateCheckService
                 continue;
             }
 
-            await CheckIfDueAsync(cancellationToken).ConfigureAwait(false);
-            await AnnounceIfDueAsync(announce).ConfigureAwait(false);
+            var snoozeEnd = _prefs.Current.UpdateSnoozedUntilUtc is { } until && until <= _utcNow() ? until : (DateTime?)null;
+            var snoozeEnded = snoozeEnd is not null && snoozeEnd != handledSnoozeEnd;
+            if (firstPass || snoozeEnded || _utcNow() >= NextCheckDueUtc())
+            {
+                await CheckIfDueAsync(cancellationToken).ConfigureAwait(false);
+                await AnnounceIfDueAsync(announce).ConfigureAwait(false);
+            }
+
+            firstPass = false;
+            handledSnoozeEnd = snoozeEnd;
             await _delay(TimeUntilNextWake(), cancellationToken).ConfigureAwait(false);
         }
     }
@@ -197,7 +213,9 @@ public sealed class UpdateCheckService
         }
 
         var wait = wake - now;
-        return wait < s_minimumWait ? s_minimumWait : wait;
+        return wait < s_minimumWait ? s_minimumWait
+            : wait > s_maximumWait ? s_maximumWait
+            : wait;
     }
 
     // Announces each new version once, unless the user already skipped it or said Later.
