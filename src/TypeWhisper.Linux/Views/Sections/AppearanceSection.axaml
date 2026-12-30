@@ -1,3 +1,4 @@
+<!-- ReSharper disable Xaml.MissingGridIndex — the setting-row style in App.axaml places the controls -->
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:TypeWhisper.Linux.ViewModels.Sections"
@@ -22,12 +23,15 @@
                   HorizontalScrollBarVisibility="Disabled">
         <StackPanel Margin="28"
                     MaxWidth="980"
+                    Container.Name="SettingsPage" Container.Sizing="Width"
                     Spacing="18">
             <TextBlock Text="{loc:Str Appearance.Theme}"
                        Classes="section-title" />
             <Border Classes="panel"
                     Padding="18,14">
-                <Grid ColumnDefinitions="*,320"
+                <Grid Classes="setting-row"
+                      ColumnDefinitions="*,320"
+                      RowDefinitions="Auto,Auto"
                       ColumnSpacing="16">
                     <StackPanel Spacing="3"
                                 VerticalAlignment="Center">
@@ -38,8 +42,7 @@
                                    TextWrapping="Wrap"
                                    Foreground="{DynamicResource TwTextSecondaryBrush}" />
                     </StackPanel>
-                    <ComboBox Grid.Column="1"
-                              HorizontalAlignment="Stretch"
+                    <ComboBox HorizontalAlignment="Stretch"
                               VerticalAlignment="Center"
                               AutomationProperties.Name="{loc:Str Appearance.Theme}"
                               ItemsSource="{Binding Themes}"
@@ -106,13 +109,14 @@
             <Border Classes="panel">
                 <Grid RowDefinitions="Auto,1,Auto,1,Auto,1,Auto,1,Auto">
                     <Border Padding="18,14">
-                        <Grid ColumnDefinitions="*,320"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,320"
+                              RowDefinitions="Auto,Auto"
                               ColumnSpacing="16">
                             <TextBlock Text="{loc:Str Appearance.Position}"
                                        FontWeight="SemiBold"
                                        VerticalAlignment="Center" />
-                            <ComboBox Grid.Column="1"
-                                      AutomationProperties.Name="{loc:Str Appearance.Position}"
+                            <ComboBox AutomationProperties.Name="{loc:Str Appearance.Position}"
                                       HorizontalAlignment="Stretch"
                                       ItemsSource="{Binding OverlayPositions}"
                                       SelectedItem="{Binding SelectedOverlayPosition}">
@@ -128,13 +132,14 @@
                     <Border Grid.Row="1" Background="{DynamicResource TwFillStrongBrush}" />
 
                     <Border Grid.Row="2" Padding="18,14">
-                        <Grid ColumnDefinitions="*,320"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,320"
+                              RowDefinitions="Auto,Auto"
                               ColumnSpacing="16">
                             <TextBlock Text="{loc:Str Appearance.LeftContent}"
                                        FontWeight="SemiBold"
                                        VerticalAlignment="Center" />
-                            <ComboBox Grid.Column="1"
-                                      AutomationProperties.Name="{loc:Str Appearance.LeftContent}"
+                            <ComboBox AutomationProperties.Name="{loc:Str Appearance.LeftContent}"
                                       HorizontalAlignment="Stretch"
                                       ItemsSource="{Binding OverlayWidgets}"
                                       SelectedItem="{Binding SelectedLeftWidget}">
@@ -150,13 +155,14 @@
                     <Border Grid.Row="3" Background="{DynamicResource TwFillStrongBrush}" />
 
                     <Border Grid.Row="4" Padding="18,14">
-                        <Grid ColumnDefinitions="*,320"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,320"
+                              RowDefinitions="Auto,Auto"
                               ColumnSpacing="16">
                             <TextBlock Text="{loc:Str Appearance.RightContent}"
                                        FontWeight="SemiBold"
                                        VerticalAlignment="Center" />
-                            <ComboBox Grid.Column="1"
-                                      AutomationProperties.Name="{loc:Str Appearance.RightContent}"
+                            <ComboBox AutomationProperties.Name="{loc:Str Appearance.RightContent}"
                                       HorizontalAlignment="Stretch"
                                       ItemsSource="{Binding OverlayWidgets}"
                                       SelectedItem="{Binding SelectedRightWidget}">
@@ -172,7 +178,9 @@
                     <Border Grid.Row="5" Background="{DynamicResource TwFillStrongBrush}" />
 
                     <Border Grid.Row="6" Padding="18,14">
-                        <Grid ColumnDefinitions="*,320"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,320"
+                              RowDefinitions="Auto,Auto"
                               ColumnSpacing="16">
                             <StackPanel VerticalAlignment="Center"
                                         Spacing="2">
@@ -183,8 +191,7 @@
                                            FontSize="11.5"
                                            TextWrapping="Wrap" />
                             </StackPanel>
-                            <StackPanel Grid.Column="1"
-                                        Spacing="6">
+                            <StackPanel Spacing="6">
                                 <TextBlock Text="{Binding PreviewBubbleAutoHideSecondsText}"
                                            Foreground="{DynamicResource TwTextMutedBrush}"
                                            FontSize="12"
@@ -204,7 +211,9 @@
                     <Border Grid.Row="7" Background="{DynamicResource TwFillStrongBrush}" />
 
                     <Border Grid.Row="8" Padding="18,14">
-                        <Grid ColumnDefinitions="*,320"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,320"
+                              RowDefinitions="Auto,Auto"
                               ColumnSpacing="16">
                             <StackPanel VerticalAlignment="Center"
                                         Spacing="2">
@@ -215,8 +224,7 @@
                                            FontSize="11.5"
                                            TextWrapping="Wrap" />
                             </StackPanel>
-                            <StackPanel Grid.Column="1"
-                                        Spacing="6">
+                            <StackPanel Spacing="6">
                                 <TextBlock Text="{Binding OverlayPositionStatusText}"
                                            Foreground="{DynamicResource TwTextMutedBrush}"
                                            FontSize="12"
@@ -237,7 +245,9 @@
             <Border Classes="panel">
                 <StackPanel>
                     <Border Padding="18,14">
-                        <Grid ColumnDefinitions="*,320"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,320"
+                              RowDefinitions="Auto,Auto"
                               ColumnSpacing="16">
                             <StackPanel VerticalAlignment="Center"
                                         Spacing="2">
@@ -248,8 +258,7 @@
                                            FontSize="11.5"
                                            TextWrapping="Wrap" />
                             </StackPanel>
-                            <ComboBox Grid.Column="1"
-                                      HorizontalAlignment="Stretch"
+                            <ComboBox HorizontalAlignment="Stretch"
                                       VerticalAlignment="Center"
                                       ItemsSource="{Binding LiveTextPlacements}"
                                       SelectedItem="{Binding SelectedLiveTextPlacement}"
@@ -267,7 +276,9 @@
                         <Border Height="1" Background="{DynamicResource TwBorderSubtleBrush}" />
 
                         <Border Padding="18,14">
-                            <Grid ColumnDefinitions="*,320"
+                            <Grid Classes="setting-row"
+                                  ColumnDefinitions="*,320"
+                                  RowDefinitions="Auto,Auto"
                                   ColumnSpacing="16">
                                 <StackPanel VerticalAlignment="Center"
                                             Spacing="2">
@@ -278,8 +289,7 @@
                                                FontSize="11.5"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
-                                <Grid Grid.Column="1"
-                                      ColumnDefinitions="*,*"
+                                <Grid ColumnDefinitions="*,*"
                                       ColumnSpacing="10"
                                       VerticalAlignment="Center">
                                     <StackPanel Spacing="4">
@@ -312,7 +322,9 @@
                         <Border Height="1" Background="{DynamicResource TwBorderSubtleBrush}" />
 
                         <Border Padding="18,14">
-                            <Grid ColumnDefinitions="*,320"
+                            <Grid Classes="setting-row"
+                                  ColumnDefinitions="*,320"
+                                  RowDefinitions="Auto,Auto"
                                   ColumnSpacing="16">
                                 <StackPanel VerticalAlignment="Center"
                                             Spacing="2">
@@ -323,8 +335,7 @@
                                                FontSize="11.5"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
-                                <StackPanel Grid.Column="1"
-                                            Spacing="6">
+                                <StackPanel Spacing="6">
                                     <TextBlock Text="{Binding LiveTextWindowPositionStatusText}"
                                                Foreground="{DynamicResource TwTextMutedBrush}"
                                                FontSize="12"
