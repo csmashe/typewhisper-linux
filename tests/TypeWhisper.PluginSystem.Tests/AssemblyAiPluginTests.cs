@@ -88,6 +88,136 @@ public sealed class AssemblyAiPluginTests
         Assert.Equal(300, body.RootElement.GetProperty("keyterms_prompt").GetArrayLength());
     }
 
+    private const string PromptTooLongJob =
+        """
+        {"status":"error","error":"The prompt is too long for the model. Your prompt has 2956 text tokens, but the maximum allowed is 2672 text tokens. Please shorten your prompt."}
+        """;
+
+    [Theory]
+    [InlineData(900, 0)]
+    [InlineData(200, 40)]
+    public async Task TranscribeAsync_CapsTheKeytermTextOfAsyncStt37Jobs(int termCount, int termLength)
+    {
+        var terms = Enumerable.Range(0, termCount).Select(i => $"Term{i:D3}".PadRight(termLength, 'x')).ToList();
+        var api = new AsyncApi("""{"status":"completed","text":"ok"}""");
+
+        await api.TranscribeAsync("assemblyai-stt-3-7", terms);
+
+        var sent = Keyterms(Assert.Single(api.Submits));
+        Assert.Equal(terms.Take(sent.Count), sent);
+        Assert.InRange(sent.Sum(static term => term.Length), 4000 - terms[0].Length + 1, 4000);
+    }
+
+    [Fact]
+    public async Task TranscribeAsync_DoesNotCapTheKeytermTextOfUniversal2Jobs()
+    {
+        var terms = Enumerable.Range(0, 200).Select(i => $"Term{i:D3}".PadRight(40, 'x')).ToList();
+        var api = new AsyncApi("""{"status":"completed","text":"ok"}""");
+
+        await api.TranscribeAsync("universal-2", terms);
+
+        Assert.Equal(terms, Keyterms(Assert.Single(api.Submits)));
+    }
+
+    [Fact]
+    public async Task TranscribeAsync_DoesNotCapTheKeytermTextOfSyncRequests()
+    {
+        var terms = Enumerable.Range(0, 100).Select(i => $"Term{i:D3}".PadRight(80, 'x')).ToList();
+        string? syncBody = null;
+        using var httpClient = new HttpClient(new CapturingHandler((_, body) =>
+        {
+            syncBody = body;
+            return Json("""{"text":"ok"}""");
+        }));
+        using var sut = new AssemblyAiPlugin(httpClient);
+        await sut.ActivateAsync(CreateHost(new Dictionary<string, object?>()).Object);
+        await sut.SetSettingValueAsync("useDictionaryTerms", "true");
+
+        await sut.TranscribeAsync(
+            CreateWav(TimeSpan.FromSeconds(1)), "en", false, PluginTranscriptionPrompt.Encode(null, terms), CancellationToken.None);
+
+        Assert.Contains($"\"keyterms_prompt\":{JsonSerializer.Serialize(terms)}", syncBody);
+    }
+
+    [Fact]
+    public async Task TranscribeAsync_RetriesATooLongPromptOnceWithoutKeyterms()
+    {
+        var api = new AsyncApi(
+            PromptTooLongJob,
+            """
+            {"status":"completed","text":"plain","utterances":[{"speaker":"A","text":"Hallo","start":0,"end":500}]}
+            """);
+
+        var result = await api.TranscribeAsync("assemblyai-stt-3-7", ["Acme"], speakerLabels: true);
+
+        Assert.Equal("Speaker A: Hallo", result.Text);
+        Assert.Equal(2, api.Submits.Count);
+        Assert.Equal(["Acme"], Keyterms(api.Submits[0]));
+        // The retry differs only in its upload and the missing keyterms.
+        Assert.Equal(
+            api.Submits[0].Replace(",\"keyterms_prompt\":[\"Acme\"]", "").Replace("audio1", "audio2"),
+            api.Submits[1]);
+        Assert.Contains("\"language_code\":\"de\"", api.Submits[1]);
+        Assert.Contains("\"speaker_labels\":true", api.Submits[1]);
+        api.Host.Verify(h => h.Log(PluginLogLevel.Warning, It.IsAny<string>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(PromptTooLongJob, "The prompt is too long")]
+    [InlineData("""{"status":"error","error":"Audio file is corrupt"}""", "Audio file is corrupt")]
+    public async Task TranscribeAsync_ReportsTheSecondFailureWithoutAThirdJob(string secondJob, string expected)
+    {
+        var api = new AsyncApi(PromptTooLongJob, secondJob);
+
+        var ex = await Assert.ThrowsAsync<PluginRequestException>(() => api.TranscribeAsync("assemblyai-stt-3-7", ["Acme"]));
+
+        Assert.Equal(PluginRequestFailureKind.InvalidRequest, ex.FailureKind);
+        Assert.Contains(expected, ex.Message);
+        Assert.Equal(2, api.Submits.Count);
+    }
+
+    [Fact]
+    public async Task TranscribeAsync_RetriesOnceWhenTheSubmissionIsRejectedAsTooLong()
+    {
+        var recovered = new AsyncApi("", """{"status":"completed","text":"ok"}""") { RejectedSubmits = 1 };
+        Assert.Equal("ok", (await recovered.TranscribeAsync("assemblyai-stt-3-7", ["Acme"])).Text);
+        Assert.Equal(2, recovered.Submits.Count);
+        Assert.DoesNotContain("keyterms_prompt", recovered.Submits[1]);
+
+        var rejected = new AsyncApi { RejectedSubmits = 3 };
+        var ex = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            rejected.TranscribeAsync("assemblyai-stt-3-7", ["Acme"]));
+        Assert.Contains("prompt is too long", ex.Message);
+        Assert.Equal(2, rejected.Submits.Count);
+    }
+
+    [Theory]
+    // Another failure, then a prompt that is too long although no keyterms were sent.
+    [InlineData("""{"status":"error","error":"Audio file is too long"}""", "Acme")]
+    [InlineData(PromptTooLongJob, null)]
+    public async Task TranscribeAsync_DoesNotRetryJobsThatKeytermsDidNotFail(string job, string? term)
+    {
+        var api = new AsyncApi(job);
+
+        await Assert.ThrowsAsync<PluginRequestException>(() =>
+            api.TranscribeAsync("assemblyai-stt-3-7", term is null ? [] : [term]));
+
+        Assert.Single(api.Submits);
+    }
+
+    [Fact]
+    public async Task TranscribeAsync_StopsWhenCancelledDuringTheRetry()
+    {
+        using var cts = new CancellationTokenSource();
+        var api = new AsyncApi(PromptTooLongJob) { OnSecondSubmit = cts.Cancel };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            api.TranscribeAsync("assemblyai-stt-3-7", ["Acme"], ct: cts.Token));
+
+        Assert.Equal(2, api.Submits.Count);
+        Assert.Equal(1, api.Polls);
+    }
+
     [Fact]
     public void CreateSubmitBody_OmitsKeytermsWhenThereAreNone()
     {
@@ -891,6 +1021,60 @@ public sealed class AssemblyAiPluginTests
         writer.Write(declaredDataBytes ?? (uint)dataBytes);
         writer.Write(new byte[dataBytes]);
         return stream.ToArray();
+    }
+
+    private static List<string> Keyterms(string submitBody)
+    {
+        using var body = JsonDocument.Parse(submitBody);
+        return [.. body.RootElement.GetProperty("keyterms_prompt").EnumerateArray().Select(static term => term.GetString()!)];
+    }
+
+    // Stands in for the async API: each submitted job answers its first poll with the next of the given responses.
+    private sealed class AsyncApi(params string[] jobs)
+    {
+        private int _uploads;
+
+        public List<string> Submits { get; } = [];
+        public int Polls { get; private set; }
+        public Action? OnSecondSubmit { get; init; }
+        // How many submissions fail with an HTTP 400 instead of creating a job.
+        public int RejectedSubmits { get; init; }
+        public Mock<IPluginHostServices> Host { get; } = CreateHost([]);
+
+        public async Task<PluginTranscriptionResult> TranscribeAsync(
+            string model,
+            IReadOnlyList<string> terms,
+            bool speakerLabels = false,
+            CancellationToken ct = default)
+        {
+            using var httpClient = new HttpClient(new CapturingHandler(Respond));
+            using var sut = new AssemblyAiPlugin(httpClient);
+            await sut.ActivateAsync(Host.Object);
+            sut.SelectModel(model);
+            await sut.SetSettingValueAsync("useDictionaryTerms", "true", ct);
+            await sut.SetSettingValueAsync("transcriptionMode", "async", ct);
+            await sut.SetSettingValueAsync("speakerLabels", speakerLabels ? "true" : "false", ct);
+            return await sut.TranscribeAsync([1, 2, 3], "de", false, PluginTranscriptionPrompt.Encode(null, terms), ct);
+        }
+
+        private HttpResponseMessage Respond(HttpRequestMessage request, string? body)
+        {
+            switch (request.RequestUri!.AbsolutePath)
+            {
+                case "/v2/upload":
+                    return Json($$"""{"upload_url":"https://cdn.example/audio{{++_uploads}}"}""");
+                case "/v2/transcript":
+                    Submits.Add(body!);
+                    if (Submits.Count == 2)
+                        OnSecondSubmit?.Invoke();
+                    return Submits.Count <= RejectedSubmits
+                        ? new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent(PromptTooLongJob) }
+                        : Json($$"""{"id":"{{Submits.Count}}"}""");
+                default:
+                    Polls++;
+                    return Json(jobs[int.Parse(request.RequestUri.Segments[^1]) - 1]);
+            }
+        }
     }
 
     private sealed class CapturingHandler(Func<HttpRequestMessage, string?, HttpResponseMessage> responder)
