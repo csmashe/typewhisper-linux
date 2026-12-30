@@ -147,22 +147,10 @@ public class StabilizeTextTests
     }
 
     [Fact]
-    public void PartialPrefixMatch_KeepsConfirmedAndAppends()
+    public void MinorDivergence_ReturnsNew()
     {
-        // "Hello worl" matches >50% of "Hello world", so confirmed + new tail
-        var result = StreamingTranscriptState.StabilizeText(
-            "Hello world",
-            "Hello world, how are you?"
-        );
-        Assert.Equal("Hello world, how are you?", result);
-    }
-
-    [Fact]
-    public void MinorDivergence_KeepsConfirmedPrefix()
-    {
-        // First 6 chars match ("Hello "), >50% of 11-char confirmed
         var result = StreamingTranscriptState.StabilizeText("Hello world", "Hello earth and sky");
-        Assert.Equal("Hello world earth and sky", result);
+        Assert.Equal("Hello earth and sky", result);
     }
 
     [Fact]
@@ -173,14 +161,35 @@ public class StabilizeTextTests
     }
 
     [Fact]
-    public void SuffixPrefixOverlap_DetectsShift()
+    public void SuffixPrefixOverlap_ReturnsNew()
     {
-        // Confirmed = "A B C D", new starts with "B C D E" (suffix of confirmed)
         const string confirmed = "Alpha Beta Gamma Delta";
         const string newText = "Beta Gamma Delta Epsilon";
         var result = StreamingTranscriptState.StabilizeText(confirmed, newText);
-        // Should keep confirmed + append the new tail " Epsilon"
-        Assert.Equal("Alpha Beta Gamma Delta Epsilon", result);
+        Assert.Equal(newText, result);
+    }
+
+    [Theory]
+    [InlineData("We meet on Tuesday at noon", "We meet on Thursday at noon")]
+    [InlineData("we meet at noon", "We meet at noon.")]
+    [InlineData("We meet at noon. and", "We meet at noon, and then")]
+    [InlineData("我们明天去公园玩", "我们明天去公司开会")]
+    [InlineData("今日は天気が言い", "今日は天気がいいですね")]
+    [InlineData("so", "oh no")]
+    [InlineData("我们去吃饭", "饭很好吃")]
+    [InlineData("We meet at noon today", "We meet at one")]
+    public void CorrectedText_ReplacesShownText(string shown, string corrected)
+    {
+        Assert.Equal(corrected, StreamingTranscriptState.StabilizeText(shown, corrected));
+    }
+
+    [Fact]
+    public void ShorterVersion_KeepsShownText()
+    {
+        Assert.Equal(
+            "Hello world, how are you?",
+            StreamingTranscriptState.StabilizeText("Hello world, how are you?", "Hello world")
+        );
     }
 
     [Fact]
@@ -193,6 +202,23 @@ public class StabilizeTextTests
 
 public class StreamingTranscriptStateTests
 {
+    [Fact]
+    public void PollingTranscript_ReplacesCorrectedTextWithoutAppendingRepeats()
+    {
+        const string corrected = "Wir gehen im Wald spazieren.";
+        var sut = new StreamingTranscriptState();
+        var session = sut.StartSession();
+
+        Assert.True(sut.TryApplyPolling(session, "Wir gehen im Waldaz.", text => text, out _));
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.True(sut.TryApplyPolling(session, corrected, text => text, out var display));
+            Assert.Equal(corrected, display);
+        }
+
+        Assert.Equal(corrected, sut.StopSession());
+    }
+
     [Fact]
     public void StopSession_InvalidatesLatePollingEvents()
     {
