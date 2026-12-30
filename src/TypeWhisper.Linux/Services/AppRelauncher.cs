@@ -47,20 +47,20 @@ internal static class AppRelauncher
     ///     In a relaunched instance, waits until the instance that started it has exited, so the
     ///     single-instance check and the reset do not meet it still shutting down.
     /// </summary>
-    public static void WaitForPreviousInstance()
+    public static bool WaitForPreviousInstance()
     {
         var value = Environment.GetEnvironmentVariable(WaitForProcessVariable);
         if (value is null)
         {
-            return;
+            return false;
         }
 
         // Not passed on to plugins, workers or a later relaunch.
         Environment.SetEnvironmentVariable(WaitForProcessVariable, null);
         if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var pid)
-            || pid == Environment.ProcessId)
+            || pid <= 0 || pid == Environment.ProcessId)
         {
-            return;
+            return false;
         }
 
         var deadline = Stopwatch.StartNew();
@@ -68,6 +68,8 @@ internal static class AppRelauncher
         {
             Thread.Sleep(100);
         }
+
+        return true;
     }
 
     /// <summary>

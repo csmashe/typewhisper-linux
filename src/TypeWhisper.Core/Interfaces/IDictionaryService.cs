@@ -39,8 +39,11 @@ public interface IDictionaryService
     /// <summary>Applies the enabled corrections to <paramref name="text" /> and returns the rewritten text.</summary>
     string ApplyCorrections(string text);
 
+    /// <summary>Records only the rules actually applied during this insertion.</summary>
+    string ApplyCorrections(string text, DictionaryCorrectionTrace trace) => ApplyCorrections(text);
+
     /// <summary>
-    ///     Like <see cref="ApplyCorrections" /> but never records usage counts or persists
+    ///     Like <see cref="ApplyCorrections(string)" /> but never records usage counts or persists
     ///     to disk. For the live dictation preview, which can run many times per second on
     ///     text that may still change or never be inserted (audit §2 M3).
     /// </summary>
@@ -101,7 +104,14 @@ public interface IDictionaryService
         IReadOnlySet<string>? replaceableEntryIds = null
     );
 
-    /// <summary>Removes correction entries by id (used to undo a learned batch); safe if some no longer exist.</summary>
+    /// <summary>Revises only proven automatic rules that still match their observed versions.</summary>
+    IReadOnlyList<LearnedDictionaryCorrection> LearnObservedCorrections(
+        IEnumerable<CorrectionSuggestion> suggestions,
+        DictionaryCorrectionTrace? trace,
+        IReadOnlyDictionary<string, LearnedDictionaryCorrection> previous
+    ) => LearnCorrections(suggestions);
+
+    /// <summary>Reverses a learned batch without changing subsequent edits.</summary>
     void UndoLearnedCorrections(IEnumerable<LearnedDictionaryCorrection> learnedCorrections);
 
     /// <summary>
@@ -136,8 +146,14 @@ public interface IDictionaryService
     /// <summary>Serializes all entries to CSV.</summary>
     string ExportToCsv();
 
-    /// <summary>Imports entries from CSV, returning the number of entries added.</summary>
+    /// <summary>Imports a dictionary CSV and reports skipped rows and file errors.</summary>
+    DictionaryCsvImportResult ImportCsv(string csv);
+
+    /// <summary>Imports entries from CSV, returning the number of rows added or updated.</summary>
     int ImportFromCsv(string csv);
 
     event Action? EntriesChanged;
+
+    /// <summary>Correction usage changed without an edit to the rules or vocabulary.</summary>
+    event Action? UsageChanged;
 }

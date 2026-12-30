@@ -83,10 +83,9 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
         ));
     }
 
-    public Task ActivateAsync(IPluginHostServices host)
-    {
-        return Task.CompletedTask;
-    }
+    internal Func<Task>? OnActivate { get; set; }
+
+    public Task ActivateAsync(IPluginHostServices host) => OnActivate?.Invoke() ?? Task.CompletedTask;
 
     public Task DeactivateAsync()
     {

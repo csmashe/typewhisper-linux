@@ -172,7 +172,7 @@ public partial class DictationOverlayWindow : Window
             // by the Loaded-priority reposition below.
             Opacity = 0.0;
             IsHitTestVisible = false;
-            Show();
+            X11NoInputFocus.Show(this);
             MakeStickyAcrossWorkspaces();
         }
 
@@ -236,7 +236,7 @@ public partial class DictationOverlayWindow : Window
                 var handle = TryGetPlatformHandle();
                 if (handle is { Handle: var xid } && xid != IntPtr.Zero)
                 {
-                    X11StickyWindow.MakeSticky((nuint)xid);
+                    X11StickyWindow.MakeSticky((nuint)xid, Title);
                 }
             },
             DispatcherPriority.Loaded);

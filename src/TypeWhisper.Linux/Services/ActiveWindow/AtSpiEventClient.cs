@@ -12,8 +12,8 @@ namespace TypeWhisper.Linux.Services.ActiveWindow;
 ///     <c>object:state-changed:focused</c> and <c>object:text-changed</c> signals and
 ///     raises .NET events carrying the source element's (bus name, object path). Unlike
 ///     <see cref="AtSpiUrlExtractor" /> — which spawns a <c>busctl</c> process per read
-///     and is only invoked on demand — this holds one connection open for the app's
-///     lifetime so focus/edit events arrive with no polling.
+///     and is only invoked on demand — this keeps focus tracking connected and opens
+///     a second connection for text changes only while tracking edits.
 ///     <para>
 ///         Everything is best-effort: if the a11y bus is unreachable (headless, minimal,
 ///         or remote sessions) <see cref="EnsureStartedAsync" /> returns <c>false</c> and
@@ -55,15 +55,13 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     private const string FocusedStateName = "focused";
     private const int StateGained = 1;
 
-    // AT-SPI event names driven through RegisterEvent/DeregisterEvent. focused is registered
+    // AT-SPI event names driven through RegisterEvent. focused is registered
     // permanently (focus tracking must run before any dictation arms); text-changed is
     // registered on demand only while a holder needs it — see AcquireTextChangedEvents.
     private const string FocusedEventName = "object:state-changed:focused";
     private const string TextChangedEventName = "object:text-changed";
 
-    // A failed text-changed register/deregister leaves the tracked state unknown; retry a few times
-    // with a short delay so a FINAL deregister (refcount back to 0, no following lease edge to
-    // re-drive it) still converges rather than stranding the GTK text-event flood on.
+    // Retry failed text connections a bounded number of times while a lease is live.
     private const int MaxTextEventReconcileAttempts = 4;
     private static readonly TimeSpan s_textEventRetryDelay = TimeSpan.FromSeconds(1);
 
@@ -190,26 +188,6 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             return list;
         };
 
-    // Reads GetRegisteredEvents' a(ss) reply — (registrant unique name, event type) pairs. Used to
-    // check whether a DeregisterEvent actually removed our text-changed listener (some registryd
-    // versions acknowledge the call without removing it).
-    private static readonly MessageValueReader<List<(string Sender, string EventType)>>
-        s_readRegisteredEvents =
-            static (m, _) =>
-            {
-                var reader = m.GetBodyReader();
-                var list = new List<(string, string)>();
-                var end = reader.ReadArrayStart(DBusType.Struct);
-                while (reader.HasNext(end))
-                {
-                    var sender = reader.ReadString();
-                    var eventType = reader.ReadString();
-                    list.Add((sender, eventType));
-                }
-
-                return list;
-            };
-
     // Reads a NameOwnerChanged body (s name, s oldOwner, s newOwner); only the new owner
     // matters (empty = the name went away, non-empty = a new registryd took over).
     private static readonly MessageValueReader<string> s_readNameOwnerChanged =
@@ -238,7 +216,33 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             );
         };
 
+    // Longest changed text worth decoding; terminals can report whole screens of output.
+    private const int MaxTextEditLength = 8192;
+
+    // Text-changed bodies are (detail, offset, length, text). The text is a plain variant string,
+    // but some toolkits leave it out or send another type.
+    private static readonly MessageValueReader<AtSpiTextSignal> s_readTextSignal =
+        static (m, _) =>
+        {
+            var reader = m.GetBodyReader();
+            var detail = reader.ReadString();
+            var offset = reader.ReadInt32();
+            var value =
+                m.SignatureAsString.StartsWith("siiv", StringComparison.Ordinal)
+                && reader.ReadInt32() <= MaxTextEditLength
+                    ? reader.ReadVariantValue()
+                    : default;
+            var text = value.Type == VariantValueType.String ? value.GetString() : null;
+
+            return new AtSpiTextSignal(
+                m.SenderAsString ?? string.Empty,
+                m.PathAsString ?? string.Empty,
+                ToTextEdit(detail, offset, text)
+            );
+        };
+
     private readonly IErrorLogService _errorLog;
+    private readonly string? _busAddress;
     private readonly Lock _focusLock = new();
     private readonly SemaphoreSlim _startGate = new(1, 1);
 
@@ -248,31 +252,13 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     // re-check. Dispose can't use _startGate — it is synchronous and would stall mid-connect.
     private readonly Lock _lifecycleLock = new();
 
-    // Guards _textChangedRefCount and _textChangedRegistered. A dedicated lock (not _focusLock) so
-    // an acquire/release from a commit or paste path never contends with the focus-event fast path
-    // on the dispatch thread.
-    private readonly Lock _textEventLock = new();
-
-    // Serializes the registry register/deregister of text-changed. Every edge (lease acquire /
-    // release, reconnect, registryd restart) drives state through the single reconciler under this
-    // gate, so transitions apply in one last-write-wins order — never as reversed fire-and-forget
-    // D-Bus calls that could leave events off while a lease is live, or on with none live. See
-    // ReconcileTextChangedAsync.
+    // Serialize listener setup and registry restarts. The count survives StopAsync; the
+    // bus address and dedicated connection belong to this focus session only. The
+    // lifecycle lock lets teardown close even an in-progress text connection.
     private readonly SemaphoreSlim _textEventReconcileGate = new(1, 1);
-
-    // Number of live AcquireTextChangedEvents leases. >0 means "object:text-changed" must be
-    // registered with the registry whenever we hold a connection; 0 means it must not be. The
-    // count OUTLIVES a StopAsync/reconnect (holders still expect events after a reconnect), so
-    // the reconciler re-registers text-changed exactly when this is >0.
     private int _textChangedRefCount;
-
-    // What the reconciler last drove the CURRENT connection to: true/false = known
-    // registered/deregistered, null = UNKNOWN (a RegisterEvent/DeregisterEvent failed or timed out).
-    // Guarded by _textEventLock; set false when the connection is torn down or a restarted registryd
-    // forgets our registration. A known value keeps a steady-state paste cycle (refcount 1→2→1) a
-    // no-op; null forces the next reconcile to re-drive, so a failure is retried and a timed-out-
-    // then-succeeded call can't strand events on with no lease live.
-    private bool? _textChangedRegistered;
+    private string? _textEventAddress;
+    private DBusConnection? _textConnection;
 
     // Bounded most-recent-first focus history behind _focusLock; see GetRecentFocusedElements.
     private readonly List<AtSpiElementRef> _recentFocused = [];
@@ -308,7 +294,6 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     private bool _loggedUnavailable;
     private bool _started;
     private IDisposable? _stateSubscription;
-    private IDisposable? _textSubscription;
     private IDisposable? _registryOwnerSubscription;
 
     // 1 once a signal observer reported a fatal connection error and a reset was scheduled;
@@ -318,6 +303,12 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     public AtSpiEventClient(IErrorLogService errorLog)
     {
         _errorLog = errorLog;
+    }
+
+    // Explicit address for isolated buses without changing the process-wide environment.
+    internal AtSpiEventClient(IErrorLogService errorLog, string busAddress) : this(errorLog)
+    {
+        _busAddress = busAddress;
     }
 
     public void Dispose()
@@ -350,36 +341,42 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     private void TearDownConnection()
     {
         IDisposable? stateSubscription;
-        IDisposable? textSubscription;
+        DBusConnection? textConnection;
         IDisposable? registryOwnerSubscription;
         DBusConnection? connection;
         lock (_lifecycleLock)
         {
             stateSubscription = _stateSubscription;
-            textSubscription = _textSubscription;
+            textConnection = _textConnection;
             registryOwnerSubscription = _registryOwnerSubscription;
             connection = _connection;
             _stateSubscription = null;
-            _textSubscription = null;
+            _textConnection = null;
+            _textEventAddress = null;
             _registryOwnerSubscription = null;
             _connection = null;
         }
 
+        Close(textConnection);
+        Close(stateSubscription);
+        Close(registryOwnerSubscription);
+        Close(connection);
+    }
+
+    private static void Close(IDisposable? resource)
+    {
         try
         {
-            stateSubscription?.Dispose();
-            textSubscription?.Dispose();
-            registryOwnerSubscription?.Dispose();
-            connection?.Dispose();
+            resource?.Dispose();
         }
         catch
         {
-            // best effort — teardown of a dying bus connection must not throw.
+            // A dying bus must not prevent teardown of the other subscriptions.
         }
     }
 
     public event Action<AtSpiElementRef>? FocusChanged;
-    public event Action<AtSpiElementRef>? TextChanged;
+    public event Action<AtSpiElementRef, AtSpiTextEdit?>? TextChanged;
 
     public AtSpiElementRef? CurrentFocusedElement
     {
@@ -484,16 +481,13 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
     public IDisposable AcquireTextChangedEvents()
     {
-        lock (_textEventLock)
+        lock (_lifecycleLock)
         {
             _textChangedRefCount++;
         }
 
-        // Fire-and-forget: registration must not block the caller (arm/paste paths are
-        // latency-sensitive). The reconciler serializes this against every other edge and reads
-        // the live refcount when it runs, so concurrent acquire/release can't be applied out of
-        // order; a failure is benign (the registry drops our registrations on disconnect and a
-        // missed one only degrades to the consumer's own timeout fallback).
+        // Connecting must not block the paste or dictation arm. The reconciler checks
+        // the live count under the same lock before publishing a new connection.
         _ = ReconcileTextChangedAsync();
 
         return new TextChangedLease(this);
@@ -503,102 +497,112 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     // double-dispose, so this runs at most once per acquire.
     private void ReleaseTextChangedEvents()
     {
-        lock (_textEventLock)
+        DBusConnection? connection;
+        lock (_lifecycleLock)
         {
-            if (_textChangedRefCount == 0)
+            if (--_textChangedRefCount > 0)
             {
-                // Defensive: a correct handle disposes exactly once, but never underflow.
                 return;
             }
 
-            _textChangedRefCount--;
+            // Don't wait for a pending RegisterEvent reply before closing the last lease.
+            connection = _textConnection;
+            _textConnection = null;
         }
 
-        _ = ReconcileTextChangedAsync();
+        // A subscriber may be waiting for a lock held by the releasing caller.
+        // Tmds disposal waits for that subscriber, so close off the caller thread.
+        // The identity check in HandleTextChanged already rejects later signals.
+        if (connection is not null)
+        {
+            _ = Task.Run(() => Close(connection));
+        }
     }
 
-    // Drives the registry's text-changed registration to match the live lease count. Serialized on
-    // _textEventReconcileGate so acquire/release edges, reconnects and registryd restarts apply
-    // strictly in order: whichever reconcile runs last observes the final refcount and leaves the
-    // registration matching it. _textChangedRegistered makes an unchanged desired state a no-op.
-    private async Task ReconcileTextChangedAsync(int attempt = 0)
+    // AT-SPI 2.60 can announce DeregisterEvent to GTK4 yet keep the entry in
+    // GetRegisteredEvents. Disconnecting a dedicated listener drops its registration
+    // and signal match together, without unbalancing GTK's listener count or
+    // disturbing the permanent focus connection.
+    private async Task ReconcileTextChangedAsync(int attempt = 0, DBusConnection? restarted = null)
     {
-        bool failed;
         await _textEventReconcileGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            bool desired;
-            DBusConnection? conn;
-            lock (_textEventLock)
+            DBusConnection? previous;
+            DBusConnection next;
+            lock (_lifecycleLock)
             {
-                desired = _textChangedRefCount > 0;
-                conn = _connection;
-                if (conn is null || _textChangedRegistered == desired)
+                if (_disposed || _textChangedRefCount == 0 || _textEventAddress is not { } address)
                 {
-                    // No connection yet (TryStartAsync registers from the refcount on connect), or
-                    // the registration is KNOWN to already match what we want. A null (unknown)
-                    // state never equals desired, so a prior failure always re-drives here.
                     return;
                 }
+
+                previous = _textConnection;
+                if (restarted is null && previous is not null)
+                {
+                    return;
+                }
+
+                // Ignore a late restart notification from a prior focus connection.
+                if (restarted is not null && !ReferenceEquals(restarted, _connection))
+                {
+                    return;
+                }
+
+                next = new DBusConnection(address);
+                _textConnection = next;
             }
 
-            bool? outcome;
-            if (desired)
+            Close(previous);
+            try
             {
-                outcome = await RegisterTextChangedAsync(conn).ConfigureAwait(false)
-                    ? true
-                    : null;
+                await next.ConnectAsync().AsTask().WaitOrAbandonAsync(s_callTimeout).ConfigureAwait(false);
+                // The connection owns this match and closes it on the last lease.
+                await next.AddMatchAsync(
+                    new MatchRule
+                    {
+                        Type = MessageType.Signal,
+                        Interface = EventObjectInterface,
+                        Member = "TextChanged",
+                    },
+                    s_readTextSignal,
+                    notification => HandleTextChanged(next, notification),
+                    emitOnCapturedContext: false,
+                    flags: ObserverFlags.EmitOnConnectionFailed
+                ).AsTask().WaitOrAbandonAsync(s_callTimeout).ConfigureAwait(false);
+                await RegisterEventAsync(next, TextChangedEventName).ConfigureAwait(false);
             }
-            else if (await DeregisterTextChangedAsync(conn).ConfigureAwait(false))
+            catch (Exception ex)
             {
-                // Trust-but-verify: an AT-SPI Registry v2 registryd (at-spi2-core 2.60.4) ACKs
-                // DeregisterEvent without actually removing the listener. Re-read the registry for
-                // the real state, so a no-op deregister is recorded as still-registered and the next
-                // acquire skips re-registering — otherwise a duplicate stacks on every lease cycle,
-                // recreating the text-event flood this path exists to prevent.
-                try
-                {
-                    outcome = await IsTextChangedRegisteredAsync(conn).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    Trace.WriteLine($"[AtSpiEventClient] deregister verify failed: {ex.Message}");
-                    outcome = null;
-                }
+                Trace.WriteLine($"[AtSpiEventClient] text-changed registration failed: {ex.Message}");
+                DropTextConnection(next, attempt + 1);
             }
-            else
-            {
-                outcome = null;
-            }
-
-            lock (_textEventLock)
-            {
-                // Record the real state; null (a call failed / couldn't verify) re-drives next edge.
-                // Never assume a register/deregister took effect (see _textChangedRegistered).
-                if (ReferenceEquals(_connection, conn))
-                {
-                    _textChangedRegistered = outcome;
-                }
-            }
-
-            // Retry only when the state is genuinely unknown. A verified v2 no-op deregister is a
-            // KNOWN "still registered" state, not a failure — retrying could never remove it.
-            failed = outcome is null;
         }
         finally
         {
             _textEventReconcileGate.Release();
         }
+    }
 
-        if (failed && attempt + 1 < MaxTextEventReconcileAttempts && !_disposed)
+    private void DropTextConnection(DBusConnection connection, int nextAttempt)
+    {
+        lock (_lifecycleLock)
         {
-            _ = RetryReconcileTextChangedAsync(attempt + 1);
+            if (!ReferenceEquals(_textConnection, connection))
+            {
+                return;
+            }
+
+            _textConnection = null;
+        }
+
+        Close(connection);
+        if (nextAttempt < MaxTextEventReconcileAttempts)
+        {
+            _ = RetryReconcileTextChangedAsync(nextAttempt);
         }
     }
 
-    // A register/deregister failed, leaving the state unknown. A later lease edge would re-drive it,
-    // but the final deregister may have none, so retry after a short delay to guarantee convergence
-    // (its own failure schedules the next attempt, up to MaxTextEventReconcileAttempts).
     private async Task RetryReconcileTextChangedAsync(int attempt)
     {
         try
@@ -614,38 +618,6 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             Trace.WriteLine(
                 $"[AtSpiEventClient] text-changed reconcile retry failed: {ex.Message}"
             );
-        }
-    }
-
-    private static async Task<bool> RegisterTextChangedAsync(DBusConnection conn)
-    {
-        try
-        {
-            await RegisterEventAsync(conn, TextChangedEventName).ConfigureAwait(false);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Trace.WriteLine($"[AtSpiEventClient] text-changed RegisterEvent failed: {ex.Message}");
-            return false;
-        }
-    }
-
-    private static async Task<bool> DeregisterTextChangedAsync(DBusConnection conn)
-    {
-        try
-        {
-            await DeregisterEventAsync(conn, TextChangedEventName).ConfigureAwait(false);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            // Benign: registryd also drops our registrations when this connection disconnects,
-            // so a failed deregister just means it happens slightly later or on disconnect.
-            Trace.WriteLine(
-                $"[AtSpiEventClient] text-changed DeregisterEvent failed: {ex.Message}"
-            );
-            return false;
         }
     }
 
@@ -683,16 +655,6 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
                 _pokedApps.Clear();
                 _pokesInFlight.Clear();
             }
-
-            // Deliberately NOT touching _textChangedRefCount: the registration dies with the
-            // connection, but holders still exist and expect events after a reconnect, so the
-            // next EnsureStartedAsync/TryStartAsync re-registers text-changed when the count > 0.
-            // Do clear _textChangedRegistered: this connection's registration is gone, so the next
-            // connect must re-drive it from the surviving refcount rather than treat it as applied.
-            lock (_textEventLock)
-            {
-                _textChangedRegistered = false;
-            }
         }
         finally
         {
@@ -700,7 +662,10 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         }
     }
 
-    public async Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength)
+    public Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength) =>
+        TryReadTextAsync(element, maxLength, null);
+
+    public async Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength, Func<Task<bool>>? beforeGetText)
     {
         var conn = _connection;
         if (conn is null || !element.IsValid || maxLength <= 0)
@@ -711,17 +676,10 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         try
         {
             var characterCount = await GetCharacterCountAsync(conn, element).ConfigureAwait(false);
-            switch (characterCount)
-            {
-                case < 0:
-                    return null;
-                // An emptied field (a chat box after Enter sent it) is readable and holds no text.
-                case 0:
-                    return "";
-            }
-
-            var end = Math.Min(characterCount, maxLength);
-            return await GetTextAsync(conn, element, 0, end).ConfigureAwait(false);
+            return await ReadAfterCountAsync(characterCount, maxLength, beforeGetText,
+                end => ReferenceEquals(_connection, conn)
+                    ? GetTextAsync(conn, element, 0, end)
+                    : Task.FromResult<string?>(null)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -743,6 +701,26 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
             return null;
         }
+    }
+
+    // The character count and the text are separate bus calls. A focus or
+    // consent verdict from before the first call cannot authorize the second.
+    internal static async Task<string?> ReadAfterCountAsync(int count, int maxLength,
+        Func<Task<bool>>? beforeGetText, Func<int, Task<string?>> getText)
+    {
+        switch (count)
+        {
+            case < 0:
+                return null;
+            // An emptied chat field is readable and holds no text.
+            case 0:
+                return "";
+        }
+
+        if (beforeGetText is not null && !await beforeGetText().ConfigureAwait(false))
+            return null;
+
+        return await getText(Math.Min(count, maxLength)).ConfigureAwait(false);
     }
 
     public async Task<DictationInsertionContext?> TryReadTextAroundCaretAsync(
@@ -843,7 +821,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
         try
         {
-            return await GetRoleAsync(conn, element).ConfigureAwait(false) == RolePasswordText;
+            return PasswordStatus(await GetRoleAsync(conn, element).ConfigureAwait(false));
         }
         catch
         {
@@ -1088,6 +1066,24 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         }
     }
 
+    public void DiscardStaleFocus(AtSpiElementRef element)
+    {
+        lock (_focusLock)
+        {
+            // The poke may already have delivered focus for the new window.
+            if (_currentFocused != element)
+                return;
+
+            _currentFocused = null;
+            _recentFocused.Remove(element);
+            _focusEventGeneration++;
+            // A scan started before the failed check cannot seed this recovery.
+            _focusBootstrapCts?.Cancel();
+            _focusBootstrapCts = null;
+            _focusBootstrap = null;
+        }
+    }
+
     public Task<AtSpiElementRef?> TryBootstrapFocusAsync()
     {
         var conn = _connection;
@@ -1193,8 +1189,8 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
     // Locates the element currently holding keyboard focus by walking the a11y tree: find
     // the application window carrying the ACTIVE state, then breadth-first-search its
-    // subtree for FOCUSED nodes. Only used when no state-changed:focused signal has been
-    // observed on this connection — AT-SPI has no "who has focus right now?" query. The walk
+    // subtree for FOCUSED nodes. Used when no focus signal was received or the last
+    // one is stale — AT-SPI has no "who has focus right now?" query. The walk
     // itself also materializes lazily-built trees (Qt/KF6 creates accessibles on demand), so
     // it doubles as the first-contact unlock for those apps. Collection.GetMatches could do
     // this server-side in one call, but toolkit support for Collection is too patchy to rely
@@ -1544,7 +1540,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     {
         try
         {
-            var address = await ResolveA11yBusAddressAsync(LogOnce).ConfigureAwait(false);
+            var address = _busAddress ?? await ResolveA11yBusAddressAsync(LogOnce).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(address))
             {
                 LogOnce("AT-SPI event client: a11y bus address unavailable.");
@@ -1570,21 +1566,6 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
                 },
                 s_readSignal,
                 HandleStateChanged,
-                ObserverFlags.EmitOnConnectionFailed,
-                emitOnCapturedContext: false
-            ).ConfigureAwait(false);
-#pragma warning restore CS0618
-
-#pragma warning disable CS0618 // Tmds 0.94 obsoleted this overload; it forwards to the Notification<T> one unchanged.
-            _textSubscription = await conn.AddMatchAsync(
-                new MatchRule
-                {
-                    Type = MessageType.Signal,
-                    Interface = EventObjectInterface,
-                    Member = "TextChanged",
-                },
-                s_readSignal,
-                HandleTextChanged,
                 ObserverFlags.EmitOnConnectionFailed,
                 emitOnCapturedContext: false
             ).ConfigureAwait(false);
@@ -1620,12 +1601,14 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             // gated on the refcount, which survives reconnects and reflects live holders here.
             await RegisterEventAsync(conn, FocusedEventName).ConfigureAwait(false);
 
-            // Fresh connection: registryd holds none of our registrations. Drive text-changed from
-            // the live lease count through the same serialized reconciler the leases use, so a
-            // concurrent acquire/release can't race this initial registration.
-            lock (_textEventLock)
+            lock (_lifecycleLock)
             {
-                _textChangedRegistered = false;
+                if (_disposed || !ReferenceEquals(conn, _connection))
+                {
+                    return false;
+                }
+
+                _textEventAddress = address;
             }
 
             await ReconcileTextChangedAsync().ConfigureAwait(false);
@@ -1715,14 +1698,53 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         }
     }
 
-    private void HandleTextChanged(Exception? exception, AtSpiSignal signal, object? readerState, object? handlerState)
+    // Firefox appends ":system" to the detail of changes a page script made.
+    internal static AtSpiTextEdit? ToTextEdit(string detail, int offset, string? text)
     {
-        if (exception is not null)
+        if (string.IsNullOrEmpty(text) || offset < 0)
         {
-            OnObserverError(exception);
+            return null;
+        }
+
+        return detail.Split(':')[0] switch
+        {
+            "insert" => new AtSpiTextEdit(IsInsertion: true, offset, text),
+            "delete" => new AtSpiTextEdit(IsInsertion: false, offset, text),
+            _ => null,
+        };
+    }
+
+    private void HandleTextChanged(DBusConnection connection, Notification<AtSpiTextSignal> notification)
+    {
+        if (!notification.HasValue)
+        {
+            // A disconnect can also fail an in-flight RegisterEvent. Let setup
+            // consume its own retry budget first. If this connection still owns
+            // the slot afterwards, setup succeeded and this is a new failure.
+            _ = Task.Run(async () =>
+            {
+                await _textEventReconcileGate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    DropTextConnection(connection, nextAttempt: 0);
+                }
+                finally
+                {
+                    _textEventReconcileGate.Release();
+                }
+            });
             return;
         }
 
+        lock (_lifecycleLock)
+        {
+            if (!ReferenceEquals(_textConnection, connection) || _textChangedRefCount == 0 || _disposed)
+            {
+                return;
+            }
+        }
+
+        var signal = notification.Value;
         var element = new AtSpiElementRef(signal.Sender, signal.Path);
         if (!element.IsValid)
         {
@@ -1731,7 +1753,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
         try
         {
-            TextChanged?.Invoke(element);
+            TextChanged?.Invoke(element, signal.Edit);
         }
         catch (Exception ex)
         {
@@ -1780,15 +1802,8 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         {
             await RegisterEventAsync(conn, FocusedEventName).ConfigureAwait(false);
 
-            // The restarted registryd came up with an empty listener table, so it has forgotten our
-            // text-changed registration regardless of what we last drove. Clear the flag and
-            // reconcile so a live lease re-registers (and no lease stays a stale no-op).
-            lock (_textEventLock)
-            {
-                _textChangedRegistered = false;
-            }
-
-            await ReconcileTextChangedAsync().ConfigureAwait(false);
+            // Replace any outstanding listener on the old registry.
+            await ReconcileTextChangedAsync(restarted: conn).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1881,69 +1896,11 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         await conn.CallMethodAsync(message).WaitOrAbandonAsync(s_callTimeout).ConfigureAwait(false);
     }
 
-    // A single "s" arg (event only) mirrors what we registered with. NOTE: this reply is not proof
-    // of removal — AT-SPI Registry v2 (at-spi2-core 2.60.4) ACKs it without removing the listener,
-    // so callers verify via IsTextChangedRegisteredAsync rather than trusting the reply.
-    private static async Task DeregisterEventAsync(DBusConnection conn, string eventName)
-    {
-        MessageBuffer message;
-        using (var writer = conn.GetMessageWriter())
-        {
-            writer.WriteMethodCallHeader(
-                destination: RegistryBusName,
-                path: RegistryPath,
-                @interface: RegistryInterface,
-                member: "DeregisterEvent",
-                signature: "s"
-            );
-            writer.WriteString(eventName);
-            message = writer.CreateMessage();
-        }
+    // A toolkit can return an explicit unknown role even when GetRole succeeded.
+    internal static bool? PasswordStatus(uint role) =>
+        role is RoleInvalid or RoleUnknown ? null : role == RolePasswordText;
 
-        await conn.CallMethodAsync(message).WaitOrAbandonAsync(s_callTimeout).ConfigureAwait(false);
-    }
-
-    // True when the registry still lists a text-changed registration for THIS connection. Lets the
-    // reconciler detect a registryd that ACKs DeregisterEvent without removing it (AT-SPI Registry
-    // v2) and stop re-registering, which would otherwise stack a duplicate on every lease cycle.
-    private static async Task<bool> IsTextChangedRegisteredAsync(DBusConnection conn)
-    {
-        var me = conn.UniqueName;
-        if (string.IsNullOrEmpty(me))
-        {
-            return false;
-        }
-
-        var events = await GetRegisteredEventsAsync(conn).ConfigureAwait(false);
-        return events.Any(e =>
-            string.Equals(e.Sender, me, StringComparison.Ordinal)
-            && e.EventType.Contains("TextChanged", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static async Task<List<(string Sender, string EventType)>> GetRegisteredEventsAsync(
-        DBusConnection conn
-    )
-    {
-        MessageBuffer message;
-        using (var writer = conn.GetMessageWriter())
-        {
-            writer.WriteMethodCallHeader(
-                destination: RegistryBusName,
-                path: RegistryPath,
-                @interface: RegistryInterface,
-                member: "GetRegisteredEvents"
-            );
-            message = writer.CreateMessage();
-        }
-
-        return await conn.CallMethodAsync(message, s_readRegisteredEvents)
-            .WaitOrAbandonAsync(s_callTimeout)
-            .ConfigureAwait(false);
-    }
-
-    // Stricter than the shared password gate: a role the toolkit can't name could still be a password field.
-    internal static bool IsReadableCaretContextRole(uint role) =>
-        role is not (RolePasswordText or RoleInvalid or RoleUnknown);
+    internal static bool IsReadableCaretContextRole(uint role) => PasswordStatus(role) == false;
 
     internal static async Task<uint> GetRoleAsync(DBusConnection conn, AtSpiElementRef element, CancellationToken ct = default)
     {
@@ -2132,6 +2089,8 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     }
 
     internal readonly record struct AtSpiSignal(string Sender, string Path, string Detail, int Detail1);
+
+    private readonly record struct AtSpiTextSignal(string Sender, string Path, AtSpiTextEdit? Edit);
 
     // Handle returned by AcquireTextChangedEvents. Idempotent: only the first Dispose releases the
     // underlying lease, so a caller (or a double-dispose from finalization patterns) can't drive

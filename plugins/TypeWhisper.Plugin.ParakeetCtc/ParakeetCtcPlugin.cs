@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
@@ -12,6 +13,7 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
     private const int ContextSamples = 2 * 16000;
     private readonly TimeSpan _idleUnload;
     private readonly Func<string, NemoCtcModel> _modelFactory;
+    private readonly Action _trimMemory;
     private readonly Func<HttpClient, CtcModelAssets> _assetsFactory;
     private CancellationTokenSource? _idleTimer;
     private string? _modelPath;
@@ -35,11 +37,13 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         HttpClient downloads,
         TimeSpan? idleUnload = null,
         Func<string, NemoCtcModel>? modelFactory = null,
-        Func<HttpClient, CtcModelAssets>? assetsFactory = null
+        Func<HttpClient, CtcModelAssets>? assetsFactory = null,
+        Action? trimMemory = null
     )
     {
         _downloads = downloads;
         _idleUnload = idleUnload ?? s_idleUnload;
+        _trimMemory = trimMemory ?? TrimMemory;
         _modelFactory = modelFactory ?? (path => new NemoCtcModel(path));
         _assetsFactory = assetsFactory ?? (http => new CtcModelAssets(http));
     }
@@ -225,6 +229,37 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         _host?.Log(PluginLogLevel.Info, $"CTC model loaded in {timer.ElapsedMilliseconds} ms");
     }
 
+    // LibraryImport requires unsafe blocks for this plugin even for a single integer argument.
+#pragma warning disable SYSLIB1054
+    [DllImport("libc", EntryPoint = "malloc_trim")]
+    private static extern int MallocTrim(nuint pad);
+#pragma warning restore SYSLIB1054
+
+    private static void TrimMemory()
+    {
+        if (OperatingSystem.IsLinux())
+            _ = MallocTrim(0);
+    }
+
+    // Both callers hold _gate. glibc can retain the ONNX session's freed pages in
+    // several thread arenas. Only pay for a process-wide trim on actual unload.
+    private void UnloadModel()
+    {
+        if (_model is null)
+            return;
+
+        _model.Dispose();
+        _model = null;
+        try
+        {
+            _trimMemory();
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)
+        {
+            // Other C libraries may not provide the glibc extension.
+        }
+    }
+
     private void CancelIdleTimer()
     {
         _idleTimer?.Cancel();
@@ -249,8 +284,7 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
             {
                 // A request may have reset the timer while this callback waited for the gate.
                 cancellation.ThrowIfCancellationRequested();
-                _model?.Dispose();
-                _model = null;
+                UnloadModel();
                 CancelIdleTimer();
                 _host?.Log(PluginLogLevel.Info, "CTC model unloaded after idle");
             }
@@ -455,8 +489,27 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
     internal static string SpokenForm(string value) =>
         value.Replace('-', ' ').Replace('–', ' ').Replace('—', ' ');
 
-    internal static bool WindowAlreadyContainsTerm(string original, string term) =>
-        Regex.IsMatch(original, $@"(?<![\p{{L}}\p{{N}}]){Regex.Escape(term)}(?![\p{{L}}\p{{N}}])");
+    // Check the complete transcript. A scoring window can cover only "Node" in "Node.js",
+    // or be proposed for a different term such as "Nuxt.js" when "Next.js" was already right.
+    internal static IEnumerable<int> ExactTermStarts(string text, string term)
+    {
+        for (var from = 0; from < text.Length; )
+        {
+            var index = text.IndexOf(term, from, StringComparison.Ordinal);
+            if (index < 0)
+                yield break;
+
+            var end = index + term.Length;
+            if ((index == 0 || !IsWordCharacter(text[index - 1]))
+                && (end == text.Length || !IsWordCharacter(text[end])))
+                yield return index;
+
+            from = index + 1;
+        }
+    }
+
+    // As WordRegex: IsLetterOrDigit would leave out other numbers, such as "²".
+    private static bool IsWordCharacter(char c) => char.IsLetter(c) || char.IsNumber(c);
 
     internal static IReadOnlyList<VocabularyReplacement> SelectReplacements(
         IReadOnlyList<(
@@ -518,6 +571,18 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         CancellationToken cancellation
     )
     {
+        var active = terms.Take(256).DistinctBy(term => term.Text, StringComparer.Ordinal)
+            .Where(term => !string.IsNullOrWhiteSpace(term.Text) && term.Text.Length <= 160
+                && term.MinimumSimilarity is null or >= 0 and <= 1)
+            .ToList();
+        var protectedText = new bool[text.Length];
+        foreach (var term in active)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            foreach (var start in ExactTermStarts(text, term.Text))
+                protectedText.AsSpan(start, term.Text.Length).Fill(true);
+        }
+
         // Every term is compared with the same windows, so they are built once.
         var words = WordRegex().Matches(text);
         var windows = new List<Window>(words.Count * 3);
@@ -533,15 +598,11 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         var similarityRejected = 0;
         var timingRejected = 0;
         double bestSimilarity = 0;
-        foreach (var term in terms.Take(256).DistinctBy(t => t.Text, StringComparer.Ordinal))
+        foreach (var term in active)
         {
             cancellation.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(term.Text) || term.Text.Length > 160)
-                continue;
             var threshold =
                 term.MinimumSimilarity ?? CtcBiasPolicy.MinimumSimilarity(Math.Min(terms.Count, 256));
-            if (!float.IsFinite(threshold) || threshold is < 0 or > 1)
-                continue;
             var termLetters = LettersOf(term.Text);
             var row = new int[termLetters.Length + 1];
             foreach (var (start, end, original, letters) in windows)
@@ -566,12 +627,7 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
                 bestSimilarity = Math.Max(bestSimilarity, similarity);
                 // Compare at the threshold's float precision: .60f promoted to double sits
                 // just above 0.6 and would reject a window at exactly the minimum.
-                if (original == term.Text || (float)similarity < threshold)
-                {
-                    similarityRejected++;
-                    continue;
-                }
-                if (WindowAlreadyContainsTerm(original, term.Text))
+                if ((float)similarity < threshold || protectedText.AsSpan(start, end - start).Contains(true))
                 {
                     similarityRejected++;
                     continue;
@@ -637,8 +693,7 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
         try
         {
             CancelIdleTimer();
-            _model?.Dispose();
-            _model = null;
+            UnloadModel();
             _modelPath = null;
             _tokenizer = null;
             _host = null;

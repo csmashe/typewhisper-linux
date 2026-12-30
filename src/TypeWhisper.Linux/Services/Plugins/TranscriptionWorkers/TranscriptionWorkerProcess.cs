@@ -38,6 +38,7 @@ internal sealed class TranscriptionWorkerRequestTimeoutException(string message)
 internal interface ITranscriptionWorkerConnection : IAsyncDisposable
 {
     TranscriptionAccelerationPreference Acceleration { get; }
+    string AssetDirectory { get; }
     int ProcessId { get; }
     bool IsAlive { get; }
     TranscriptionWorkerState? State { get; }
@@ -49,7 +50,8 @@ internal interface ITranscriptionWorkerConnection : IAsyncDisposable
     Task<TranscriptionWorkerMessage> SendAsync(
         TranscriptionWorkerMessage request,
         ReadOnlyMemory<byte> payload,
-        CancellationToken ct
+        CancellationToken ct,
+        IProgress<double>? progress = null
     );
 }
 
@@ -82,7 +84,8 @@ internal sealed record TranscriptionWorkerLaunch(
 
     /// <summary>
     ///     Overrides the total request deadline. Null allows two minutes plus ten times the audio
-    ///     duration for transcription, and ten minutes for loading. Heartbeats do not extend it.
+    ///     duration for transcription, ten minutes for loading and ten minutes without progress for downloading GPU files.
+    ///     Heartbeats do not extend it.
     /// </summary>
     internal TimeSpan? RequestTimeout { get; init; }
 
@@ -100,6 +103,8 @@ internal sealed record TranscriptionWorkerLaunch(
         return request.Command switch
         {
             TranscriptionWorkerCommands.Load => TimeSpan.FromMinutes(10),
+            // Each progress report starts it again, so only a stuck driver check or download reaches it.
+            TranscriptionWorkerCommands.DownloadAcceleration => TimeSpan.FromMinutes(10),
             // The WAV is normally 16 kHz mono PCM16; counting its header as audio only adds a little.
             TranscriptionWorkerCommands.Transcribe => TimeSpan.FromSeconds(120 + 10d * payloadBytes / (16000 * 2d)),
             _ => TimeSpan.FromMinutes(1),
@@ -157,6 +162,7 @@ internal sealed partial class TranscriptionWorkerProcess : ITranscriptionWorkerC
     }
 
     public TranscriptionAccelerationPreference Acceleration { get; }
+    public string AssetDirectory => _launch.AssetDirectory;
     public int ProcessId { get; }
     public bool IsAlive => !_terminating && !_ended.Task.IsCompleted && _session.IsRunning;
     public TranscriptionWorkerState? State { get; private set; }
@@ -365,7 +371,8 @@ internal sealed partial class TranscriptionWorkerProcess : ITranscriptionWorkerC
     public async Task<TranscriptionWorkerMessage> SendAsync(
         TranscriptionWorkerMessage request,
         ReadOnlyMemory<byte> payload,
-        CancellationToken ct
+        CancellationToken ct,
+        IProgress<double>? progress = null
     )
     {
         ct.ThrowIfCancellationRequested();
@@ -379,7 +386,8 @@ internal sealed partial class TranscriptionWorkerProcess : ITranscriptionWorkerC
         using var requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
         var token = requestCancellation.Token;
         var id = Interlocked.Increment(ref _nextId);
-        var pending = new PendingRequest();
+        // ReSharper disable once AccessToDisposedClosure -- a late report on a disposed deadline is ignored.
+        var pending = new PendingRequest(progress, () => Extend(deadline, timeout));
         _pending[id] = pending;
         try
         {
@@ -463,6 +471,18 @@ internal sealed partial class TranscriptionWorkerProcess : ITranscriptionWorkerC
         finally
         {
             _pending.TryRemove(id, out _);
+        }
+    }
+
+    private static void Extend(CancellationTokenSource deadline, TimeSpan timeout)
+    {
+        try
+        {
+            deadline.CancelAfter(timeout);
+        }
+        catch (ObjectDisposedException)
+        {
+            // The request ended while its last progress report arrived.
         }
     }
 
@@ -600,6 +620,10 @@ internal sealed partial class TranscriptionWorkerProcess : ITranscriptionWorkerC
                     case TranscriptionWorkerMessageTypes.Heartbeat
                         when _pending.TryGetValue(message.Id, out var pending):
                         pending.Touch();
+                        break;
+                    case TranscriptionWorkerMessageTypes.Progress
+                        when message.Progress is { } progress && _pending.TryGetValue(message.Id, out var pending):
+                        pending.Report(progress);
                         break;
                 }
             }
@@ -831,7 +855,7 @@ internal sealed partial class TranscriptionWorkerProcess : ITranscriptionWorkerC
     private static partial int kill(int pid, int signal);
 
     // The answer and the time of the last frame the worker sent for this request.
-    private sealed class PendingRequest
+    private sealed class PendingRequest(IProgress<double>? progress, Action extendDeadline)
     {
         private long _lastFrame = Environment.TickCount64;
 
@@ -844,6 +868,13 @@ internal sealed partial class TranscriptionWorkerProcess : ITranscriptionWorkerC
         internal void Touch()
         {
             Volatile.Write(ref _lastFrame, Environment.TickCount64);
+        }
+
+        internal void Report(double value)
+        {
+            Touch();
+            extendDeadline();
+            progress?.Report(value);
         }
     }
 }

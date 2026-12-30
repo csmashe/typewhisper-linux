@@ -70,6 +70,12 @@ internal static class PluginManagerTestAccess
         field.SetValue(pluginManager, engines.ToList());
     }
 
+    // ReSharper disable once UnusedMember.Global -- used from the integration tests only.
+    public static void SetPostProcessors(
+        PluginManager pluginManager,
+        IReadOnlyList<IPostProcessorPlugin> processors
+    ) => SetField(pluginManager, "_postProcessors", processors.ToList());
+
     // ReSharper disable once UnusedMember.Global -- used from the Linux tests only.
     public static void SetDiarizationProviders(
         PluginManager pluginManager,

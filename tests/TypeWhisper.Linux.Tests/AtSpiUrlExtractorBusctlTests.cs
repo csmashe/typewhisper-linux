@@ -16,6 +16,9 @@ public sealed class AtSpiUrlExtractorBusctlTests : IDisposable
 {
     private const string AppPath = "/org/a11y/atspi/accessible/app";
     private const string FramePath = "/org/a11y/atspi/accessible/frame";
+    private const string OtherFrame = "/org/a11y/atspi/accessible/other";
+    private const string OtherEntry = "/org/a11y/atspi/accessible/otherEntry";
+    private const string ChromeTitle = "Login - Google Chrome";
     private const string EntryPath = "/org/a11y/atspi/accessible/entry";
     private const string DocumentPath = "/org/a11y/atspi/accessible/document";
     private const string ReferenceBrowserTitle = "QA Reference Browser — Mozilla Firefox";
@@ -297,6 +300,207 @@ public sealed class AtSpiUrlExtractorBusctlTests : IDisposable
             extractor.TryGetBrowserUrl("chrome", "QA - Google Chrome"));
         Assert.DoesNotContain(runner.SupervisorInvocations,
             invocation => invocation.Command.Arguments.Contains(laterPath));
+    }
+
+    [Fact]
+    public void DuplicateTitles_WithoutActiveWindowNeverReadsEitherAddressBar()
+    {
+        var runner = BrowserPair(ChromeTitle, ChromeTitle);
+        var extractor = new AtSpiUrlExtractor(runner);
+
+        Assert.Null(extractor.TryGetBrowserUrl("chrome", ChromeTitle));
+        AssertNoAddressRead(runner);
+    }
+
+    [Theory]
+    [InlineData("", false, true, "https://second.example/path")]
+    [InlineData(" (Incognito)", false, false, null)]
+    [InlineData(" (Incognito)", true, false, "https://first.example/path")]
+    [InlineData(" (Incognito)", false, true, "https://second.example/path")]
+    [InlineData(" (Incognito)", true, true, null)]
+    [InlineData("", true, true, null)]
+    public void DuplicateTitles_RequireOneConfirmedActiveWindow(string suffix, bool firstActive, bool secondActive,
+        string? expected)
+    {
+        var runner = BrowserPair(ChromeTitle, ChromeTitle + suffix,
+            () => firstActive, () => secondActive);
+        var extractor = new AtSpiUrlExtractor(runner);
+        var url = extractor.TryGetBrowserUrl("chrome", ChromeTitle);
+
+        Assert.Equal(expected, url);
+        if (expected is null)
+            AssertNoAddressRead(runner);
+    }
+
+    [Theory]
+    [InlineData("Login - Google Chrome")]
+    [InlineData("Login - Google Chrome <2>")]
+    public void Incognito_UniqueTitleBeatsUnrelatedActiveWindow(string title)
+    {
+        var runner = BrowserPair("Other - Google Chrome", ChromeTitle + " (Incognito)", () => true);
+        var extractor = new AtSpiUrlExtractor(runner);
+        Assert.Equal("https://second.example/path", extractor.TryGetBrowserUrl("chrome", title));
+    }
+
+    [Theory]
+    [InlineData(" (Inkognito)", false)]
+    [InlineData(" (Navigation privée)", true)]
+    [InlineData(" (another profile)", true)]
+    public void Incognito_UnknownDecorationCannotProveTheRegularWindowIsTheOnlyMatch(
+        string suffix, bool decoratedActive)
+    {
+        var runner = BrowserPair(ChromeTitle, ChromeTitle + suffix, secondActive: () => decoratedActive);
+        Assert.Null(new AtSpiUrlExtractor(runner).TryGetBrowserUrl("chrome", ChromeTitle));
+        AssertNoAddressRead(runner);
+    }
+
+    [Theory]
+    [InlineData("Name", "")]
+    [InlineData("GetRole", "")]
+    [InlineData("GetState", "")]
+    [InlineData("GetState", "au 2 0")]
+    [InlineData("GetChildren", "")]
+    [InlineData("GetChildren", "a(so) 2 \":1.5\" \"/org/a11y/atspi/accessible/frame\"")]
+    public void DuplicateTitles_IncompleteEnumerationCannotProveUniqueness(string member, string reply)
+    {
+        var runner = BrowserPair(ChromeTitle, ChromeTitle, () => true, brokenMember: member, reply: reply);
+        var extractor = new AtSpiUrlExtractor(runner);
+        Assert.Null(extractor.TryGetBrowserUrl("chrome", ChromeTitle));
+        AssertNoAddressRead(runner);
+    }
+
+    [Fact]
+    public void DuplicateTitles_SuppressTitleInferenceAndItsPollingFallback()
+    {
+        var runner = BrowserPair(ZenMailTitle, ZenMailTitle, appName: "Zen");
+        var service = new ActiveWindowService([], new AtSpiUrlExtractor(runner), runner);
+        var snapshot = new ActiveWindowSnapshot("zen", ZenMailTitle, "w", "zen", "kwin");
+
+        Assert.Null(service.GetBrowserUrlForSnapshot(snapshot));
+        Assert.Null(service.GetBrowserUrlForSnapshot(snapshot, isPolling: true));
+        Assert.Null(service.GetBrowserUrlForSnapshot(snapshot, isPolling: true));
+        AssertNoAddressRead(runner);
+    }
+
+    [Fact]
+    public void DuplicateTitles_UnidentifiedWindowsCannotShareAPollingResult()
+    {
+        var active = new HashSet<int> { 1 };
+        var runner = BrowserPair(ChromeTitle, ChromeTitle, () => active.Contains(1), () => active.Contains(2));
+        var extractor = new AtSpiUrlExtractor(runner);
+        Assert.Equal("https://first.example/path", extractor.TryGetBrowserUrl("chrome", ChromeTitle, isPolling: true));
+        active.Clear();
+        active.Add(2);
+        Assert.Equal("https://second.example/path", extractor.TryGetBrowserUrl("chrome", ChromeTitle, isPolling: true));
+        active.Clear();
+        Assert.Null(extractor.TryGetBrowserUrl("chrome", ChromeTitle));
+        Assert.Null(extractor.TryGetBrowserUrl("chrome", ChromeTitle, isPolling: true));
+    }
+
+    [Fact]
+    public void DuplicateTitles_LostActiveProofInvalidatesACachedAddress()
+    {
+        var active = new HashSet<int> { 1 };
+        var runner = BrowserPair(ChromeTitle, ChromeTitle, () => active.Contains(1));
+        var extractor = new AtSpiUrlExtractor(runner);
+        var snapshot = new ActiveWindowSnapshot("chrome", ChromeTitle, "window", "chrome", "kwin");
+        var service = new ActiveWindowService([], extractor, runner);
+        Assert.Equal("https://first.example/path", service.GetBrowserUrlForSnapshot(snapshot, isPolling: true));
+
+        active.Clear();
+        Assert.Null(service.GetBrowserUrlForSnapshot(snapshot));
+        Assert.Null(service.GetBrowserUrlForSnapshot(snapshot, isPolling: true));
+    }
+
+    [Fact]
+    public void DuplicateTitles_RejectAWindowSwitchDuringTheAddressRead()
+    {
+        var active = new HashSet<int> { 1 };
+        var runner = BrowserPair(ChromeTitle, ChromeTitle, () => active.Contains(1), () => active.Contains(2));
+        runner.RespondWith((file, args) =>
+        {
+            if (file != "busctl" || !args.Contains(FramePath) || !args.Contains("GetMatches"))
+                return false;
+            active.Clear();
+            active.Add(2);
+            return true;
+        }, "a(so) 0");
+        var extractor = new AtSpiUrlExtractor(runner);
+
+        Assert.Null(extractor.TryGetBrowserUrl("chrome", ChromeTitle));
+        Assert.Equal("https://second.example/path", extractor.TryGetBrowserUrl("chrome", ChromeTitle));
+    }
+
+    [Fact]
+    public void Incognito_ConfirmedAddressUsesThePrivateSitesClipboardOptOut()
+    {
+        var runner = BrowserPair(ChromeTitle, ChromeTitle + " (Incognito)", secondActive: () => true);
+        var profiles = new ProfileService(_profilesPath);
+        profiles.AddProfile(new Profile { Id = "normal", Name = "Normal", UrlPatterns = ["first.example"], ClipboardContextOverride = true });
+        profiles.AddProfile(new Profile { Id = "private", Name = "Private", UrlPatterns = ["second.example"], ClipboardContextOverride = false });
+        var url = new AtSpiUrlExtractor(runner).TryGetBrowserUrl("chrome", ChromeTitle);
+        var profile = profiles.MatchProfile("chrome", url).Profile;
+        Assert.NotNull(profile);
+        Assert.Equal("private", profile.Id);
+        Assert.False(profile.ClipboardContextOverride);
+    }
+
+    [Fact]
+    public void DuplicateTitles_OverrideAnEarlierPollingMissThatAllowedATitleGuess()
+    {
+        var calls = 0;
+        var runner = BrowserPair(ZenMailTitle, ZenMailTitle, appName: "Zen", hideApps: () => ++calls == 1);
+        var service = new ActiveWindowService([], new AtSpiUrlExtractor(runner), runner);
+        var snapshot = new ActiveWindowSnapshot("zen", ZenMailTitle, "w", "zen", "kwin");
+        Assert.Equal("https://mail.google.com", service.GetBrowserUrlForSnapshot(snapshot, isPolling: true));
+        Assert.Null(service.GetBrowserUrlForSnapshot(snapshot));
+        Assert.Null(service.GetBrowserUrlForSnapshot(snapshot, isPolling: true));
+    }
+
+    private static void AssertNoAddressRead(FakeProcessRunner runner) =>
+        Assert.DoesNotContain(runner.Invocations, call => call.Args.Contains("GetText") || call.Args.Contains("GetMatches"));
+
+    private static FakeProcessRunner BrowserPair(string firstTitle, string secondTitle,
+        Func<bool>? firstActive = null, Func<bool>? secondActive = null, string appName = "Google Chrome",
+        string? brokenMember = null, string reply = "", Func<bool>? hideApps = null)
+    {
+        var runner = new FakeProcessRunner
+        {
+            Default = new ProcessRunResult(true, false, 0, "('unix:path=/tmp/a11y-test',)\n", ""),
+        };
+        if (brokenMember is not null)
+            Respond(runner, brokenMember == "GetChildren" ? AppPath : OtherFrame, brokenMember, reply);
+        runner.RespondWith((file, args) => file == "busctl" && args.Contains("GetChildren")
+            && args.Contains("/org/a11y/atspi/accessible/root") && hideApps?.Invoke() == true, "a(so) 0");
+        Respond(runner, AppPath, "GetChildren", $"""
+            a(so) 2 ":1.5" "{FramePath}" ":1.5" "{OtherFrame}"
+            """);
+        Respond(runner, FramePath, "Name", $"""
+            s "{firstTitle}"
+            """);
+        Respond(runner, OtherFrame, "Name", $"""
+            s "{secondTitle}"
+            """);
+        runner.RespondWith((file, args) => file == "busctl" && args.Contains("GetState")
+            && ((args.Contains(FramePath) && firstActive?.Invoke() == true)
+                || (args.Contains(OtherFrame) && secondActive?.Invoke() == true)), "au 2 2 0");
+        Respond(runner, OtherFrame, "GetRole", "u 23");
+        Respond(runner, OtherFrame, "GetState", "au 2 0 0");
+        Respond(runner, OtherFrame, "GetChildren", $"""
+            a(so) 1 ":1.5" "{OtherEntry}"
+            """);
+        Respond(runner, OtherEntry, "GetRole", "u 79");
+        Respond(runner, OtherEntry, "GetState", $"au 2 {(1u << 25) | (1u << 30)} 0");
+        Respond(runner, OtherEntry, "GetInterfaces", """
+            as 1 "org.a11y.atspi.Text"
+            """);
+        Respond(runner, OtherEntry, "CharacterCount", "i 19");
+        Respond(runner, OtherEntry, "GetText", """
+            s "second.example/path"
+            """);
+        Respond(runner, OtherEntry, "GetChildren", "a(so) 0");
+        AddChromeTree(runner, "first.example/path", frameActive: false, appName: appName);
+        return runner;
     }
 
     [Fact]
@@ -598,6 +802,9 @@ public sealed class AtSpiUrlExtractorBusctlTests : IDisposable
         Respond(runner, AppPath, "Name", $@"s ""{appName}""");
         Respond(runner, AppPath, "GetChildren", $@"a(so) 1 "":1.5"" ""{FramePath}""");
         Respond(runner, FramePath, "GetRole", "u 23");
+        Respond(runner, FramePath, "Name", """
+            s "QA IDN - Google Chrome"
+            """);
         Respond(runner, FramePath, "GetState", $"au 2 {(frameActive ? 1u << 1 : 0u)} 0");
         Respond(runner, FramePath, "GetChildren", leadingChildPath is null
             ? $@"a(so) 1 "":1.5"" ""{EntryPath}"""

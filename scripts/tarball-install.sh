@@ -4,7 +4,7 @@
 #
 # Usage:
 #   ./install.sh                       Install or update TypeWhisper.
-#   ./install.sh --uninstall           Remove only the recorded app artifacts.
+#   ./install.sh --uninstall           Remove the app and its unchanged autostart entry.
 #   ./install.sh --uninstall --purge   Also remove recordings, history, keys,
 #                                      models, settings, and other user data.
 set -euo pipefail
@@ -118,6 +118,7 @@ else
   ma_register_adoption icon icon "$DESKTOP_FILE"
   ma_register_adoption launcher link-into "$INSTALL_ROOT"
   ma_remove
+  ma_remove_autostart "$INSTALL_ROOT"
   if [ "$PURGE" -eq 1 ]; then
     rm -rf -- "$DATA_DIR"
   fi

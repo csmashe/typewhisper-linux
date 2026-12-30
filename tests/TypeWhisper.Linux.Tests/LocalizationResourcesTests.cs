@@ -81,6 +81,51 @@ public sealed partial class LocalizationResourcesTests
         }
     }
 
+    [Theory]
+    [InlineData("en")]
+    [InlineData("de")]
+    [InlineData("es")]
+    [InlineData("ru")]
+    [InlineData("ja")]
+    [InlineData("zh")]
+    public void DictionaryCsvReportsHaveTranslatedReasonsAndCounts(string language)
+    {
+        var english = Load("en");
+        var catalog = Load(language);
+        foreach (var reason in Enum.GetNames<TypeWhisper.Core.Models.DictionaryCsvSkip>())
+            Assert.Contains("{0}", catalog[$"Dictionary.CsvSkip{reason}"]);
+        foreach (var error in Enum.GetNames<TypeWhisper.Core.Models.DictionaryCsvError>())
+            Assert.False(string.IsNullOrWhiteSpace(catalog[$"Dictionary.Csv{error}"]));
+        Assert.Contains("{0}", catalog["Dictionary.CsvInvalidHeader"]);
+        Assert.Contains("{1}", catalog["Dictionary.CsvInvalidHeader"]);
+        Assert.Contains("{0}", catalog["Dictionary.CsvSummary"]);
+        Assert.Contains("{1}", catalog["Dictionary.CsvSummary"]);
+        Assert.Contains("UTF-8", catalog["Dictionary.CsvEncoding"]);
+        Assert.Contains("UTF-16", catalog["Dictionary.CsvEncoding"]);
+        if (language == "en")
+            return;
+
+        foreach (var key in english.Keys.Where(key => key.StartsWith("Dictionary.Csv", StringComparison.Ordinal)))
+            Assert.NotEqual(english[key], catalog[key]);
+    }
+
+    [Theory]
+    [InlineData(CanonicalLanguage)]
+    [MemberData(nameof(NonCanonicalLanguages))]
+    public void AccelerationReady_NamesTheBackendWithoutPredictingCpuUse(string language)
+    {
+        var catalog = Load(language);
+        var cuda = catalog["Dictation.AccelCudaReady"];
+        var vulkan = catalog["Dictation.AccelVulkanReady"];
+        Assert.Contains("CUDA", cuda, StringComparison.Ordinal);
+        Assert.Contains("Vulkan", vulkan, StringComparison.Ordinal);
+        foreach (var text in new[] { cuda, vulkan })
+        {
+            Assert.DoesNotContain("CPU", text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("ЦП", text, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     [Fact]
     public void GermanDashboardAndProfiles_UseUmlautsAndThePluginDisplayName()
     {

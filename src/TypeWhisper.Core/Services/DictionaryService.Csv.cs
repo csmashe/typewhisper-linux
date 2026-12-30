@@ -8,18 +8,21 @@ namespace TypeWhisper.Core.Services;
 // logic in DictionaryService.cs because it is a self-contained serialization concern.
 public sealed partial class DictionaryService
 {
+    private const string CsvHeader =
+        "EntryType,Original,Replacement,CaseSensitive,IsEnabled,IsStarred,Priority,Source,ExpandEscapes,IsRegex,CtcMinSimilarity,ExactText";
+
+    // Every export's header starts with these columns.
+    private const string OldestCsvHeader =
+        "EntryType,Original,Replacement,CaseSensitive,IsEnabled,IsStarred,Priority,Source";
+
     // Rows to read as written: "True" keeps outer spaces, "Empty" also means a replacement that deletes the phrase.
     private const int ExactTextColumn = 11;
-    private const string ExactTextHeader = "ExactText";
     private const string ExactTextEmptyReplacement = "Empty";
 
     public string ExportToCsv()
     {
         var sb = new StringBuilder();
-        sb.AppendLine(
-            "EntryType,Original,Replacement,CaseSensitive,IsEnabled,IsStarred,Priority,Source,ExpandEscapes,IsRegex,CtcMinSimilarity,"
-                + ExactTextHeader
-        );
+        sb.AppendLine(CsvHeader);
 
         var entries = _store.Current
             .OrderBy(e => e.EntryType)
@@ -61,58 +64,105 @@ public sealed partial class DictionaryService
         return sb.ToString();
     }
 
-    public int ImportFromCsv(string csv)
+    public int ImportFromCsv(string csv) => ImportCsv(csv).Imported;
+
+    public DictionaryCsvImportResult ImportCsv(string csv)
     {
-        if (string.IsNullOrWhiteSpace(csv))
-        {
-            return 0;
-        }
+        var skipped = new Dictionary<DictionaryCsvSkip, int>();
+        // Exported entries can hold control characters; without an export's header they mean binary data.
+        if (string.IsNullOrWhiteSpace(csv)
+            || !csv.TrimStart('\uFEFF').StartsWith(OldestCsvHeader, StringComparison.OrdinalIgnoreCase)
+            && csv.Any(ch => char.IsControl(ch) && ch is not ('\t' or '\r' or '\n')))
+            return new DictionaryCsvImportResult(0, skipped, DictionaryCsvError.NotDictionary);
 
-        var rows = ParseCsv(csv);
+        // Validate quoting throughout the file before applying even the first correction.
+        var rows = ParseCsv(csv.TrimStart('\uFEFF'));
+        if (rows is null)
+            return new DictionaryCsvImportResult(0, skipped, DictionaryCsvError.InvalidQuotes);
         if (rows.Count == 0)
+            return new DictionaryCsvImportResult(0, skipped, DictionaryCsvError.NotDictionary);
+
+        var columns = CsvHeader.Split(',');
+        var hasHeader = rows[0][0].Trim().Equals("EntryType", StringComparison.OrdinalIgnoreCase);
+        if (hasHeader)
         {
-            return 0;
+            // Older exports may omit trailing columns. Never guess the meaning of
+            // a reordered field, which could reverse a correction.
+            var header = rows[0];
+            if (header.Count > columns.Length)
+                return new DictionaryCsvImportResult(0, skipped, DictionaryCsvError.NotDictionary);
+
+            for (var i = 1; i < Math.Max(2, header.Count); i++)
+            {
+                var name = header.ElementAtOrDefault(i)?.Trim();
+                if (string.Equals(name, columns[i], StringComparison.OrdinalIgnoreCase)
+                    || i == 4 && string.Equals(name, "Enabled", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                return new DictionaryCsvImportResult(0, skipped, DictionaryCsvError.InvalidHeader, i + 1, columns[i]);
+            }
+        }
+        else if (EntryTypeOf(rows[0][0]) is null)
+        {
+            return new DictionaryCsvImportResult(0, skipped, DictionaryCsvError.NotDictionary);
         }
 
+        var maxColumns = hasHeader ? rows[0].Count : columns.Length;
         var imported = 0;
 
         Commit(newCache =>
         {
             imported = 0;
-            var startIndex = LooksLikeHeader(rows[0]) ? 1 : 0;
-            var hasExactText = startIndex == 1
-                               && rows[0].Count > ExactTextColumn
-                               && rows[0][ExactTextColumn].Equals(ExactTextHeader, StringComparison.OrdinalIgnoreCase);
+            skipped.Clear();
+            var startIndex = hasHeader ? 1 : 0;
+            var hasExactText = hasHeader && rows[0].Count > ExactTextColumn;
             var incoming = new List<DictionaryEntry>();
             var incomingIndexes = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
 
             for (var i = startIndex; i < rows.Count; i++)
             {
                 var row = rows[i];
-                if (row.Count < 2)
+                if (row.Count < 2 || row.Count > maxColumns)
                 {
+                    Skip(DictionaryCsvSkip.Columns);
                     continue;
                 }
 
-                if (
-                    !Enum.TryParse<DictionaryEntryType>(row[0], true, out var entryType)
-                )
+                if (EntryTypeOf(row[0]) is not { } entryType)
                 {
+                    Skip(DictionaryCsvSkip.EntryType);
                     continue;
                 }
 
-                var exactText = hasExactText && row.Count > ExactTextColumn ? row[ExactTextColumn] : string.Empty;
+                if (ReadBool(row, 3) is not { } caseSensitive
+                    || ReadBool(row, 4, defaultValue: true) is not { } enabled
+                    || ReadBool(row, 5) is not { } starred
+                    || ReadBool(row, 8) is not { } expandEscapes
+                    || ReadBool(row, 9) is not { } regex)
+                {
+                    Skip(DictionaryCsvSkip.Boolean);
+                    continue;
+                }
+
+                if (ReadPriority(row) is not { } priority || ReadSource(row) is not { } source)
+                {
+                    Skip(DictionaryCsvSkip.Metadata);
+                    continue;
+                }
+
+                var exactText = hasExactText && row.Count > ExactTextColumn ? row[ExactTextColumn].Trim() : string.Empty;
                 // Every exported row has a value here and is an entry of its own. Among other rows for the
                 // same text, the first term and the last correction win.
-                var isExportedRow = !string.IsNullOrWhiteSpace(exactText);
+                var isExportedRow = exactText.Length > 0;
                 var emptyReplacement = exactText.Equals(ExactTextEmptyReplacement, StringComparison.OrdinalIgnoreCase);
                 var isExact = emptyReplacement || exactText.Equals(bool.TrueString, StringComparison.OrdinalIgnoreCase);
 
-                var isRegex = entryType == DictionaryEntryType.Correction && ReadBool(row, 9);
+                var isRegex = entryType == DictionaryEntryType.Correction && regex;
                 // Leading and trailing whitespace is significant in a pattern.
                 var original = isRegex || isExact ? row[1] : row[1].Trim();
                 if (string.IsNullOrWhiteSpace(original))
                 {
+                    Skip(DictionaryCsvSkip.Original);
                     continue;
                 }
 
@@ -129,6 +179,7 @@ public sealed partial class DictionaryService
                     }
                     else if (replacement is null)
                     {
+                        Skip(DictionaryCsvSkip.Replacement);
                         continue;
                     }
                 }
@@ -139,12 +190,12 @@ public sealed partial class DictionaryService
                     EntryType = entryType,
                     Original = original,
                     Replacement = replacement,
-                    CaseSensitive = ReadBool(row, 3),
-                    IsEnabled = row.Count <= 4 || ReadBool(row, 4),
-                    IsStarred = ReadBool(row, 5),
-                    Priority = ReadInt(row, 6),
-                    Source = ReadSource(row, 7),
-                    ExpandEscapes = entryType == DictionaryEntryType.Correction && ReadBool(row, 8),
+                    CaseSensitive = caseSensitive,
+                    IsEnabled = enabled,
+                    IsStarred = starred,
+                    Priority = priority,
+                    Source = source,
+                    ExpandEscapes = entryType == DictionaryEntryType.Correction && expandEscapes,
                     IsRegex = isRegex,
                     CtcMinSimilarity = DictionaryEntry.SanitizeCtcSimilarity(ReadFloat(row, 10)),
                 };
@@ -167,6 +218,7 @@ public sealed partial class DictionaryService
                             incoming[duplicate] = entry;
                         }
 
+                        Skip(DictionaryCsvSkip.Duplicate);
                         continue;
                     }
                 }
@@ -176,10 +228,18 @@ public sealed partial class DictionaryService
             }
 
             imported = Merge(newCache, incoming);
+            // The rest are already in the dictionary.
+            Skip(DictionaryCsvSkip.Duplicate, incoming.Count - imported);
             return imported > 0;
         });
 
-        return imported;
+        return new DictionaryCsvImportResult(imported, skipped);
+
+        void Skip(DictionaryCsvSkip reason, int count = 1)
+        {
+            if (count > 0)
+                skipped[reason] = skipped.GetValueOrDefault(reason) + count;
+        }
     }
 
     // Gives each incoming entry at most one existing entry, unchanged ones first, and adds the rest.
@@ -291,15 +351,21 @@ public sealed partial class DictionaryService
         return (!isTrimmed).ToString();
     }
 
-    private static bool LooksLikeHeader(List<string> row)
+    private static DictionaryEntryType? EntryTypeOf(string text) => text.Trim().ToLowerInvariant() switch
     {
-        return row.Count > 0 && string.Equals(row[0], "EntryType", StringComparison.OrdinalIgnoreCase);
-    }
+        "term" => DictionaryEntryType.Term,
+        "correction" => DictionaryEntryType.Correction,
+        _ => null,
+    };
 
-    private static bool ReadBool(List<string> row, int index)
-    {
-        return row.Count > index && bool.TryParse(row[index], out var value) && value;
-    }
+    private static bool? ReadBool(List<string> row, int index, bool defaultValue = false) =>
+        row.ElementAtOrDefault(index)?.Trim().ToLowerInvariant() switch
+        {
+            null or "" => defaultValue,
+            "true" or "yes" or "1" => true,
+            "false" or "no" or "0" => false,
+            _ => null,
+        };
 
     private static float? ReadFloat(List<string> row, int index) =>
         row.Count > index
@@ -312,70 +378,69 @@ public sealed partial class DictionaryService
             ? value
             : null;
 
-    private static int ReadInt(List<string> row, int index)
+    private static int? ReadPriority(List<string> row)
     {
-        return row.Count > index && int.TryParse(row[index], out var value)
-            ? Math.Clamp(value, 0, 999)
-            : 0;
+        var text = row.ElementAtOrDefault(6);
+        if (string.IsNullOrWhiteSpace(text))
+            return 0;
+        return int.TryParse(text, out var value) ? Math.Clamp(value, 0, 999) : null;
     }
 
-    private static DictionaryEntrySource ReadSource(List<string> row, int index)
+    private static DictionaryEntrySource? ReadSource(List<string> row)
     {
-        return row.Count > index
-               && Enum.TryParse<DictionaryEntrySource>(row[index], true, out var source)
-            ? source
-            : DictionaryEntrySource.Import;
+        var text = row.ElementAtOrDefault(7)?.Trim();
+        if (string.IsNullOrEmpty(text))
+            return DictionaryEntrySource.Import;
+        return Enum.TryParse<DictionaryEntrySource>(text, true, out var source)
+            && text.Equals(source.ToString(), StringComparison.OrdinalIgnoreCase) && Enum.IsDefined(source)
+                ? source : null;
     }
 
-    private static List<List<string>> ParseCsv(string csv)
+    private static List<List<string>>? ParseCsv(string csv)
     {
         var rows = new List<List<string>>();
         var row = new List<string>();
         var field = new StringBuilder();
         var inQuotes = false;
+        var afterQuote = false;
 
         for (var i = 0; i < csv.Length; i++)
         {
             var ch = csv[i];
             if (inQuotes)
             {
-                switch (ch)
+                if (ch != '"')
+                    field.Append(ch);
+                else if (i + 1 < csv.Length && csv[i + 1] == '"')
                 {
-                    case '"' when i + 1 < csv.Length && csv[i + 1] == '"':
-                        field.Append('"');
-                        i++;
-                        break;
-                    case '"':
-                        inQuotes = false;
-                        break;
-                    default:
-                        field.Append(ch);
-                        break;
+                    field.Append('"');
+                    i++;
                 }
-
+                else
+                {
+                    inQuotes = false;
+                    afterQuote = true;
+                }
                 continue;
             }
 
+            if (afterQuote && ch is not (',' or '\r' or '\n'))
+                return null;
             switch (ch)
             {
                 case '"':
+                    if (field.Length != 0)
+                        return null;
                     inQuotes = true;
                     break;
                 case ',':
-                    row.Add(field.ToString());
-                    field.Clear();
+                    FinishField();
                     break;
                 case '\r':
-                    break;
                 case '\n':
-                    row.Add(field.ToString());
-                    field.Clear();
-                    if (row.Any(value => value.Length > 0))
-                    {
-                        rows.Add(row);
-                    }
-
-                    row = [];
+                    FinishRow();
+                    if (ch == '\r' && i + 1 < csv.Length && csv[i + 1] == '\n')
+                        i++;
                     break;
                 default:
                     field.Append(ch);
@@ -383,12 +448,24 @@ public sealed partial class DictionaryService
             }
         }
 
-        row.Add(field.ToString());
-        if (row.Any(value => value.Length > 0))
+        if (inQuotes)
+            return null;
+        FinishRow();
+        return rows;
+
+        void FinishField()
         {
-            rows.Add(row);
+            row.Add(field.ToString());
+            field.Clear();
+            afterQuote = false;
         }
 
-        return rows;
+        void FinishRow()
+        {
+            FinishField();
+            if (row.Count > 1 || !string.IsNullOrWhiteSpace(row[0]))
+                rows.Add(row);
+            row = [];
+        }
     }
 }

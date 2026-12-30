@@ -19,6 +19,13 @@ internal static partial class SocketPathResolver
     private const string ControlSocketFileName = "control.sock";
     private const string ApiSocketFileName = "api.sock";
 
+    /// <summary>
+    ///     The profile that still has to move to the data folder, if any. An older instance that runs
+    ///     without <c>XDG_RUNTIME_DIR</c> has its sockets there, and creating the fallback directory in
+    ///     the data folder would prevent the move.
+    /// </summary>
+    internal static string? UnmovedProfileFolder { get; set; }
+
     internal static string DefaultFallbackDirectory =>
         Path.Join(TypeWhisperEnvironment.BasePath, "Runtime");
 
@@ -93,6 +100,11 @@ internal static partial class SocketPathResolver
                     $"[SocketPathResolver] XDG path {dir} unusable: {ex.Message}. Falling back to {fallbackDirectory}."
                 );
             }
+        }
+
+        if (UnmovedProfileFolder is { } unmovedProfile)
+        {
+            return Path.Join(unmovedProfile, "Runtime");
         }
 
         PreparePrivateDirectory(fallbackDirectory, uid);
@@ -181,6 +193,12 @@ internal static partial class SocketPathResolver
             Trace.WriteLine($"[SocketPathResolver] Could not validate {path}: {ex.Message}");
             return false;
         }
+    }
+
+    /// <summary>Whether <paramref name="path" /> itself, not a link's target, belongs to this user.</summary>
+    internal static bool IsOwnedByCurrentUser(string path)
+    {
+        return TryGetOwnerUid(path, out var ownerUid) && ownerUid == (int)geteuid();
     }
 
     private static bool TryGetOwnerUid(string path, out int ownerUid)

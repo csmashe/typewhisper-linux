@@ -70,6 +70,7 @@ public sealed partial class DictationOrchestrator
         List<Action>? usageOnDelivery = null
     )
     {
+        string? reportedFailure = null;
         var pipelineContext = new PostProcessingContext
         {
             SourceLanguage = postProcessingLanguage,
@@ -77,6 +78,7 @@ public sealed partial class DictationOrchestrator
             ActiveAppProcessName = context.AppProcess,
             ProfileName = context.Profile?.Name,
             AudioDurationSeconds = duration,
+            ReportFailure = message => reportedFailure = message,
         };
 
         var promptAction = ResolvePromptAction(context);
@@ -94,6 +96,9 @@ public sealed partial class DictationOrchestrator
             context.Profile?.TranslationTarget ?? _settings.Current.TranslationTargetLanguage;
         // With usageOnDelivery the counts wait there until the text can no longer be cancelled.
         var recordUsageNow = recordUsage && usageOnDelivery is null;
+        Func<string, string> applyCorrections = _settings.Current.TargetAppCorrectionLearningEnabled
+            ? text => _dictionary.ApplyCorrections(text, context.CorrectionTrace = new DictionaryCorrectionTrace())
+            : _dictionary.ApplyCorrections;
         var cleanupLevel = ResolveCleanupLevel(context, promptAction);
         var referenceContext = BuildReferenceContext(context);
 
@@ -109,9 +114,9 @@ public sealed partial class DictationOrchestrator
         {
             DictionaryCorrector = SelectFinalDictionaryCorrector(
                 usedPreviewFallback,
-                recordUsageNow ? _dictionary.ApplyCorrections : text =>
+                recordUsageNow ? applyCorrections : text =>
                 {
-                    usageOnDelivery?.Add(() => _dictionary.ApplyCorrections(text));
+                    usageOnDelivery?.Add(() => applyCorrections(text));
                     return _dictionary.PreviewCorrections(text);
                 }
             ),
@@ -149,6 +154,7 @@ public sealed partial class DictationOrchestrator
             EnglishOutputVariant = _settings.Current.EnglishOutputVariant,
             GermanOutputVariant = _settings.Current.GermanOutputVariant,
             PluginPostProcessors = pluginProcessors,
+            TakeReportedFailure = () => Interlocked.Exchange(ref reportedFailure, null),
             StepCompleted = (name, elapsed, _) => { stepTimings?.Add((name, elapsed)); },
             StatusCallback = status =>
             {
@@ -175,8 +181,18 @@ public sealed partial class DictationOrchestrator
             _spokenFormattingResolver, engineProviderId, engineModelId, languageHints, postProcessingLanguage,
             translate && engineSupportsTranslation, _settings.Current.SpokenFormattingStrategy);
 
+        // The text API also works without an engine, so it can have a requested
+        // language but no engine-specific formatting profile.
+        var automaticLanguage = string.IsNullOrWhiteSpace(engineProviderId)
+            ? SpokenFormattingLanguageNormalizer.Normalize(postProcessingLanguage)
+            : spokenStrategy.LanguageCode;
+
         return new PipelineOptions
         {
+            AutomaticSpokenFormatter = spokenStrategy.Strategy == SpokenFormattingStrategy.Automatic
+                && automaticLanguage is not null and not "en"
+                    ? (text, category) => _spokenFormatting.NormalizeAutomatic(text, automaticLanguage, category)
+                    : null,
             NormalizeSpokenLineBreaks = spokenStrategy.Strategy != SpokenFormattingStrategy.NativeOnly,
             NormalizeSpokenPunctuation = spokenStrategy.Strategy != SpokenFormattingStrategy.NativeOnly,
             SpokenFormatter = CreateSpokenFormatter(_spokenFormatting, spokenStrategy),
@@ -204,12 +220,24 @@ public sealed partial class DictationOrchestrator
             "translate", StringComparison.OrdinalIgnoreCase) ? "translate" : "transcribe";
 
     private static TranscriptionRecord WithRetryTimings(
-        TranscriptionRecord record, RecordingContext context, double? transcriptionSeconds)
+        TranscriptionRecord record, RecordingContext context, double? transcriptionSeconds, bool keepsFinalText = false)
     {
+        var calls = PersistedLlmCalls(context);
+        if (keepsFinalText)
+        {
+            // Keep the existing output's provider and timing. Inspect retains its original
+            // calls and appends only the calls this failed retry was allowed to store.
+            return record with
+            {
+                TranscriptionSeconds = transcriptionSeconds,
+                LlmCalls = calls.Count == 0 ? record.LlmCalls : [.. record.LlmCalls, .. calls],
+            };
+        }
+
         var llm = LlmUsageSummary.From(context.Capture?.Calls ?? []);
         return record with
         {
-            LlmCalls = PersistedLlmCalls(context),
+            LlmCalls = calls,
             TranscriptionSeconds = transcriptionSeconds,
             LlmProvider = llm.Provider,
             LlmModel = llm.Model,
@@ -233,6 +261,7 @@ public sealed partial class DictationOrchestrator
                 rawText, rawText, duration, null, wavPath, engine, model) with
             {
                 Status = status,
+                LlmCalls = PersistedLlmCalls(context),
                 FailureMessage = FailureMessageSanitizer.Sanitize(message, rawText, prompt,
                     context.StreamingFinalText, context.RecoveredPartialPreview),
             }, wavPath);
@@ -401,8 +430,10 @@ public sealed partial class DictationOrchestrator
                 var selection = LanguageSelectionResolver.ResolvePrimary(languageHints);
                 var translate = ResolveTranscriptionTask(context) == "translate";
                 var modelId = DictationLiveTarget.ResolveModelId(profile, _settings.Current);
-                if (translate && _models.GetTranslationRejection(modelId) is { } translationRejection)
-                    throw new InvalidOperationException(translationRejection);
+                var rejection = _models.GetDisabledSpeechPlugin(modelId)?.Message
+                    ?? (translate ? _models.GetTranslationRejection(modelId) : null);
+                if (rejection is not null)
+                    throw new InvalidOperationException(rejection);
                 PluginTranscriptionResult result;
                 bool supportsTranslation;
                 await using (var lease = await _models.AcquireTranscriptionAsync(modelId, cancellationToken: ct))
@@ -504,11 +535,8 @@ public sealed partial class DictationOrchestrator
                         : !string.IsNullOrWhiteSpace(record.FinalText) ? record.FinalText
                         : hasNewRawText ? rawText : record.FinalText,
                 };
-                // The transcription time follows the new raw text; the LLM details follow the final text.
                 if (hasNewRawText)
-                    record = keepsFinalText
-                        ? record with { TranscriptionSeconds = transcriptionSeconds }
-                        : WithRetryTimings(record, context, transcriptionSeconds);
+                    record = WithRetryTimings(record, context, transcriptionSeconds, keepsFinalText);
                 if (!_history.TryReplaceRecord(record))
                     throw new InvalidOperationException(Loc.Instance["History.RetryRecordMissing"]);
                 throw new InvalidOperationException(message);

@@ -220,22 +220,49 @@ internal sealed partial class SupertonicOnnxSynthesizer : ISupertonicSynthesizer
         return chunks.Count == 0 ? [text] : chunks;
     }
 
+    [GeneratedRegex(@"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|e\.g|i\.e)\.\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex AbbreviationRegex();
+
+    private static bool IsJapanese(char c) =>
+        c is >= '\u3005' and <= '\u30FF' // Kana, brackets and iteration marks
+            or >= '\u3400' and <= '\u4DBF' or >= '\u4E00' and <= '\u9FFF' // Han
+            or >= '\uFF66' and <= '\uFF9F'; // Half-width Katakana
+
+    private static bool IsHangul(char c) =>
+        c is >= '\u1100' and <= '\u11FF' or >= '\u3130' and <= '\u318F' or >= '\uAC00' and <= '\uD7AF';
+
     private static int FindSplitIndex(string text, int maxLength)
     {
-        var searchLength = Math.Min(maxLength, text.Length);
-        for (var i = searchLength - 1; i >= 0; i--)
+        // This is called only when text exceeds the limit, so text[split] is available.
+        var comma = 0;
+        var word = 0;
+        for (var split = maxLength; split > 0; split--)
         {
-            if (text[i] is '.' or '!' or '?' or ';')
-                return i + 1;
+            var previous = text[split - 1];
+            // ASCII punctuation inside a decimal, address or URL is not a pause.
+            var followedBySpace = char.IsWhiteSpace(text[split]);
+            switch (previous)
+            {
+                case '。' or '！' or '？':
+                    return split;
+                case '、' when comma == 0:
+                    comma = split;
+                    break;
+                case '.' when followedBySpace && AbbreviationRegex().IsMatch(text.AsSpan(0, split)):
+                    continue;
+                case '.' or '!' or '?' or ';' when followedBySpace:
+                // Japanese and Korean may write no space after these. Hangul before one can be a URL path.
+                case '!' or '?' when IsHangul(text[split]) || IsJapanese(text[split]) || (split > 1 && IsJapanese(text[split - 2])):
+                    return split;
+            }
+
+            if (word == 0 && followedBySpace && !char.IsWhiteSpace(previous))
+                word = split;
         }
 
-        for (var i = searchLength - 1; i >= 0; i--)
-        {
-            if (char.IsWhiteSpace(text[i]))
-                return i + 1;
-        }
-
-        return searchLength;
+        if (comma != 0)
+            return comma;
+        return word != 0 ? word : maxLength;
     }
 
     private sealed record SupertonicConfig(
