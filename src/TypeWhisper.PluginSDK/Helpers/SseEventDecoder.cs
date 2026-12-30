@@ -44,9 +44,14 @@ public sealed class IncompleteSseStreamException : InvalidOperationException
 /// <summary>WHATWG-compatible SSE framing plus provider-policy validation.</summary>
 public static class SseEventDecoder
 {
-    public static async IAsyncEnumerable<SseEvent> DecodeAsync(
+    public static IAsyncEnumerable<SseEvent> DecodeAsync(
         TextReader reader,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) => DecodeAsync(reader, null, cancellationToken);
+
+    private static async IAsyncEnumerable<SseEvent> DecodeAsync(
+        TextReader reader,
+        SseSilenceTimer? silence,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var data = new StringBuilder();
         var eventType = "";
@@ -59,7 +64,24 @@ public static class SseEventDecoder
             string? line;
             try
             {
-                line = await reader.ReadLineAsync(cancellationToken);
+                line = silence is null
+                    ? await reader.ReadLineAsync(cancellationToken)
+                    : await silence.ReadLineAsync(reader);
+            }
+            catch (Exception ex) when (silence is { Expired: true }
+                && ex is OperationCanceledException or IOException or HttpRequestException or SocketException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!silence.AnswerComplete)
+                {
+                    // Not transient: another request could stay silent as long and be billed again.
+                    throw new PluginRequestException(
+                        OpenAiApiHelper.BodyTimeoutMessage, PluginRequestFailureKind.Timeout,
+                        isTransient: false, innerException: ex);
+                }
+
+                // Only the connection stayed open: treat it as the end of the stream.
+                line = null;
             }
             catch (Exception ex) when (ex is IOException or HttpRequestException or SocketException)
             {
@@ -69,6 +91,10 @@ public static class SseEventDecoder
             {
                 throw OpenAiApiHelper.MapBodyReadFailure(ex, cancellationToken);
             }
+
+            // The read may have succeeded while the caller cancelled.
+            if (silence is not null)
+                cancellationToken.ThrowIfCancellationRequested();
 
             if (line is null)
             {
@@ -120,23 +146,48 @@ public static class SseEventDecoder
         }
     }
 
-    public static async IAsyncEnumerable<TDelta> ReadValidatedAsync<TDelta>(
+    /// <summary>Reads a provider's stream, failing with a timeout once the service goes silent.</summary>
+    public static IAsyncEnumerable<TDelta> ReadValidatedAsync<TDelta>(
         TextReader reader,
         ISseEventPolicy<TDelta> policy,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ReadValidatedAsync(reader, policy, true, null, cancellationToken);
+
+    // limitSilence is false when the caller limits the whole request itself. sawText tells whether
+    // visible text arrived; without it, any delta counts.
+    internal static async IAsyncEnumerable<TDelta> ReadValidatedAsync<TDelta>(
+        TextReader reader,
+        ISseEventPolicy<TDelta> policy,
+        bool limitSilence,
+        Func<bool>? sawText,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var acceptedTerminal = false;
+        var sawDelta = false;
+        var limits = SseSilenceLimits.Current;
+        using var silence = limitSilence
+            ? new SseSilenceTimer(limits.Clock, limits.BeforeFirstText, cancellationToken)
+            : null;
 
-        await foreach (var sseEvent in DecodeAsync(reader, cancellationToken))
+        await foreach (var sseEvent in DecodeAsync(reader, silence, cancellationToken))
         {
+            // A policy may reject a keep-alive's payload.
+            if (silence is not null && sseEvent.EventType == "ping")
+                continue;
+
             var decision = policy.Evaluate(sseEvent);
             if (decision.Error is not null)
                 throw decision.Error;
 
             acceptedTerminal |= decision.AcceptTerminal;
+            sawDelta |= decision.HasDelta;
 
             if (decision.HasDelta)
                 yield return decision.Delta!;
+
+            silence?.AnswerComplete = acceptedTerminal;
+            silence?.Restart(acceptedTerminal ? limits.AfterFinalEvent
+                : sawText?.Invoke() ?? sawDelta ? limits.BetweenEvents : limits.BeforeFirstText);
 
             if (!decision.EndStream)
                 continue;

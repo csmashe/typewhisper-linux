@@ -1,10 +1,15 @@
 using Microsoft.Extensions.DependencyInjection;
 using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Text;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
+using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.PluginSDK;
 using Xunit;
@@ -419,6 +424,75 @@ public sealed class DictationRecoveryTests
         Assert.Equal("processing failed: [redacted]", failed.FailureMessage);
         Assert.DoesNotContain("hello?", fixture.Provider.GetRequiredService<IErrorLogService>().ExportDiagnostics());
         Assert.All(overlays, state => Assert.DoesNotContain("hello?", state.FeedbackText ?? ""));
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task SilentAiService_KeepsRawTextAndRecordingWithoutAnotherRequest(bool afterText) => BoundedTest.RunAsync(async () =>
+    {
+        await using var fixture = new OrchestratorCompositionFixture();
+        fixture.Provider.GetRequiredService<IPromptActionService>().AddAction(new PromptAction
+        {
+            Id = "silent-prompt", Name = "Silent prompt", SystemPrompt = "Rewrite the input.",
+            ProviderOverride = "plugin:integration.scripted-llm:scripted-llm-model",
+        });
+        fixture.Provider.GetRequiredService<IProfileService>().AddProfile(new Profile
+        {
+            Id = "silent-profile", Name = "Silent profile", PromptActionId = "silent-prompt",
+        });
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        // Closes the connection if the client never gives up, so that a regression fails only this test.
+        using var serverStop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        // ReSharper disable AccessToDisposedClosure -- the server and the dictation end before these are disposed.
+        var server = Task.Run(async () =>
+        {
+            using var connection = await listener.AcceptTcpClientAsync(serverStop.Token);
+            var stream = connection.GetStream();
+            var text = afterText ? "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n" : "";
+            var buffer = new byte[4096];
+            _ = await stream.ReadAsync(buffer, serverStop.Token);
+            await stream.WriteAsync(Encoding.UTF8.GetBytes(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" + text), serverStop.Token);
+            // Silent until the client gives up.
+            while (await stream.ReadAsync(buffer, serverStop.Token) > 0) { }
+        }, serverStop.Token);
+        using var client = new HttpClient();
+        fixture.Llm.StreamSource = AskSilentService;
+        fixture.Plugin.EnqueueText("preserved raw text");
+
+        try
+        {
+            await DictateAsync(fixture, "silent-profile");
+        }
+        finally
+        {
+            await fixture.Orchestrator.CancelAsync();
+            await serverStop.CancelAsync();
+            await Task.WhenAny(server);
+        }
+
+        Assert.Equal(1, fixture.Llm.StreamCalls);
+        Assert.Equal(0, fixture.Llm.BatchCalls);
+        var failed = Assert.Single(fixture.History.Records);
+        Assert.Equal(TranscriptionRecordStatus.ProcessingFailed, failed.Status);
+        Assert.Equal("preserved raw text", failed.RawText);
+        Assert.Equal("API response body timed out.", failed.FailureMessage);
+        Assert.True(fixture.Provider.GetRequiredService<SessionAudioFileService>().HasAudio(failed.AudioFileName));
+        Assert.Empty(fixture.InsertionPlatform.ClipboardWrites);
+        Assert.Empty(fixture.InsertionPlatform.Typed);
+        return;
+
+        async IAsyncEnumerable<string> AskSilentService([EnumeratorCancellation] CancellationToken ct)
+        {
+            var limit = TimeSpan.FromMilliseconds(200);
+            SseSilenceLimits.Current = new SseSilenceLimits(limit, limit, limit, TimeProvider.System);
+            await foreach (var delta in OpenAiChatHelper.SendChatCompletionStreamingAsync(
+                               client, $"http://{listener.LocalEndpoint}", "key", "model", "system", "user", ct))
+                yield return delta;
+        }
+        // ReSharper restore AccessToDisposedClosure
     });
 
     private static async Task DictateAsync(OrchestratorCompositionFixture fixture, string? profileId = null)
