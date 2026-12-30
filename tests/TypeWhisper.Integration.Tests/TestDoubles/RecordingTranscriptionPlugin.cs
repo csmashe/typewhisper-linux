@@ -32,6 +32,9 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
     /// <summary>The session a stream opens; null keeps streaming unsupported, so it faults.</summary>
     internal ScriptedStreamingSession? StreamingSession { get; set; }
 
+    /// <summary>A test's own session, opened instead of <see cref="StreamingSession" />.</summary>
+    internal IStreamingSession? CustomStreamingSession { get; set; }
+
     /// <summary>Runs when a stream opens, before it takes the selected model.</summary>
     internal Func<Task>? BeforeStreamTakesModel { get; set; }
 
@@ -156,7 +159,7 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
     )
     {
         ct.ThrowIfCancellationRequested();
-        if (StreamingSession is not { } session)
+        if ((CustomStreamingSession ?? StreamingSession) is not { } session)
         {
             throw new NotSupportedException();
         }

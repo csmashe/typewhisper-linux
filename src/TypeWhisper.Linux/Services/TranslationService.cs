@@ -64,6 +64,9 @@ public sealed class TranslationService : ITranslationService, IDisposable
         _disposed = true;
     }
 
+    public bool NeedsSourceLanguage(string targetLang) =>
+        GetConfiguredTranslationProvider() is null && !TranslationModelInfo.NeedsLlmProvider(targetLang);
+
     public async Task<string> TranslateAsync(
         string text,
         string sourceLang,
@@ -226,6 +229,12 @@ public sealed class TranslationService : ITranslationService, IDisposable
                 var second = await GetOrLoadModelAsync("en", targetLang, ct);
                 return await Task.Run(() => RunInference(second, english), ct);
             }
+        }
+
+        // The pipeline passes "auto" when no source language is known.
+        if (sourceLang == "auto")
+        {
+            throw new InvalidOperationException(Loc.Instance["Translation.SourceLanguageUnknown"]);
         }
 
         throw new NotSupportedException(

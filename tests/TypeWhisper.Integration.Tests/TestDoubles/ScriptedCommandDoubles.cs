@@ -21,7 +21,7 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
 
     public string PluginId => Id;
     public string ProviderName => "Scripted integration LLM";
-    public bool IsAvailable => true;
+    public bool IsAvailable { get; set; } = true;
     public IReadOnlyList<PluginModelInfo> SupportedModels { get; } =
         [new(ModelId, "Scripted LLM model")];
 

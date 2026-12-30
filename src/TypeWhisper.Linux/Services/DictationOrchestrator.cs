@@ -2324,6 +2324,36 @@ public sealed partial class DictationOrchestrator : IDisposable
             || string.IsNullOrWhiteSpace(translationTarget)
         );
 
+    // Whether a second transcription, made only to learn the language, may replace the live text.
+    private static bool SuppliesMissingLanguage(
+        PluginTranscriptionResult? result,
+        double recordedDuration,
+        bool transcribeQuietClips
+    )
+    {
+        if (result is null || string.IsNullOrWhiteSpace(result.DetectedLanguage))
+        {
+            return false;
+        }
+
+        var text = LinuxDictationFinalTextPolicy.SelectRawText(result.Text);
+        return !string.IsNullOrEmpty(text)
+            && (transcribeQuietClips
+                || (!ReportsNoSpeech(result) && !IsSilenceArtifact(result, text, recordedDuration)));
+    }
+
+    private static bool ReportsNoSpeech(PluginTranscriptionResult? result) =>
+        result?.NoSpeechProbability is > 0.8f;
+
+    // Whisper's stock silence artifacts ("Thank you.") slip past ReportsNoSpeech.
+    // Scope this to engines that report a no-speech probability — it's a Whisper-family
+    // signal, and applying it when the engine returns null (as many non-Whisper plugins do)
+    // would discard short real dictations like "you" or "bye" as hallucinations.
+    private static bool IsSilenceArtifact(
+        PluginTranscriptionResult? result, string text, double recordedDuration) =>
+        result?.NoSpeechProbability is { } noSpeech
+        && WhisperHallucinationFilter.IsLikelyHallucination(text, recordedDuration, noSpeech);
+
     /// <summary>
     ///     Resolves the language post-processing should treat the transcript as.
     ///     "en" only when a translate task was requested AND the engine supports
@@ -2570,7 +2600,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                     plugin.SupportsLanguageHints,
                     languageHints.Count
                 );
-                if (
+                var liveTranslationTarget =
+                    context.Profile?.TranslationTarget ?? _settings.Current.TranslationTargetLanguage;
+                var liveResult =
                     CanReuseStreamingText(
                         context.StreamingFinalText,
                         context.StreamingFaulted,
@@ -2581,21 +2613,27 @@ public sealed partial class DictationOrchestrator : IDisposable
                         languageHints,
                         translate,
                         plugin.SupportsLanguageHints,
-                        context.Profile?.TranslationTarget ?? _settings.Current.TranslationTargetLanguage
+                        liveTranslationTarget
                     )
-                )
+                        ? new PluginTranscriptionResult(
+                            context.StreamingFinalText!,
+                            ResolveStreamingResultLanguage(
+                                context.StreamingDetectedLanguage,
+                                streamedSeveralLanguages,
+                                configuredLanguage
+                            ),
+                            DurationSeconds: duration
+                        )
+                        : null;
+                var liveTextLacksLanguage =
+                    liveResult is { DetectedLanguage: null }
+                    && !string.IsNullOrWhiteSpace(liveTranslationTarget)
+                    && _translation.NeedsSourceLanguage(liveTranslationTarget);
+                if (liveResult is not null && !liveTextLacksLanguage)
                 {
                     // Streaming finalized cleanly within its deadlines — skip
                     // the redundant batch call.
-                    result = new PluginTranscriptionResult(
-                        context.StreamingFinalText!,
-                        ResolveStreamingResultLanguage(
-                            context.StreamingDetectedLanguage,
-                            streamedSeveralLanguages,
-                            configuredLanguage
-                        ),
-                        DurationSeconds: duration
-                    );
+                    result = liveResult;
                     if (streamedSeveralLanguages)
                     {
                         // The stream could be any hinted language, so post-processing and
@@ -2606,28 +2644,42 @@ public sealed partial class DictationOrchestrator : IDisposable
                 }
                 else
                 {
-                    // Streaming faulted, timed out, or produced nothing — fall
-                    // back to batch on the captured WAV. The audio tap is
+                    // Streaming faulted, timed out, produced nothing, or lacks the
+                    // language translation needs — fall back to batch on the
+                    // captured WAV. The audio tap is
                     // non-destructive so the WAV is complete regardless of
                     // streaming state.
-                    using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
+                    try
                     {
-                        result = await WaitUnlessCanceledAsync(
-                            ct =>
-                            {
-                                var transcription = plugin.TranscribeAsync(
-                                    wav,
-                                    languageSelection,
-                                    languageHints,
-                                    translate,
-                                    TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
-                                    ct
-                                );
-                                leaseScope.Transcription = transcription;
-                                return transcription;
-                            },
-                            cancelToken
+                        using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
+                        {
+                            result = await WaitUnlessCanceledAsync(
+                                ct =>
+                                {
+                                    var transcription = plugin.TranscribeAsync(
+                                        wav,
+                                        languageSelection,
+                                        languageHints,
+                                        translate,
+                                        TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
+                                        ct
+                                    );
+                                    leaseScope.Transcription = transcription;
+                                    return transcription;
+                                },
+                                cancelToken
+                            );
+                        }
+                    }
+                    catch (Exception ex) when (liveTextLacksLanguage && !cancelToken.IsCancellationRequested)
+                    {
+                        CaptureDiagnostic(ex, "dictation.transcribe", engineProviderId, engineModelId);
+                        _errorLog.AddEntry(
+                            $"Transcription failed via {plugin.ProviderDisplayName} ({engineModelId}): "
+                            + TraceTranscriptionFailure(ex, context, rawText, finalText, failurePrompt),
+                            ErrorCategory.Transcription
                         );
+                        result = null;
                     }
                     // Trim before the preview fallback and gates so they see the remaining text.
                     // Honor the aggressive short-clip setting like the two gates below.
@@ -2639,6 +2691,14 @@ public sealed partial class DictationOrchestrator : IDisposable
                             Trace.WriteLine("[Dictation] Stripped trailing Whisper hallucination segment.");
                         }
                         result = trimmedResult;
+                    }
+
+                    if (liveTextLacksLanguage
+                        && !SuppliesMissingLanguage(
+                            result, recordedDuration, _settings.Current.TranscribeShortQuietClipsAggressively))
+                    {
+                        Trace.WriteLine("[Dictation] The second transcription gave no usable text with a language; keeping the live text.");
+                        result = liveResult;
                     }
                 }
             }
@@ -2738,7 +2798,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             // ReSharper disable once ConvertIfStatementToSwitchStatement
             if (
                 !usedPreviewFallback
-                && result?.NoSpeechProbability is > 0.8f
+                && ReportsNoSpeech(result)
                 && !_settings.Current.TranscribeShortQuietClipsAggressively
             )
             {
@@ -2749,18 +2809,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                 return;
             }
 
-            // Whisper's stock silence artifacts ("Thank you.") slip past the no-speech gate above.
-            // Scope this to engines that report a no-speech probability — it's a Whisper-family
-            // signal, and applying it when the engine returns null (as many non-Whisper plugins do)
-            // would discard short real dictations like "you" or "bye" as hallucinations. Honor the
-            // aggressive short-clip setting too, exactly as the no-speech gate above does.
             if (!usedPreviewFallback
                 && !_settings.Current.TranscribeShortQuietClipsAggressively
-                && result?.NoSpeechProbability is not null
-                && WhisperHallucinationFilter.IsLikelyHallucination(
-                    rawText,
-                    recordedDuration,
-                    result.NoSpeechProbability))
+                && IsSilenceArtifact(result, rawText, recordedDuration))
             {
                 Trace.WriteLine(
                     $"[Dictation] Discarded likely Whisper hallucination ('{rawText}', {recordedDuration:0.00}s)."
