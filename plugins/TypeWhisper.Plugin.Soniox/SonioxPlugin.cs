@@ -2,6 +2,7 @@
 // Plugin types are instantiated by the host via reflection and invoked through plugin interfaces
 // and JSON settings binding; the analyzer cannot see those consumers, so these .Global inspections misfire.
 
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -44,7 +45,11 @@ public sealed class SonioxPlugin
     // recordings do not hammer the API.
     private static readonly TimeSpan s_defaultInitialPollDelay = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan s_defaultMaxPollDelay = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan s_defaultCleanupBudget = TimeSpan.FromSeconds(5);
+    // Below the 5 s the host gives plugins to deactivate at quit.
+    private static readonly TimeSpan s_defaultCleanupBudget = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan s_initialCleanupRetryDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_maxCleanupRetryDelay = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan s_cleanupRetryWindow = TimeSpan.FromMinutes(30);
     // After a failed background refresh, wait before trying again so an offline machine does not
     // retry on every dictation.
     internal static readonly TimeSpan s_catalogRetryDelay = TimeSpan.FromMinutes(10);
@@ -75,6 +80,8 @@ public sealed class SonioxPlugin
     private readonly TimeSpan _regionProbeTimeout;
     private readonly SemaphoreSlim _apiKeyWriteLock = new(1, 1);
     private readonly Lock _cleanupChainLock = new();
+    private readonly CancellationTokenSource _disposeCts = new();
+    private readonly TimeProvider _clock;
     private readonly Lock _settingsLock = new();
     private readonly ModelCatalogAutoRefresh _catalogRefresh;
     private long _settingsVersion;
@@ -123,6 +130,7 @@ public sealed class SonioxPlugin
         _maxPollDelay = pollDelay ?? s_defaultMaxPollDelay;
         _maxPollAttempts = maxPollAttempts;
         _cleanupBudget = resolvedCleanupBudget;
+        _clock = timeProvider ?? TimeProvider.System;
         _catalogRefresh = new ModelCatalogAutoRefresh(backgroundCatalogRefresh, timeProvider);
     }
 
@@ -166,8 +174,8 @@ public sealed class SonioxPlugin
 
     public async Task DeactivateAsync()
     {
-        // Uploaded audio must not outlive the session: finish pending deletions before the host
-        // (and then the HttpClient) go away. CleanupAsync already bounds each deletion. A
+        // Finish the first deletion attempts before the host (and then the HttpClient) go away.
+        // CleanupAsync bounds them, and its background retries are not awaited here. A
         // transcription finishing mid-drain appends to the chain, so loop until it stops growing.
         await StopCatalogRefreshAsync();
 
@@ -306,21 +314,11 @@ public sealed class SonioxPlugin
                 region.BaseUrl, apiKey, ct);
             var completedDetails = await WaitUntilCompletedAsync(transcriptionId, region.BaseUrl, apiKey, ct);
             var transcriptJson = await FetchTranscriptAsync(transcriptionId, region.BaseUrl, apiKey, ct);
-            var result = ParseTranscript(transcriptJson, completedDetails, fallbackLanguage);
-            // Chain rather than replace so an overlapping transcription's cleanup is never lost
-            // and DeactivateAsync can drain every pending deletion.
-            var cleanup = CleanupInBackgroundAsync(transcriptionId, fileId, region.BaseUrl, apiKey);
-            lock (_cleanupChainLock)
-            {
-                LastCleanupTask = Task.WhenAll(LastCleanupTask, cleanup);
-            }
-
-            return result;
+            return ParseTranscript(transcriptJson, completedDetails, fallbackLanguage);
         }
-        catch
+        finally
         {
-            await CleanupAsync(transcriptionId, fileId, region.BaseUrl, apiKey);
-            throw;
+            StartCleanup(transcriptionId, fileId, region.BaseUrl, apiKey);
         }
     }
 
@@ -1053,95 +1051,130 @@ public sealed class SonioxPlugin
         }
     }
 
-    private async Task CleanupInBackgroundAsync(string? transcriptionId, string? fileId, string baseUrl, string apiKey)
+    private void StartCleanup(string? transcriptionId, string? fileId, string baseUrl, string apiKey)
     {
-        await Task.Yield();
-
-        try
-        {
-            await CleanupAsync(transcriptionId, fileId, baseUrl, apiKey);
-        }
-        catch (Exception ex)
-        {
-            _host?.Log(PluginLogLevel.Warning, $"Soniox background cleanup failed: {ex.Message}");
-        }
-    }
-
-    private async Task CleanupAsync(string? transcriptionId, string? fileId, string baseUrl, string apiKey)
-    {
-        using var cleanupCts = new CancellationTokenSource(_cleanupBudget);
-        var cleanupToken = cleanupCts.Token;
-
+        List<RemoteItem> items = [];
         if (transcriptionId is not null)
-        {
-            var transcriptionDeleted = await DeleteBestEffortAsync(
-                $"{baseUrl}/v1/transcriptions/{transcriptionId}",
-                "transcription",
-                apiKey,
-                cleanupToken);
-            if (transcriptionDeleted)
-                return;
-        }
+            items.Add(new RemoteItem("transcription", $"{baseUrl}/v1/transcriptions/{transcriptionId}", apiKey));
+        if (fileId is not null)
+            items.Add(new RemoteItem("file", $"{baseUrl}/v1/files/{fileId}", apiKey));
+        if (items.Count == 0)
+            return;
 
-        if (fileId is not null && !cleanupToken.IsCancellationRequested)
+        // Captured because the retries can outlive the activation.
+        var host = _host;
+        var cleanup = Task.Run(() => CleanupAsync(items, host));
+        // Chain rather than replace so an overlapping transcription's cleanup is never lost
+        // and DeactivateAsync can drain every pending deletion.
+        lock (_cleanupChainLock)
         {
-            await DeleteBestEffortAsync(
-                $"{baseUrl}/v1/files/{fileId}",
-                "file",
-                apiKey,
-                cleanupToken);
+            LastCleanupTask = Task.WhenAll(LastCleanupTask, cleanup);
         }
     }
 
-    private async Task<bool> DeleteBestEffortAsync(
-        string uri,
-        string resourceName,
-        string apiKey,
-        CancellationToken cleanupToken)
+    private async Task CleanupAsync(List<RemoteItem> items, IPluginHostServices? host)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Delete, uri);
-        AddAuthorization(request, apiKey);
+        try
+        {
+            var remaining = await DeleteAsync(items, host, logRetryable: true, _disposeCts.Token);
+            // Not awaited: DeactivateAsync waits for this task without a limit of its own.
+            if (remaining.Count > 0)
+                _ = RetryCleanupAsync(remaining, host).ContinueWith(
+                    static faulted => _ = faulted.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted,
+                    TaskScheduler.Default);
+        }
+        catch (OperationCanceledException)
+        {
+            // Disposed.
+        }
+    }
+
+    private async Task RetryCleanupAsync(List<RemoteItem> remaining, IPluginHostServices? host)
+    {
+        using var windowCts = new CancellationTokenSource(s_cleanupRetryWindow, _clock);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(windowCts.Token, _disposeCts.Token);
+        var delay = s_initialCleanupRetryDelay;
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, cleanupToken);
-            if (response.IsSuccessStatusCode)
-                return true;
+            while (remaining.Count > 0)
+            {
+                await Task.Delay(delay, _clock, linkedCts.Token);
+                remaining = await DeleteAsync(remaining, host, logRetryable: false, linkedCts.Token);
+                delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, s_maxCleanupRetryDelay.Ticks));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            var names = string.Join(" and ", remaining.Select(static item => item.Name));
+            if (_disposeCts.IsCancellationRequested)
+                host?.Log(PluginLogLevel.Info, $"Soniox cleanup stopped with the plugin before deleting {names}.");
+            else
+                host?.Log(
+                    PluginLogLevel.Warning,
+                    $"Soniox cleanup gave up on deleting {names} after {s_cleanupRetryWindow.TotalMinutes:0} minutes.");
+        }
+    }
 
-            var json = await response.Content.ReadAsStringAsync(cleanupToken);
-            _host?.Log(
-                PluginLogLevel.Warning,
-                $"Soniox cleanup could not delete {resourceName}: {(int)response.StatusCode} {ExtractApiError(json)}");
+    /// <summary>Tries to delete every item at once and returns those worth another attempt.</summary>
+    private async Task<List<RemoteItem>> DeleteAsync(
+        List<RemoteItem> items, IPluginHostServices? host, bool logRetryable, CancellationToken ct)
+    {
+        var retry = await Task.WhenAll(items.Select(item => ShouldRetryDeleteAsync(item, host, logRetryable, ct)));
+        return items.Where((_, index) => retry[index]).ToList();
+    }
+
+    // Logs only status codes and error kinds: a response or exception message could echo the key or transcript text.
+    private async Task<bool> ShouldRetryDeleteAsync(
+        RemoteItem item, IPluginHostServices? host, bool logRetryable, CancellationToken ct)
+    {
+        using var budgetCts = new CancellationTokenSource(_cleanupBudget, _clock);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(budgetCts.Token, ct);
+        string reason;
+        var retry = true;
+
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Delete, item.Uri);
+            AddAuthorization(request, item.ApiKey);
+            // The status is enough; a stalled body must not turn it into a retry.
+            using var response = await _httpClient.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token);
+            if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NotFound)
+                return false;
+
+            // 409 means the job is still running.
+            retry = response.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.TooManyRequests
+                || (int)response.StatusCode >= 500;
+            reason = $"HTTP {(int)response.StatusCode}";
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            // Disposal also closes the HttpClient, which can surface as another exception type.
+            throw new OperationCanceledException(ct);
         }
         catch (HttpRequestException ex)
         {
-            _host?.Log(
-                PluginLogLevel.Warning,
-                $"Soniox cleanup could not delete {resourceName} because the HTTP request failed: {ex.Message}");
+            reason = $"network error ({ex.HttpRequestError})";
         }
-        catch (TimeoutException ex)
+        catch (OperationCanceledException)
         {
-            _host?.Log(
-                PluginLogLevel.Warning,
-                $"Soniox cleanup timed out while deleting {resourceName}: {ex.Message}");
-        }
-        catch (OperationCanceledException ex)
-        {
-            var reason = cleanupToken.IsCancellationRequested
-                ? "the cleanup budget expired"
-                : $"the request was canceled: {ex.Message}";
-            _host?.Log(
-                PluginLogLevel.Warning,
-                $"Soniox cleanup could not delete {resourceName} because {reason}.");
+            reason = "the request timed out";
         }
         catch (Exception ex)
         {
-            _host?.Log(
-                PluginLogLevel.Warning,
-                $"Soniox cleanup could not delete {resourceName} because an unexpected error occurred: {ex.Message}");
+            retry = false;
+            reason = ex.GetType().Name;
         }
 
-        return false;
+        if (!retry)
+            host?.Log(PluginLogLevel.Warning, $"Soniox cleanup could not delete {item.Name}: {reason}.");
+        else if (logRetryable)
+            host?.Log(PluginLogLevel.Warning, $"Soniox cleanup could not delete {item.Name} yet, retrying: {reason}.");
+
+        return retry;
     }
 
     internal static PluginTranscriptionResult ParseTranscript(
@@ -1424,11 +1457,15 @@ public sealed class SonioxPlugin
 
     private sealed record SonioxTimedToken(string Text, double Start, double End);
 
+    private sealed record RemoteItem(string Name, string Uri, string ApiKey);
+
     public void Dispose()
     {
         lock (_settingsLock)
             _catalogRefreshActive = false;
         _catalogRefresh.Dispose();
+        // Not disposed: running cleanups still hold this token.
+        _disposeCts.Cancel();
         _httpClient.Dispose();
         _apiKeyWriteLock.Dispose();
     }
