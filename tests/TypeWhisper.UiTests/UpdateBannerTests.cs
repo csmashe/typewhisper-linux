@@ -1,3 +1,4 @@
+using System.Net;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
@@ -10,6 +11,7 @@ using TypeWhisper.Linux;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels;
+using TypeWhisper.Linux.ViewModels.Sections;
 using Xunit;
 
 namespace TypeWhisper.UiTests;
@@ -99,6 +101,72 @@ public sealed class UpdateBannerTests(UiSession ui)
         Assert.True(problems.Count == 0, string.Join("\n", problems));
     }
 
+    [Fact]
+    public Task FailedManualCheckKeepsTheBannerAndDownload() => ui.Session.Dispatch(() =>
+    {
+        Loc.Instance.CurrentLanguage = "en";
+        var server = new ReleaseServer { Latest = Version };
+        var prefs = new LinuxPreferencesService(Path.Join(UiEnvironment.Root, $"failed-check-{Guid.NewGuid():N}.json"));
+        var updateCheck = new UpdateCheckService(prefs, new HttpClient(server));
+        var about = ActivatorUtilities.CreateInstance<AboutSectionViewModel>(ui.Services, updateCheck);
+        var viewModel = ActivatorUtilities.CreateInstance<MainWindowViewModel>(ui.Services, updateCheck, about);
+        viewModel.Navigate<AboutSectionViewModel>();
+        var window = new MainWindow(viewModel) { Width = 1200, Height = 780 };
+        window.Show();
+        try
+        {
+            MainWindowRenderTests.Settle();
+            CheckForUpdates();
+            AssertReleaseOffered(true);
+
+            server.Latest = null;
+            CheckForUpdates();
+            AssertReleaseOffered(true);
+            Assert.Equal(Loc.Instance["About.UpdateCheckFailed"], about.UpdateStatusText);
+
+            Loc.Instance.CurrentLanguage = "de";
+            MainWindowRenderTests.Settle();
+            AssertReleaseOffered(true);
+            Assert.Equal(Loc.Instance["About.UpdateCheckFailed"], about.UpdateStatusText);
+
+            // Finding no newer release still takes the offer away, and a later failure doesn't bring it back.
+            server.Latest = "0.0.1";
+            CheckForUpdates();
+            AssertReleaseOffered(false);
+            server.Latest = null;
+            CheckForUpdates();
+            AssertReleaseOffered(false);
+
+            server.Latest = Version;
+            CheckForUpdates();
+            server.Latest = null;
+            CheckForUpdates();
+            Click(window, Loc.Instance["Update.SkipVersion"]);
+            Assert.Equal(Version, prefs.Current.DismissedUpdateVersion);
+            Assert.False(viewModel.UpdateBannerVisible);
+        }
+        finally
+        {
+            window.Close();
+            Loc.Instance.CurrentLanguage = "en";
+        }
+
+        return true;
+
+        void CheckForUpdates()
+        {
+            var before = server.Requests;
+            Click(window, Loc.Instance["About.CheckForUpdates"]);
+            Assert.Equal(before + 1, server.Requests);
+        }
+
+        void AssertReleaseOffered(bool offered)
+        {
+            Assert.Equal(offered, FindButton(window, Loc.Instance.GetString("Update.Available", Version)) is { IsEffectivelyVisible: true });
+            Assert.Equal(offered, FindButton(window, Loc.Instance["About.Download"]) is { IsEffectivelyVisible: true });
+        }
+    }, CancellationToken.None);
+
     private static List<string> InspectBanner(MainWindowViewModel viewModel, string language, string sizeName, double width, double height)
     {
         var window = new MainWindow(viewModel) { Width = width, Height = height };
@@ -178,5 +246,24 @@ public sealed class UpdateBannerTests(UiSession ui)
         window.MouseDown(point, MouseButton.Left);
         window.MouseUp(point, MouseButton.Left);
         MainWindowRenderTests.Settle();
+    }
+
+    // Answers with one release, or with an error while Latest is null.
+    private sealed class ReleaseServer : HttpMessageHandler
+    {
+        public string? Latest { get; set; }
+        public int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            return Task.FromResult(Latest is null
+                ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                : new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        $$"""[{"tag_name":"v{{Latest}}","html_url":"https://example.com/release","prerelease":false,"draft":false}]"""),
+                });
+        }
     }
 }

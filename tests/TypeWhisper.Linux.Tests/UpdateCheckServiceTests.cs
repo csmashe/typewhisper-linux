@@ -184,6 +184,41 @@ public sealed class UpdateCheckServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ManualCheck_KeepsTheReleaseKnownBeforeARestartWhenItFails()
+    {
+        await CreateService().CheckAsync();
+        _handler.Fail = true;
+
+        var result = await CreateService().CheckAsync();
+
+        Assert.True(result is { Faulted: true, UpdateAvailable: true, LatestVersion: NewVersion });
+        Assert.Equal("https://example.com/release", result.ReleaseUrl);
+    }
+
+    [Fact]
+    public async Task Loop_KeepsAManualChecksFailureOnAWakeWithoutARequest()
+    {
+        _prefs.Update(p => p with { UpdateSnoozedUntilUtc = _now + TimeSpan.FromHours(3) });
+        var sut = CreateService();
+        var published = new List<UpdateCheckResult>();
+        _afterDelay = _ =>
+        {
+            _handler.Fail = true;
+            sut.CheckAsync().GetAwaiter().GetResult();
+            published.Clear();
+            sut.ResultChanged += published.Add;
+        };
+
+        await RunLoopAsync(sut);
+
+        // Later has ended, so the wake refreshes the banner and sends the notice.
+        Assert.Equal(2, _handler.Requests);
+        Assert.True(Assert.Single(published) is { Faulted: true, UpdateAvailable: true, LatestVersion: NewVersion });
+        Assert.Equal(published[0], sut.LastResult);
+        Assert.Equal([NewVersion], _announced);
+    }
+
+    [Fact]
     public async Task Loop_TreatsACheckStampFromTheFutureAsDue()
     {
         _prefs.Update(p => p with { LastUpdateCheckUtc = _now + TimeSpan.FromDays(30) });
