@@ -14,6 +14,7 @@
   "About.BackupTooLarge": "Diese Sicherung entpackt weit mehr Daten, als eine Einstellungssicherung je enthält, und wurde möglicherweise manipuliert. Die Wiederherstellung wurde abgebrochen.",
   "About.BackupUnsafePath": "Diese Sicherung enthält einen unsicheren Pfad und wurde möglicherweise manipuliert: {0}",
   "About.BackupUnsupportedPath": "Diese Sicherung enthält einen nicht unterstützten Pfad und wurde möglicherweise manipuliert: {0}",
+  "About.CheckForNewVersionsDaily": "Täglich nach neuen Versionen suchen",
   "About.CheckForUpdates": "Nach Updates suchen",
   "About.CheckingForUpdates": "Suche nach Updates...",
   "About.CreatingBackup": "Backup der Einstellungen wird erstellt...",

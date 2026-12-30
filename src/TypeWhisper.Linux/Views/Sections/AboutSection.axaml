@@ -50,7 +50,19 @@
                            Foreground="{DynamicResource TwTextSecondaryBrush}"
                            HorizontalAlignment="Center"
                            TextWrapping="Wrap"
-                           Margin="0,6,0,18" />
+                           Margin="0,6,0,0" />
+                <Grid ColumnDefinitions="Auto,Auto"
+                      ColumnSpacing="12"
+                      HorizontalAlignment="Center"
+                      Margin="0,0,0,12">
+                    <TextBlock Text="{loc:Str About.CheckForNewVersionsDaily}"
+                               FontSize="13"
+                               VerticalAlignment="Center" />
+                    <ToggleSwitch Grid.Column="1"
+                                  AutomationProperties.Name="{loc:Str About.CheckForNewVersionsDaily}"
+                                  IsChecked="{Binding DailyUpdateChecks}"
+                                  VerticalAlignment="Center" />
+                </Grid>
                 <TextBlock Text="{loc:Str About.EnginesNote}"
                            FontSize="13"
                            Foreground="{DynamicResource TwTextBodyBrush}"
