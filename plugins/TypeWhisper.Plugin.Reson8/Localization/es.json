@@ -20,6 +20,7 @@
   "Settings.InvalidAuthHeader": "Introduce un nombre de encabezado HTTP válido como encabezado de autenticación personalizado.",
   "Settings.ServerUnreachable": "No se pudo conectar con el servidor de Reson8. Comprueba la conexión y la URL base.",
   "Settings.ServerRedirected": "El servidor de Reson8 redirigió la solicitud. Introduce la dirección final como URL base.",
+  "Settings.RequestAddressTooLong": "El servidor de Reson8 rechazó la solicitud porque su dirección es demasiado larga. Usa menos términos del diccionario o términos más cortos, o una URL base personalizada más corta.",
   "Settings.CustomModelsRefreshFailed": "Clave de API válida, pero no se pudieron actualizar las listas de modelos ({0}). Se conservan los modelos cargados anteriormente.",
   "Settings.RefreshReasonStatus": "HTTP {0}",
   "Settings.RefreshReasonUnreachable": "servidor inaccesible",
