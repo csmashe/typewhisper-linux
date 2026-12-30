@@ -5,7 +5,7 @@ The full license texts are in `Licenses/`.
 ## Bundled
 
 - GigaAM v3 feature extractor (`gigaam_v3_preprocessor.onnx`): from onnx-asr 0.12.0 by Ilya Stupakov, MIT, `onnx_asr/preprocessors/data/gigaam_v3.onnx`, SHA-256 `919c3bc8a434b6e733e5fe5dcd247974d0a7b1f2bc5b6995b6ad55f7225e014d`. https://github.com/istupakov/onnx-asr. License: `Licenses/onnx-asr-LICENSE.txt`.
-- ONNX Runtime 1.24.1 (NuGet `Microsoft.ML.OnnxRuntime`): Microsoft Corporation, MIT. https://github.com/microsoft/onnxruntime.
+- ONNX Runtime 1.24.1 (NuGet `Microsoft.ML.OnnxRuntime`): Microsoft Corporation, MIT. https://github.com/microsoft/onnxruntime. License: `Licenses/ONNXRuntime-LICENSE.txt`.
 
 ## Downloaded on first use
 

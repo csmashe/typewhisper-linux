@@ -70,6 +70,42 @@
                 <Setter Property="Grid.Column" Value="1" />
             </Style>
         </ContainerQuery>
+        <Style Selector="Grid.add-fields > TextBox.replacement">
+            <Setter Property="Grid.Column" Value="2" />
+        </Style>
+        <Style Selector="Grid.add-actions">
+            <Setter Property="ColumnSpacing" Value="10" />
+        </Style>
+        <Style Selector="Grid.add-actions > Button">
+            <Setter Property="Padding" Value="14,7" />
+        </Style>
+        <ContainerQuery Name="DictionaryAdd" Query="max-width:480">
+            <Style Selector="Grid.add-actions">
+                <Setter Property="ColumnSpacing" Value="5" />
+            </Style>
+            <Style Selector="Grid.add-actions > Button">
+                <Setter Property="Padding" Value="9,7" />
+            </Style>
+        </ContainerQuery>
+        <ContainerQuery Name="DictionaryAdd" Query="max-width:620">
+            <Style Selector="Grid.add-fields">
+                <Setter Property="RowSpacing" Value="8" />
+            </Style>
+            <Style Selector="Grid.add-fields > TextBox.original">
+                <Setter Property="Grid.ColumnSpan" Value="4" />
+            </Style>
+            <Style Selector="Grid.add-fields > TextBlock">
+                <Setter Property="IsVisible" Value="False" />
+            </Style>
+            <Style Selector="Grid.add-fields > TextBox.replacement">
+                <Setter Property="Grid.Row" Value="1" />
+                <Setter Property="Grid.Column" Value="0" />
+                <Setter Property="Grid.ColumnSpan" Value="3" />
+            </Style>
+            <Style Selector="Grid.add-fields > NumericUpDown">
+                <Setter Property="Grid.Row" Value="1" />
+            </Style>
+        </ContainerQuery>
         <Style Selector="Border.pack-card">
             <Setter Property="Background" Value="{DynamicResource TwSurfaceBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource TwBorderSubtleBrush}" />
@@ -584,11 +620,12 @@
 
             <Border Classes="panel"
                     Padding="14,12"
+                    Container.Name="DictionaryAdd" Container.Sizing="Width"
                     IsVisible="{Binding ShowAddBar}">
                 <StackPanel Spacing="6">
-                    <Grid ColumnDefinitions="*,Auto,*,92"
+                    <Grid Classes="add-fields" ColumnDefinitions="*,Auto,*,132" RowDefinitions="Auto,Auto"
                           ColumnSpacing="10">
-                        <TextBox Grid.Column="0"
+                        <TextBox Classes="original"
                                  AutomationProperties.Name="{loc:Str History.Original}"
                                  Text="{Binding NewOriginal}"
                                  PlaceholderText="{loc:Str Dictionary.OriginalPlaceholder}" />
@@ -596,7 +633,7 @@
                                    Text="→"
                                    VerticalAlignment="Center"
                                    Foreground="{DynamicResource TwTextSecondaryBrush}" />
-                        <TextBox Grid.Column="2"
+                        <TextBox Classes="replacement"
                                  AutomationProperties.Name="{loc:Str Dictionary.ReplacementPlaceholder}"
                                  Text="{Binding NewReplacement}"
                                  PlaceholderText="{loc:Str Dictionary.ReplacementPlaceholder}" />
@@ -607,8 +644,7 @@
                                        Value="{Binding NewPriority}"
                                        PlaceholderText="{loc:Str Dictionary.PriorityPlaceholder}" />
                     </Grid>
-                    <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto"
-                          ColumnSpacing="10">
+                    <Grid Classes="add-actions" ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto">
                         <ToggleButton Grid.Column="0"
                                       IsChecked="{Binding IsNewTypeCorrection}"
                                       Content="{loc:Str Dictionary.TypeCorrection}"
@@ -632,8 +668,7 @@
                                   VerticalAlignment="Center" />
                         <Button Grid.Column="5"
                                 Content="{loc:Str Dictionary.Add}"
-                                Command="{Binding AddEntryCommand}"
-                                Padding="14,7" />
+                                Command="{Binding AddEntryCommand}" />
                     </Grid>
                     <TextBlock Text="{loc:Str Dictionary.ReplacementEscapesHint}"
                                IsVisible="{Binding IsNewTypeCorrection}"

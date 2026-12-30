@@ -5,11 +5,8 @@ namespace TypeWhisper.Cli.Services;
 
 /// <summary>
 ///     Holds the HTTP clients used to talk to the running TypeWhisper app's
-///     REST API and applies bearer auth once at construction. Two clients are
-///     kept: a 5-minute one for quick status/models calls, and an unbounded one
-///     for transcribe (which can run far longer when <c>--await-download</c>
-///     triggers a server-side model fetch; each transcribe request bounds
-///     itself with a <see cref="CancellationTokenSource" /> instead).
+///     REST API and applies bearer auth once at construction. Commands supply their own
+///     cancellation tokens. Transcription waits for the app or Ctrl+C.
 /// </summary>
 internal sealed class ApiClient
 {

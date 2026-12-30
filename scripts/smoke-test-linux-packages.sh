@@ -982,6 +982,14 @@ validate_payload() {
   file "$icon_file" | grep -Fq "PNG image data" \
     || fail "$format icon is not a PNG image: $icon_file"
 
+  for notice in LICENSE NOTICE THIRD-PARTY-NOTICES.md \
+      Licenses/{Avalonia,SharpHook,SkiaSharp,SkiaSharp-ThirdPartyNotices,ONNXRuntime-ThirdPartyNotices,PortAudio,PortAudioSharp2,whisper.cpp,Whisper.net}.txt \
+      Licenses/libuiohook-LGPL.md Plugins/com.typewhisper.gigaam/Licenses/ONNXRuntime-LICENSE.txt; do
+    require_file "$app_dir/$notice"
+  done
+  grep -Fq 'GNU GENERAL PUBLIC LICENSE' "$app_dir/LICENSE" || fail "$format is missing the GPL text."
+  grep -Fq 'VarCon English Spelling Variants' "$app_dir/THIRD-PARTY-NOTICES.md" || fail "$format is missing the spelling notices."
+
   require_file "$app_dir/typewhisper.dll"
   require_file "$app_dir/typewhisper.deps.json"
   require_file "$app_dir/typewhisper.runtimeconfig.json"
@@ -1240,6 +1248,7 @@ validate_payload \
   "$APPIMAGE_ROOT/usr/share/applications/typewhisper.desktop" \
   "$APPIMAGE_ROOT/usr/share/icons/hicolor/128x128/apps/typewhisper.png"
 
+require_file "$DEB_EXTRACT/usr/share/doc/typewhisper/copyright"
 require_executable "$DEB_EXTRACT/usr/bin/typewhisper"
 require_executable "$DEB_EXTRACT/usr/bin/typewhisper-cli"
 validate_payload \
@@ -1250,6 +1259,8 @@ validate_payload \
   "$DEB_EXTRACT/usr/share/icons/hicolor/128x128/apps/typewhisper.png"
 audit_elf_dependency_closure "deb" "$DEB_EXTRACT/opt/typewhisper"
 
+rpm -qp --licensefiles "$EXPECTED_RPM" | grep -E '/typewhisper[^/]*/LICENSE$' >/dev/null \
+  || fail "RPM is missing the marked license file."
 require_executable "$RPM_EXTRACT/usr/bin/typewhisper"
 require_executable "$RPM_EXTRACT/usr/bin/typewhisper-cli"
 validate_payload \

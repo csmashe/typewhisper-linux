@@ -85,7 +85,7 @@ internal sealed class ControlSocketServer : IDisposable
     public event Action<SettingsPage>? SettingsPageRequested;
 
     /// <summary>Absolute path of the socket file once <see cref="Start" /> succeeds.</summary>
-    private string SocketPath { get; }
+    internal string SocketPath { get; }
 
     public void Dispose()
     {
@@ -471,6 +471,11 @@ internal sealed class ControlSocketServer : IDisposable
             }
             else if (trimmed.Equals("toggle", StringComparison.Ordinal))
             {
+                if (App.ShuttingDown)
+                {
+                    await writer.WriteLineAsync("err closing").ConfigureAwait(false);
+                    return;
+                }
                 if (_hotkey?.IsSuspended == true)
                 {
                     await CaptureRefusal().ConfigureAwait(false);
@@ -478,7 +483,10 @@ internal sealed class ControlSocketServer : IDisposable
                     return;
                 }
                 // Fire-and-forget: Phase 4 clients use a 2 s timeout that StopAsync can blow past.
-                DispatchOrchestratorAsync(() => _orchestrator.ToggleAsync(), "Legacy ToggleAsync");
+                DispatchOrchestratorAsync(
+                    () => App.ShuttingDown ? Task.CompletedTask : _orchestrator.ToggleAsync(),
+                    "Legacy ToggleAsync"
+                );
                 await writer.WriteLineAsync("ok").ConfigureAwait(false);
             }
             else

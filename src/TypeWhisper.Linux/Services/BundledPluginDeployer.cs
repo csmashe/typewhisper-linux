@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using TypeWhisper.Core;
 using TypeWhisper.Linux.Services.ManagedArtifacts;
+using TypeWhisper.Linux.Services.Plugins;
 
 namespace TypeWhisper.Linux.Services;
 
@@ -13,14 +14,14 @@ namespace TypeWhisper.Linux.Services;
 ///     deployed bundled plugins on every startup while leaving non-bundled /
 ///     manually installed plugins alone.
 /// </summary>
-public sealed class BundledPluginDeployer
+public sealed class BundledPluginDeployer(PluginLoader loader)
 {
     private const string StampFileName = ".typewhisper-bundle.sha256";
     private const string BundleIdentityFileName = ".typewhisper-bundle-identity.sha256";
     private const string ScratchDirectoryName = ".typewhisper-deploy";
 
     // ReSharper disable once UnusedMethodReturnValue.Global -- returns the count of synced plugins for callers that want it; the current caller ignores it.
-    public static int DeployIfMissing()
+    public int DeployIfMissing()
     {
         var source = FindBundledPluginsDir();
         // ReSharper disable once InvertIf -- guard clause; inverting would bury the skip trace.
@@ -32,14 +33,15 @@ public sealed class BundledPluginDeployer
             return 0;
         }
 
-        return DeployIfMissing(source, TypeWhisperEnvironment.PluginsPath);
+        return DeployIfMissing(source, TypeWhisperEnvironment.PluginsPath, reportFailure: loader.RecordDeploymentFailure);
     }
 
     internal static int DeployIfMissing(
         string sourceRoot,
         string destRoot,
         Action<string, string>? copyFile = null,
-        Action<string>? afterCommit = null
+        Action<string>? afterCommit = null,
+        Action<PluginLoadFailure>? reportFailure = null
     )
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceRoot);
@@ -115,7 +117,19 @@ public sealed class BundledPluginDeployer
             catch (Exception ex)
             {
                 allPluginsSucceeded = false;
-                Trace.WriteLine($"[BundledPluginDeployer] Failed to deploy {name}: {ex.Message}");
+                // Exception text can include private paths. Report the cause without copying it
+                // into the Plugins page, the error log or the trace.
+                var reason = ex switch
+                {
+                    // ENOSPC and EDQUOT on Linux.
+                    IOException { HResult: 28 or 122 } => "Not enough disk space.",
+                    UnauthorizedAccessException => "Permission denied.",
+                    FileNotFoundException or DirectoryNotFoundException => "A required file or directory is missing.",
+                    IOException => "Could not read or write the plugin files.",
+                    _ => "The installation could not be completed.",
+                };
+                Trace.WriteLine($"[BundledPluginDeployer] Failed to deploy {name}: {reason}");
+                reportFailure?.Invoke(new PluginLoadFailure(dest, $"Bundled plugin installation failed. {reason}"));
             }
         }
 

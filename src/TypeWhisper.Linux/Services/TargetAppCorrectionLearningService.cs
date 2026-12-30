@@ -71,10 +71,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // correction; this read keeps it.
     private static readonly TimeSpan s_defaultTextSnapshotDelay = TimeSpan.FromMilliseconds(200);
 
-    // How long a cold-start arm waits for the first-contact poke sweep before bootstrapping
-    // focus. The sweep normally finishes in milliseconds; this only caps the wait when some
-    // app on the bus is hung (its calls each time out) — proceeding without its unlock is
-    // better than stalling the arm. Not a test seam: fakes complete the sweep synchronously.
+    // An insertion this soon after the whole field was deleted replaced the text (typing over a
+    // selection, an app rewriting its field) or was cleared by hand (rich text fields then add a
+    // line break); after a send, the next keystroke comes later.
+    private static readonly TimeSpan s_replacementGap = TimeSpan.FromMilliseconds(5);
+
+    // Limit the wait for the first-contact poke when focus is missing or stale.
+    // A hung accessibility bridge in another application must not stall recovery.
     private static readonly TimeSpan s_coldStartPokeWait = TimeSpan.FromSeconds(2);
 
     private readonly IAtSpiEventClient _client;
@@ -88,6 +91,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // ReSharper disable once InconsistentNaming
     private readonly SemaphoreSlim _listenGate = new(1, 1);
     private readonly ISettingsService _settings;
+    private readonly TimeProvider _timeProvider;
     private readonly IWindowFrameLocator? _windowFrames;
 
     private readonly TimeSpan _trackingWindow;
@@ -173,10 +177,12 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         TimeSpan idleCommitDelay,
         TimeSpan baselineRetryDelay,
         TimeSpan textSnapshotDelay,
-        IWindowFrameLocator? windowFrames = null
+        IWindowFrameLocator? windowFrames = null,
+        TimeProvider? timeProvider = null
     )
     {
         _client = client;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _windowFrames = windowFrames;
         _dictionary = dictionary;
         _settings = settings;
@@ -243,7 +249,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     ///     when the feature is disabled, AT-SPI is unavailable, the focused element is a
     ///     password field, or its text can't be read.
     /// </summary>
-    public async Task ArmAsync(string insertedText)
+    public async Task ArmAsync(string insertedText, DictionaryCorrectionTrace? trace = null)
     {
         if (IsOptedOut())
         {
@@ -280,41 +286,40 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             return;
         }
 
-        // Unlock any Chromium/Electron app that joined the a11y bus since the client started
-        // (their tree stays a stub until poked — see PokeAccessibilityTreesAsync). Runs after
-        // the opt-out re-check above so a disable mid-connect stops this cross-app sweep. Not
-        // awaited on the warm path — holding every arm for a rare first-contact case would
-        // delay all of them; the cold-start branch below waits for it, bounded, where the
-        // unlock actually matters.
-        var pokeSweep = _client.PokeAccessibilityTreesAsync();
-
-        // The dictation just landed, so the focused window is the target. Captured now because a
-        // focus-out commit runs after focus has already moved elsewhere.
-        var targetWindowTask = _windowFrames?.TryGetFocusedWindowHandleAsync(CancellationToken.None);
-
+        // Start the window lookup before poking new applications. Only recovery
+        // needs the result now. A warm arm uses it later for toast placement.
+        var targetWindowTask = FocusedWindowAsync();
         var focused = _client.CurrentFocusedElement;
-        if (focused is null)
+        var recover = focused is not { IsValid: true } cached
+            || await _client.IsElementFocusedAsync(cached).ConfigureAwait(false) != true;
+        var recoveryWindow = recover ? await targetWindowTask.ConfigureAwait(false) : null;
+        if (!IsCurrentArm())
         {
-            // Cold start: no focus event has been observed on this connection — the user
-            // focused the field BEFORE the client's listener existed (first dictation after
-            // launch, or after a bus reset) and AT-SPI never replays it, so waiting cannot
-            // recover. Without this branch that first dictation is a silent dud. Give the
-            // first-contact sweep a bounded window to unlock lazily-built trees (Qt/KF6,
-            // Chromium expose stubs until touched), then actively scan for the FOCUSED
-            // element.
+            DisarmIfCurrent(armSequence);
+            return;
+        }
+
+        // Unlock new Chromium/Electron accessibility trees on every dictation.
+        var pokeSweep = _client.PokeAccessibilityTreesAsync();
+        if (recover)
+        {
+            if (focused is { } stale)
+                _client.DiscardStaleFocus(stale);
+
             await Task.WhenAny(pokeSweep, Task.Delay(s_coldStartPokeWait)).ConfigureAwait(false);
-            if (IsOptedOut())
+            if (!IsCurrentArm())
             {
                 DisarmIfCurrent(armSequence);
                 return;
             }
 
             focused = await _client.TryBootstrapFocusAsync().ConfigureAwait(false);
-            if (IsOptedOut())
-            {
-                DisarmIfCurrent(armSequence);
-                return;
-            }
+        }
+
+        if (!IsCurrentArm())
+        {
+            DisarmIfCurrent(armSequence);
+            return;
         }
 
         if (focused is not { IsValid: true } element)
@@ -330,28 +335,8 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             return;
         }
 
-        // The field the dictation actually landed in must be POSITIVELY non-password before
-        // anything else happens — a password focused element aborts the whole arm (no
-        // same-app sibling fallback: the inserted text IS the secret, and apps can mirror
-        // password text into a visible sibling via "show password", which would anchor and
-        // leak it), and an indeterminate role fails closed the same way because it could be
-        // exactly that password field.
-        var focusedPassword = await _client.IsPasswordFieldAsync(element).ConfigureAwait(false);
-        if (focusedPassword != false)
-        {
-            Trace.WriteLine(
-                "[TargetAppLearning] Focused element is a password field or its role is unknown; skipping."
-            );
-            DisarmIfCurrent(armSequence);
-            return;
-        }
-
-        // Some apps (LibreOffice Writer) flap the AT-SPI focused state between the caret's
-        // text widget and a structural pane with no readable text, so the newest focused
-        // element is not always the one the dictation landed in. Try it first, then fall back
-        // through recently focused elements of the same application; the anchoring check
-        // below (the candidate must contain the just-inserted text) is what keeps a stale
-        // sibling from being armed.
+        // Some toolkits report focus on both a structural pane and the text
+        // widget. History supplies candidates, never permission to read them.
         var candidates = new List<AtSpiElementRef> { element };
         foreach (var recent in _client.GetRecentFocusedElements())
         {
@@ -381,11 +366,6 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         // clamp would be invisible to us anyway).
         string? baseline = null;
         AtSpiElementRef? anchored = null;
-        // Fail closed per candidate: only read text from elements positively known to be a
-        // non-password role — null (role unreadable) counts as unsafe. Verdicts are cached so
-        // retry attempts don't re-issue role reads; the focused element's verdict is already
-        // known from the password guard above.
-        var safeToRead = new Dictionary<AtSpiElementRef, bool> { [element] = focusedPassword == false };
         for (var attempt = 0; attempt < 3 && anchored is null; attempt++)
         {
             if (attempt > 0)
@@ -395,29 +375,32 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
             foreach (var candidate in candidates)
             {
-                // Re-check opt-out immediately before every accessibility read: a disable
-                // during a role read or a retry delay must stop us reading the target app.
-                if (IsOptedOut())
+                if (!StillTargeted())
                 {
                     DisarmIfCurrent(armSequence);
                     return;
                 }
 
-                if (!safeToRead.TryGetValue(candidate, out var safe))
+                // The primary field comes first. If it might be a password,
+                // never inspect siblings that could mirror the same secret.
+                var verified = await VerifyAsync(candidate).ConfigureAwait(false);
+                if (!StillTargeted() || (!verified && candidate == element))
                 {
-                    safe =
-                        await _client.IsPasswordFieldAsync(candidate).ConfigureAwait(false)
-                        == false;
-                    safeToRead[candidate] = safe;
+                    DisarmIfCurrent(armSequence);
+                    return;
                 }
 
-                if (!safe)
-                {
+                if (!verified)
                     continue;
+
+                var read = await _client.TryReadTextAsync(candidate, MaxTrackedTextLength,
+                    async () => verified = await VerifyAsync(candidate).ConfigureAwait(false)).ConfigureAwait(false);
+                if (!verified || !StillTargeted())
+                {
+                    DisarmIfCurrent(armSequence);
+                    return;
                 }
 
-                var read = await _client.TryReadTextAsync(candidate, MaxTrackedTextLength)
-                    .ConfigureAwait(false);
                 if (read is null || !ContainsCollapsed(read, insertedText))
                 {
                     continue;
@@ -429,7 +412,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             }
         }
 
-        if (anchored is not { } anchoredElement || baseline is null)
+        if (!StillTargeted() || anchored is not { } anchoredElement || baseline is null)
         {
             Trace.WriteLine(
                 "[TargetAppLearning] No focused element could be anchored to the inserted text; skipping."
@@ -440,9 +423,9 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
         lock (_gate)
         {
-            if (Volatile.Read(ref _armEntrySequence) != armSequence)
+            if (!IsCurrentArm())
             {
-                // A newer dictation's arm entered while this one was reading; its state wins.
+                // Disposal, opt-out or a newer arm may have won while waiting for the gate.
                 return;
             }
 
@@ -454,6 +437,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             // Acquire the text-changed lease now that we are committed to installing this state:
             // ArmedState owns it and releases it on every drop path (DropArmed). This is what keeps
             // AT-SPI text events registered only while a window is actually being tracked.
+            trace?.ConfirmInsertion(insertedText);
             _armed = new ArmedState(
                 anchoredElement,
                 baseline,
@@ -462,6 +446,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 _client.AcquireTextChangedEvents()
             )
             {
+                CorrectionTrace = trace,
                 TargetWindowHandle = targetWindowTask,
                 AnchoredOnFocusedElement = anchoredElement.Equals(element),
             };
@@ -475,6 +460,43 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 _trackingWindow,
                 Timeout.InfiniteTimeSpan
             );
+        }
+
+        return;
+
+        bool IsCurrentArm() => !IsOptedOut() && _client.IsRunning
+            && Volatile.Read(ref _armEntrySequence) == armSequence;
+
+        bool StillTargeted() => IsCurrentArm() && _client.CurrentFocusedElement == element;
+
+        async Task<bool> VerifyAsync(AtSpiElementRef candidate)
+        {
+            // A new foreground window can legitimately report a focused editor
+            // while we wait for the poke. It did not receive this dictation.
+            if (!StillTargeted() || (recoveryWindow is not null
+                    && await FocusedWindowAsync().ConfigureAwait(false) != recoveryWindow))
+                return false;
+
+            return StillTargeted()
+                && await _client.IsPasswordFieldAsync(candidate).ConfigureAwait(false) == false
+                && StillTargeted()
+                && await _client.IsElementFocusedAsync(candidate).ConfigureAwait(false) == true
+                && StillTargeted();
+        }
+    }
+
+    private async Task<string?> FocusedWindowAsync()
+    {
+        try
+        {
+            return _windowFrames is null ? null
+                : await _windowFrames.TryGetFocusedWindowHandleAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The compositor may not expose window handles. The accessibility
+            // focus and role checks remain mandatory on every platform.
+            return null;
         }
     }
 
@@ -582,27 +604,26 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // merge/split fix (e.g. "type whisper" -> "TypeWhisper") is never speculatively broken up.
     private static List<(string Original, string Replacement)> SplitAtLearnedWords(
         CorrectionSuggestion suggestion,
-        Dictionary<string, LearnedEntry> learned
+        Dictionary<string, LearnedDictionaryCorrection> learned
     )
     {
         var originals = suggestion.Original.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var replacements = suggestion.Replacement.Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
-        // Drop anchor words from the START/END of the span. Done for ANY token counts (front pairs
+        // Drop settled words from the START/END of the span. Done for ANY token counts (front pairs
         // with front, back with back), so a settled prior edit next to an otherwise unalignable
-        // merge/split fix is removed instead of fusing into it — and any unchanged connector it
-        // exposes at the new edge (e.g. "type whisper in" -> "TypeWhisper in") is trimmed too.
+        // merge/split fix is removed instead of fusing into it.
         var startO = 0;
         var startR = 0;
         var endO = originals.Length - 1;
         var endR = replacements.Length - 1;
-        while (startO <= endO && startR <= endR && IsAnchor(originals[startO], replacements[startR]))
+        while (startO <= endO && startR <= endR && IsSettled(originals[startO], replacements[startR]))
         {
             startO++;
             startR++;
         }
 
-        while (endO >= startO && endR >= startR && IsAnchor(originals[endO], replacements[endR]))
+        while (endO >= startO && endR >= startR && IsSettled(originals[endO], replacements[endR]))
         {
             endO--;
             endR--;
@@ -612,23 +633,17 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         var remReplacements = replacements[startR..(endR + 1)];
 
         // Only an equal-length multi-word remainder can be aligned position-by-position; a word
-        // merge/split (unequal counts) or a single word is returned whole, minus any no-op the edge
-        // trim may have left behind.
+        // merge/split (unequal counts) or a single word is returned whole.
         if (remOriginals.Length < 2 || remOriginals.Length != remReplacements.Length)
         {
             var original = string.Join(' ', remOriginals);
             var replacement = string.Join(' ', remReplacements);
-            return original.Length > 0
-                && replacement.Length > 0
-                && !string.Equals(original, replacement, StringComparison.Ordinal)
-                    ? [(original, replacement)]
-                    : [];
+            return original.Length > 0 && replacement.Length > 0 ? [(original, replacement)] : [];
         }
 
         // Split the remainder into segments at any interior already-learned word. Each segment is
-        // emitted as ONE atomic correction after trimming unchanged connector words off its ends
-        // (interior ones are kept, so "kubernets in cluster" -> "Kubernetes in clusters" stays
-        // whole). With no learned word inside, the remainder is a single segment.
+        // emitted as ONE atomic correction: its words all changed next to each other. With no
+        // learned word inside, the remainder is a single segment.
         var result = new List<(string, string)>();
         var i = 0;
         while (i < remOriginals.Length)
@@ -645,27 +660,9 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 i++;
             }
 
-            var lo = start;
-            var hi = i - 1;
-            while (lo <= hi && IsUnchanged(lo))
-            {
-                lo++;
-            }
-
-            while (hi >= lo && IsUnchanged(hi))
-            {
-                hi--;
-            }
-
-            if (lo <= hi)
-            {
-                result.Add(
-                    (
-                        string.Join(' ', remOriginals[lo..(hi + 1)]),
-                        string.Join(' ', remReplacements[lo..(hi + 1)])
-                    )
-                );
-            }
+            result.Add(
+                (string.Join(' ', remOriginals[start..i]), string.Join(' ', remReplacements[start..i]))
+            );
         }
 
         return result;
@@ -673,23 +670,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         bool IsSettled(string original, string replacement) =>
             learned.TryGetValue(original, out var known)
             && string.Equals(known.Replacement, replacement, StringComparison.Ordinal);
-
-        // An edge token that is not part of a new edit: either already learned this session, or a
-        // truly unchanged connector (Ordinal, so a case-only change still counts as an edit).
-        bool IsAnchor(string original, string replacement) =>
-            IsSettled(original, replacement)
-            || string.Equals(original, replacement, StringComparison.Ordinal);
-
-        // A truly unchanged token: a diff anchor, never part of a correction.
-        bool IsUnchanged(int index) =>
-            string.Equals(remOriginals[index], remReplacements[index], StringComparison.Ordinal);
     }
 
     // Whether the suggestion repeats a one-word correction this session already learned, which
     // SplitAtLearnedWords drops as settled.
     private static bool RepeatsLearnedWord(
         CorrectionSuggestion suggestion,
-        Dictionary<string, LearnedEntry> learned
+        Dictionary<string, LearnedDictionaryCorrection> learned
     )
     {
         var replacements = suggestion.Replacement.Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -736,6 +723,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
     private void OnSettingsChanged(AppSettings settings)
     {
+        if (!settings.TargetAppCorrectionLearningEnabled)
+        {
+            // The async reconcile can observe a subsequent enable. A withdrawal
+            // must still invalidate arms that started before it.
+            Interlocked.Increment(ref _armEntrySequence);
+            Disarm();
+        }
         ReconcileListeningInBackground();
     }
 
@@ -807,13 +801,14 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         }
     }
 
-    private void OnTextChanged(AtSpiElementRef element)
+    private void OnTextChanged(AtSpiElementRef element, AtSpiTextEdit? edit)
     {
         lock (_gate)
         {
             if (_finalizing is { } finalizing && finalizing.Element.Equals(element))
             {
                 finalizing.TextChanges++;
+                TrackClearedText(finalizing, edit);
             }
 
             if (_armed is null || !_armed.Element.Equals(element))
@@ -823,6 +818,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
             _armed.Edited = true;
             _armed.TextChanges++;
+            TrackClearedText(_armed, edit);
             _idleTimer ??= new Timer(
                 static state =>
                 {
@@ -852,6 +848,94 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 Timeout.InfiniteTimeSpan
             );
             _snapshotTimer.Change(_textSnapshotDelay, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    // Remembers the text a deletion from the field's start removed: when Enter sends a message, that
+    // is exactly what was sent, however soon Enter or the next message follows. Later edits are
+    // replayed from an empty field, so TakeSentText can check that nothing else was left in it.
+    // Caller must hold _gate.
+    private void TrackClearedText(ArmedState state, AtSpiTextEdit? edit)
+    {
+        var erasedBefore = state.ErasedInARow;
+        // Code points, so one Backspace over an emoji counts as one.
+        var erased = edit is { IsInsertion: false } deletion ? deletion.Text.EnumerateRunes().Count() : 0;
+        state.ErasedInARow = edit is { IsInsertion: false } ? erasedBefore + erased : 0;
+        if (edit is not { } change)
+        {
+            state.Cleared = null;
+            return;
+        }
+
+        if (state.Cleared is { } cleared)
+        {
+            var replaced =
+                change.IsInsertion
+                && cleared.TextSince.Length == 0
+                && _timeProvider.GetElapsedTime(cleared.Timestamp) < s_replacementGap;
+            state.Cleared = !replaced && ApplyEdit(cleared.TextSince, change) is { } textSince
+                ? cleared with { TextSince = textSince }
+                : null;
+            if (state.Cleared is not null)
+            {
+                return;
+            }
+        }
+
+        // After a longer run of deletions the user is erasing the text; a single Backspace can still
+        // be the end of the fix.
+        if (change.Offset == 0 && erased > 1 && erasedBefore <= 1)
+        {
+            state.Cleared = new ClearedText(change.Text, "", _timeProvider.GetTimestamp());
+        }
+    }
+
+    // The text after the edit, or null when the edit doesn't fit it.
+    private static string? ApplyEdit(string text, AtSpiTextEdit edit)
+    {
+        // AT-SPI offsets count code points, so an emoji is one there but two chars here.
+        var index = 0;
+        for (var i = 0; i < edit.Offset; i++)
+        {
+            if (index >= text.Length)
+            {
+                return null;
+            }
+
+            index += char.IsSurrogatePair(text, index) ? 2 : 1;
+        }
+
+        if (edit.IsInsertion)
+        {
+            return text.Insert(index, edit.Text);
+        }
+
+        return text.AsSpan(index).StartsWith(edit.Text, StringComparison.Ordinal)
+            ? text.Remove(index, edit.Text.Length)
+            : null;
+    }
+
+    // The text the field held when it was sent, if the text it holds now is exactly what was entered
+    // since. Taken once: a sent text without a correction must not hide what the user types next.
+    private string? TakeSentText(ArmedState state, string currentText)
+    {
+        lock (_gate)
+        {
+            if (
+                state.Cleared is not { } cleared
+                || !string.Equals(cleared.TextSince, currentText, StringComparison.Ordinal)
+            )
+            {
+                return null;
+            }
+
+            state.Cleared = null;
+
+            // Text that starts like the removed one is the dictation retyped, not a next message.
+            return currentText.Length > 0
+                && char.ToUpperInvariant(currentText[0]) == char.ToUpperInvariant(cleared.Text[0])
+                    ? null
+                    : cleared.Text;
         }
     }
 
@@ -917,6 +1001,12 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 return;
             }
 
+            // Already inside the serialized chain, so commit inline.
+            if (TakeSentText(state, text) is { } clearedText)
+            {
+                await CommitAndFinishAsync(state, clearedText).ConfigureAwait(false);
+            }
+
             if (!IsEmptied(text))
             {
                 state.LastText = text;
@@ -929,7 +1019,6 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 return;
             }
 
-            // Already inside the serialized chain, so commit inline.
             await CommitAndFinishAsync(state, sentText).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -1119,10 +1208,8 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             var (finalText, sent) = sentText is not null
                 ? (sentText, true)
                 : await ReadFinalTextAsync(state).ConfigureAwait(false);
-            if (finalText is null || string.Equals(finalText, state.Baseline, StringComparison.Ordinal))
-            {
+            if (finalText is null || IsOptedOut())
                 return false;
-            }
 
             // Confine the diff to the dictated span: find the inserted text inside the baseline
             // and read back only the segment the user edited in place. Diffing the whole field
@@ -1138,13 +1225,29 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 finalText,
                 allowMissingPad: state.AnchoredOnFocusedElement
             );
-            if (editedSpan is null
-                || string.Equals(state.InsertedText, editedSpan, StringComparison.Ordinal))
-            {
+            if (editedSpan is null)
                 return false;
+
+            var reverted = finalText == state.Baseline || editedSpan == state.InsertedText
+                || state.InsertedText.EndsWith(' ') && editedSpan == state.InsertedText[..^1];
+            if (state.LearnedByOriginal.Count > 0 && !IsOptedOut())
+            {
+                // Another word may still be edited after the original spelling is back.
+                var words = state.LearnedByOriginal.Keys;
+                var restored = reverted ? words.ToArray()
+                    : CorrectionSuggestionService.RestoredWords(state.InsertedText, editedSpan, words).ToArray();
+                if (restored.Length > 0)
+                {
+                    _dictionary.UndoLearnedCorrections(restored.Select(word => state.LearnedByOriginal[word]).ToArray());
+                    foreach (var word in restored)
+                        state.LearnedByOriginal.Remove(word);
+                }
             }
 
-            var suggestions = CorrectionSuggestionService.GenerateSuggestions(
+            if (reverted)
+                return false;
+
+            var suggestions = CorrectionSuggestionService.GenerateSeparateSuggestions(
                 state.InsertedText,
                 editedSpan
             );
@@ -1171,6 +1274,14 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                         // Redact the raw strings: they can contain sensitive target-app text.
                         Trace.WriteLine(
                             "[TargetAppLearning] Rejected low-similarity edit (likely a change of intent)."
+                        );
+                        continue;
+                    }
+
+                    if (ChangeOfIntentWords.IsChangeOfIntent(original, replacement))
+                    {
+                        Trace.WriteLine(
+                            "[TargetAppLearning] Rejected an edit of a number, date or everyday word."
                         );
                         continue;
                     }
@@ -1207,12 +1318,6 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 return sent && holdsLearnedCorrection;
             }
 
-            // Entries this session already created are the only ones the dictionary may overwrite
-            // (the idle→final self-heal); every other existing correction is left untouched.
-            var replaceableIds = state.LearnedByOriginal.Values
-                .Select(e => e.Id)
-                .ToHashSet(StringComparer.Ordinal);
-
             // Final consent gate before persisting: the text read awaited too, so an opt-out that
             // landed while it was pending must stop the write. No await follows, so this closes the
             // window down to nothing.
@@ -1221,7 +1326,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
                 return false;
             }
 
-            var learned = _dictionary.LearnCorrections(batch, replaceableIds);
+            var learned = _dictionary.LearnObservedCorrections(batch, state.CorrectionTrace, state.LearnedByOriginal);
             if (learned.Count == 0)
             {
                 // The dictionary rejected every pair (unsafe token, existing non-session entry):
@@ -1231,9 +1336,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
             foreach (var entry in learned)
             {
-                state.LearnedByOriginal[entry.Original] =
-                    new LearnedEntry(entry.Id, entry.Replacement);
+                state.LearnedByOriginal[entry.Original] = entry;
             }
+
+            // Reverting a previous rule removes it, rather than learning its inverse.
+            var additions = learned.Where(entry => !entry.Removed).ToArray();
+            if (additions.Length == 0)
+                return sent;
 
             Trace.WriteLine("[TargetAppLearning] Learned corrections from a target-app edit.");
 
@@ -1264,7 +1373,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             }
 
             RaiseCorrectionsLearned(
-                new LearnedCorrectionsBatch(learned, extents) { TargetWindowFrame = windowFrame }
+                new LearnedCorrectionsBatch(additions, extents) { TargetWindowFrame = windowFrame }
             );
             return sent;
         }
@@ -1300,6 +1409,15 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
         var finalText = await _client.TryReadTextAsync(state.Element, MaxTrackedTextLength)
             .ConfigureAwait(false);
+
+        if (finalText is not null
+            && TakeSentText(state, finalText) is { } clearedText
+            // The dictation sent unchanged only matters when it undoes a correction learned earlier.
+            && (state.LearnedByOriginal.Count > 0
+                || !string.Equals(clearedText, state.Baseline, StringComparison.Ordinal)))
+        {
+            return (clearedText, true);
+        }
 
         // Enter sent and emptied a chat field, so only the last text read before that can hold
         // the user's correction. Without one, there is nothing to learn.
@@ -1517,11 +1635,19 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         // this span within the field so an unrelated edit elsewhere in the document is not
         // learned as a correction of the dictation.
         public string InsertedText { get; } = insertedText;
+        public DictionaryCorrectionTrace? CorrectionTrace { get; init; }
         public int Generation { get; } = generation;
         public bool Edited { get; set; }
 
         // Text-changed events seen while armed. Guarded by _gate.
         public int TextChanges { get; set; }
+
+        // The text last deleted from the field's start, while it may still prove to have been the
+        // whole field. Guarded by _gate.
+        public ClearedText? Cleared { get; set; }
+
+        // Code points deleted since the last insertion. Guarded by _gate.
+        public int ErasedInARow { get; set; }
 
         // The field's latest non-empty text, from the snapshots taken after text changes, and the
         // TextChanges count when that read started. Touched only inside the serialized read chain,
@@ -1534,17 +1660,16 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         public bool SentWithCorrection { get; set; }
 
         // Frame-locator handle of the window the dictation landed in, for anchoring feedback when
-        // the element has no global extents. Awaited only at commit so the lookup never delays arming.
+        // the element has no global extents. Also checked during stale-focus recovery.
         public Task<string?>? TargetWindowHandle { get; init; }
 
         // False when ArmAsync fell back to a recently focused sibling of the focused element.
         public bool AnchoredOnFocusedElement { get; init; }
 
-        // What we persisted for each original during this armed session: the last replacement
-        // (to ignore identical repeats and widenings) plus the dictionary entry id we created
-        // (so an idle→final self-heal overwrites the SAME entry rather than adding a new one).
+        // Keyed by the word in the inserted text, which can itself be the output
+        // of a previous dictation's correction. Each receipt retains its own rule.
         // Touched only inside the serialized commit chain, so it needs no synchronization.
-        public Dictionary<string, LearnedEntry> LearnedByOriginal { get; } =
+        public Dictionary<string, LearnedDictionaryCorrection> LearnedByOriginal { get; } =
             new(StringComparer.OrdinalIgnoreCase);
 
         public void Dispose()
@@ -1553,5 +1678,6 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         }
     }
 
-    private readonly record struct LearnedEntry(string Id, string Replacement);
+    // TextSince is what the edits after the deletion put into an empty field.
+    private sealed record ClearedText(string Text, string TextSince, long Timestamp);
 }

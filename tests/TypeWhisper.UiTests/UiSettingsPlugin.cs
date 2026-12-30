@@ -75,11 +75,16 @@ internal sealed class UiSettingsPlugin
     public Task<IReadOnlyList<PluginCollectionItem>> GetItemsAsync(string collectionKey, CancellationToken ct = default) =>
         Task.FromResult(_items);
 
+    internal string? SaveRefusal { get; set; }
+
     public Task<PluginSettingsValidationResult> SetItemsAsync(
         string collectionKey,
         IReadOnlyList<PluginCollectionItem> items,
         CancellationToken ct = default)
     {
+        if (SaveRefusal is { } reason)
+            return Task.FromResult(new PluginSettingsValidationResult(false, reason));
+
         _items = items;
         return Task.FromResult(new PluginSettingsValidationResult(true, ""));
     }

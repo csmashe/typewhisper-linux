@@ -311,13 +311,16 @@ public sealed class HyprlandShortcutWriter : IDeShortcutWriter
         return (string.Join(' ', mods), key);
     }
 
+    // Hyprlang recognizes comments even inside quoted shell arguments.
+    internal static string EscapeCommand(string command) => command.Replace("#", "##", StringComparison.Ordinal);
+
     private static IEnumerable<string> BuildManagedLines(DeShortcutSpec spec)
     {
         var (mods, key) = ToHyprlandBind(spec.Trigger);
-        yield return $"bind  = {mods}, {key}, exec, {spec.OnPressCommand}";
+        yield return $"bind  = {mods}, {key}, exec, {EscapeCommand(spec.OnPressCommand)}";
         if (!string.IsNullOrWhiteSpace(spec.OnReleaseCommand))
         {
-            yield return $"bindr = {mods}, {key}, exec, {spec.OnReleaseCommand}";
+            yield return $"bindr = {mods}, {key}, exec, {EscapeCommand(spec.OnReleaseCommand)}";
         }
 
         if (
@@ -329,7 +332,7 @@ public sealed class HyprlandShortcutWriter : IDeShortcutWriter
         }
 
         var (cmods, ckey) = ToHyprlandBind(spec.OnCancelTrigger!);
-        yield return $"bind  = {cmods}, {ckey}, exec, {spec.OnCancelCommand}";
+        yield return $"bind  = {cmods}, {ckey}, exec, {EscapeCommand(spec.OnCancelCommand)}";
     }
 
     private static async Task<IReadOnlyList<string>?> ReadManagedBlockLinesAsync(

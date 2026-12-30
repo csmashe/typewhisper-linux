@@ -393,10 +393,18 @@ public sealed class LinuxDictationReadbackLanguagePolicyTests
             "de",
             engineTranslatedToEnglish: false,
             translationTarget: null,
-            postProcessingSteps: [Plugin(succeeded: false)]
+            postProcessingSteps: [Plugin(changed: false, succeeded: false)]
         );
 
         Assert.Equal("de", language);
+    }
+
+    [Fact]
+    public void Resolve_CountsAFailedPluginThatStillChangedTheText()
+    {
+        // One of several scripts failed; the others may still have changed the language.
+        Assert.Null(LinuxDictationReadbackLanguagePolicy.Resolve(
+            "de", "de", false, null, [Plugin(succeeded: false)]));
     }
 
     [Fact]

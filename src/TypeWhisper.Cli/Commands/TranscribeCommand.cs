@@ -69,11 +69,11 @@ internal static partial class TranscribeCommand
             file = "-";
         }
 
-        var requestBudget = budget ?? (options.AwaitDownload
-            ? TimeSpan.FromMinutes(15)
-            : TimeSpan.FromMinutes(5));
+        // The app limits each engine. Time waiting behind other files must not
+        // consume a separate CLI deadline before transcription even starts.
         using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        requestCts.CancelAfter(requestBudget);
+        if (budget is { } limit)
+            requestCts.CancelAfter(limit);
         string? spoolPath = null;
         try
         {

@@ -58,12 +58,19 @@ public static class DictationShortcutSpecFactory
     }
 
     /// <summary>
-    ///     Returns the command for the auto-installed shortcut: the full apphost path when running as
+    ///     Returns the persistent AppImage, the full apphost path when running as
     ///     the installed binary, otherwise the bare <c>typewhisper</c> name. ProcessPath is not
     ///     trusted when it points at the dotnet host (source/IDE runs).
     /// </summary>
-    private static string ResolveGuiCommand()
+    internal static string ResolveGuiCommand(bool manual = false)
     {
+        if (InstallLocationResolver.AppImagePath is { } appImage)
+            return InstallLocationResolver.QuoteExecutable(appImage);
+
+        // Installed packages put typewhisper on PATH, keeping the copyable examples short.
+        if (manual)
+            return "typewhisper";
+
         var path = Environment.ProcessPath;
         if (!string.IsNullOrEmpty(path)
             && string.Equals(Path.GetFileName(path), "typewhisper", StringComparison.Ordinal))

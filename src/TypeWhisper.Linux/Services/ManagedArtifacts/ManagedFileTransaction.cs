@@ -96,9 +96,15 @@ public sealed partial class ManagedFileTransaction
         return await ClassifyAsync(spec, paths, state, entry, ct).ConfigureAwait(false);
     }
 
-    public async Task<ManagedFileOperationResult> InstallAsync(
+    public Task<ManagedFileOperationResult> InstallAsync(
         ManagedFileSpec spec,
         CancellationToken ct = default
+    ) => InstallAsync(spec, refreshOnlyWhen: null, ct);
+
+    internal async Task<ManagedFileOperationResult> InstallAsync(
+        ManagedFileSpec spec,
+        Func<ReadOnlyMemory<byte>, bool>? refreshOnlyWhen,
+        CancellationToken ct
     )
     {
         ValidateSpec(spec);
@@ -110,6 +116,15 @@ public sealed partial class ManagedFileTransaction
         var captured = await CaptureEntryAsync(spec.DestinationPath, ct).ConfigureAwait(false);
         var classification = await ClassifyAsync(spec, paths, state, captured, ct)
             .ConfigureAwait(false);
+
+        // Check the publication under the same lock as the update. A separate probe followed
+        // by an install could undo a concurrent removal or replace a different installation.
+        if (refreshOnlyWhen is not null
+            && (classification != ManagedFileClassification.StaleOwned || state is null
+                || captured.Mode != spec.CreateMode || !refreshOnlyWhen(captured.Bytes!)))
+        {
+            return new ManagedFileOperationResult(classification, false, classification == ManagedFileClassification.CurrentOwned);
+        }
 
         // ReSharper disable once ConvertIfStatementToSwitchStatement -- the following guards test
         // classification together with spec.ExistingPolicy, so a switch would need `when` clauses

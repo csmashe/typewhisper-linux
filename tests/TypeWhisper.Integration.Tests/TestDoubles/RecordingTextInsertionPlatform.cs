@@ -19,13 +19,14 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
     private InsertionFailureReason _lastFailureReason = InsertionFailureReason.None;
 
     public bool IsClipboardSetAvailable => true;
+    public int MaxDirectTypingLength { get; set; } = int.MaxValue;
     public bool IsPasteAvailable => true;
     public bool IsKdePlasma => false;
     public bool PrefersDirectTypingForUnknownTarget => true;
-    // Integration tests set it to model a ydotool chain; the UiTests link never does.
-    // ReSharper disable once AutoPropertyCanBeMadeGetOnly.Global
-    public bool CanTypeNonAscii { get; set; } = true;
-    public bool HasAsciiOnlyTypingBackend => !CanTypeNonAscii;
+    // Exercise the real backend selection with an in-memory process runner and clipboard.
+    internal ITextInsertionPlatform? TypingBackend { get; set; }
+    public bool CanTypeNonAscii { get => TypingBackend?.CanTypeNonAscii ?? field; set; } = true;
+    public bool HasAsciiOnlyTypingBackend => TypingBackend?.HasAsciiOnlyTypingBackend ?? !CanTypeNonAscii;
 
     public InsertionFailureReason LastFailureReason
     {
@@ -121,8 +122,14 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
         }
     }
 
+    // Invoked as text is staged on the clipboard, so tests can move focus just before the paste key.
+    internal Action<string>? OnClipboardWrite { get; set; }
+
+    internal Action? OnPasting { get; set; }
+
     public Task<bool> SetClipboardTextAsync(string text)
     {
+        OnClipboardWrite?.Invoke(text);
         lock (_gate)
         {
             _clipboardWrites.Add(text);
@@ -130,6 +137,18 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
         }
 
         return Task.FromResult(true);
+    }
+
+    internal int ClipboardContextReads { get; private set; }
+
+    public Task<string?> TryGetClipboardTextAsync(int maxChars, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            ClipboardContextReads++;
+            return Task.FromResult(_clipboard is { } text && text.Length > maxChars ? text[..maxChars] : _clipboard);
+        }
     }
 
     public Task<bool> ClipboardHasNonTextFormatsAsync()
@@ -154,6 +173,7 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
 
     public Task<bool> SendPasteAsync(bool useTerminalShortcut = false)
     {
+        OnPasting?.Invoke();
         lock (_gate)
         {
             _pasteAttemptCount++;
@@ -185,6 +205,9 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
     // With CanTypeNonAscii false this models a ydotool-only chain, which unicode-only typing skips.
     public Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly)
     {
+        if (TypingBackend is { } backend)
+            return backend.TypeTextAsync(text, unicodeBackendsOnly);
+
         if (!unicodeBackendsOnly || CanTypeNonAscii)
         {
             return TypeTextAsync(text);

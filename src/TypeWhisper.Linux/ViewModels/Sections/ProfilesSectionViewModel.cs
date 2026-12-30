@@ -10,6 +10,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
@@ -59,6 +60,9 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private string _currentProcessName = "-";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasCurrentUrl), nameof(ShowNoBrowserUrlHint), nameof(CurrentUrlPattern))]
+    [NotifyPropertyChangedFor(nameof(CanAddCurrentUrlRule), nameof(CurrentUrlText))]
+    [NotifyCanExecuteChangedFor(nameof(AddCurrentUrlRuleCommand))]
     private string _currentUrl = "-";
 
     [ObservableProperty]
@@ -96,7 +100,19 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private string? _editHotkeyData;
 
     [ObservableProperty]
-    private string? _hotkeyValidationMessage;
+    [NotifyPropertyChangedFor(nameof(HotkeyValidationMessage), nameof(SaveValidationMessage))]
+    private HotkeyCandidateValidationStatus? _hotkeyValidationError;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SaveValidationMessage))]
+    private bool _nameRequired;
+
+    public string? HotkeyValidationMessage =>
+        HotkeyValidationError is { } status ? GetHotkeyValidationMessage(status) : null;
+
+    public string? SaveValidationMessage =>
+        NameRequired ? Loc.Instance["Profiles.NameRequired"]
+        : HotkeyValidationMessage ?? (HasInvalidUrlPattern ? Loc.Instance["Profiles.InvalidUrlPattern"] : null);
 
     [ObservableProperty]
     private bool _editIsEnabled = true;
@@ -154,6 +170,15 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private string _urlPatternInput = "";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasInvalidUrlPattern), nameof(SaveValidationMessage))]
+    private bool _invalidUrlPatternInput;
+
+    public bool HasInvalidUrlPattern =>
+        InvalidUrlPatternInput || UrlPatternChips.Any(pattern => ProfileService.NormalizeUrlPattern(pattern) is null);
+
+    partial void OnUrlPatternInputChanged(string value) => InvalidUrlPatternInput = false;
+
+    [ObservableProperty]
     private string? _waylandDetectionWarning;
 
     public ProfilesSectionViewModel(
@@ -189,6 +214,9 @@ public partial class ProfilesSectionViewModel : ObservableObject
         _promptActions.ActionsChanged += () => Dispatcher.UIThread.Post(RefreshPromptActionOptions);
         UrlPatternChips.CollectionChanged += (_, _) =>
         {
+            OnPropertyChanged(nameof(WebsiteRules));
+            OnPropertyChanged(nameof(HasInvalidUrlPattern));
+            OnPropertyChanged(nameof(SaveValidationMessage));
             OnPropertyChanged(nameof(IsContextMatchModeVisible));
             OnPropertyChanged(nameof(IsGlobalFallbackProfile));
         };
@@ -255,6 +283,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     public ObservableCollection<string> ProcessNameChips { get; } = [];
     public ObservableCollection<string> UrlPatternChips { get; } = [];
+    public IEnumerable<WebsiteRuleChip> WebsiteRules => UrlPatternChips.Select(pattern =>
+        new WebsiteRuleChip(pattern, ProfileService.NormalizeUrlPattern(pattern) ?? Loc.Instance["Profiles.InvalidUrlChip"]));
 
     /// <summary>
     ///     True when the edited profile has no app matchers and no URL patterns.
@@ -343,6 +373,14 @@ public partial class ProfilesSectionViewModel : ObservableObject
         !string.IsNullOrWhiteSpace(CurrentWindowTitle) && CurrentWindowTitle != "-";
 
     public string CurrentUrlPattern => TryExtractUrlPattern(CurrentUrl);
+
+    /// <summary>False for a detected page that has no domain, such as chrome://newtab.</summary>
+    public bool CanAddCurrentUrlRule => CurrentUrlPattern.Length > 0;
+
+    public string CurrentUrlText =>
+        CanAddCurrentUrlRule ? CurrentUrlPattern
+        : Uri.TryCreate(CurrentUrl, UriKind.Absolute, out var uri) && uri.Host.Length > 0 ? uri.Host
+        : CurrentUrl;
 
     public IReadOnlyList<NullableBooleanOption> WhisperModeOptions { get; private set; } =
         CreateNullableBooleanOptions();
@@ -658,7 +696,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
         if (_isRelabelingSelectedProfile)
             return;
 
-        HotkeyValidationMessage = null;
+        NameRequired = false;
+        HotkeyValidationError = null;
         ProcessNameChips.Clear();
         UrlPatternChips.Clear();
         ProcessNameInput = "";
@@ -730,11 +769,23 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
         foreach (var urlPattern in value.UrlPatterns)
         {
-            UrlPatternChips.Add(urlPattern);
+            // Keep an invalid saved rule visible and removable. Silently dropping the
+            // last website rule could turn a site-specific profile into a global one.
+            var pattern = ProfileService.NormalizeUrlPattern(urlPattern) ?? urlPattern;
+            if (!UrlPatternChips.Contains(pattern, StringComparer.OrdinalIgnoreCase))
+                UrlPatternChips.Add(pattern);
         }
 
         NotifyStateChanged();
     }
+
+    partial void OnEditNameChanged(string value)
+    {
+        if (!string.IsNullOrWhiteSpace(value))
+            NameRequired = false;
+    }
+
+    partial void OnEditIsEnabledChanged(bool value) => HotkeyValidationError = null;
 
     partial void OnEditLanguageChanged(string? value)
     {
@@ -771,7 +822,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     partial void OnEditPromptActionIdChanged(string? value)
     {
-        HotkeyValidationMessage = null;
+        HotkeyValidationError = null;
         OnPropertyChanged(nameof(SelectedPromptActionOption));
     }
 
@@ -799,13 +850,13 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     partial void OnEditHotkeyBehaviorChanged(ProfileHotkeyBehavior value)
     {
-        HotkeyValidationMessage = null;
+        HotkeyValidationError = null;
         OnPropertyChanged(nameof(SelectedHotkeyBehaviorOption));
     }
 
     partial void OnEditHotkeyDataChanged(string? value)
     {
-        HotkeyValidationMessage = null;
+        HotkeyValidationError = null;
         // A hotkey turns an empty-matcher profile into a hotkey-only profile,
         // which is no longer the global fallback — refresh the editor hint.
         OnPropertyChanged(nameof(IsGlobalFallbackProfile));
@@ -872,10 +923,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
     [RelayCommand]
     private void SaveProfile()
     {
-        if (SelectedProfile is null || string.IsNullOrWhiteSpace(EditName) || IsTargetAppInvalid)
-        {
+        if (SelectedProfile is null || IsTargetAppInvalid)
             return;
-        }
+
+        NameRequired = string.IsNullOrWhiteSpace(EditName);
+        if (NameRequired)
+            return;
 
         var targetApp = HasTargetApp ? EditTargetApp.Trim() : null;
         var promptActionId = string.IsNullOrWhiteSpace(EditPromptActionId)
@@ -901,15 +954,22 @@ public partial class ProfilesSectionViewModel : ObservableObject
             );
             if (!hotkeyValidation.IsValid)
             {
-                HotkeyValidationMessage = GetHotkeyValidationMessage(hotkeyValidation.Status);
+                HotkeyValidationError = hotkeyValidation.Status;
                 return;
             }
 
             hotkeyData = hotkeyValidation.NormalizedHotkey;
         }
 
+        AddUrlPatternChip();
+        if (HasInvalidUrlPattern)
+            return;
+
         EditHotkeyData = hotkeyData;
-        HotkeyValidationMessage = null;
+        HotkeyValidationError = null;
+
+        // Text not confirmed with Enter; a refused save above leaves it in the field.
+        AddProcessNameChip();
 
         var updated = SelectedProfile with
         {
@@ -1032,7 +1092,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
             if (!hotkeyValidation.IsValid)
             {
                 SelectById(profile.Id);
-                HotkeyValidationMessage = GetHotkeyValidationMessage(hotkeyValidation.Status);
+                HotkeyValidationError = hotkeyValidation.Status;
                 return;
             }
         }
@@ -1067,19 +1127,8 @@ public partial class ProfilesSectionViewModel : ObservableObject
     [RelayCommand]
     private void AddProcessNameChip()
     {
-        var value = ProcessNameInput.Trim();
-        if (string.IsNullOrEmpty(value))
-        {
-            return;
-        }
-
-        if (!ProcessNameChips.Contains(value, StringComparer.OrdinalIgnoreCase))
-        {
-            ProcessNameChips.Add(value);
-        }
-
+        AddRule(ProcessNameChips, ProcessNameInput);
         ProcessNameInput = "";
-        OnPropertyChanged(nameof(SelectedProfileSummary));
     }
 
     [RelayCommand]
@@ -1092,19 +1141,18 @@ public partial class ProfilesSectionViewModel : ObservableObject
     [RelayCommand]
     private void AddUrlPatternChip()
     {
-        var value = UrlPatternInput.Trim();
-        if (string.IsNullOrEmpty(value))
+        if (string.IsNullOrWhiteSpace(UrlPatternInput))
+            return;
+
+        var value = ProfileService.NormalizeUrlPattern(UrlPatternInput);
+        if (value is null)
         {
+            InvalidUrlPatternInput = true;
             return;
         }
 
-        if (!UrlPatternChips.Contains(value, StringComparer.OrdinalIgnoreCase))
-        {
-            UrlPatternChips.Add(value);
-        }
-
+        AddRule(UrlPatternChips, value);
         UrlPatternInput = "";
-        OnPropertyChanged(nameof(SelectedProfileSummary));
     }
 
     [RelayCommand]
@@ -1114,76 +1162,31 @@ public partial class ProfilesSectionViewModel : ObservableObject
         OnPropertyChanged(nameof(SelectedProfileSummary));
     }
 
-    [RelayCommand]
-    private void CaptureCurrentProcessName()
-    {
-        // Use the live-context cache rather than re-querying: when this button is clicked,
-        // TypeWhisper is focused so a fresh query would return our own process name.
-        if (
-            string.IsNullOrWhiteSpace(CurrentProcessName)
-            || CurrentProcessName == "-"
-            || string.Equals(
-                CurrentProcessName,
-                _hostProcessName,
-                StringComparison.OrdinalIgnoreCase
-            )
-        )
-        {
-            return;
-        }
-
-        ProcessNameInput = CurrentProcessName;
-    }
-
-    [RelayCommand]
-    private void CaptureCurrentUrlPattern()
-    {
-        // Same rationale as CaptureCurrentProcessName: TypeWhisper is focused so
-        // a fresh GetBrowserUrl call would return null.
-        if (string.IsNullOrWhiteSpace(CurrentUrl) || CurrentUrl == "-")
-        {
-            return;
-        }
-
-        var pattern = TryExtractUrlPattern(CurrentUrl);
-        if (string.IsNullOrWhiteSpace(pattern))
-        {
-            return;
-        }
-
-        UrlPatternInput = pattern;
-    }
-
+    // Uses the live-context cache: TypeWhisper is focused now, so a fresh query would find itself.
     [RelayCommand]
     private void AddCurrentProcessRule()
     {
-        if (!HasCurrentProcess)
+        if (HasCurrentProcess)
         {
-            return;
+            AddRule(ProcessNameChips, CurrentProcessName);
         }
-
-        if (!ProcessNameChips.Contains(CurrentProcessName, StringComparer.OrdinalIgnoreCase))
-        {
-            ProcessNameChips.Add(CurrentProcessName);
-        }
-
-        OnPropertyChanged(nameof(SelectedProfileSummary));
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanAddCurrentUrlRule))]
     private void AddCurrentUrlRule()
     {
-        var pattern = CurrentUrlPattern;
-        if (string.IsNullOrWhiteSpace(pattern))
+        AddRule(UrlPatternChips, CurrentUrlPattern);
+    }
+
+    private void AddRule(ObservableCollection<string> chips, string text)
+    {
+        var value = text.Trim();
+        if (value.Length == 0 || chips.Contains(value, StringComparer.OrdinalIgnoreCase))
         {
             return;
         }
 
-        if (!UrlPatternChips.Contains(pattern, StringComparer.OrdinalIgnoreCase))
-        {
-            UrlPatternChips.Add(pattern);
-        }
-
+        chips.Add(value);
         OnPropertyChanged(nameof(SelectedProfileSummary));
     }
 
@@ -1303,10 +1306,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     private void OnInterfaceLanguageChanged(object? sender, EventArgs e)
     {
+        OnPropertyChanged(nameof(WebsiteRules));
         var modelId = EditModelId;
         var promptActionId = EditPromptActionId;
         var stylePreset = EditStylePreset;
         var hotkeyBehavior = EditHotkeyBehavior;
+        var hotkeyValidationError = HotkeyValidationError;
         var contextMatchMode = EditContextMatchMode;
         var cleanupLevelOverride = EditCleanupLevelOverride;
         var whisperModeOverride = EditWhisperModeOverride;
@@ -1346,7 +1351,10 @@ public partial class ProfilesSectionViewModel : ObservableObject
         EditLanguage = language;
         EditTask = task;
         EditTranslationTarget = translationTarget;
+        HotkeyValidationError = hotkeyValidationError;
 
+        OnPropertyChanged(nameof(HotkeyValidationMessage));
+        OnPropertyChanged(nameof(SaveValidationMessage));
         OnPropertyChanged(nameof(SelectedModelOption));
         OnPropertyChanged(nameof(SelectedTranslationTargetOption));
         OnPropertyChanged(nameof(SelectedPromptActionOption));
@@ -1945,32 +1953,19 @@ public partial class ProfilesSectionViewModel : ObservableObject
         OnPropertyChanged(nameof(MatchStatusText));
         OnPropertyChanged(nameof(ShowLiveContextProfileHint));
         OnPropertyChanged(nameof(HasCurrentProcess));
-        OnPropertyChanged(nameof(HasCurrentUrl));
-        OnPropertyChanged(nameof(ShowNoBrowserUrlHint));
         OnPropertyChanged(nameof(HasCurrentWindowTitle));
-        OnPropertyChanged(nameof(CurrentUrlPattern));
     }
 
-    private static string TryExtractUrlPattern(string? rawUrl)
-    {
-        if (string.IsNullOrWhiteSpace(rawUrl) || rawUrl == "-")
-        {
-            return string.Empty;
-        }
-
-        if (
-            Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri)
-            && !string.IsNullOrWhiteSpace(uri.Host)
-        )
-        {
-            return uri.Host;
-        }
-
-        return rawUrl;
-    }
+    private static string TryExtractUrlPattern(string? rawUrl) =>
+        ProfileService.NormalizeUrlPattern(rawUrl) ?? "";
 }
 
-public sealed record ProfileModelOption(string? Value, string Label)
+public sealed record WebsiteRuleChip(string Value, string Label)
+{
+    public override string ToString() => Label;
+}
+
+public sealed record ProfileModelOption(string? Value, string Label) : IKeyedChoice
 {
     // A collapsed ComboBox announces its selected item through ToString().
     public override string ToString() => Label;

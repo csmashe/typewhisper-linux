@@ -367,7 +367,7 @@ public partial class DictationSectionViewModel : ObservableObject
         _a11yBus = a11yBus;
         // Unload the active local model before moving its files so the source
         // path isn't held open during migration.
-        _modelStorage = new LocalModelStorageService(_settings, () => _models.UnloadModel());
+        _modelStorage = new LocalModelStorageService(_settings);
 
         _dictation.RecordingStateChanged += (_, recording) =>
             Dispatcher.UIThread.Post(() =>
@@ -609,19 +609,42 @@ public partial class DictationSectionViewModel : ObservableObject
                 };
             }
 
-            var text = status.DisplayText;
-            if (!string.IsNullOrWhiteSpace(status.Detail))
-            {
-                text += " — " + status.Detail;
-            }
-
-            if (status.RequiresRestart)
-            {
-                text += " " + Loc.Instance["Dictation.RestartToApply"];
-            }
-
-            return text;
+            return FormatAccelerationStatus(status);
         }
+    }
+
+    internal static string FormatAccelerationStatus(TranscriptionAccelerationStatus status)
+    {
+        // The SDK carries diagnostic text. Translate only exact stock messages
+        // for the matching backend. Device names and provider diagnostics pass through.
+        var text = (status.ActiveBackend, status.DisplayText) switch
+        {
+            (TranscriptionAccelerationBackend.Cpu, "Using CPU") => Loc.Instance["Dictation.AccelCpuActive"],
+            (TranscriptionAccelerationBackend.NvidiaCuda, "Using NVIDIA CUDA") => Loc.Instance["Dictation.AccelCudaActive"],
+            (TranscriptionAccelerationBackend.Vulkan, "Using Vulkan") => Loc.Instance["Dictation.AccelVulkanActive"],
+            _ => status.DisplayText,
+        };
+        if (!string.IsNullOrWhiteSpace(status.Detail))
+        {
+            const string gpuFallback =
+                "The engine stopped unexpectedly on the graphics card, so TypeWhisper switched it to the CPU. "
+                + "Change the acceleration setting to try the graphics card again.";
+            const string qwenCpuOnly = "Qwen3-ASR always runs on the CPU; a graphics card does not make it faster.";
+            var detail = (status.ActiveBackend, status.DisplayText, status.Detail) switch
+            {
+                (TranscriptionAccelerationBackend.Cpu, "Using CPU", gpuFallback) => Loc.Instance["Dictation.AccelGpuFallback"],
+                (TranscriptionAccelerationBackend.Cpu, "Using CPU", qwenCpuOnly) => Loc.Instance["Dictation.AccelQwenCpuOnly"],
+                _ => status.Detail,
+            };
+            text += " — " + detail;
+        }
+
+        if (status.RequiresRestart)
+        {
+            text += " " + Loc.Instance["Dictation.RestartToApply"];
+        }
+
+        return text;
     }
 
     public AccelerationOption? SelectedAccelerationOption
@@ -895,15 +918,14 @@ public partial class DictationSectionViewModel : ObservableObject
         PreviewLevel = 0;
     }
 
-    public Task DeleteSelectedModelAsync() =>
+    public Task<string?> DeleteSelectedModelAsync() =>
         SelectedModel is { } selected && CanDeleteSelectedModel
             ? DeleteModelFilesAsync(selected.ModelId, selected.DisplayLabel)
-            : Task.CompletedTask;
+            : Task.FromResult<string?>(null);
 
-    private async Task DeleteModelFilesAsync(string modelId, string label)
+    private async Task<string?> DeleteModelFilesAsync(string modelId, string label)
     {
-        var isSelected = SelectedModel?.ModelId == modelId;
-        if (isSelected && _modelSelectionCts is not null)
+        if (SelectedModel?.ModelId == modelId && _modelSelectionCts is not null)
         {
             await _modelSelectionCts.CancelAsync();
         }
@@ -918,16 +940,18 @@ public partial class DictationSectionViewModel : ObservableObject
                 _settings.Update(current => current with { SelectedModelId = null });
             }
 
-            if (isSelected)
+            if (SelectedModel?.ModelId == modelId)
             {
                 SelectedModel = null;
             }
 
             StatusText = Loc.Instance.GetString("Dictation.ModelDeleted", label);
+            return null;
         }
         catch (Exception ex)
         {
             StatusText = Loc.Instance.GetString("Dictation.ModelDeleteFailed", ex.Message);
+            return StatusText;
         }
         finally
         {
@@ -1154,8 +1178,7 @@ public partial class DictationSectionViewModel : ObservableObject
         );
         _suppressAccelerationGuard = false;
         ModelStoragePath = _modelStorage.ResolvedModelStoragePath;
-        IsUsingCustomModelStorage =
-            AppSettings.NormalizeLocalModelStoragePath(settings.LocalModelStoragePath) is not null;
+        IsUsingCustomModelStorage = _modelStorage.IsUsingCustomPath;
         AutoPaste = settings.AutoPaste;
         NotifyFocusedFieldFeaturesAvailability();
         DictationRecoveryRetentionDays = settings.DictationRecoveryRetentionDays.ToString(CultureInfo.InvariantCulture);
@@ -1773,13 +1796,16 @@ public partial class DictationSectionViewModel : ObservableObject
         // Guard: CUDA can't be selected when unavailable; Auto always works and resolves to CPU.
         if (normalized == AppSettings.LocalModelAccelerationNvidiaCuda && !CanUseCuda)
         {
-            // Three distinct cases: no GPU; GPU + libs found but not on loader path; libs not installed.
-            var message =
-                !_commands.HasCudaGpu
-                    ? Loc.Instance["Dictation.CudaNoGpu"]
-                    : _cudaLibraryPathSetup.FindCuda12LibraryPath() is not null
-                        ? Loc.Instance["Dictation.CudaNotOnPath"]
-                        : Loc.Instance["Dictation.CudaRuntimeMissing"];
+            // A system toolkit can be present while the selected engine still needs its GPU build.
+            var message = Loc.Instance[this switch
+            {
+                _ when !_commands.HasCudaGpu => "Dictation.CudaNoGpu",
+                _ when _gpuRuntimeClearedPendingRestart => "Dictation.GpuRuntimeCleared",
+                { IsDownloadingCudaRuntime: true } => "Dictation.CudaDownloadingShort",
+                { ShowCudaLibraryPathAction: true } => "Dictation.CudaNotOnPath",
+                { ShowDownloadCudaRuntimeAction: true } => "Dictation.CudaRuntimeMissing",
+                _ => "Dictation.CudaNotInstalledRestart",
+            }];
             // Revert on the next UI frame: a ComboBox ignores SelectedItem changes inside its
             // own selection-change cycle, leaving the dropdown stuck on "NVIDIA CUDA".
             // Write the message after the revert — the CPU re-entry clears CudaSetupStatus.
@@ -1840,8 +1866,10 @@ public partial class DictationSectionViewModel : ObservableObject
         ModelStorageStatusText = Loc.Instance["Dictation.ModelStorageMoving"];
         try
         {
-            await _modelStorage.MoveDownloadsAndUsePathAsync(folderPath);
-            ModelStorageStatusText = Loc.Instance["Dictation.ModelStorageUpdated"];
+            var stayed = await _models.MoveModelStorageAsync(_modelStorage, folderPath);
+            ModelStorageStatusText = stayed.Count == 0
+                ? Loc.Instance["Dictation.ModelStorageUpdated"]
+                : Loc.Instance.GetString("Dictation.ModelStorageUpdatedFilesStayed", string.Join('\n', stayed));
         }
         catch (LocalModelStorageUnavailableException ex)
         {
@@ -1867,9 +1895,7 @@ public partial class DictationSectionViewModel : ObservableObject
             // SettingsChanged already fires RefreshFromSettings on success, but refresh
             // explicitly so the displayed path is correct even on the no-op/equal path.
             ModelStoragePath = _modelStorage.ResolvedModelStoragePath;
-            IsUsingCustomModelStorage =
-                AppSettings.NormalizeLocalModelStoragePath(_settings.Current.LocalModelStoragePath)
-                is not null;
+            IsUsingCustomModelStorage = _modelStorage.IsUsingCustomPath;
             RefreshLocalModelCards(checkDisk: true);
         }
     }
@@ -1894,6 +1920,10 @@ public partial class DictationSectionViewModel : ObservableObject
         try
         {
             await _models.EnsureModelLoadedAsync(selected.ModelId);
+        }
+        catch (ModelDownloadCanceledException)
+        {
+            // The user canceled the download of the GPU files.
         }
         catch (Exception ex)
         {
@@ -2732,9 +2762,12 @@ public partial class DictationSectionViewModel : ObservableObject
     }
 }
 
+/// <summary>A choice in the default model picker.</summary>
 /// <param name="IsUnlisted">The saved default, missing from its provider's model list.</param>
-public sealed record DictationModelOption(string ModelId, string DisplayName, string EngineName, bool IsUnlisted = false)
+public sealed record DictationModelOption(string ModelId, string DisplayName, string EngineName, bool IsUnlisted = false) : IKeyedChoice
 {
+    string IKeyedChoice.Value => ModelId;
+
     // A collapsed ComboBox announces its selected item through ToString().
     public override string ToString() => DisplayLabel;
 

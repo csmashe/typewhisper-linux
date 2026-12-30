@@ -579,7 +579,8 @@ public sealed partial class SystemCommandAvailabilityService
             IsCommandAvailable("nvidia-smi") || File.Exists("/dev/nvidiactl"),
             AreCuda12LibrariesVisible(_processRunner)
             || FindCuda12RuntimeDirectory() is not null,
-            DesktopDetector.DetectId(),
+            InputCompositor(DesktopDetector.DetectId(), Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP"),
+                Environment.GetEnvironmentVariable("LABWC_PID")),
             hasYdotool,
             ydotoolSocket is not null,
             ydotoolSocket,
@@ -588,6 +589,12 @@ public sealed partial class SystemCommandAvailabilityService
             VulkanAvailability.HasHardwareDriverManifest()
         );
     }
+
+    // labwc has no desktop-specific shortcut writer, but needs its own input probe.
+    internal static string InputCompositor(string desktop, string? currentDesktop, string? labwcPid) =>
+        desktop == "unknown" && (currentDesktop?.Split(':').Contains("labwc", StringComparer.OrdinalIgnoreCase) == true
+            || int.TryParse(labwcPid, out var pid) && pid > 0)
+            ? "labwc" : desktop;
 
     private static string? TryReadUserId(IProcessRunner processRunner)
     {

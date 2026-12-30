@@ -159,10 +159,64 @@ public sealed class PromptProviderSelectionTests(UiSession ui)
         }, CancellationToken.None);
     }
 
-    private sealed class CompatibleProvider : ILlmProviderRole
+    [Fact]
+    public async Task UnlistedAdditionalProfileModel_ShowsTheProfileNameInAllThreePickersAndKeepsTheIds()
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            const string saved = "plugin:openai-compatible-bbbb:mistral:small";
+            var settings = new SettingsService(Path.Join(UiEnvironment.Root, $"settings-{Guid.NewGuid():N}.json"));
+            settings.Update(s => s with { DefaultLlmProvider = saved, SpokenCommandLlmProvider = saved });
+            var path = Path.Join(UiEnvironment.Root, $"prompts-{Guid.NewGuid():N}.json");
+            var prompts = new PromptActionService(path);
+            prompts.AddAction(new PromptAction { Id = "test", Name = "Test", SystemPrompt = "x", ProviderOverride = saved });
+            var manager = ui.Services.GetRequiredService<PluginManager>();
+            var providers = typeof(PluginManager).GetField("_llmProviders", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var original = providers.GetValue(manager);
+            providers.SetValue(manager, new List<ILlmProviderRole>
+            {
+                new CompatibleProvider(),
+                new CompatibleProvider("openai-compatible-bbbb", "Second server"),
+            });
+            var window = new Window { Width = 1200, Height = 900 };
+            try
+            {
+                var vm = new PromptsSectionViewModel(prompts, ui.Services.GetRequiredService<IProfileService>(),
+                    ui.Services.GetRequiredService<HotkeyService>(), manager, settings);
+                window.Content = new PromptsSection { DataContext = vm };
+                window.Show();
+                vm.EditActionCommand.Execute(vm.Actions.Single(a => a.Id == "test"));
+                Dispatcher.UIThread.RunJobs();
+                var pickers = window.GetVisualDescendants().OfType<SearchableComboBox>().ToList();
+                foreach (var options in new[] { vm.AvailableProviders, vm.DefaultProviderOptions, vm.SpokenCommandProviderOptions })
+                {
+                    var picker = pickers.Single(combo => ReferenceEquals(combo.ItemsSource, options));
+                    var selected = Assert.IsType<ProviderOption>(picker.SelectedItem);
+                    Assert.Equal("Second server / mistral:small (unavailable)", selected.Label);
+                    Assert.True(selected.IsUnavailable);
+                    Assert.Equal(saved, selected.Value);
+                }
+
+                vm.SaveActionCommand.Execute(null);
+                Assert.Equal(saved, new PromptActionService(path).Actions.Single(a => a.Id == "test").ProviderOverride);
+                Assert.Equal(saved, settings.Current.DefaultLlmProvider);
+                Assert.Equal(saved, settings.Current.SpokenCommandLlmProvider);
+            }
+            finally
+            {
+                window.Close();
+                providers.SetValue(manager, original);
+                Dispatcher.UIThread.RunJobs();
+            }
+        }, CancellationToken.None);
+    }
+
+    private sealed class CompatibleProvider(string id = "compatible", string name = "OpenAI Compatible")
+        : ILlmProviderRole, ILlmProviderSelectionIdentity
     {
         public string PluginId => "compatible";
-        public string ProviderName => "OpenAI Compatible";
+        public string LlmSelectionId => id;
+        public string ProviderName => name;
         public bool IsAvailable => true;
         public IReadOnlyList<PluginModelInfo> SupportedModels { get; } = [new("gemma4-e2b-it-q4", "gemma4-e2b-it-q4")];
 

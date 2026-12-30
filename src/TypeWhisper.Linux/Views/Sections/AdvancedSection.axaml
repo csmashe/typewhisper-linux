@@ -200,6 +200,7 @@
                             Padding="18,12">
                         <TextBlock Text="{Binding SpokenFeedbackHint}"
                                    FontSize="12"
+                                   TextWrapping="Wrap"
                                    Foreground="{DynamicResource TwTextSecondaryBrush}" />
                     </Border>
                 </Grid>
@@ -279,11 +280,17 @@
                                               AutomationProperties.Name="{loc:Str Advanced.DiagnosticLog}"
                                               VerticalAlignment="Center" />
                             </Grid>
-                            <Grid ColumnDefinitions="*,320" ColumnSpacing="16"
+                            <Grid ColumnSpacing="16"
                                   IsVisible="{Binding DiagnosticLogEnabled}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="2*" MaxWidth="320" />
+                                </Grid.ColumnDefinitions>
                                 <TextBlock Text="{loc:Str Advanced.DiagnosticLogRetention}"
+                                           TextWrapping="Wrap"
                                            VerticalAlignment="Center" />
                                 <ComboBox Grid.Column="1"
+                                          AutomationProperties.Name="{loc:Str Advanced.DiagnosticLogRetention}"
                                           HorizontalAlignment="Stretch"
                                           ItemsSource="{Binding DiagnosticLogRetentionOptions}"
                                           SelectedItem="{Binding SelectedDiagnosticLogRetention}">
@@ -336,6 +343,7 @@
                             Padding="18,12">
                         <TextBlock Text="{loc:Str Advanced.HistoryDisabledHint}"
                                    FontSize="12"
+                                   TextWrapping="Wrap"
                                    Foreground="{DynamicResource TwTextSecondaryBrush}" />
                     </Border>
                 </Grid>

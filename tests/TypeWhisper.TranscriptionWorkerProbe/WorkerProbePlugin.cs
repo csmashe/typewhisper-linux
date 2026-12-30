@@ -36,6 +36,7 @@ public sealed partial class WorkerProbePlugin : ITranscriptionEnginePlugin
 
     public string? SelectedModelId { get; private set; }
     public bool SupportsTranslation => true;
+    public bool SupportsModelDownload => true;
 
     public IReadOnlyList<TranscriptionAccelerationBackend> SupportedAccelerationBackends { get; } =
         [TranscriptionAccelerationBackend.Cpu, TranscriptionAccelerationBackend.NvidiaCuda];
@@ -86,6 +87,47 @@ public sealed partial class WorkerProbePlugin : ITranscriptionEnginePlugin
     {
         _computeBackend = backend;
         return Task.CompletedTask;
+    }
+
+    public bool NeedsAccelerationDownload(string modelId, TranscriptionAccelerationPreference preference)
+    {
+        return preference == TranscriptionAccelerationPreference.NvidiaCuda;
+    }
+
+    public async Task DownloadAccelerationFilesAsync(
+        string modelId,
+        TranscriptionAccelerationPreference preference,
+        IProgress<double>? progress,
+        CancellationToken ct
+    )
+    {
+        _host?.Log(PluginLogLevel.Info, $"downloading for {modelId} with {preference} in {Environment.ProcessId}");
+        progress?.Report(0.5);
+        switch (modelId)
+        {
+            case "broken":
+                throw new IOException("The probe download failed.");
+            case "stuck":
+                // Like a hung driver check: cancellation is ignored and the heartbeat runs.
+                Thread.Sleep(Timeout.Infinite);
+                break;
+            case "steady":
+                for (var step = 0; step < 12; step++)
+                {
+                    await Task.Delay(250, ct);
+                    progress?.Report(0.5 + step / 100.0);
+                }
+
+                break;
+            case "large":
+                await Task.Delay(Timeout.Infinite, ct);
+                break;
+        }
+    }
+
+    public void SetAccelerationDownloadFailure(string? reason)
+    {
+        _host?.Log(PluginLogLevel.Info, $"download failure: {reason ?? "none"}");
     }
 
     public Task LoadModelAsync(string modelId, CancellationToken ct)
@@ -172,6 +214,7 @@ public sealed partial class WorkerProbePlugin : ITranscriptionEnginePlugin
                 ';',
                 $"pid={Environment.ProcessId}",
                 $"model={_loadedModelId}",
+                $"assets={Uri.EscapeDataString(_host!.PluginAssetDirectory)}",
                 $"selected={SelectedModelId}",
                 $"length={wavAudio.Length.ToString(CultureInfo.InvariantCulture)}",
                 $"language={language}",

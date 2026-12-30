@@ -413,6 +413,70 @@ public sealed class FileTranscriptionSectionViewModelTests : IDisposable
     }
 
     [Fact]
+    public void WatchLanguagesOfferRegionalVariantsOnANewProfile()
+    {
+        var settings = CreateSettingsWithWatchFolder(Path.Join(_tempDir, "watch"), autoStart: false);
+        var vm = CreateViewModel(settings);
+        Assert.Equal("auto", vm.SelectedWatchLanguage?.Code);
+        foreach (var code in new[] { "pt-BR", "de-CH", "en-US" })
+        {
+            vm.SelectedWatchLanguage = vm.WatchLanguages.Single(option => option.Code == code);
+            Assert.Equal(code, settings.Current.WatchFolderLanguage);
+        }
+    }
+
+    [Fact]
+    public void WatchChoicesRespectSavedRegionalLanguageAndPersistTheSelectedValues()
+    {
+        var settings = CreateSettingsWithWatchFolder(Path.Join(_tempDir, "watch"), autoStart: false);
+        settings.Save(settings.Current with { WatchFolderOutputFormat = "SRT", WatchFolderLanguage = "pt-BR" });
+        var vm = CreateViewModel(settings);
+
+        Assert.Equal(WatchFolderOutputFormat.Srt, vm.SelectedWatchFormat?.Format);
+        Assert.Equal("pt-BR", vm.SelectedWatchLanguage?.Code);
+        Assert.Equal("pt-BR", settings.Current.WatchFolderLanguage);
+        Assert.Equal(["md", "txt", "srt", "vtt"], vm.WatchFormats.Select(option => WatchFolderOutputFormats.ToStoredValue(option.Format)));
+        vm.SelectedWatchFormat = vm.WatchFormats.Single(option => option.Format == WatchFolderOutputFormat.PlainText);
+        vm.SelectedWatchLanguage = vm.WatchLanguages.Single(option => option.Code == "auto");
+        Assert.Equal("txt", settings.Current.WatchFolderOutputFormat);
+        Assert.Equal("auto", settings.Current.WatchFolderLanguage);
+    }
+
+    [Theory]
+    [InlineData("docx", "auto", true)]
+    [InlineData("md", "german", false)]
+    public void InvalidWatchSettingBlocksStartupUntilRepaired(string format, string language, bool auto)
+    {
+        var settings = CreateSettingsWithWatchFolder(Path.Join(_tempDir, "watch"), autoStart: auto);
+        settings.Save(settings.Current with { WatchFolderOutputFormat = format, WatchFolderLanguage = language });
+        var vm = CreateViewModel(settings);
+        try
+        {
+            if (auto)
+                vm.TryAutoStartWatchFolder();
+            else
+                vm.StartWatchFolderCommand.Execute(null);
+
+            Assert.False(vm.IsWatchFolderRunning);
+            Assert.Contains(auto ? format : language, vm.WatchFolderStatusText);
+            Assert.Equal(format, settings.Current.WatchFolderOutputFormat);
+            Assert.Equal(language, settings.Current.WatchFolderLanguage);
+
+            vm.WatchFolderOutputFormat = "vtt";
+            vm.WatchFolderLanguage = "de";
+            vm.StartWatchFolderCommand.Execute(null);
+            Assert.True(vm.IsWatchFolderRunning);
+            Assert.Null(vm.WatchFolderStartError);
+            Assert.Equal("vtt", settings.Current.WatchFolderOutputFormat);
+            Assert.Equal("de", settings.Current.WatchFolderLanguage);
+        }
+        finally
+        {
+            vm.StopWatchFolderCommand.Execute(null);
+        }
+    }
+
+    [Fact]
     public void StartWatchFolder_WithPoisonedPath_ShowsErrorAndCanRecover()
     {
         var settings = CreateSettingsWithPoisonedWatchFolder(autoStart: false);

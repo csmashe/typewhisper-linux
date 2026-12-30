@@ -84,12 +84,12 @@ internal static class LinuxDictationReadbackLanguagePolicy
     }
 
     // LLM prompt action or plugin post-processor — both can rewrite into any language.
-    // Only a succeeded step that actually changed the text counts.
+    // Only a step that changed the text counts; a plugin can do that and still report a failure.
     private static bool IsArbitraryTransform(PostProcessingStepResult step)
     {
-        return step is { Succeeded: true, Changed: true }
+        return step.Changed
                && (
-                   step.Name == PostProcessingStepNames.Llm
+                   step is { Name: PostProcessingStepNames.Llm, Succeeded: true }
                    || step.Name.StartsWith(
                        PostProcessingStepNames.PluginPrefix,
                        StringComparison.Ordinal

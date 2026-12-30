@@ -61,7 +61,9 @@ public sealed class SherpaOnnxLiveModelTests
         plugin.SetHostForTests(new SupertonicTtsPluginTests.TestPluginHostServices { PluginDataDirectory = LiveDir });
         var handler = new RecordingHandler(ranges) { DropEncoderAfterBytes = 200_000_000 };
         plugin.SetDownloadSourceForTests(handler, SherpaOnnxPlugin.DefaultModelsForTests);
-        var encoderPartial = Path.Join(modelDir, "encoder.int8.onnx.partial");
+        var encoder = SherpaOnnxPlugin.DefaultModelsForTests.Single(m => m.Id == "parakeet-ultra-0.6b")
+            .Files.Single(file => file.FileName == "encoder.int8.onnx");
+        var encoderPartial = SherpaOnnxPlugin.DownloadPartialPath(Path.Join(modelDir, encoder.FileName), encoder);
 
         await Assert.ThrowsAsync<IOException>(() =>
             plugin.DownloadModelAsync("parakeet-ultra-0.6b", null, CancellationToken.None));
@@ -82,7 +84,8 @@ public sealed class SherpaOnnxLiveModelTests
             Directory.Delete(cancelRoot, recursive: true);
         using var cancelling = new SherpaOnnxPlugin();
         cancelling.SetHostForTests(new SupertonicTtsPluginTests.TestPluginHostServices { PluginDataDirectory = cancelRoot });
-        var cancelledPartial = Path.Join(cancelRoot, "Models", "parakeet-ultra-0.6b", "encoder.int8.onnx.partial");
+        var cancelledPartial = SherpaOnnxPlugin.DownloadPartialPath(
+            Path.Join(cancelRoot, "Models", "parakeet-ultra-0.6b", encoder.FileName), encoder);
         using var cts = new CancellationTokenSource();
         // ReSharper disable AccessToDisposedClosure -- the watcher is awaited below, before cts is disposed.
         var watcher = Task.Run(async () =>

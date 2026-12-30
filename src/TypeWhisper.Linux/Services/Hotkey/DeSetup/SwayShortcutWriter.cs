@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using TypeWhisper.Linux.Services.Localization;
 
 namespace TypeWhisper.Linux.Services.Hotkey.DeSetup;
@@ -8,7 +9,7 @@ namespace TypeWhisper.Linux.Services.Hotkey.DeSetup;
 ///     uses <c>swaymsg reload</c> (Sway lacks per-bind IPC, so a full reload is
 ///     the only reliable path).
 /// </summary>
-public sealed class SwayShortcutWriter : IDeShortcutWriter
+public sealed partial class SwayShortcutWriter : IDeShortcutWriter
 {
     private const int MaxWriteAttempts = 3;
 
@@ -314,14 +315,25 @@ public sealed class SwayShortcutWriter : IDeShortcutWriter
         return sb.ToString();
     }
 
+    // Sway unescapes \\ and \" when it loads the config. It also strips the quotes of an exec whose
+    // only argument is quoted, so the shell's own exec goes in front of a bare quoted path.
+    internal static string EscapeCommand(string command)
+    {
+        var escaped = UnescapedBySway().Replace(command, @"\\$0");
+        return command.StartsWith('"') && command.EndsWith('"') ? $"exec {escaped}" : escaped;
+    }
+
+    [GeneratedRegex(@"\\[\\""]")]
+    private static partial Regex UnescapedBySway();
+
     private static IEnumerable<string> BuildManagedLines(DeShortcutSpec spec)
     {
         var trigger = ToSwayBind(spec.Trigger);
         // --no-repeat suppresses key-repeat spam during PTT; Sway still delivers press + release.
-        yield return $"bindsym --no-repeat {trigger} exec {spec.OnPressCommand}";
+        yield return $"bindsym --no-repeat {trigger} exec {EscapeCommand(spec.OnPressCommand)}";
         if (!string.IsNullOrWhiteSpace(spec.OnReleaseCommand))
         {
-            yield return $"bindsym --release {trigger} exec {spec.OnReleaseCommand}";
+            yield return $"bindsym --release {trigger} exec {EscapeCommand(spec.OnReleaseCommand)}";
         }
 
         if (
@@ -329,7 +341,7 @@ public sealed class SwayShortcutWriter : IDeShortcutWriter
             && !string.IsNullOrWhiteSpace(spec.OnCancelCommand)
         )
         {
-            yield return $"bindsym {ToSwayBind(spec.OnCancelTrigger!)} exec {spec.OnCancelCommand}";
+            yield return $"bindsym {ToSwayBind(spec.OnCancelTrigger!)} exec {EscapeCommand(spec.OnCancelCommand)}";
         }
     }
 

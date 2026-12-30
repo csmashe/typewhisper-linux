@@ -64,18 +64,16 @@ public sealed record WatchFolderHistoryItem
 
 public static class WatchFolderOutputFormats
 {
-    public static WatchFolderOutputFormat Parse(string? storedValue)
-    {
-        return string.Equals(storedValue, "txt", StringComparison.OrdinalIgnoreCase)
-            ? WatchFolderOutputFormat.PlainText
-            : string.Equals(storedValue, "srt", StringComparison.OrdinalIgnoreCase)
-                ? WatchFolderOutputFormat.Srt
-                : string.Equals(storedValue, "vtt", StringComparison.OrdinalIgnoreCase)
-                    ? WatchFolderOutputFormat.Vtt
-                    : WatchFolderOutputFormat.Markdown;
-    }
+    public static WatchFolderOutputFormat? Parse(string? storedValue) =>
+        storedValue?.Trim().ToLowerInvariant() switch
+        {
+            null or "" or "md" => WatchFolderOutputFormat.Markdown,
+            "txt" => WatchFolderOutputFormat.PlainText,
+            "srt" => WatchFolderOutputFormat.Srt,
+            "vtt" => WatchFolderOutputFormat.Vtt,
+            _ => null,
+        };
 
-    // ReSharper disable once UnusedMember.Global  inverse of WatchFolderOutputFormats.Parse for the stored-value vocabulary (md/txt/srt/vtt); not currently called in-tree
     public static string ToStoredValue(WatchFolderOutputFormat format)
     {
         return format switch

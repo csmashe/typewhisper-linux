@@ -132,6 +132,101 @@ public sealed class SearchableComboBoxTests(UiSession ui)
             Assert.Same(before, combo.SelectedItem);
         });
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ModelRefresh_KeepsKeyboardNavigationOnTheHighlightOrCurrentChoice(bool keepHighlight)
+    {
+        var current = new ProviderOption("a", "Alpha");
+        var highlighted = new ProviderOption("b", "Beta");
+        ObservableCollection<ProviderOption> items = [current, highlighted];
+        await WithCombo(items, (window, combo) =>
+        {
+            Open(combo);
+            window.KeyPress(Key.Down, RawInputModifiers.None, PhysicalKey.ArrowDown, null);
+            Settle();
+            Assert.Same(highlighted, combo.ResultsList!.SelectedItem);
+
+            // The provider rebuilds its choices and restores the committed selection.
+            items.Clear();
+            items.Add(current with { });
+            items.Add(new ProviderOption("c", "Charlie"));
+            if (keepHighlight)
+                items.Add(highlighted with { Label = "Beta (unavailable)", IsUnavailable = true });
+            items.Add(new ProviderOption("d", "Delta"));
+            combo.SelectedIndex = 0;
+            Settle();
+
+            var index = keepHighlight ? 2 : 0;
+            Assert.Same(items[index], Assert.IsType<ListBoxItem>(FocusedElement(window)).DataContext);
+            Assert.Same(items[index], combo.ResultsList.SelectedItem);
+            Assert.Equal(current, combo.SelectedItem);
+            window.KeyPress(Key.Down, RawInputModifiers.None, PhysicalKey.ArrowDown, null);
+            Settle();
+            window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, null);
+            Settle();
+            Assert.False(combo.IsDropDownOpen);
+            Assert.Same(items[index + 1], combo.SelectedItem);
+            Assert.True(combo.IsFocused);
+        });
+    }
+
+    [Fact]
+    public async Task DefaultProviderRefresh_EnterChoosesAutomaticEvenWhenItsLabelChanges()
+    {
+        var beta = new ProviderOption("b", "Beta");
+        ObservableCollection<ProviderOption> items = [new(null, "Automatic (Beta)"), beta];
+        await WithCombo(items, (window, combo) =>
+        {
+            combo.SelectedItem = beta;
+            Open(combo);
+            window.KeyPress(Key.Up, RawInputModifiers.None, PhysicalKey.ArrowUp, null);
+            Settle();
+            Assert.Same(items[0], combo.ResultsList!.SelectedItem);
+
+            items[0] = new ProviderOption(null, "Automatic (Alpha)");
+            items.Insert(1, new ProviderOption("a", "Alpha"));
+            Settle();
+
+            Assert.Same(beta, combo.SelectedItem);
+            window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, null);
+            Settle();
+            Assert.False(combo.IsDropDownOpen);
+            Assert.Same(items[0], combo.SelectedItem);
+        });
+    }
+
+    [Fact]
+    public async Task FilteredListRefresh_KeepsTheFocusedChoiceUntilNoMatchesRemain()
+    {
+        var items = LongList();
+        await WithCombo(items, (window, combo) =>
+        {
+            Open(combo);
+            window.KeyTextInput("french");
+            Settle();
+            window.KeyPress(Key.Down, RawInputModifiers.None, PhysicalKey.ArrowDown, null);
+            Settle();
+            var french = items.Single(item => item.Code == "fr");
+            Assert.Same(french, Assert.IsType<ListBoxItem>(FocusedElement(window)).DataContext);
+
+            items.Insert(0, new SpokenLanguageOption("fr-CA", "French (Canada)"));
+            Settle();
+            Assert.Equal(2, combo.VisibleChoices.Count);
+            Assert.Same(french, Assert.IsType<ListBoxItem>(FocusedElement(window)).DataContext);
+            Assert.Equal("french", combo.SearchBox!.Text);
+
+            items.RemoveAt(0);
+            items.Remove(french);
+            Settle();
+
+            Assert.True(combo.IsDropDownOpen);
+            Assert.Empty(combo.VisibleChoices);
+            Assert.True(combo.SearchBox!.IsFocused);
+            Assert.Equal("french", combo.SearchBox.Text);
+        });
+    }
+
     [Fact]
     public async Task ListRefilledWhileSearching_KeepsTheSearchFocused()
     {
@@ -230,7 +325,7 @@ public sealed class SearchableComboBoxTests(UiSession ui)
             Dispatcher.UIThread.RunJobs();
     }
 
-    private async Task WithCombo(ObservableCollection<SpokenLanguageOption> items, Action<Window, SearchableComboBox> test)
+    private async Task WithCombo<T>(ObservableCollection<T> items, Action<Window, SearchableComboBox> test)
     {
         await ui.Session.Dispatch(() =>
         {

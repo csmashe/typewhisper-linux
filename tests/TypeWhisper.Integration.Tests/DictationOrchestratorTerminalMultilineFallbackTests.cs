@@ -188,9 +188,18 @@ public sealed class DictationOrchestratorTerminalMultilineFallbackTests
         });
     }
 
-    [Fact]
+    [Theory]
+    [InlineData("python3", TextInsertionStrategy.DirectTyping, 0, "QA abc 123", false)]
+    [InlineData("python3", TextInsertionStrategy.DirectTyping, 0, "café 日本語", false)]
+    [InlineData("chrome", TextInsertionStrategy.Auto, 0, "QA abc 123", false)]
+    [InlineData("python3", TextInsertionStrategy.Auto, 1, "QA abc 123", false)]
+    [InlineData("chrome", TextInsertionStrategy.ClipboardPaste, 1, "QA abc 123", false)]
+    [InlineData("python3", TextInsertionStrategy.DirectTyping, 0, "café", true)]
+    [InlineData("chrome", TextInsertionStrategy.Auto, 0, "QA abc 123", true)]
+    [InlineData("python3", TextInsertionStrategy.Auto, 1, "QA abc 123", true)]
     [Trait("Category", "Integration")]
-    public Task DirectTypingIntoXWaylandWithOnlyWtype_ReportsYdotoolSetupInsteadOfCopyFailure()
+    public Task BlockedWtype_CopiesAndReportsWhy(
+        string process, TextInsertionStrategy strategy, int expectedPasteAttempts, string text, bool unverified)
     {
         return BoundedTest.RunAsync(async () =>
         {
@@ -201,20 +210,22 @@ public sealed class DictationOrchestratorTerminalMultilineFallbackTests
                 Loc.Instance.CurrentLanguage = "en";
 
                 await using var fixture = new OrchestratorCompositionFixture(
-                    focusedApp: ("python3", "XWayland app — integration")
+                    focusedApp: (process, "XWayland app — integration")
                 );
                 fixture.Settings.Save(
                     fixture.Settings.Current with
                     {
                         AppInsertionStrategies = new Dictionary<string, TextInsertionStrategy>
                         {
-                            ["python3"] = TextInsertionStrategy.DirectTyping,
+                            [process] = strategy,
                         },
                     }
                 );
-                fixture.Plugin.EnqueueText("QA abc 123");
+                fixture.Plugin.EnqueueText(text + " press enter");
                 fixture.InsertionPlatform.EnqueueTypingOutcome(succeeds: false, deliveredPartial: false);
-                fixture.InsertionPlatform.SetFailureReason(InsertionFailureReason.WtypeXWaylandTarget);
+                fixture.InsertionPlatform.EnqueuePasteOutcome(false);
+                fixture.InsertionPlatform.SetFailureReason(unverified
+                    ? InsertionFailureReason.WtypeTargetUnverified : InsertionFailureReason.WtypeXWaylandTarget);
 
                 var overlayStates = new ConcurrentQueue<DictationOverlayState>();
                 fixture.Orchestrator.OverlayStateChanged += (_, state) =>
@@ -224,16 +235,26 @@ public sealed class DictationOrchestratorTerminalMultilineFallbackTests
                 fixture.FeedNonSilentAudio();
                 var resultTask = fixture.WaitForResultAsync(sessionId);
                 await BoundedTest.WaitAsync(fixture.Orchestrator.StopAsync());
-                await BoundedTest.WaitAsync(resultTask);
+                var result = await BoundedTest.WaitAsync(resultTask);
 
-                var expectedMessage = Loc.Instance["TextInsertion.WtypeXWaylandFailed"];
-                Assert.Contains("ydotool", expectedMessage);
+                var expectedMessage = Loc.Instance[unverified
+                    ? "TextInsertion.WtypeTargetUnverifiedClipboardFallback"
+                    : "TextInsertion.WtypeXWaylandClipboardFallback"];
+                Assert.Contains("Copied to clipboard", expectedMessage);
+                if (unverified)
+                    Assert.DoesNotContain("XWayland", expectedMessage);
+                else
+                    Assert.Contains("ydotool", expectedMessage);
                 Assert.Contains(
                     overlayStates,
-                    state => state is { ShowFeedback: true, FeedbackIsError: true }
+                    state => state is { ShowFeedback: true, FeedbackIsError: false }
                              && state.FeedbackText == expectedMessage
                 );
-                Assert.Empty(fixture.InsertionPlatform.ClipboardWrites);
+                Assert.Equal("ready", result.Status);
+                Assert.Equal(TextInsertionStatus.CopiedToClipboard, Assert.Single(fixture.History.Records).InsertionStatus);
+                Assert.Equal([text + " "], fixture.InsertionPlatform.ClipboardWrites);
+                Assert.Equal(expectedPasteAttempts, fixture.InsertionPlatform.PasteAttemptCount);
+                Assert.Equal(0, fixture.InsertionPlatform.EnterCount);
             }
             finally
             {
