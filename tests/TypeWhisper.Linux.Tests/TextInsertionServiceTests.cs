@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services;
@@ -30,19 +31,25 @@ public sealed class TextInsertionServiceTests
     public async Task LockedField_RevalidatesEligibilityBeforeInsertion(
         bool initiallyFocused, bool? password, bool? editable, TextInsertionStrategy strategy)
     {
+        var target = new AtSpiElementRef("app", "/field");
         var client = new FakeAtSpiEventClient
         {
             FocusedResult = initiallyFocused,
             PasswordResult = password,
             EditableResult = editable,
+            CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other"),
         };
-        client.OnGrabFocus = () => client.FocusedResult = true;
+        client.OnGrabFocus = () =>
+        {
+            client.FocusedResult = true;
+            client.CurrentFocusedElement = target;
+        };
         var platform = new FakeTextInsertionPlatform();
         var sut = new TextInsertionService(platform, atSpiClient: client);
 
         var result = await sut.InsertTextAsync(new TextInsertionRequest(
             "dictated", Strategy: strategy,
-            LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field"))
+            LockedFocusTarget: new LockedFocusTarget(target)
         ));
 
         Assert.Equal(InsertionResult.CopiedToClipboard, result);
@@ -61,15 +68,24 @@ public sealed class TextInsertionServiceTests
     public async Task LockedField_AnotherSessionRecording_NeverGrabsFocus(
         TextInsertionStrategy strategy, bool initiallyFocused)
     {
-        var client = new FakeAtSpiEventClient { FocusedResult = initiallyFocused };
-        client.OnGrabFocus = () => client.FocusedResult = true;
+        var target = new AtSpiElementRef("app", "/field");
+        var client = new FakeAtSpiEventClient
+        {
+            FocusedResult = initiallyFocused,
+            CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other"),
+        };
+        client.OnGrabFocus = () =>
+        {
+            client.FocusedResult = true;
+            client.CurrentFocusedElement = target;
+        };
         var platform = new FakeTextInsertionPlatform();
         var sut = new TextInsertionService(
             platform, isAnotherSessionRecording: static () => true, atSpiClient: client);
 
         var result = await sut.InsertTextAsync(new TextInsertionRequest(
             "dictated", Strategy: strategy,
-            LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field"))
+            LockedFocusTarget: new LockedFocusTarget(target)
         ));
 
         Assert.Equal(0, client.GrabFocusCount);
@@ -204,8 +220,10 @@ public sealed class TextInsertionServiceTests
     public async Task LockedField_ConsentWithdrawnDuringEligibilityRead_SkipsTheEditableRead()
     {
         var consent = true;
+        var target = new AtSpiElementRef("app", "/field");
         var client = new FakeAtSpiEventClient
         {
+            CurrentFocusedElement = target,
             FocusedResult = true,
             OnPasswordRead = () => consent = false,
         };
@@ -215,13 +233,46 @@ public sealed class TextInsertionServiceTests
 
         var result = await sut.InsertTextAsync(new TextInsertionRequest(
             "dictated", Strategy: TextInsertionStrategy.DirectTyping,
-            LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field"))
+            LockedFocusTarget: new LockedFocusTarget(target)
         ));
 
         Assert.Equal(InsertionResult.Typed, result);
         Assert.Equal(InsertionFailureReason.None, sut.LastFailureReason);
         Assert.Equal(1, client.EligibilityReadCount);
         Assert.Equal(0, client.GrabFocusCount);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(null, true)]
+    [InlineData(false, false)]
+    [InlineData(false, null)]
+    public async Task LockedField_UnsafeVerdictDuringConsentWithdrawalPreventsInput(bool? password, bool? editable)
+    {
+        var consent = true;
+        var target = new AtSpiElementRef("app", "/field");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = target,
+            PasswordResult = password,
+            EditableResult = editable,
+            OnPasswordRead = () => consent = password == false,
+            OnEditableRead = () => consent = false,
+        };
+        var platform = new FakeTextInsertionPlatform();
+        var sut = new TextInsertionService(platform, atSpiClient: client, learningConsent: () => consent);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest(
+            "dictated", Strategy: TextInsertionStrategy.DirectTyping, AutoEnter: true,
+            LockedFocusTarget: new LockedFocusTarget(target)
+        ));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal("dictated", platform.Clipboard);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+        Assert.Equal(password == false ? 2 : 1, client.EligibilityReadCount);
     }
 
     [Theory]
@@ -532,6 +583,7 @@ public sealed class TextInsertionServiceTests
         client.OnGrabFocus = () =>
         {
             client.FocusedResult = true;
+            client.CurrentFocusedElement = new AtSpiElementRef("app", "/field");
             focused = false;
         };
         var platform = new FakeTextInsertionPlatform();
@@ -571,6 +623,30 @@ public sealed class TextInsertionServiceTests
         Assert.Equal(0, client.GrabFocusCount);
     }
 
+    // Another window has focus until the locked field is grabbed back.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EnterOnly_ChecksTheWindowAfterRestoringTheLockedField(bool grabBringsWindowBack)
+    {
+        var focused = false;
+        var client = new FakeAtSpiEventClient { FocusedResult = false };
+        client.OnGrabFocus = () =>
+        {
+            client.FocusedResult = true;
+            client.CurrentFocusedElement = new AtSpiElementRef("app", "/field");
+            focused = grabBringsWindowBack;
+        };
+        var platform = new FakeTextInsertionPlatform();
+
+        await new TextInsertionService(platform, atSpiClient: client).InsertTextAsync(new TextInsertionRequest(
+            "", AutoEnter: true, LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field")),
+            TargetStillFocused: () => Task.FromResult(focused)
+        ));
+
+        Assert.Equal(grabBringsWindowBack, platform.EnterSent);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -598,11 +674,17 @@ public sealed class TextInsertionServiceTests
     public async Task LockedField_RestoresFocusBeforePaste(bool initiallyFocused)
     {
         var order = new List<string>();
-        var client = new FakeAtSpiEventClient { FocusedResult = initiallyFocused };
+        var target = new AtSpiElementRef("app", "/field");
+        var client = new FakeAtSpiEventClient
+        {
+            FocusedResult = initiallyFocused,
+            CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other"),
+        };
         client.OnGrabFocus = () =>
         {
             order.Add("grab");
             client.FocusedResult = true;
+            client.CurrentFocusedElement = target;
         };
         var platform = new FakeTextInsertionPlatform
         {
@@ -617,7 +699,7 @@ public sealed class TextInsertionServiceTests
         };
         var sut = new TextInsertionService(platform, atSpiClient: client);
         var result = await sut.InsertTextAsync(new TextInsertionRequest(
-            "dictated", LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field"))
+            "dictated", LockedFocusTarget: new LockedFocusTarget(target)
         ));
         Assert.Equal(InsertionResult.Pasted, result);
         Assert.Equal(initiallyFocused ? 0 : 1, client.GrabFocusCount);
@@ -663,15 +745,18 @@ public sealed class TextInsertionServiceTests
         // Ordered log of the field gate and the keystrokes: the text may only be typed once
         // the locked field has been verified as focused.
         var events = new List<string>();
+        var target = new AtSpiElementRef("app", "/field");
         var client = new FakeAtSpiEventClient
         {
             FocusedResult = initiallyFocused,
             OnFocusRead = () => events.Add("focus-read"),
+            CurrentFocusedElement = initiallyFocused ? target : new AtSpiElementRef("app", "/other"),
         };
         client.OnGrabFocus = () =>
         {
             events.Add("grab-focus");
             client.FocusedResult = true;
+            client.CurrentFocusedElement = target;
         };
         var platform = new FakeTextInsertionPlatform
         {
@@ -683,7 +768,7 @@ public sealed class TextInsertionServiceTests
 
         var result = await sut.InsertTextAsync(new TextInsertionRequest(
             "dictated", Strategy: TextInsertionStrategy.DirectTyping,
-            LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field"))
+            LockedFocusTarget: new LockedFocusTarget(target)
         ));
 
         Assert.Equal(InsertionResult.Typed, result);
@@ -725,6 +810,176 @@ public sealed class TextInsertionServiceTests
         Assert.Null(platform.TypedText);
         Assert.False(platform.PasteSent);
         Assert.Equal(hasElement ? 1 : 0, client.FocusReadCount);
+    }
+
+    [Theory]
+    [InlineData(TextInsertionStrategy.Auto, "chrome", true)]
+    [InlineData(TextInsertionStrategy.Auto, "editor", true)]
+    [InlineData(TextInsertionStrategy.DirectTyping, "chrome", true)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, "chrome", true)]
+    [InlineData(TextInsertionStrategy.DirectTyping, "chrome", false)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, "chrome", false)]
+    public async Task TabLock_StaleOrMissingEventFocusOverridesTheHiddenFieldsFocusedBit(
+        TextInsertionStrategy strategy, string process, bool hasNewFocus)
+    {
+        var target = new AtSpiElementRef("browser", "/first-tab");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = hasNewFocus ? new AtSpiElementRef("browser", "/address") : null,
+            FocusedResult = true,
+        };
+        var platform = new FakeTextInsertionPlatform();
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("private", TargetProcessName: process,
+            AutoEnter: true, Strategy: strategy, LockedFocusTarget: new LockedFocusTarget(target)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.LockedFieldUnavailable, sut.LastFailureReason);
+        Assert.Equal("private", platform.Clipboard);
+        Assert.False(platform.PasteSent);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.EnterSent);
+        Assert.Equal(0, client.GrabFocusCount);
+    }
+
+    [Theory]
+    [InlineData("stopped")]
+    [InlineData("role")]
+    [InlineData("editable")]
+    [InlineData("grab")]
+    [InlineData("listener")]
+    public async Task TabLock_DeliveryRequiresLiveEventFocusAfterEveryRestoreWait(string timing)
+    {
+        var target = new AtSpiElementRef("browser", "/first-tab");
+        var other = new AtSpiElementRef("browser", "/other");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = timing == "grab" ? other : target,
+            FocusedResult = timing != "grab",
+            IsRunning = timing != "stopped",
+        };
+        client.OnGrabFocus = () => client.FocusedResult = true; // No confirming event.
+        client.OnPasswordRead = () =>
+        {
+            if (timing == "role")
+                client.CurrentFocusedElement = other;
+        };
+        client.OnEditableRead = () =>
+        {
+            switch (timing)
+            {
+                case "editable": client.CurrentFocusedElement = other; break;
+                case "listener": client.IsRunning = false; break;
+            }
+        };
+        var platform = new FakeTextInsertionPlatform();
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("private", AutoEnter: true,
+            Strategy: TextInsertionStrategy.ClipboardPaste, LockedFocusTarget: new LockedFocusTarget(target)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.LockedFieldUnavailable, sut.LastFailureReason);
+        Assert.Equal("private", platform.Clipboard);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Fact]
+    public async Task TabLock_EnterOnlyDoesNotSubmitAnotherTab()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = new AtSpiElementRef("browser", "/address") };
+        var platform = new FakeTextInsertionPlatform();
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("", AutoEnter: true,
+            LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("browser", "/first-tab"))));
+
+        Assert.Equal(InsertionResult.NoText, result);
+        Assert.Equal(InsertionFailureReason.LockedFieldUnavailable, sut.LastFailureReason);
+        Assert.False(platform.EnterSent);
+        Assert.Equal(0, platform.SetClipboardCount);
+    }
+
+    [Theory]
+    [InlineData(TextInsertionStrategy.DirectTyping)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste)]
+    public async Task TabLock_FocusLostAfterDeliverySuppressesEnterWithoutReplaying(TextInsertionStrategy strategy)
+    {
+        var target = new AtSpiElementRef("browser", "/first-tab");
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = target };
+        Action moveFocus = () => client.CurrentFocusedElement = new AtSpiElementRef("browser", "/other");
+        var platform = new FakeTextInsertionPlatform { OnTypeText = moveFocus };
+        var confirmation = new FakePasteConfirmationSource { Result = true, OnWait = moveFocus };
+        var sut = new TextInsertionService(platform, pasteConfirmation: confirmation, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("dictated", AutoEnter: true,
+            Strategy: strategy, LockedFocusTarget: new LockedFocusTarget(target)));
+
+        Assert.Equal(strategy == TextInsertionStrategy.DirectTyping ? InsertionResult.Typed : InsertionResult.Pasted, result);
+        Assert.False(platform.EnterSent);
+        Assert.Equal(0, client.GrabFocusCount);
+        Assert.Equal(strategy == TextInsertionStrategy.DirectTyping ? 0 : 1, platform.PasteAttemptCount);
+    }
+
+    [Fact]
+    public async Task TabLock_FocusChangesWhileArmingPasteConfirmation()
+    {
+        var target = new AtSpiElementRef("browser", "/first-tab");
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = target };
+        var platform = new FakeTextInsertionPlatform();
+        var confirmation = new FakePasteConfirmationSource
+        {
+            OnBeginWatch = () => client.CurrentFocusedElement = new AtSpiElementRef("browser", "/address"),
+        };
+        var sut = new TextInsertionService(platform, pasteConfirmation: confirmation, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("private", AutoEnter: true,
+            Strategy: TextInsertionStrategy.ClipboardPaste, LockedFocusTarget: new LockedFocusTarget(target)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.LockedFieldUnavailable, sut.LastFailureReason);
+        Assert.True(confirmation.LastWatch?.Disposed);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+        Assert.Equal("private", platform.Clipboard);
+    }
+
+    [Fact]
+    public async Task TabLock_AutoDoesNotAttemptAPasteIfClipboardFallbackFailed()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = new AtSpiElementRef("browser", "/address") };
+        var platform = new FakeTextInsertionPlatform { ClipboardSetResults = new Queue<bool>([false, true]) };
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("private", TargetProcessName: "chrome",
+            AutoEnter: true, LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("browser", "/first-tab"))));
+
+        Assert.Equal(InsertionResult.Failed, result);
+        Assert.Equal(1, platform.SetClipboardCount);
+        Assert.False(platform.PasteSent);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Fact]
+    public async Task TabLock_LostFocusStopsPasteRetries()
+    {
+        var target = new AtSpiElementRef("browser", "/first-tab");
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = target };
+        var platform = new FakeTextInsertionPlatform { PasteResults = new Queue<bool>([false, true]) };
+        platform.OnPasteSent = () => platform.OnDelay = _ => client.CurrentFocusedElement = null;
+        var sut = new TextInsertionService(platform, atSpiClient: client);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("private", AutoEnter: true,
+            Strategy: TextInsertionStrategy.ClipboardPaste, LockedFocusTarget: new LockedFocusTarget(target)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.LockedFieldUnavailable, sut.LastFailureReason);
+        Assert.Equal(1, platform.PasteAttemptCount);
+        Assert.False(platform.EnterSent);
+        Assert.Equal("private", platform.Clipboard);
     }
 
     [Fact]
@@ -797,12 +1052,14 @@ public sealed class TextInsertionServiceTests
         Assert.Equal(preserve ? "previous" : "new text", platform.Clipboard);
     }
 
-    [Fact]
-    public async Task InsertTextAsync_preserve_clipboard_off_skips_rich_restore_without_logging()
+    [Theory]
+    [InlineData("previous")]
+    [InlineData(null)]
+    public async Task InsertTextAsync_preserve_clipboard_off_skips_rich_restore_without_logging(string? previous)
     {
         var platform = new FakeTextInsertionPlatform
         {
-            Clipboard = "previous",
+            Clipboard = previous,
             ClipboardHasNonTextFormats = true,
             RichFormats = [new ClipboardFormatData("text/html", "<p>previous</p>"u8.ToArray())],
             PasteSucceeds = true,
@@ -1622,6 +1879,40 @@ public sealed class TextInsertionServiceTests
         Assert.Contains("now holds the dictated text", entry.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(TextInsertionStrategy.Auto, "image/png")]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, "text/html")]
+    public async Task InsertTextAsync_restores_rich_only_clipboard_after_delivery_without_adding_text(
+        TextInsertionStrategy strategy, string mimeType)
+    {
+        var bytes = mimeType == "image/png" ? [0x89, 0x50, 0x4e, 0x47, 0, 0xff] : "<p>previous</p>"u8.ToArray();
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = null,
+            ClipboardHasNonTextFormats = true,
+            RichFormats = [new ClipboardFormatData(mimeType, bytes)],
+        };
+        var confirmation = new FakePasteConfirmationSource
+        {
+            Result = true,
+            OnWait = () => Assert.Equal("dictated", platform.Clipboard),
+        };
+        var errorLog = new RecordingErrorLogService();
+        var sut = new TextInsertionService(platform, errorLog, confirmation);
+
+        var result = await sut.InsertTextAsync(new TextInsertionRequest("dictated", Strategy: strategy));
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.Null(platform.Clipboard);
+        Assert.NotNull(platform.RestoredRichFormats);
+        var restored = Assert.Single(platform.RestoredRichFormats);
+        Assert.Equal(mimeType, restored.MimeType);
+        Assert.Equal(bytes, restored.Data);
+        Assert.True(confirmation.LastWatch?.WaitCalled);
+        Assert.True(confirmation.LastWatch?.Disposed);
+        Assert.Empty(errorLog.AddedEntries);
+    }
+
     [Fact]
     public async Task InsertTextAsync_richer_previous_clipboard_restores_every_captured_format()
     {
@@ -1691,12 +1982,14 @@ public sealed class TextInsertionServiceTests
         Assert.Empty(errorLog.AddedEntries);
     }
 
-    [Fact]
-    public async Task InsertTextAsync_rich_restore_leaves_a_rich_copy_of_the_dictated_text_made_after_the_paste()
+    [Theory]
+    [InlineData("previous")]
+    [InlineData(null)]
+    public async Task InsertTextAsync_rich_restore_leaves_a_rich_copy_of_the_dictated_text_made_after_the_paste(string? previous)
     {
         var platform = new FakeTextInsertionPlatform
         {
-            Clipboard = "previous",
+            Clipboard = previous,
             ClipboardHasNonTextFormats = true,
             RichFormats = [new ClipboardFormatData("text/html", "<p>previous</p>"u8.ToArray())],
             PasteSucceeds = true,
@@ -3999,23 +4292,26 @@ public sealed class TextInsertionServiceTests
     }
 
     [Theory]
-    [InlineData("Wayland", false, true, true)]
-    [InlineData("Wayland", false, false, true)]
-    [InlineData("Wayland", false, true, false)]
-    [InlineData("X11", true, false, false)]
-    public void LinuxTextInsertionPlatform_HasAsciiOnlyTypingBackend_WhenChainHasYdotool(
+    [InlineData("Wayland", false, true, true, true)]
+    [InlineData("Wayland", false, false, true, true)]
+    [InlineData("Wayland", false, true, false, false)]
+    [InlineData("Wayland", true, true, false, false)]
+    [InlineData("X11", true, false, false, true)]
+    [InlineData("X11", false, false, true, false)]
+    public void LinuxTextInsertionPlatform_HasAsciiOnlyTypingBackend_WhenChainHasXdotoolOrYdotool(
         string sessionType,
         bool hasXdotool,
         bool hasWtype,
-        bool ydotoolUsable
+        bool ydotoolUsable,
+        bool expected
     )
     {
-        ITextInsertionPlatform platform = new LinuxTextInsertionPlatform(
+        var platform = new LinuxTextInsertionPlatform(
             SnapshotFor(sessionType, hasXdotool, hasWtype, "hyprland", ydotoolUsable, ydotoolUsable),
             new RecordingProcessRunner().Run
         );
 
-        Assert.Equal(ydotoolUsable, platform.HasAsciiOnlyTypingBackend);
+        Assert.Equal(expected, platform.HasAsciiOnlyTypingBackend);
     }
 
     [Fact]
@@ -4330,6 +4626,118 @@ public sealed class TextInsertionServiceTests
         var call = Assert.Single(runner.Invocations);
         Assert.Equal("xdotool", call.FileName);
         Assert.Equal(TimeSpan.FromSeconds(60), call.Timeout);
+    }
+
+    [Theory]
+    [InlineData("chrome", false)]
+    [InlineData("gnome-terminal", true)]
+    public async Task LongX11_AutoPastesOnceWithoutTypingAPrefix(string process, bool terminal)
+    {
+        var text = new string('x', 16_690);
+        var platform = new FakeTextInsertionPlatform { MaxDirectTypingLength = 2048, Clipboard = "previous" };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(text, targetProcessName: process);
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.Null(platform.TypedText);
+        Assert.Equal(1, platform.PasteAttemptCount);
+        Assert.Equal(terminal, platform.LastPasteUsedTerminalShortcut);
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
+    [Theory]
+    [InlineData("editor", "")]
+    [InlineData("konsole", "\r\n")]
+    public async Task LongX11_DirectCopiesEverythingBeforeAnyKeystroke(string process, string separator)
+    {
+        var text = new string('a', 1024) + separator + new string('z', 1025);
+        var platform = new FakeTextInsertionPlatform { MaxDirectTypingLength = 2048 };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(text, targetProcessName: process,
+            autoEnter: true, strategy: TextInsertionStrategy.DirectTyping);
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(text, platform.Clipboard);
+        Assert.Equal(1, platform.SetClipboardCount);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Theory]
+    [InlineData("xterm")]
+    [InlineData("chrome")]
+    public async Task LongX11_AutoDoesNotPasteOrSubmitWhenTargetCannotAcceptIt(string process)
+    {
+        var text = new string('x', 11_890);
+        var platform = new FakeTextInsertionPlatform
+        {
+            MaxDirectTypingLength = 2048, ActiveWindowId = "other", ActivateSucceeds = false,
+        };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(text, targetProcessName: process, targetWindowId: "target", autoEnter: true);
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(text, platform.Clipboard);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Theory]
+    [InlineData(false, InsertionResult.MissingClipboardTool)]
+    [InlineData(true, InsertionResult.Failed)]
+    public async Task LongX11_DirectDoesNotClaimSuccessIfCopyFails(bool available, InsertionResult expected)
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            MaxDirectTypingLength = 2048, ClipboardSetAvailable = available, ClipboardSetResults = new Queue<bool>([false]),
+        };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(new string('x', 16_690),
+            autoEnter: true, strategy: TextInsertionStrategy.DirectTyping);
+
+        Assert.Equal(expected, result);
+        Assert.Null(platform.TypedText);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Theory]
+    [InlineData("possibly typed", "type")]
+    [InlineData("\nnext line", "key")]
+    public async Task LongX11_FirstTypingProcessTimeoutCannotReplayTheText(string text, string operation)
+    {
+        var runner = CreateTimedOutProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("X11", true, false), runner);
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(text, targetProcessName: "firefox", autoEnter: true);
+
+        Assert.True(sut.LastTypingDeliveredPartialText);
+        Assert.Equal(InsertionResult.Failed, result);
+        Assert.Equal(InsertionFailureReason.PartialTypingFailure, sut.LastFailureReason);
+        Assert.Equal(["getactivewindow", operation], runner.Invocations.Select(call => call.Args[0]));
+    }
+
+    [Theory]
+    [InlineData("X11", 2048, true)]
+    [InlineData("X11", 2049, false)]
+    [InlineData("Wayland", 2049, true)]
+    public async Task LongX11_StreamChunkRespectsPlatformLimit(string session, int count, bool expected)
+    {
+        var runner = new RecordingProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor(session, true, true), runner.Run);
+        var sut = new TextInsertionService(platform);
+
+        var outcome = await sut.TypeStreamChunkAsync(new string('a', count));
+
+        Assert.Equal((expected, false), outcome);
+        Assert.Equal(expected ? 1 : 0, runner.Calls.Count);
     }
 
     [Fact]
@@ -4786,6 +5194,183 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
+    public async Task WtypeTarget_LabwcIndeterminateFocusDoesNotSendOrClaimXWayland()
+    {
+        var runner = new FakeProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "labwc", false, false), runner,
+            readXInputFocus: () => Task.FromResult<uint?>(null));
+
+        Assert.False(await platform.TypeTextAsync("hello"));
+        Assert.False(await platform.SendPasteAsync());
+        Assert.False(await platform.SendEnterAsync());
+        Assert.Equal(InsertionFailureReason.WtypeTargetUnverified, platform.LastFailureReason);
+        Assert.Empty(runner.Invocations);
+    }
+
+    [Theory]
+    [InlineData(null, 4194308, false)]
+    [InlineData("broken", 4194308, false)]
+    [InlineData("{}", null, false)]
+    [InlineData("{}", 1, true)]
+    public async Task WtypeTarget_SwayFallsBackToInputFocusWithoutATree(string? tree, int? focus, bool expected)
+    {
+        var runner = tree is null ? CreateTimedOutProcessRunner() : new FakeProcessRunner();
+        if (tree is not null)
+            runner.RespondWith((file, _) => file == "swaymsg", tree);
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "sway", false, false), runner,
+            readXInputFocus: () => Task.FromResult((uint?)focus));
+
+        Assert.Equal(expected, await platform.TypeTextAsync("hello"));
+        Assert.Equal(expected ? 1 : 0, runner.Invocations.Count(call => call.FileName == "wtype"));
+        if (focus > 1)
+            Assert.Equal(InsertionFailureReason.WtypeXWaylandTarget, platform.LastFailureReason);
+    }
+
+    [Fact]
+    public async Task WtypeTarget_LabwcFollowsLiveInputFocusWithoutXdotool()
+    {
+        var runner = new FakeProcessRunner();
+        var focus = new Queue<uint?>([4194308, 1, 0, 4194308, 4194308]);
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "labwc", false, false), runner,
+            readXInputFocus: () => Task.FromResult(focus.Dequeue()));
+
+        Assert.False(await platform.TypeTextAsync("Hello abc def."));
+        Assert.Equal(InsertionFailureReason.WtypeXWaylandTarget, platform.LastFailureReason);
+        Assert.Empty(runner.Invocations);
+        // The old X client still exists. PointerRoot and None indicate it no longer owns input.
+        Assert.True(await platform.SendPasteAsync());
+        Assert.True(await platform.TypeTextAsync("Native"));
+        Assert.False(await platform.SendPasteAsync());
+        Assert.False(await platform.SendEnterAsync());
+        Assert.Equal(InsertionFailureReason.WtypeXWaylandTarget, platform.LastFailureReason);
+        Assert.Equal(["wtype", "wtype"], runner.Invocations.Select(call => call.FileName));
+        Assert.Empty(focus);
+    }
+
+    [Theory]
+    [InlineData(InsertionFailureReason.YdotoolSocketUnreachable)]
+    [InlineData(InsertionFailureReason.SessionLocked)]
+    public async Task WtypeTarget_BlockedDirectAttemptCopiesOnceWithoutEnter(InsertionFailureReason reason)
+    {
+        var platform = new FakeTextInsertionPlatform { TypeSucceeds = false, TypeFailureReason = reason };
+        var service = new TextInsertionService(platform);
+
+        var result = await service.InsertTextAsync(new TextInsertionRequest(
+            "hello", AutoEnter: true, Strategy: TextInsertionStrategy.DirectTyping));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(reason, service.LastFailureReason);
+        Assert.Equal(1, platform.SetClipboardCount);
+        Assert.Equal("hello", platform.Clipboard);
+        Assert.False(platform.PasteSent);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4194308)]
+    public async Task WtypeTarget_LockDuringProbeBlocksBothInputBackends(int focus)
+    {
+        var runner = new FakeProcessRunner();
+        var locked = false;
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "labwc", true, true), runner,
+            readXInputFocus: () =>
+            {
+                locked = true;
+                return Task.FromResult<uint?>((uint)focus);
+            }, inputAllowed: () => !locked);
+
+        Assert.False(await platform.TypeTextAsync("hello"));
+        Assert.Equal(InsertionFailureReason.SessionLocked, platform.LastFailureReason);
+        Assert.Empty(runner.Invocations);
+    }
+
+    [Fact]
+    public async Task WtypeTarget_LabwcUsesYdotoolInsteadOfTypingIntoXWayland()
+    {
+        var runner = new FakeProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", true, true, "labwc", true, true), runner,
+            readXInputFocus: () => Task.FromResult<uint?>(4194308));
+
+        Assert.True(await platform.TypeTextAsync("hello"));
+        Assert.True(await platform.SendPasteAsync());
+        Assert.Equal(["ydotool", "ydotool"], runner.Invocations.Select(call => call.FileName));
+    }
+
+    [Theory]
+    [InlineData("unknown", "labwc:wlroots", null, "labwc")]
+    [InlineData("unknown", "wlroots:Labwc", null, "labwc")]
+    [InlineData("unknown", null, "10", "labwc")]
+    [InlineData("unknown", "not-labwc", null, "unknown")]
+    [InlineData("sway", "labwc", "10", "sway")]
+    public void WtypeTarget_DetectsLabwcForInput(string desktop, string? current, string? pid, string expected) =>
+        Assert.Equal(expected, SystemCommandAvailabilityService.InputCompositor(desktop, current, pid));
+
+    [Fact]
+    public async Task WtypeTarget_SwayXWaylandBlocksTypingAndAllChordsWithoutAnInjector()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((file, args) => file == "swaymsg" && args.SequenceEqual(["-t", "get_tree", "-r"]),
+            """
+            {"nodes":[{"nodes":[{"shell":"xdg_shell","focused":false}],
+                "floating_nodes":[{"shell":"xwayland","focused":true}]}]}
+            """);
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", true, true, "sway", false, false), runner);
+
+        Assert.False(await platform.TypeTextAsync("Hello abc def."));
+        Assert.False(platform.LastTypingDeliveredPartialText);
+        Assert.Equal(InsertionFailureReason.WtypeXWaylandTarget, platform.LastFailureReason);
+        Assert.False(await platform.SendPasteAsync());
+        Assert.Equal(InsertionFailureReason.WtypeXWaylandTarget, platform.LastFailureReason);
+        Assert.False(await platform.SendCopyAsync(false));
+        Assert.False(await platform.SendEnterAsync());
+        Assert.Equal(4, runner.Invocations.Count);
+        Assert.All(runner.Invocations, call =>
+        {
+            Assert.Equal("swaymsg", call.FileName);
+            Assert.Equal(TimeSpan.FromSeconds(1), call.Timeout);
+        });
+    }
+
+    [Fact]
+    public async Task WtypeTarget_SwayRereadsFocusWhenReturningToNativeWayland()
+    {
+        var runner = new FakeProcessRunner();
+        var calls = 0;
+        runner.RespondWith((file, _) => file == "swaymsg" && ++calls == 1,
+            """{"nodes":[{"focused":true,"shell":"xwayland","window":123}]}""");
+        runner.RespondWith((file, _) => file == "swaymsg",
+            """{"nodes":[{"focused":false,"shell":"xwayland"},{"focused":true,"shell":"xdg_shell"}]}""");
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "sway", false, false), runner);
+
+        Assert.False(await platform.TypeTextAsync("X"));
+        Assert.True(await platform.TypeTextAsync("Native"));
+        Assert.True(await platform.SendPasteAsync());
+        Assert.Equal(["swaymsg", "swaymsg", "wtype", "swaymsg", "wtype"],
+            runner.Invocations.Select(call => call.FileName));
+    }
+
+    [Fact]
+    public async Task WtypeTarget_SwayXWaylandUsesYdotoolWhenAvailable()
+    {
+        var runner = new FakeProcessRunner();
+        runner.RespondWith((file, _) => file == "swaymsg", """{"focused":true,"shell":"xwayland"}""");
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", true, true, "sway", true, true), runner);
+
+        Assert.True(await platform.TypeTextAsync("Hello"));
+        Assert.True(await platform.SendPasteAsync());
+        Assert.Equal(["swaymsg", "ydotool", "ydotool"], runner.Invocations.Select(call => call.FileName));
+    }
+
+    [Fact]
     public async Task LinuxTextInsertionPlatform_SwayGtk3TargetWithOnlyWtype_ReportsPasteFailureButStillTypes()
     {
         var runner = new RecordingProcessRunner();
@@ -4839,7 +5424,7 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
-    public void FindSwayFocusedNativePid_ReturnsFocusedXdgShellPid()
+    public void FindSwayFocus_ReturnsFocusedXdgShellPid()
     {
         const string tree = """
             {"type":"root","focused":false,"nodes":[{"type":"output","focused":false,"nodes":[
@@ -4851,17 +5436,17 @@ public sealed class TextInsertionServiceTests
               ]}]}]}
             """;
 
-        Assert.Equal(13, LinuxTextInsertionPlatform.FindSwayFocusedNativePid(tree));
+        Assert.Equal(13, LinuxTextInsertionPlatform.FindSwayFocus(tree)?.NativePid);
     }
 
     [Theory]
     [InlineData("xwayland", 12)]
     [InlineData("xdg_shell", 0)]
-    public void FindSwayFocusedNativePid_IgnoresXWaylandAndMissingPid(string shell, int pid)
+    public void FindSwayFocus_IgnoresXWaylandAndMissingPid(string shell, int pid)
     {
         var tree = $$"""{"focused":false,"nodes":[{"focused":true,"shell":"{{shell}}","pid":{{pid}}}]}""";
 
-        Assert.Null(LinuxTextInsertionPlatform.FindSwayFocusedNativePid(tree));
+        Assert.Null(LinuxTextInsertionPlatform.FindSwayFocus(tree)?.NativePid);
     }
 
     [Theory]
@@ -5150,6 +5735,29 @@ public sealed class TextInsertionServiceTests
         }));
 
         Assert.Equal(typedBefore, runner.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData("Müller läuft über die Straße.")]
+    [InlineData("日本語の文")]
+    [InlineData("Привет мир")]
+    [InlineData("Hello 👋")]
+    [InlineData("ASCII first\r\nthen cafe\u0301")]
+    public async Task LinuxTextInsertionPlatform_XdotoolSkipsEntireUnicodeTextBeforeAnyKeystroke(string text)
+    {
+        var runner = new RecordingProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("X11", true, false), runner.Run);
+        var insertion = new TextInsertionService(platform);
+
+        var (success, partial) = await insertion.TypeStreamChunkAsync(text);
+
+        Assert.False(success);
+        Assert.False(partial);
+        Assert.Equal(InsertionFailureReason.None, platform.LastFailureReason);
+        Assert.Empty(runner.Calls);
+        // Skipping a single string must leave the backend available for ASCII.
+        Assert.True(await platform.TypeTextAsync("next"));
+        Assert.Equal("xdotool", Assert.Single(runner.Calls).FileName);
     }
 
     [Fact]
@@ -5612,6 +6220,394 @@ public sealed class TextInsertionServiceTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InsertTextAsync_TypingWithFocusCheck_SendsTheSameTextInPieces(bool checkAnswersAtOnce)
+    {
+        var platform = new FakeTextInsertionPlatform();
+        // Both pairs straddle the end of a 20-character piece.
+        const string text = "1234567890123456789\r\nab\tc Ünï 123456789\U0001F600 the end";
+
+        var result = await TypeAsync(platform, text, () => true, checkAnswersAtOnce);
+
+        Assert.Equal(InsertionResult.Typed, result);
+        Assert.Equal(text, platform.TypedText);
+        Assert.True(platform.TypedPieces.Count > 1);
+        Assert.DoesNotContain(platform.TypedPieces, piece => piece.EndsWith('\r') || char.IsHighSurrogate(piece[^1]));
+        Assert.True(platform.EnterSent);
+        Assert.Equal(0, platform.SetClipboardCount);
+    }
+
+    [Theory]
+    [InlineData(true, 40)]
+    [InlineData(false, 60)]
+    public async Task InsertTextAsync_FocusLeavesWhileTyping_CopiesOnlyTheRest(bool checkAnswersAtOnce, int typed)
+    {
+        var platform = new FakeTextInsertionPlatform();
+        var text = new string('a', 30) + new string('b', 70);
+
+        // The user leaves while the second piece is typed.
+        var result = await TypeAsync(platform, text, () => platform.TypedPieces.Count < 2, checkAnswersAtOnce);
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(text[..typed], platform.TypedText);
+        Assert.Equal(text[typed..], platform.Clipboard);
+        Assert.False(platform.EnterSent);
+    }
+
+    // A first check still pending when it returns, like a compositor query, makes the later ones overlap the typing.
+    private static async Task<InsertionResult> TypeAsync(
+        FakeTextInsertionPlatform platform,
+        string text,
+        Func<bool> focused,
+        bool checkAnswersAtOnce
+    )
+    {
+        var first = new TaskCompletionSource<bool>();
+        var asked = false;
+        var insertion = new TextInsertionService(platform).InsertTextAsync(TypingRequest(text, Check) with { AutoEnter = true });
+        first.TrySetResult(true);
+        return await insertion;
+
+        Task<bool> Check()
+        {
+            var isFirst = !asked;
+            asked = true;
+            return isFirst && !checkAnswersAtOnce ? first.Task : Task.FromResult(focused());
+        }
+    }
+
+    // Alt+Tab: the window changes when Alt is let go, so typing resumes, and checks, only after that.
+    [Fact]
+    public async Task InsertTextAsync_ModifierPressedWhileTyping_WaitsForItsRelease()
+    {
+        var focused = true;
+        var platform = new FakeTextInsertionPlatform();
+        platform.OnTypeText = () => platform.IsModifierHeld = true;
+        var polls = 0;
+        platform.OnDelay = _ =>
+        {
+            polls += platform.IsModifierHeld ? 1 : 0;
+            if (polls != 3)
+            {
+                return;
+            }
+
+            platform.IsModifierHeld = false;
+            focused = false;
+        };
+        var text = new string('a', 50);
+
+        var result = await new TextInsertionService(platform).InsertTextAsync(TypingRequest(text, () => Task.FromResult(focused)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(text[..20], platform.TypedText);
+        Assert.Equal(text[20..], platform.Clipboard);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_ModifierNeverReleased_CopiesTheRest()
+    {
+        var platform = new FakeTextInsertionPlatform();
+        platform.OnTypeText = () => platform.IsModifierHeld = true;
+        var sut = new TextInsertionService(platform);
+        var text = new string('a', 50);
+
+        var result = await sut.InsertTextAsync(TypingRequest(text, () => Task.FromResult(true)));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.None, sut.LastFailureReason);
+        Assert.Equal(text[..20], platform.TypedText);
+        Assert.Equal(text[20..], platform.Clipboard);
+    }
+
+    // A failed piece was not typed, so it stays with the rest; a switch explains the failure better than the backend.
+    [Theory]
+    [InlineData(1, false, InsertionFailureReason.FocusFailed)]
+    [InlineData(2, false, InsertionFailureReason.FocusFailed)]
+    [InlineData(2, true, InsertionFailureReason.WtypeXWaylandTarget)]
+    public async Task InsertTextAsync_PieceFails_CopiesTheRest(int failingPiece, bool focused, InsertionFailureReason reason)
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            FailingTypingPiece = failingPiece, TypeFailureReason = InsertionFailureReason.WtypeXWaylandTarget,
+        };
+        var sut = new TextInsertionService(platform);
+        var text = new string('a', 30) + new string('b', 30);
+
+        var result = await sut.InsertTextAsync(
+            TypingRequest(text, () => Task.FromResult(focused || platform.TypedPieces.Count < failingPiece))
+        );
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(reason, sut.LastFailureReason);
+        Assert.Equal(text[((failingPiece - 1) * 20)..], platform.Clipboard);
+        Assert.False(platform.PasteSent);
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task InsertTextAsync_PartlyTypedPieceNeverCopiesAnUncertainSuffix(int failingPiece, bool focused)
+    {
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            FailingTypingPiece = failingPiece,
+            LastTypingDeliveredPartialText = true,
+            TypeFailureReason = InsertionFailureReason.PartialTypingFailure,
+        };
+        var sut = new TextInsertionService(platform);
+        var text = new string('a', 20) + "b\nmore";
+
+        var result = await sut.InsertTextAsync(
+            TypingRequest(text, () => Task.FromResult(focused || platform.TypedPieces.Count < failingPiece))
+        );
+
+        Assert.Equal(InsertionResult.Failed, result);
+        Assert.True(sut.LastTypingDeliveredPartialText);
+        Assert.Equal(focused ? InsertionFailureReason.PartialTypingFailure : InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        Assert.Equal("previous", platform.Clipboard);
+        Assert.Equal(0, platform.SetClipboardCount);
+        Assert.False(platform.PasteSent);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_FocusLeavesAfterTheText_SkipsEnter()
+    {
+        var typing = new FakeTextInsertionPlatform();
+        var typed = await new TextInsertionService(typing).InsertTextAsync(
+            TypingRequest("short", () => Task.FromResult(typing.TypedPieces.Count == 0)) with { AutoEnter = true }
+        );
+        var pasting = new FakeTextInsertionPlatform { Clipboard = "user" };
+        var pasted = await new TextInsertionService(pasting).InsertTextAsync(
+            new TextInsertionRequest("short", AutoEnter: true, TargetStillFocused: () => Task.FromResult(!pasting.PasteSent))
+        );
+
+        Assert.Equal((InsertionResult.Typed, InsertionResult.Pasted), (typed, pasted));
+        Assert.False(typing.EnterSent);
+        Assert.False(pasting.EnterSent);
+        Assert.Equal("user", pasting.Clipboard);
+    }
+
+    // Tracked focus still names the locked field, so only the window check can see the switch.
+    [Theory]
+    [InlineData(TextInsertionStrategy.DirectTyping)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste)]
+    public async Task InsertTextAsync_WindowSwitchDuringTheFieldReads_SkipsEnter(TextInsertionStrategy strategy)
+    {
+        var focused = true;
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = new AtSpiElementRef("app", "/field") };
+        var platform = new FakeTextInsertionPlatform();
+        client.OnEditableRead = () => focused = platform is { PasteSent: false, TypedPieces.Count: 0 };
+
+        await new TextInsertionService(platform, atSpiClient: client).InsertTextAsync(
+            new TextInsertionRequest("short", AutoEnter: true, Strategy: strategy,
+                LockedFocusTarget: new LockedFocusTarget(new AtSpiElementRef("app", "/field")),
+                TargetStillFocused: () => Task.FromResult(focused))
+        );
+
+        Assert.True(platform.PasteSent || platform.TypedPieces.Count == 1);
+        Assert.False(focused);
+        Assert.False(platform.EnterSent);
+    }
+
+    [Theory]
+    [InlineData(TextInsertionStrategy.DirectTyping, false)]
+    [InlineData(TextInsertionStrategy.DirectTyping, true)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, false)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste, true)]
+    public async Task InsertTextAsync_FieldSwitchDuringTheWindowCheck_SkipsEnter(TextInsertionStrategy strategy, bool windowOnly)
+    {
+        var field = new AtSpiElementRef("app", "/field");
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = field };
+        var platform = new FakeTextInsertionPlatform();
+
+        await new TextInsertionService(platform, atSpiClient: client).InsertTextAsync(
+            new TextInsertionRequest("short", AutoEnter: true, Strategy: strategy,
+                LockedFocusTarget: windowOnly ? LockedFocusTarget.Window : new LockedFocusTarget(field),
+                TargetStillFocused: () =>
+                {
+                    if (platform.PasteSent || platform.TypedPieces.Count > 0)
+                        client.CurrentFocusedElement = new AtSpiElementRef("app", "/other");
+                    return Task.FromResult(true);
+                })
+        );
+
+        Assert.True(platform.PasteSent || platform.TypedPieces.Count == 1);
+        Assert.False(platform.EnterSent);
+    }
+
+    // No field has focus, so the unchanged focus can't reveal that the listener stopped.
+    [Theory]
+    [InlineData(TextInsertionStrategy.DirectTyping)]
+    [InlineData(TextInsertionStrategy.ClipboardPaste)]
+    public async Task InsertTextAsync_ListenerStopsDuringTheWindowCheck_SkipsEnter(TextInsertionStrategy strategy)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = null };
+        var platform = new FakeTextInsertionPlatform();
+
+        await new TextInsertionService(platform, atSpiClient: client).InsertTextAsync(
+            new TextInsertionRequest("short", AutoEnter: true, Strategy: strategy,
+                LockedFocusTarget: LockedFocusTarget.Window,
+                TargetStillFocused: () =>
+                {
+                    if (platform.PasteSent || platform.TypedPieces.Count > 0)
+                        client.IsRunning = false;
+                    return Task.FromResult(true);
+                })
+        );
+
+        Assert.True(platform.PasteSent || platform.TypedPieces.Count == 1);
+        Assert.False(client.IsRunning);
+        Assert.False(platform.EnterSent);
+    }
+
+    // The session can lock while the window check waits, and unlock before the next backend.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PasteChord_IsNotSentIfTheSessionLocksDuringTheFocusCheck(bool unlocksAtOnce)
+    {
+        var locked = false;
+        var checks = 0;
+        var runner = new FakeProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "labwc", true, true), runner,
+            readXInputFocus: () => Task.FromResult<uint?>(0),
+            inputAllowed: () =>
+            {
+                var allowed = !locked;
+                locked = locked && !unlocksAtOnce;
+                return allowed;
+            });
+
+        var sent = await platform.SendPasteAsync(false, () =>
+        {
+            locked = ++checks == 1;
+            return Task.FromResult(true);
+        });
+
+        Assert.False(sent);
+        Assert.Equal(1, checks);
+        Assert.Equal(InsertionFailureReason.SessionLocked, platform.LastFailureReason);
+        Assert.Empty(runner.Invocations);
+    }
+
+    // Hyprland is asked about XWayland before wtype may send the chord; the user can switch meanwhile.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PasteChord_IsSentOnlyIfFocusHeldThroughTheBackendProbe(bool staysFocused)
+    {
+        var focused = true;
+        var runner = new FakeProcessRunner();
+        runner.RespondWith(
+            (file, _) =>
+            {
+                if (file != "hyprctl")
+                {
+                    return false;
+                }
+
+                focused = staysFocused;
+                return true;
+            },
+            "{}"
+        );
+        var sut = new TextInsertionService(
+            new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true, "hyprland", false, false), runner)
+        );
+        var sent = await (Task<bool>)typeof(TextInsertionService)
+            .GetMethod("TrySendPasteAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(sut, [false, (Func<Task<bool>>)Check, null, null])!;
+
+        Assert.Equal(staysFocused, sent);
+        Assert.Equal(staysFocused, runner.Invocations.Any(invocation => invocation.FileName == "wtype"));
+        Assert.Equal(staysFocused ? InsertionFailureReason.None : InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        return;
+
+        Task<bool> Check() => Task.FromResult(focused);
+    }
+
+    // The second backend's check can't read the window, which alone would allow the chord.
+    [Fact]
+    public async Task InsertTextAsync_PasteRefusedForOneBackend_IsNotSentByTheNext()
+    {
+        var platform = new FakeTextInsertionPlatform { PasteBackends = 2 };
+        var checks = 0;
+
+        var result = await new TextInsertionService(platform).InsertTextAsync(
+            new TextInsertionRequest("text", TargetStillFocused: () => Task.FromResult(++checks != 2))
+        );
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.False(platform.PasteSent);
+        Assert.Equal("text", platform.Clipboard);
+    }
+
+    // The new window made the platform skip its only backend, so the check before the chord never ran.
+    [Fact]
+    public async Task InsertTextAsync_SwitchLeavesNoPasteBackend_KeepsMultilineTerminalTextOnTheClipboard()
+    {
+        var focused = true;
+        var selections = 0;
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "user", PasteBackends = 0, PasteFailureReason = InsertionFailureReason.WtypeXWaylandTarget,
+            OnSelectPasteBackend = () =>
+            {
+                selections++;
+                focused = false;
+            },
+        };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(
+            new TextInsertionRequest("one\ntwo", TargetProcessName: "konsole", TargetStillFocused: () => Task.FromResult(focused))
+        );
+
+        Assert.Equal(1, selections);
+        Assert.False(platform.PasteSent);
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        Assert.Equal("one\ntwo", platform.Clipboard);
+    }
+
+    // The overlapping check saw the first window; the switch came while the piece was typed.
+    [Fact]
+    public async Task InsertTextAsync_FirstPieceFailsAfterASwitch_CopiesTheText()
+    {
+        var platform = new FakeTextInsertionPlatform { FailingTypingPiece = 1 };
+        var text = new string('a', 50);
+
+        var result = await TypeAsync(platform, text, () => platform.TypedPieces.Count == 0, checkAnswersAtOnce: false);
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(text, platform.Clipboard);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_FocusLeavesBeforePasteRetry_KeepsTheTextOnTheClipboard()
+    {
+        var platform = new FakeTextInsertionPlatform { Clipboard = "user", PasteSucceeds = false };
+        var sut = new TextInsertionService(platform);
+
+        var result = await sut.InsertTextAsync(
+            new TextInsertionRequest("text", TargetStillFocused: () => Task.FromResult(!platform.PasteSent))
+        );
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, result);
+        Assert.Equal(InsertionFailureReason.FocusFailed, sut.LastFailureReason);
+        Assert.Equal(1, platform.PasteAttemptCount);
+        Assert.Equal("text", platform.Clipboard);
+    }
+
+    private static TextInsertionRequest TypingRequest(string text, Func<Task<bool>> targetStillFocused) =>
+        new(text, Strategy: TextInsertionStrategy.DirectTyping, TargetStillFocused: targetStillFocused);
+
     private sealed class FakeTextInsertionPlatform : ITextInsertionPlatform
     {
         public string? Clipboard { get; set; }
@@ -5637,7 +6633,11 @@ public sealed class TextInsertionServiceTests
         public int ActivationAttemptCount { get; private set; }
         public bool LastPasteUsedTerminalShortcut { get; private set; }
         public bool EnterSent { get; private set; }
-        public string? TypedText { get; private set; }
+        public string? TypedText => TypedPieces.Count == 0 ? null : string.Concat(TypedPieces);
+        public List<string> TypedPieces { get; } = [];
+
+        // One-based piece whose typing fails.
+        public int? FailingTypingPiece { get; init; }
 
         // When set, a Ctrl+C copy lands this text on the clipboard (models a real selection).
         // When null, SendCopyAsync leaves the clipboard untouched (nothing selected / copy ignored).
@@ -5664,6 +6664,9 @@ public sealed class TextInsertionServiceTests
         public bool IsPasteAvailable => PasteAvailable;
 
         public bool IsKdePlasma => false;
+        public int MaxDirectTypingLength { get; init; } = int.MaxValue;
+
+        public bool IsModifierHeld { get; set; }
 
         public bool PrefersDirectTypingForUnknownTarget { get; init; }
 
@@ -5727,7 +6730,7 @@ public sealed class TextInsertionServiceTests
         public string? CopyAfterRichRestoreClaim { get; init; }
 
         public async Task<RichClipboardRestoreResult> TryRestoreRichClipboardAsync(
-            string text,
+            string? text,
             IReadOnlyList<ClipboardFormatData> formats,
             Func<Task<bool?>> stillOwnsClipboard
         )
@@ -5795,6 +6798,26 @@ public sealed class TextInsertionServiceTests
         // AT-SPI event "during" the paste.
         public Action? OnPasteSent { get; set; }
 
+        // Backends that ask before sending the chord; 0 models a platform that skips every one.
+        public int PasteBackends { get; init; } = 1;
+
+        public Action? OnSelectPasteBackend { get; init; }
+
+        public async Task<bool> SendPasteAsync(bool useTerminalShortcut, Func<Task<bool>> maySend)
+        {
+            OnSelectPasteBackend?.Invoke();
+            for (var backend = 0; backend < PasteBackends; backend++)
+            {
+                if (await maySend())
+                {
+                    return await SendPasteAsync(useTerminalShortcut);
+                }
+            }
+
+            LastFailureReason = PasteFailureReason;
+            return false;
+        }
+
         public Task<bool> SendPasteAsync(bool useTerminalShortcut = false)
         {
             PasteSent = true;
@@ -5806,7 +6829,7 @@ public sealed class TextInsertionServiceTests
             return Task.FromResult(succeeded);
         }
 
-        public Action? OnTypeText { get; init; }
+        public Action? OnTypeText { get; set; }
 
         public bool LastTypeUsedUnicodeBackendsOnly { get; private set; }
 
@@ -5832,12 +6855,13 @@ public sealed class TextInsertionServiceTests
 
         public Task<bool> TypeTextAsync(string text)
         {
-            TypedText = text;
+            TypedPieces.Add(text);
             OnTypeText?.Invoke();
-            LastFailureReason = TypeSucceeds
+            var succeeded = TypeSucceeds && TypedPieces.Count != FailingTypingPiece;
+            LastFailureReason = succeeded
                 ? InsertionFailureReason.None
                 : TypeFailureReason;
-            return Task.FromResult(TypeSucceeds);
+            return Task.FromResult(succeeded);
         }
 
         // Models a compositor/app dropping the first N synthesized copies before one lands —
@@ -6024,6 +7048,7 @@ public sealed class TextInsertionServiceTests
         public Action? OnGrabFocus { get; set; }
         public Action? OnFocusRead { get; init; }
         public Action? OnPasswordRead { get; set; }
+        public Action? OnEditableRead { get; set; }
 
         public Task<bool?> IsElementFocusedAsync(AtSpiElementRef element)
         {
@@ -6035,6 +7060,7 @@ public sealed class TextInsertionServiceTests
         public Task<bool?> IsElementEditableAsync(AtSpiElementRef element)
         {
             EligibilityReadCount++;
+            OnEditableRead?.Invoke();
             return Task.FromResult(EditableResult);
         }
 
