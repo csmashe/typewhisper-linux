@@ -7,6 +7,16 @@ namespace TypeWhisper.PluginSystem.Tests;
 public sealed class SherpaOnnxLanguageTests
 {
     [Theory]
+    [InlineData("de", "Er griff an , was ins Wasser kam .", "Er griff an, was ins Wasser kam.")]
+    [InlineData("de", "Wirklich ? Ja ! Eins : zwei ; drei .", "Wirklich? Ja! Eins: zwei; drei.")]
+    [InlineData("fr", "Vraiment ? Oui !", "Vraiment ? Oui !")]
+    [InlineData("en", "English translation .", "English translation .")]
+    public void CanaryPunctuationFollowsTheOutputLanguage(string target, string text, string expected)
+    {
+        Assert.Equal(expected, SherpaOnnxPlugin.FormatCanaryText(text, target));
+    }
+
+    [Theory]
     [InlineData("en", "en")]
     [InlineData(" EN ", "en")]
     [InlineData("de", "de")]

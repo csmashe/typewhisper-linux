@@ -40,6 +40,7 @@ public sealed class ModelManagerConcurrencyTests
         {
             SelectedModelId = FullId("a"),
             ModelAutoUnloadSeconds = 0,
+            LocalModelAcceleration = AppSettings.LocalModelAccelerationVulkan,
         });
         var activeWindow = new Mock<IActiveWindowService>();
         var profiles = new Mock<IProfileService>();
@@ -191,6 +192,37 @@ public sealed class ModelManagerConcurrencyTests
                 lock (_gate)
                 {
                     _downloaded.Add(modelId);
+                }
+            }
+            finally
+            {
+                Leave(modelId);
+            }
+        }
+
+        public IReadOnlyList<TranscriptionAccelerationBackend> SupportedAccelerationBackends { get; } =
+            [TranscriptionAccelerationBackend.Cpu, TranscriptionAccelerationBackend.Vulkan];
+
+        // GPU files vanish at random, as when their cache is cleared.
+        public bool NeedsAccelerationDownload(string modelId, TranscriptionAccelerationPreference preference)
+        {
+            lock (_gate)
+            {
+                return _random.Next(4) == 0;
+            }
+        }
+
+        public async Task DownloadAccelerationFilesAsync(
+            string modelId, TranscriptionAccelerationPreference preference, IProgress<double>? progress, CancellationToken ct)
+        {
+            Enter(modelId, "GPU file download");
+            try
+            {
+                progress?.Report(0.5);
+                await Task.Delay(NextDelay(), ct);
+                if (NextFault())
+                {
+                    throw new IOException("injected GPU file failure");
                 }
             }
             finally

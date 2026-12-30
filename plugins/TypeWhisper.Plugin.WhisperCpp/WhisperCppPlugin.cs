@@ -283,6 +283,9 @@ public sealed partial class WhisperCppPlugin
     // at the single pin site so the two can never drift.
     private string? _pinnedRuntimeBackend;
 
+    // Why the host could not download the GPU files for the next load.
+    private string? _accelerationDownloadFailure;
+
     // Set when WhisperFactory.FromPath throws at the native LIBRARY-load layer.
     // Whisper.net caches that failure in a process-wide static Lazy, so once it
     // happens no later FromPath (on any backend) can succeed — the only recovery is
@@ -781,6 +784,8 @@ public sealed partial class WhisperCppPlugin
         {
             try
             {
+                if (_accelerationDownloadFailure is { } failure)
+                    throw new InvalidOperationException(failure);
                 await EnsureCudaRuntimeReadyAsync(progress, ct).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -851,6 +856,22 @@ public sealed partial class WhisperCppPlugin
                     "whisper"
                 );
 
+            // Whisper.net loads its runtime once per process and keeps a failure, which would block
+            // the CPU as well. Loading the same files first leaves it untouched if they are damaged.
+            if (_computeBackend == "cuda"
+                && !_runtimeLibraryOrderInitialized
+                && RuntimeOptions.LibraryPath is { } cudaLibraryPath
+                && WhisperCudaRuntimeInstaller.TryLoadLibraries(cudaLibraryPath) is { } loadError)
+            {
+                _host?.Log(
+                    PluginLogLevel.Warning,
+                    $"whisper.cpp CUDA runtime could not be loaded ({loadError}); falling back to CPU."
+                );
+                cudaUnavailableDetail = Loc.L("Status.CudaLoadFailed");
+                _computeBackend = "cpu";
+                RuntimeOptions.LibraryPath = null;
+            }
+
             DisposeFactoryUnsafe();
             // The order ApplyRuntimeLibraryOrderUnsafe is about to apply (it reads
             // _computeBackend) IS the native pin. Capture it now, before the GPU-context
@@ -864,10 +885,10 @@ public sealed partial class WhisperCppPlugin
             // 1. Native LIBRARY load (the .so set). Whisper.net does this exactly once
             //    per process via a static Lazy<LoadResult> and caches the outcome —
             //    success OR failure — so there is no in-process retry for it. The
-            //    recoverable causes (CUDA libraries or the GPU backend missing /
-            //    uninstallable) are handled earlier: EnsureCudaRuntimeReadyAsync throws
-            //    and the caller downgrades desiredBackend to CPU, so the order applied
-            //    above is [Cpu]. A library-load failure here surfaces as a throw.
+            //    recoverable causes (CUDA libraries or the GPU backend missing,
+            //    uninstallable or damaged) are handled earlier and downgrade the backend
+            //    to CPU, so the order applied above is [Cpu]. A library-load failure here
+            //    surfaces as a throw.
             //
             // 2. Native CONTEXT creation (whisper_init for this model). This is
             //    per-factory, NOT cached, and — critically — FromPath does NOT throw
@@ -885,8 +906,7 @@ public sealed partial class WhisperCppPlugin
                 when (_computeBackend is "cuda" or "vulkan"
                     && RuntimeOptions.LoadedLibrary is null)
             {
-                // The CUDA native library SET failed to load (a driver/runtime symbol
-                // gap the cuInit probe didn't catch). Whisper.net caches this failure in
+                // The native library SET failed to load. Whisper.net caches this failure in
                 // a process-wide static Lazy, so a CPU retry via FromPath here would read
                 // the poisoned result and throw again — we can't recover the backend
                 // without a restart. Record it (so the next load short-circuits), surface
@@ -904,20 +924,17 @@ public sealed partial class WhisperCppPlugin
                 _host?.Log(
                     PluginLogLevel.Warning,
                     $"whisper.cpp {_computeBackend} native runtime failed to load ({ex.Message}); "
-                        + "restart required to use CPU."
+                        + "this process cannot load another one."
                 );
+                var message = Loc.L("Errors.GpuRuntimeLoadFailed", BackendDisplayName(_computeBackend));
                 // The one-shot native loader is poisoned for the process; only a restart
                 // can recover, so this is genuinely restart-required (the pin isn't even
                 // set yet here — it's recorded only after a successful validation below).
                 AccelerationStatus = CreateGpuUnavailableStatus(_computeBackend,
-                    "The GPU runtime could not be loaded. Restart TypeWhisper to use CPU.",
+                    message,
                     requiresRestart: true
                 );
-                throw new InvalidOperationException(
-                    $"Failed to load the whisper.cpp {_computeBackend} runtime for model '{modelId}'; "
-                        + "restart TypeWhisper to use CPU.",
-                    ex
-                );
+                throw new InvalidOperationException(message, ex);
             }
 
             if (!TryValidateFactory(_factory)
@@ -1259,13 +1276,12 @@ public sealed partial class WhisperCppPlugin
                 _loadedModelId = null;
             }
 
+            File.Delete(modelPath);
             if (SelectedModelId == modelId)
             {
                 SelectedModelId = null;
                 _host?.SetSetting("selectedModel", "");
             }
-
-            TryDeleteFile(modelPath);
         }
         finally
         {
@@ -1281,6 +1297,23 @@ public sealed partial class WhisperCppPlugin
         _downloadLifetime.Dispose();
         _httpClient.Dispose();
     }
+
+    public bool NeedsAccelerationDownload(string modelId, TranscriptionAccelerationPreference preference) =>
+        preference == TranscriptionAccelerationPreference.NvidiaCuda
+        && RuntimeInformation.ProcessArchitecture == Architecture.X64
+        && !IsCudaRuntimeProvisioned;
+
+    public Task DownloadAccelerationFilesAsync(
+        string modelId,
+        TranscriptionAccelerationPreference preference,
+        IProgress<double>? progress,
+        CancellationToken ct
+    ) =>
+        preference == TranscriptionAccelerationPreference.NvidiaCuda
+            ? EnsureCudaRuntimeReadyAsync(progress, ct)
+            : Task.CompletedTask;
+
+    public void SetAccelerationDownloadFailure(string? reason) => _accelerationDownloadFailure = reason;
 
     // Provisions everything whisper.cpp's CUDA build needs, on demand:
     //   1. the CUDA math libraries (cudart + cuBLAS) it links against, preloaded

@@ -23,6 +23,38 @@ public partial class WhisperCppPluginTests
     private static readonly TimeSpan s_coordinationTimeout = TimeSpan.FromSeconds(5);
 
     [Fact]
+    public async Task FailedDeleteKeepsTheSelectedWhisperModel()
+    {
+        if (!OperatingSystem.IsLinux() || Environment.UserName == "root")
+            return;
+
+        using var temp = new TempAssetDir();
+        var host = CreateHostMock(temp.Path);
+        using var plugin = new WhisperCppPlugin();
+        await plugin.ActivateAsync(host.Object);
+        plugin.SelectModel("tiny");
+        WriteDummyModel(temp.Path, "ggml-tiny.bin");
+        var directory = Path.Join(temp.Path, "Models");
+        var mode = File.GetUnixFileMode(directory);
+        try
+        {
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                plugin.DeleteModelAsync("tiny", CancellationToken.None));
+            Assert.Equal("tiny", plugin.SelectedModelId);
+            Assert.True(plugin.IsModelDownloaded("tiny"));
+        }
+        finally
+        {
+            File.SetUnixFileMode(directory, mode);
+        }
+
+        await plugin.DeleteModelAsync("tiny", CancellationToken.None);
+        Assert.False(plugin.IsModelDownloaded("tiny"));
+        Assert.Null(plugin.SelectedModelId);
+    }
+
+    [Fact]
     public void ProviderDisplayName_IsEnglishWithoutACatalogAndFollowsTheInterfaceLanguage()
     {
         using var plugin = new WhisperCppPlugin();
@@ -466,6 +498,55 @@ public partial class WhisperCppPluginTests
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(
             () => plugin.LoadModelAsync("tiny", CancellationToken.None));
         Assert.Contains("restart", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // An empty or zero-filled library fails to load instead of crashing the worker.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4096)]
+    public async Task LoadModelAsync_DamagedCudaLibrary_TranscribesOnTheCpuAndSaysWhy(int zeroBytes)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        using var temp = new TempAssetDir();
+        var installer = new NoopWhisperInstaller(temp.Path);
+        Directory.CreateDirectory(installer.NativeDirectory);
+        var cpuRuntime = Path.Join(AppContext.BaseDirectory, "runtimes", "linux-x64");
+        foreach (var library in Directory.GetFiles(cpuRuntime, "*.so"))
+            File.Copy(library, Path.Join(installer.NativeDirectory, Path.GetFileName(library)));
+        await File.WriteAllBytesAsync(
+            Path.Join(installer.NativeDirectory, "libggml-cuda-whisper.so"), new byte[zeroBytes]);
+        WriteUntrainedModel(temp.Path, "ggml-tiny.bin");
+
+        var provisioner = new BlockingProvisioner();
+        provisioner.Release();
+        using var plugin = new WhisperCppPlugin();
+        plugin.SetCudaDependenciesForTests(provisioner, installer);
+        await plugin.ActivateAsync(CreateHostMock(temp.Path).Object);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.NvidiaCuda);
+
+        await plugin.LoadModelAsync("tiny", CancellationToken.None);
+        await plugin.TranscribeAsync(WavEncoder.Encode(new float[16_000]), "en", false, null, CancellationToken.None);
+
+        Assert.Equal(TranscriptionAccelerationBackend.Cpu, plugin.AccelerationStatus.ActiveBackend);
+        Assert.Contains("Status.CudaLoadFailed", plugin.AccelerationStatus.Detail, StringComparison.Ordinal);
+        Assert.Equal(TranscriptionAccelerationPreference.NvidiaCuda, plugin.AccelerationPreference);
+    }
+
+    // whisper.cpp accepts a model without tensors "for testing", so a header is enough to run it.
+    private static void WriteUntrainedModel(string assetDir, string fileName)
+    {
+        WriteDummyModel(assetDir, fileName);
+        using var writer = new BinaryWriter(File.Create(Path.Join(assetDir, "Models", fileName)));
+        const int mels = 80;
+        const int fftBins = 201;
+        // Magic, then vocabulary, audio (context, state, heads, layers), text (the same), mels, float16.
+        foreach (var value in new[] { 0x67676d6c, 51865, 1500, 64, 1, 4, 448, 64, 1, 4, mels, 1, mels, fftBins })
+            writer.Write(value);
+        writer.Write(new byte[mels * fftBins * sizeof(float)]);
+        // No vocabulary entries; whisper.cpp fills them in.
+        writer.Write(0);
     }
 
     private static Mock<IPluginHostServices> CreateHostMock(string assetDir)

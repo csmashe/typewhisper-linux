@@ -193,6 +193,18 @@ public sealed class SupertonicTtsPlugin
         if (_assetManager?.AreAssetsReady != true)
             throw new InvalidOperationException("Supertonic 3 assets are not downloaded. Open plugin settings to download them.");
 
+        ct.ThrowIfCancellationRequested();
+        var language = SupertonicLanguage.Resolve(text, request.Language);
+        ct.ThrowIfCancellationRequested();
+        if (language is null)
+        {
+            // Automatic feedback has no readback handle. Report the same reason
+            // to the app's error log without exposing the dictated text.
+            var message = L("Speech.UnsupportedScript");
+            host.Log(PluginLogLevel.Error, message);
+            throw new NotSupportedException(message);
+        }
+
         await _synthesisLock.WaitAsync(ct);
         try
         {
@@ -212,7 +224,7 @@ public sealed class SupertonicTtsPlugin
                 return synthesizer.Synthesize(
                     new SupertonicSynthesisRequest(
                         text,
-                        NormalizeLanguage(request.Language),
+                        language,
                         voiceStylePath,
                         DenoisingSteps,
                         Speed),
@@ -568,21 +580,6 @@ public sealed class SupertonicTtsPlugin
         }
 
         _downloadLock.Dispose();
-    }
-
-    internal static string NormalizeLanguage(string? language)
-    {
-        if (string.IsNullOrWhiteSpace(language) || language.Equals("auto", StringComparison.OrdinalIgnoreCase))
-            return "en";
-
-        var normalized = language.Trim().ToLowerInvariant();
-        var separator = normalized.IndexOfAny(['-', '_']);
-        if (separator > 0)
-            normalized = normalized[..separator];
-
-        return SupertonicTextProcessor.SupportedLanguages.Contains(normalized)
-            ? normalized
-            : "en";
     }
 
     internal static double NormalizeSpeed(double speed)

@@ -895,6 +895,18 @@ public sealed partial class DictationOrchestrator : IDisposable
                 goto StartupComplete;
             }
 
+            // An app or website match can still override the default after capture starts.
+            // A forced profile, on the other hand, already determines the effective model.
+            var startupModel = startupForcedMatch?.Profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId;
+            if (_models.GetDisabledSpeechPlugin(startupModel) is { } disabled
+                && (startupForcedMatch is not null || !HasAutomaticModelOverride()))
+            {
+                var message = disabled.Message;
+                ReportStatus(message);
+                ShowFeedback(message, true);
+                goto StartupComplete;
+            }
+
             // Same for a translate task the forced profile's model cannot run; an ordinary
             // start is checked once its profile settles.
             var startupTranslationRejection = startupForcedMatch is null
@@ -2121,6 +2133,16 @@ public sealed partial class DictationOrchestrator : IDisposable
             : promptProcessing.TryDescribeSelectedProviderProblem(action.ProviderOverride);
     }
 
+    private bool HasAutomaticModelOverride()
+    {
+        // MatchProfile excludes hotkey-only profiles from the global fallback.
+        return _profiles.Profiles.Any(profile =>
+            profile is { IsEnabled: true, TranscriptionModelOverride: { Length: > 0 } choice }
+            && (profile is { ProcessNames.Count: > 0 } or { UrlPatterns.Count: > 0 }
+                || string.IsNullOrWhiteSpace(profile.HotkeyData))
+            && _models.GetDisabledSpeechPlugin(choice) is null);
+    }
+
     /// <summary>
     ///     The localized refusal for a translate task (the profile's, else the global one) on
     ///     the effective model, or null when the task is transcribe or the model can run it.
@@ -2341,23 +2363,24 @@ public sealed partial class DictationOrchestrator : IDisposable
         var effectiveModelId = _models.ResolveCurrentModelId(
             DictationLiveTarget.ResolveModelId(context.Profile, _settings.Current));
 
-        // The task and model are only final once the profile has settled, so an ordinary start
-        // can only be refused here, before the model loads. The capture stays in history for retry.
-        if (context.TranscriptionTaskUsed == "translate"
-            && _models.GetTranslationRejection(effectiveModelId) is { } translationRejection)
+        // Recheck after the profile settles and keep the recording for retry.
+        var disabled = _models.GetDisabledSpeechPlugin(effectiveModelId);
+        var rejection = disabled?.Message
+            ?? (context.TranscriptionTaskUsed == "translate" ? _models.GetTranslationRejection(effectiveModelId) : null);
+        if (rejection is not null)
         {
             CommitOutcome(context);
-            Trace.WriteLine($"[Dictation] Model '{effectiveModelId}' cannot translate; transcription refused.");
+            Trace.WriteLine($"[Dictation] Transcription refused for model '{effectiveModelId}': {rejection}");
             var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
-                translationRejection, _models.GetTranscriptionPlugin(effectiveModelId)?.ProviderId ?? "unknown",
-                effectiveModelId);
-            ReportStatus(context, translationRejection);
-            ShowFeedback(context, translationRejection, true);
+                rejection, disabled?.Name ?? _models.GetTranscriptionPlugin(effectiveModelId)?.ProviderId ?? "unknown",
+                disabled?.Model ?? effectiveModelId);
+            ReportStatus(context, rejection);
+            ShowFeedback(context, rejection, true);
             if (!savedToHistory)
             {
                 ShowHistorySaveFailure(context);
             }
-            PublishSessionTerminal(context.SessionId, "failed", translationRejection);
+            PublishSessionTerminal(context.SessionId, "failed", rejection);
             return;
         }
 

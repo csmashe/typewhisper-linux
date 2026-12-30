@@ -521,6 +521,26 @@ public sealed class AdvancedSectionViewModelTests
         Assert.Contains(nameof(AdvancedSectionViewModel.SpokenFeedbackHint), changed);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task VoicePickerFollowsPluginWhenThereIsNoAppOverride(string? configuredVoice)
+    {
+        using var harness = await TestHarness.CreateAsync(configuredVoice: configuredVoice);
+        Assert.Equal("before-voice", harness.ViewModel.SelectedSpokenFeedbackVoiceOption?.Id);
+        harness.Settings.Invocations.Clear();
+        harness.Plugin.ResetSelectVoiceCalls();
+        harness.Plugin.SetState("Provider", "retired", "Old voice (no longer available)");
+        harness.Plugin.NotifyCapabilitiesChanged();
+        harness.ApplyPostedActions();
+
+        Assert.Equal("retired", harness.ViewModel.SelectedSpokenFeedbackVoiceOption?.Id);
+        Assert.Equal("Old voice (no longer available)", harness.ViewModel.SelectedSpokenFeedbackVoiceOption?.DisplayName);
+        Assert.Equal(0, harness.Plugin.SelectVoiceCallCount);
+        Assert.Equal(configuredVoice, harness.Settings.Object.Current.SpokenFeedbackVoiceId);
+        harness.Settings.Verify(service => service.Update(It.IsAny<Func<AppSettings, AppSettings>>()), Times.Never);
+    }
+
     [Fact]
     public async Task ProgrammaticVoiceFallback_DoesNotSelectOrSave_UserVoiceEditDoes()
     {
@@ -718,7 +738,8 @@ public sealed class AdvancedSectionViewModelTests
             bool enablePluginBeforeViewModel = true,
             bool crashReportingEnabled = false,
             string? diagnosticLogPath = null,
-            int diagnosticLogRetentionDays = 7
+            int diagnosticLogRetentionDays = 7,
+            string? configuredVoice = "before-voice"
         )
         {
             var settings = TestPluginManagerFactory.CreateSettings(
@@ -727,7 +748,7 @@ public sealed class AdvancedSectionViewModelTests
                     CrashReportingEnabled = crashReportingEnabled,
                     DiagnosticLogRetentionDays = diagnosticLogRetentionDays,
                     SpokenFeedbackProviderId = MutableTtsPlugin.ProviderId,
-                    SpokenFeedbackVoiceId = "before-voice",
+                    SpokenFeedbackVoiceId = configuredVoice,
                 }
             );
             var plugin = new MutableTtsPlugin(
