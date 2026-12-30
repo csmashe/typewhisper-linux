@@ -38,6 +38,7 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
     internal OrchestratorCompositionFixture(
         bool soundFeedbackEnabled = false,
         (string Process, string? Title)? focusedApp = null,
+        Func<IServiceProvider, ITranslationService>? translation = null,
         IPostProcessingPipeline? pipeline = null,
         string? focusedWindowId = null,
         TimeSpan? microphoneCheckInterval = null
@@ -50,6 +51,8 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         ServiceRegistrations.Register(services);
         if (pipeline is not null)
             services.Replace(ServiceDescriptor.Singleton(pipeline));
+        if (translation is not null)
+            services.Replace(ServiceDescriptor.Singleton(translation));
 
         Settings = (SettingsService)(services
             .Single(descriptor => descriptor.ServiceType == typeof(ISettingsService))

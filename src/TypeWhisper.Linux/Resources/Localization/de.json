@@ -575,6 +575,7 @@
   "Dictation.StatusStopped": "Gestoppt. Wird verarbeitet…",
   "Dictation.TranslationUnsupported": "{0} kann nicht ins Englische übersetzen. Wählen Sie ein Modell mit Übersetzungsunterstützung oder stellen Sie die Aufgabe auf Transkribieren.",
   "Translation.JapaneseNeedsLlm": "Für die Übersetzung ins Japanische ist ein LLM-Anbieter nötig. Richten Sie unter Plugins einen ein oder wählen Sie eine andere Zielsprache.",
+  "Translation.SourceLanguageUnknown": "Die gesprochene Sprache wurde nicht erkannt, daher konnte der Text nicht übersetzt werden. Wählen Sie eine gesprochene Sprache oder richten Sie unter Plugins einen LLM-Anbieter ein.",
   "Dictation.StrategyClipboardPaste": "Aus Zwischenablage einfügen",
   "Dictation.StrategyCopyOnly": "Nur kopieren",
   "Dictation.StrategyDirectTyping": "Direkte Eingabe",
