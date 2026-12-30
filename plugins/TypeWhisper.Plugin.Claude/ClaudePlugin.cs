@@ -123,27 +123,22 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         CancellationToken ct
     )
     {
-        if (!IsConfigured)
-            throw new PluginRequestException(Loc.L("Settings.ApiKeyNotConfigured"), PluginRequestFailureKind.Configuration);
-
-        var modelId = ResolveModelId(model);
-        var requestBody = new
+        // Streamed so that the client timeout covers only the wait for the headers.
+        var answer = new StringBuilder();
+        try
         {
-            model = modelId,
-            max_tokens = LlmOutputTokenBudget.CalculateWithReasoningReserve(systemPrompt, userText),
-            system = systemPrompt,
-            messages = new[] { new { role = "user", content = userText } },
-        };
+            await foreach (var delta in SendMessageAsync(
+                systemPrompt, userText, model, requireFinishedTextAnswer: true, ct))
+            {
+                answer.Append(delta);
+            }
+        }
+        catch (IncompleteSseStreamException)
+        {
+            throw IncompleteMessage();
+        }
 
-        var json = JsonSerializer.Serialize(requestBody, s_jsonOptions);
-
-        using var request = CreateRequest(HttpMethod.Post, $"{BaseUrl}/v1/messages", ApiKey!);
-        request.Content = new StringContent(json, Encoding.UTF8, "application/json");
-
-        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, modelId, ct);
-        var responseBody = await response.Content.ReadAsStringAsync(ct);
-
-        return ParseMessage(responseBody);
+        return answer.ToString().Trim();
     }
 
     public bool StreamsResponse(string model) => _streamResponses;
@@ -161,7 +156,22 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
             yield break;
         }
 
-        if (!IsConfigured)
+        await foreach (var delta in SendMessageAsync(
+            systemPrompt, userText, model, requireFinishedTextAnswer: false, ct))
+        {
+            yield return delta;
+        }
+    }
+
+    private async IAsyncEnumerable<string> SendMessageAsync(
+        string systemPrompt,
+        string userText,
+        string model,
+        bool requireFinishedTextAnswer,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct
+    )
+    {
+        if (ApiKey is not { Length: > 0 } apiKey)
             throw new PluginRequestException(Loc.L("Settings.ApiKeyNotConfigured"), PluginRequestFailureKind.Configuration);
 
         var modelId = ResolveModelId(model);
@@ -176,20 +186,22 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
 
         var json = JsonSerializer.Serialize(requestBody, s_jsonOptions);
 
-        using var request = CreateRequest(HttpMethod.Post, $"{BaseUrl}/v1/messages", ApiKey!);
+        using var request = CreateRequest(HttpMethod.Post, $"{BaseUrl}/v1/messages", apiKey);
         request.Content = new StringContent(json, Encoding.UTF8, "application/json");
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
 
-        // ResponseHeadersRead so deltas surface as they arrive instead of
-        // buffering the whole SSE body (the batch path reads the body to a string).
+        // ResponseHeadersRead so deltas surface as they arrive.
         using var response = await SendAsync(request, HttpCompletionOption.ResponseHeadersRead, modelId, ct);
 
         await using var stream = await OpenAiApiHelper.ReadBodyWithErrorHandlingAsync(
             () => response.Content.ReadAsStreamAsync(ct), ct);
         using var reader = new StreamReader(stream);
 
-        await foreach (var delta in SseEventDecoder.ReadValidatedAsync(reader, new ClaudeMessagesSsePolicy(), ct))
+        await foreach (var delta in SseEventDecoder.ReadValidatedAsync(
+            reader, new ClaudeMessagesSsePolicy(apiKey, requireFinishedTextAnswer), ct))
+        {
             yield return delta;
+        }
     }
 
     private string ResolveModelId(string? model) =>
@@ -208,10 +220,13 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
     {
         var formatError = ErrorFormatter(modelId);
         var unscopedKey = false;
+        // The client timeout ends at the headers, so an error whose body never arrives would hang.
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(_httpClient.Timeout);
         try
         {
             return await OpenAiApiHelper.SendWithErrorHandlingAsync(
-                _httpClient, request, completionOption, ct, (response, body) =>
+                _httpClient, request, completionOption, limit.Token, (response, body) =>
                 {
                     unscopedKey = response.StatusCode == HttpStatusCode.BadRequest && IsUnscopedKeyError(body);
                     return formatError(response, body);
@@ -221,6 +236,10 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         {
             throw new PluginRequestException(
                 Loc.L("Errors.UnscopedApiKey"), PluginRequestFailureKind.Configuration, ex.HttpStatusCode, innerException: ex);
+        }
+        catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            throw new PluginRequestException("API request timed out.", PluginRequestFailureKind.Timeout, innerException: ex);
         }
     }
 
@@ -265,70 +284,6 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
                 : $"Anthropic API returned {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}";
         };
 
-    /// <summary>
-    ///     Returns the visible answer, skipping thinking blocks. Tool use, unknown blocks and any
-    ///     stop reason other than <c>end_turn</c> are rejected.
-    /// </summary>
-    internal static string ParseMessage(string body)
-    {
-        if (string.IsNullOrWhiteSpace(body))
-            throw new PluginRequestException("Anthropic returned an empty response.", PluginRequestFailureKind.EmptyResponse);
-
-        JsonDocument doc;
-        try
-        {
-            doc = JsonDocument.Parse(body);
-        }
-        catch (JsonException)
-        {
-            throw IncompleteMessage();
-        }
-
-        using (doc)
-        {
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object)
-                throw IncompleteMessage();
-
-            LlmResponseTruncationGuard.ThrowIfAnthropicResponseTruncated(root, "Anthropic");
-            if (!root.TryGetProperty("stop_reason", out var stopReason)
-                || stopReason.ValueKind != JsonValueKind.String
-                || stopReason.GetString() != "end_turn"
-                || !root.TryGetProperty("content", out var content)
-                || content.ValueKind != JsonValueKind.Array)
-            {
-                throw IncompleteMessage();
-            }
-
-            var answer = new StringBuilder();
-            foreach (var block in content.EnumerateArray())
-            {
-                if (block.ValueKind != JsonValueKind.Object
-                    || !block.TryGetProperty("type", out var type)
-                    || type.ValueKind != JsonValueKind.String)
-                {
-                    throw IncompleteMessage();
-                }
-
-                switch (type.GetString())
-                {
-                    case "thinking" or "redacted_thinking":
-                        continue;
-                    case "text" when block.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String:
-                        answer.Append(text.GetString());
-                        break;
-                    default:
-                        throw IncompleteMessage();
-                }
-            }
-
-            var result = answer.ToString().Trim();
-            return result.Length > 0
-                ? result
-                : throw new PluginRequestException("Anthropic returned no visible answer.", PluginRequestFailureKind.EmptyResponse);
-        }
-    }
-
     private static PluginRequestException IncompleteMessage() =>
         new("Anthropic returned an invalid or incomplete message.", PluginRequestFailureKind.OutputIncomplete);
 
@@ -338,6 +293,16 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         return doc.RootElement.TryGetProperty("delta", out var delta)
             && delta.TryGetProperty("stop_reason", out var reason)
             && reason.ValueKind == JsonValueKind.String ? reason.GetString() : null;
+    }
+
+    private static bool StartsUnexpectedBlock(string data)
+    {
+        using var doc = JsonDocument.Parse(data);
+        return !doc.RootElement.TryGetProperty("content_block", out var block)
+            || block.ValueKind != JsonValueKind.Object
+            || !block.TryGetProperty("type", out var type)
+            || type.ValueKind != JsonValueKind.String
+            || type.GetString() is not ("text" or "thinking" or "redacted_thinking");
     }
 
     private static string? ParseStreamEventType(string dataPayload)
@@ -437,10 +402,53 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         }
     }
 
-    // One instance per stream: it tracks whether any visible text arrived.
-    private sealed class ClaudeMessagesSsePolicy : ISseEventPolicy<string>
+    /// <summary>Classifies an <c>error</c> event like the same error sent as an HTTP status.</summary>
+    private static PluginRequestException CreateStreamFailure(string message, string dataPayload, string apiKey)
+    {
+        var (kind, status) = ParseStreamErrorType(dataPayload) switch
+        {
+            "invalid_request_error" => (PluginRequestFailureKind.InvalidRequest, 400),
+            "authentication_error" => (PluginRequestFailureKind.Authentication, 401),
+            "billing_error" => (PluginRequestFailureKind.InvalidRequest, 402),
+            "permission_error" => (PluginRequestFailureKind.Permission, 403),
+            "not_found_error" => (PluginRequestFailureKind.InvalidRequest, 404),
+            "conflict_error" => (PluginRequestFailureKind.InvalidRequest, 409),
+            "request_too_large" => (PluginRequestFailureKind.RequestTooLarge, 413),
+            "rate_limit_error" => (PluginRequestFailureKind.RateLimit, 429),
+            "api_error" => (PluginRequestFailureKind.ServerError, 500),
+            "timeout_error" => (PluginRequestFailureKind.ServerError, 504),
+            "overloaded_error" => (PluginRequestFailureKind.ServerError, 529),
+            _ => (PluginRequestFailureKind.Unknown, (int?)null),
+        };
+        return new PluginRequestException(
+            message.Replace(apiKey, "[redacted]", StringComparison.Ordinal), kind, status);
+    }
+
+    private static string? ParseStreamErrorType(string dataPayload)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(dataPayload);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("error", out var error)
+                && error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("type", out var type)
+                && type.ValueKind == JsonValueKind.String ? type.GetString() : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    // One instance per stream: it tracks what arrived. requireFinishedTextAnswer also rejects other
+    // blocks than text and thinking, and a missing stop reason.
+    private sealed class ClaudeMessagesSsePolicy(string apiKey, bool requireFinishedTextAnswer)
+        : ISseEventPolicy<string>
     {
         private bool _sawText;
+        private bool _sawEndTurn;
+        private bool _sawUnexpectedBlock;
 
         public string StreamName => "Anthropic stream";
         public string ExpectedTerminal => "a message_stop event";
@@ -452,13 +460,13 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
             if (ParseStreamError(sseEvent.Data) is { } error)
             {
                 return new SsePolicyDecision<string>(
-                    Error: new InvalidOperationException(error));
+                    Error: CreateStreamFailure(error, sseEvent.Data, apiKey));
             }
 
             if (sseEvent.EventType == "error")
             {
                 return new SsePolicyDecision<string>(
-                    Error: new InvalidOperationException("Anthropic streaming error."));
+                    Error: CreateStreamFailure("Anthropic streaming error.", sseEvent.Data, apiKey));
             }
 
             var payloadType = ParseStreamEventType(sseEvent.Data);
@@ -473,11 +481,21 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
                 // Refusal, tool use and paused turns are not a finished text answer.
                 if (stopReason != "end_turn")
                     return new SsePolicyDecision<string>(Error: IncompleteMessage());
+
+                _sawEndTurn = true;
             }
 
-            if (payloadType == "message_stop" && !_sawText)
-                return new SsePolicyDecision<string>(Error: new PluginRequestException(
-                    "Anthropic returned no visible answer.", PluginRequestFailureKind.EmptyResponse));
+            _sawUnexpectedBlock |= requireFinishedTextAnswer
+                && payloadType == "content_block_start" && StartsUnexpectedBlock(sseEvent.Data);
+            if (payloadType == "message_stop")
+            {
+                if (requireFinishedTextAnswer && (!_sawEndTurn || _sawUnexpectedBlock))
+                    return new SsePolicyDecision<string>(Error: IncompleteMessage());
+
+                if (!_sawText)
+                    return new SsePolicyDecision<string>(Error: new PluginRequestException(
+                        "Anthropic returned no visible answer.", PluginRequestFailureKind.EmptyResponse));
+            }
 
             var delta = ParseStreamDelta(sseEvent.Data);
             _sawText |= !string.IsNullOrWhiteSpace(delta);

@@ -5,6 +5,7 @@ using System.Text.Json;
 using TypeWhisper.Plugin.Claude;
 using TypeWhisper.Plugin.OpenAi;
 using TypeWhisper.Plugin.Xai;
+using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 
 namespace TypeWhisper.PluginSystem.Tests;
@@ -104,10 +105,10 @@ public sealed class SseConsumerConformanceTests
                    + "event: error\ndata: not-json\n\n"
                    + TerminalEvent(Consumer.ClaudeMessages);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => RunConsumerAsync(Consumer.ClaudeMessages, wire));
 
-        Assert.IsNotType<IncompleteSseStreamException>(exception);
+        Assert.Equal(PluginRequestFailureKind.Unknown, exception.FailureKind);
     }
 
     [Theory]
