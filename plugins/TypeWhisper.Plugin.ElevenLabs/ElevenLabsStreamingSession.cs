@@ -28,11 +28,12 @@ internal sealed class ElevenLabsStreamingSession : IStreamingSession, IStreaming
     }
 
     internal static async Task<ElevenLabsStreamingSession> CreateConnectedSessionForTests(
-        WebSocket ws
+        WebSocket ws,
+        string? language = null
     )
     {
         var pump = await WebSocketSessionPump.StartConnectedAsync(
-            new ElevenLabsWebSocketAdapter("", "scribe_v2_realtime", null, noVerbatim: true),
+            new ElevenLabsWebSocketAdapter("", "scribe_v2_realtime", language, noVerbatim: true),
             new ClientWebSocketTransport(ws),
             CancellationToken.None
         );
@@ -293,6 +294,9 @@ internal sealed class ElevenLabsWebSocketAdapter(
     bool multilangMode = false
 ) : IWebSocketSessionAdapter
 {
+    private static readonly char[] s_openingMarks = "\"'“”„‘’‚«»‹›¿¡".ToCharArray();
+    private static readonly char[] s_closingMarks = "\"'“”„‘’‚«»‹›.,;:!?…".ToCharArray();
+
     private readonly MemoryStream _audioBuffer = new();
     private int _uncommittedBytes;
     private int _quietBytes;
@@ -300,6 +304,12 @@ internal sealed class ElevenLabsWebSocketAdapter(
     private int _finalCommitPending;
     private string? _lastCommittedText;
     private string? _lastCommittedMessageType;
+
+    // On Auto, the timestamped variant is the final text because only it carries the language;
+    // until it arrives, the plain variant is live text and waits here.
+    private readonly bool _detectsLanguage = string.IsNullOrWhiteSpace(language);
+    private readonly Queue<string> _awaitingLanguage = new();
+    private bool _unmatchedText;
 
     public string ProviderName => "ElevenLabs";
     public WebSocketReadinessPolicy Readiness => WebSocketReadinessPolicy.Immediate;
@@ -456,7 +466,14 @@ internal sealed class ElevenLabsWebSocketAdapter(
 
         IReadOnlyList<StreamingTranscriptEvent> transcripts = [];
         var acknowledgedCommit = false;
-        if (committed)
+        // ReSharper disable once ConvertIfStatementToSwitchStatement -- the arms test different
+        // conditions, so a switch would read worse.
+        if (committed && _detectsLanguage)
+        {
+            acknowledgedCommit = messageType == "committed_transcript";
+            transcripts = HandleCommittedOnAuto(transcript, acknowledgedCommit);
+        }
+        else if (committed)
         {
             // Both variants of one commit carry the same text (empty for a silent commit);
             // only the first counts as the acknowledgement and is surfaced.
@@ -498,10 +515,48 @@ internal sealed class ElevenLabsWebSocketAdapter(
             committed
             && Volatile.Read(ref _finalCommitPending) != 0
             && Volatile.Read(ref _pendingCommits) == 0
+            && _awaitingLanguage.Count == 0
+            && !_unmatchedText
                 ? WebSocketSessionSignal.Terminal
                 : WebSocketSessionSignal.None;
         return new WebSocketInboundResult(transcripts, signals);
     }
+
+    private IReadOnlyList<StreamingTranscriptEvent> HandleCommittedOnAuto(
+        StreamingTranscriptEvent? transcript,
+        bool isPlainVariant
+    )
+    {
+        // A silent commit has no language to wait for.
+        if (transcript is null)
+            return [];
+
+        if (isPlainVariant)
+        {
+            _awaitingLanguage.Enqueue(transcript.Text);
+            return [transcript with { IsFinal = false }];
+        }
+
+        // Pairing out of order could lose or repeat a segment. Unmatched text on either side
+        // keeps finalize waiting, so the host times out and transcribes the recording.
+        if (!_awaitingLanguage.TryPeek(out var oldest) || !HasSameWords(oldest, transcript.Text))
+        {
+            _unmatchedText = true;
+            return [];
+        }
+
+        _awaitingLanguage.Dequeue();
+        return [transcript];
+    }
+
+    // Only case, spacing, quotes and sentence marks may differ: "C++" and "C#" are different segments.
+    private static bool HasSameWords(string left, string right) =>
+        Words(left).SequenceEqual(Words(right), StringComparer.OrdinalIgnoreCase);
+
+    private static IEnumerable<string> Words(string text) =>
+        text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Select(word => word.TrimStart(s_openingMarks).TrimEnd(s_closingMarks))
+            .Where(word => word.Length > 0);
 
     private static WebSocketOutboundMessage CreateAudioMessage(
         byte[] audio,

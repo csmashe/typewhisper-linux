@@ -298,7 +298,7 @@ public sealed class StreamingProviderFailurePropagationTests
     public async Task ElevenLabs_OneFinalThenTransportFault_SendAndFinalizeRethrow()
     {
         var socket = new FakeWebSocket();
-        await using var session = await ElevenLabsSession.CreateConnectedSessionForTests(socket);
+        await using var session = await ElevenLabsSession.CreateConnectedSessionForTests(socket, "en");
         var finalReceived = FinalReceived(session);
 
         socket.EnqueueText(
@@ -330,7 +330,7 @@ public sealed class StreamingProviderFailurePropagationTests
     public async Task ElevenLabs_CommittedResultPath_AwaitsFinalCommitResponse()
     {
         var socket = new FakeWebSocket();
-        await using var session = await ElevenLabsSession.CreateConnectedSessionForTests(socket);
+        await using var session = await ElevenLabsSession.CreateConnectedSessionForTests(socket, "en");
         var finalReceived = FinalReceived(session);
 
         var finalize = session.FinalizeAsync(CancellationToken.None);
@@ -371,7 +371,7 @@ public sealed class StreamingProviderFailurePropagationTests
     public async Task ElevenLabs_PeriodicCommitBeforeFinalize_DoesNotSatisfyFinalCommitWait()
     {
         var socket = new FakeWebSocket();
-        await using var session = await ElevenLabsSession.CreateConnectedSessionForTests(socket);
+        await using var session = await ElevenLabsSession.CreateConnectedSessionForTests(socket, "en");
         var vadFinalReceived = FinalReceived(session);
 
         socket.EnqueueText(
