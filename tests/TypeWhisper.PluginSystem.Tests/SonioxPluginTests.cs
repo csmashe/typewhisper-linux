@@ -15,7 +15,7 @@ using SonioxSession = TypeWhisper.Plugin.Soniox.SonioxStreamingSession;
 
 namespace TypeWhisper.PluginSystem.Tests;
 
-public class SonioxPluginTests
+public partial class SonioxPluginTests
 {
     [Fact]
     public Task RequestFailures_AreClassified() =>
@@ -31,8 +31,8 @@ public class SonioxPluginTests
     [Fact]
     public void BuildConfigMessage_PreservesHintOrder()
     {
-        using var doc = JsonDocument.Parse(SonioxSession.BuildConfigMessage(SonioxModels.FallbackRealtimeModelId, ["de-DE", "en"]));
-        Assert.Equal(["de-DE", "en"], doc.RootElement.GetProperty("language_hints").EnumerateArray().Select(e => e.GetString()));
+        using var doc = JsonDocument.Parse(SonioxSession.BuildConfigMessage(SonioxModels.FallbackRealtimeModelId, ["de", "en"]));
+        Assert.Equal(["de", "en"], doc.RootElement.GetProperty("language_hints").EnumerateArray().Select(e => e.GetString()));
     }
 
     [Fact]
@@ -1206,7 +1206,7 @@ public class SonioxPluginTests
         {
             using var doc = JsonDocument.Parse(createBody);
             Assert.Equal(
-                "de-DE",
+                "de",
                 doc.RootElement.GetProperty("language_hints")[0].GetString()
             );
         });
@@ -1216,11 +1216,11 @@ public class SonioxPluginTests
         var sut = new SonioxPlugin(httpClient, pollDelay: TimeSpan.Zero, maxPollAttempts: 2);
         await sut.ActivateAsync(host);
 
-        var result = await sut.TranscribeAsync([1, 2, 3], "de-DE", translate: false, prompt: null, CancellationToken.None);
+        var result = await sut.TranscribeAsync([1, 2, 3], "de", translate: false, prompt: null, CancellationToken.None);
         await sut.LastCleanupTask;
 
         Assert.Equal("Hello", result.Text);
-        Assert.Equal("de-DE", result.DetectedLanguage);
+        Assert.Equal("de", result.DetectedLanguage);
     }
 
     [Fact]

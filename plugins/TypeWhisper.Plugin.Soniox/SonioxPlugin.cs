@@ -57,6 +57,16 @@ public sealed class SonioxPlugin
         },
     ];
 
+    // Keep complete: the host refuses any language missing here.
+    // https://docs.soniox.com/stt/concepts/supported-languages
+    private static readonly IReadOnlyList<string> s_languages =
+    [
+        "af", "ar", "az", "be", "bg", "bn", "bs", "ca", "cs", "cy", "da", "de", "el", "en", "es", "et",
+        "eu", "fa", "fi", "fr", "gl", "gu", "he", "hi", "hr", "hu", "id", "is", "it", "ja", "kk", "kn",
+        "ko", "lt", "lv", "mk", "ml", "mr", "ms", "nl", "no", "pa", "pl", "pt", "ro", "ru", "sk", "sl",
+        "sq", "sr", "su", "sv", "sw", "ta", "te", "th", "tl", "tr", "uk", "ur", "uz", "vi", "zh",
+    ];
+
     // Keys are issued per regional project and both REST and realtime hosts are regional.
     // https://soniox.com/docs/stt/data-residency
     internal static IReadOnlyList<SonioxRegion> AvailableRegions { get; } =
@@ -202,6 +212,7 @@ public sealed class SonioxPlugin
 
     public bool SupportsStreaming => true;
     public bool SupportsLanguageHints => true;
+    public IReadOnlyList<string> SupportedLanguages => s_languages;
 
     // Terms arrive as a list, so a term with a comma stays one Soniox context term.
     public bool SupportsStructuredDictionaryTerms => true;
