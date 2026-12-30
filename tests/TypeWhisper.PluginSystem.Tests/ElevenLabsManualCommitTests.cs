@@ -111,7 +111,7 @@ public sealed class ElevenLabsManualCommitTests
     public async Task Finalize_CommitsSubMinimumTailAndWaitsForTranscript()
     {
         var transport = new ScriptedWebSocketTransport();
-        await using var pump = await StartAsync(transport);
+        await using var pump = await StartAsync(transport, "en");
         var residual = Enumerable.Range(0, 1599).Select(index => (byte)(index % 251)).ToArray();
 
         await pump.SendAudioAsync(residual, CancellationToken.None).WaitAsync(s_timeout);
@@ -128,11 +128,13 @@ public sealed class ElevenLabsManualCommitTests
         await finalize.WaitAsync(s_timeout);
     }
 
-    [Fact]
-    public async Task IdenticalPeriodicCommits_SuppressOnlyEachTimestampedVariant()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("en")]
+    public async Task IdenticalPeriodicCommits_SurfaceEachSegmentOnce(string? language)
     {
         var transport = new ScriptedWebSocketTransport();
-        await using var pump = await StartAsync(transport);
+        await using var pump = await StartAsync(transport, language);
         var finals = new ConcurrentQueue<StreamingTranscriptEvent>();
         pump.TranscriptReceived += transcript =>
         {
@@ -159,7 +161,7 @@ public sealed class ElevenLabsManualCommitTests
     public async Task PeriodicCommitAcknowledgedAfterFinalizeStarts_DoesNotCompleteFinalize()
     {
         var transport = new ScriptedWebSocketTransport();
-        await using var pump = await StartAsync(transport);
+        await using var pump = await StartAsync(transport, "en");
         var finals = new ConcurrentQueue<string>();
         pump.TranscriptReceived += transcript =>
         {
@@ -193,7 +195,7 @@ public sealed class ElevenLabsManualCommitTests
     public async Task TimestampedDuplicateOfEarlierCommitAfterFinalize_DoesNotCompleteFinalize()
     {
         var transport = new ScriptedWebSocketTransport();
-        await using var pump = await StartAsync(transport);
+        await using var pump = await StartAsync(transport, "en");
         var finals = new ConcurrentQueue<string>();
         pump.TranscriptReceived += transcript =>
         {
@@ -247,7 +249,7 @@ public sealed class ElevenLabsManualCommitTests
     public async Task LargeHostChunk_SplitsAndPreservesAudioIncludingOddTrailingByte(int byteCount)
     {
         var transport = new ScriptedWebSocketTransport();
-        await using var pump = await StartAsync(transport);
+        await using var pump = await StartAsync(transport, "en");
         var audio = Enumerable.Range(0, byteCount).Select(index => (byte)(index % 251)).ToArray();
 
         await pump.SendAudioAsync(audio, CancellationToken.None).WaitAsync(s_timeout);
@@ -268,9 +270,9 @@ public sealed class ElevenLabsManualCommitTests
         await finalize.WaitAsync(s_timeout);
     }
 
-    private static Task<WebSocketSessionPump> StartAsync(ScriptedWebSocketTransport transport) =>
+    private static Task<WebSocketSessionPump> StartAsync(ScriptedWebSocketTransport transport, string? language = null) =>
         WebSocketSessionPump.StartConnectedAsync(
-            new ElevenLabsWebSocketAdapter("eleven-key", "scribe_v2_realtime", null, noVerbatim: true),
+            new ElevenLabsWebSocketAdapter("eleven-key", "scribe_v2_realtime", language, noVerbatim: true),
             transport,
             CancellationToken.None
         ).WaitAsync(s_timeout);
