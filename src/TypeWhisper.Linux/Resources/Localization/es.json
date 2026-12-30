@@ -442,6 +442,7 @@
   "Dictation.StripFinalPeriodFromStandaloneValues": "Quitar el punto final de valores independientes",
   "Dictation.StripFinalPeriodFromStandaloneValuesHint": "Elimina el punto que añadió el modelo cuando se pega en un campo vacío una dirección de correo, URL, número o versión dictados. Las abreviaturas, fechas y frases lo conservan.",
   "Dictation.LockedFieldGone": "El campo de texto activo al iniciar el dictado ya no existe. El texto se copió al portapapeles.",
+  "Dictation.LockedFieldServiceUnavailable": "El servicio de accesibilidad no está disponible, por lo que no se pudo comprobar el campo de texto. El texto se copió al portapapeles.",
   "Dictation.Microphone": "Micrófono",
   "Dictation.MicTest": "Prueba del micrófono",
   "Dictation.MicTestHint": "Comprueba el micrófono seleccionado. No se guarda ni se envía ningún audio. Se detiene automáticamente tras 15 segundos.",

@@ -442,6 +442,7 @@
   "Dictation.StripFinalPeriodFromStandaloneValues": "Schlusspunkt bei alleinstehenden Werten entfernen",
   "Dictation.StripFinalPeriodFromStandaloneValuesHint": "Entfernt einen vom Modell angehängten Punkt, wenn eine diktierte E-Mail-Adresse, URL, Zahl oder Versionsnummer in ein leeres Feld eingefügt wird. Abkürzungen, Datumsangaben und Sätze behalten ihn.",
   "Dictation.LockedFieldGone": "Das beim Start des Diktats aktive Textfeld ist nicht mehr da. Der Text wurde in die Zwischenablage kopiert.",
+  "Dictation.LockedFieldServiceUnavailable": "Der Bedienungshilfen-Dienst ist nicht verfügbar, daher konnte das Textfeld nicht geprüft werden. Der Text wurde in die Zwischenablage kopiert.",
   "Dictation.Microphone": "Mikrofon",
   "Dictation.MicTest": "Mikrofontest",
   "Dictation.MicTestHint": "Prüft das ausgewählte Mikrofon. Es wird kein Audio gespeichert oder gesendet. Stoppt automatisch nach 15 Sekunden.",

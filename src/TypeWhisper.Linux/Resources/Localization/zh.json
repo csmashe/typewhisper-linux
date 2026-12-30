@@ -442,6 +442,7 @@
   "Dictation.StripFinalPeriodFromStandaloneValues": "去掉独立值末尾的句点",
   "Dictation.StripFinalPeriodFromStandaloneValuesHint": "将听写的电子邮件地址、URL、数字或版本号粘贴到空字段时，删除模型添加的句点。缩写、日期和句子保留句点。",
   "Dictation.LockedFieldGone": "听写开始时处于活动状态的文本字段已不存在。文本已复制到剪贴板。",
+  "Dictation.LockedFieldServiceUnavailable": "无障碍服务不可用，因此无法检查文本字段。文本已复制到剪贴板。",
   "Dictation.Microphone": "麦克风",
   "Dictation.MicTest": "麦克风测试",
   "Dictation.MicTestHint": "检查所选的麦克风。不会保存或发送任何音频。15秒后自动停止。",

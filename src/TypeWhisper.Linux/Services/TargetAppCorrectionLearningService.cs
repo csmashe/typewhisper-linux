@@ -80,6 +80,19 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // A hung accessibility bridge in another application must not stall recovery.
     private static readonly TimeSpan s_coldStartPokeWait = TimeSpan.FromSeconds(2);
 
+    // The first try can still reach the dying service. Every try can make the desktop start it again,
+    // so tries are also limited per minute; a service that keeps crashing must not be revived forever.
+    private static readonly TimeSpan[] s_reconnectDelays =
+    [
+        TimeSpan.Zero,
+        TimeSpan.FromMilliseconds(50),
+        TimeSpan.FromMilliseconds(250),
+        TimeSpan.FromSeconds(1),
+        TimeSpan.FromSeconds(3),
+    ];
+
+    private static readonly TimeSpan s_reconnectLimitPeriod = TimeSpan.FromMinutes(1);
+
     private readonly IAtSpiEventClient _client;
     private readonly IDictionaryService _dictionary;
     private readonly IErrorLogService _errorLog;
@@ -124,6 +137,10 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     // unavailable" entry (or vice versa). Guarded by _gate.
     private readonly HashSet<string> _loggedSkips = new(StringComparer.Ordinal);
     private bool _subscribed;
+
+    // Tries since _reconnectPeriodStart. Guarded by _gate.
+    private int _reconnects;
+    private long _reconnectPeriodStart;
     private Timer? _timeoutTimer;
 
     // Test seam: the most recently scheduled background commit, so unit tests can await
@@ -211,6 +228,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         _disposed = true;
 
         _settings.SettingsChanged -= OnSettingsChanged;
+        _client.RunningChanged -= OnRunningChanged;
         if (_subscribed)
         {
             _client.FocusChanged -= OnFocusChanged;
@@ -240,7 +258,20 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
         _initialized = true;
         _settings.SettingsChanged += OnSettingsChanged;
+        _client.RunningChanged += OnRunningChanged;
         ReconcileListeningInBackground();
+    }
+
+    /// <summary>
+    ///     Starts the AT-SPI listener again if it was lost, for a dictation that needs it now. Does nothing
+    ///     without the correction-learning opt-in or while a start is already under way.
+    /// </summary>
+    public void RetryListening()
+    {
+        if (_initialized && !IsOptedOut() && LastListenTask is not { IsCompleted: false })
+        {
+            ReconcileListeningInBackground();
+        }
     }
 
     /// <summary>
@@ -731,6 +762,44 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
             Disarm();
         }
         ReconcileListeningInBackground();
+    }
+
+    private void OnRunningChanged()
+    {
+        // Opting out stops the client too; only a lost connection is restored.
+        if (!_client.IsRunning && !IsOptedOut())
+        {
+            _ = Task.Run(ReconnectAsync);
+        }
+    }
+
+    private async Task ReconnectAsync()
+    {
+        foreach (var delay in s_reconnectDelays)
+        {
+            await Task.Delay(delay, _timeProvider).ConfigureAwait(false);
+            if (_client.IsRunning || IsOptedOut() || !TryCountReconnect())
+            {
+                return;
+            }
+
+            await ReconcileListeningAsync().ConfigureAwait(false);
+        }
+    }
+
+    private bool TryCountReconnect()
+    {
+        lock (_gate)
+        {
+            // ReSharper disable once InvertIf -- inverting would duplicate the count below.
+            if (_reconnects == 0 || _timeProvider.GetElapsedTime(_reconnectPeriodStart) > s_reconnectLimitPeriod)
+            {
+                _reconnects = 0;
+                _reconnectPeriodStart = _timeProvider.GetTimestamp();
+            }
+
+            return ++_reconnects <= s_reconnectDelays.Length;
+        }
     }
 
     private void ReconcileListeningInBackground()

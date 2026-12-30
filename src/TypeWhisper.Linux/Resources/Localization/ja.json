@@ -442,6 +442,7 @@
   "Dictation.StripFinalPeriodFromStandaloneValues": "単独の値から末尾のピリオドを削除",
   "Dictation.StripFinalPeriodFromStandaloneValuesHint": "音声入力したメールアドレス、URL、数値、バージョン番号を空のフィールドに貼り付けるとき、モデルが付けたピリオドを削除します。略語、日付、文はそのままです。",
   "Dictation.LockedFieldGone": "音声入力の開始時にアクティブだったテキストフィールドがなくなりました。テキストはクリップボードにコピーされました。",
+  "Dictation.LockedFieldServiceUnavailable": "アクセシビリティサービスを利用できないため、テキストフィールドを確認できませんでした。テキストはクリップボードにコピーされました。",
   "Dictation.Microphone": "マイク",
   "Dictation.MicTest": "マイクテスト",
   "Dictation.MicTestHint": "選択したマイクを確認します。音声が保存または送信されることはありません。15秒後に自動的に停止します。",
