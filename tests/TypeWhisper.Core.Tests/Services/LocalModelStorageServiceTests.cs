@@ -328,43 +328,192 @@ public sealed class LocalModelStorageServiceTests : IDisposable
         Assert.Equal(Path.GetFullPath(target), settings.Current.LocalModelStoragePath);
     }
 
-    [Fact]
-    public async Task MoveDownloadsAndUsePathAsync_DefaultLayout_TargetIsDefaultModelsRoot_MigratesSiblingPluginAssets()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MoveDownloadsAndUsePathAsync_DefaultLayout_TakesVocabularyModelAndSharedCudaLibraries(bool sameDrive)
     {
-        var defaultRoot = Path.Join(_tempRoot, "default-target-is-models-root");
-        var defaultModelRoot = Path.Join(defaultRoot, "Models");
-        var defaultPluginDataRoot = Path.Join(defaultRoot, "PluginData");
-        var whisperModel = Path.Join(
-            defaultPluginDataRoot,
-            "com.typewhisper.whisper-cpp",
-            "Models",
-            "ggml-base.bin");
-        Directory.CreateDirectory(defaultModelRoot);
-        Directory.CreateDirectory(Path.GetDirectoryName(whisperModel)!);
-        await File.WriteAllTextAsync(whisperModel, "whisper");
+        var (service, settings) = CreateDefaultLayoutService("default-shared", sameDrive);
+        var target = Path.Join(_tempRoot, "target-shared");
+        WriteFile("default-shared/PluginData/com.typewhisper.parakeet-ctc/model/model.int8.onnx");
+        WriteFile("default-shared/PluginData/com.typewhisper.parakeet-ctc/settings.json");
+        WriteFile("default-shared/Runtimes/cuda/bundle/libcudart.so.12");
 
-        var settings = new FakeSettingsService(new AppSettings { LocalModelStoragePath = null });
-        var unloaded = false;
-        var service = new LocalModelStorageService(
-            settings,
-            () => unloaded = true,
-            defaultModelStoragePath: defaultModelRoot,
-            defaultPluginDataPath: defaultPluginDataRoot);
+        await service.MoveDownloadsAndUsePathAsync(target);
 
-        // Exercises the PathsEqual short-circuit branch.
-        await service.MoveDownloadsAndUsePathAsync(defaultModelRoot);
-
-        Assert.True(unloaded);
+        Assert.Equal(["PluginData/com.typewhisper.parakeet-ctc/settings.json"], FilesIn("default-shared"));
         Assert.Equal(
-            "whisper",
-            await File.ReadAllTextAsync(Path.Join(
-                defaultModelRoot,
-                LocalModelStoragePaths.PluginDataFolderName,
-                "com.typewhisper.whisper-cpp",
+            ["PluginData/com.typewhisper.parakeet-ctc/model/model.int8.onnx", "Runtimes/cuda/bundle/libcudart.so.12"],
+            FilesIn("target-shared"));
+        Assert.Equal(target, settings.Current.LocalModelStoragePath);
+    }
+
+    [Fact]
+    public async Task MoveDownloadsAndUsePathAsync_BackToDefaultFolder_ThenReset_KeepsEveryModelFindable()
+    {
+        var (service, settings) = CreateDefaultLayoutService("default-round-trip");
+        string[] downloads =
+        [
+            "Models/translation-de-en/config.json",
+            "PluginData/com.example.engine/Models/model.bin",
+            "PluginData/com.typewhisper.parakeet-ctc/model/model.int8.onnx",
+            "PluginData/com.typewhisper.whisper-cpp/Models/ggml-base.bin",
+            "Runtimes/cuda/bundle/libcudart.so.12",
+        ];
+        foreach (var file in downloads)
+        {
+            WriteFile("custom-round-trip/" + (file.StartsWith("Models/", StringComparison.Ordinal) ? file["Models/".Length..] : file));
+        }
+
+        WriteFile("custom-round-trip/PluginData/com.typewhisper.parakeet-ctc/.ctc-assets.lock", "");
+        settings.Save(new AppSettings { LocalModelStoragePath = Path.Join(_tempRoot, "custom-round-trip") });
+        var stayed = await service.MoveDownloadsAndUsePathAsync(Path.Join(_tempRoot, "default-round-trip", "Models"));
+        service.ResetToDefault();
+
+        Assert.True(
+            File.Exists(Path.Join(
+                LocalModelStoragePaths.ResolvePluginAssetDirectory(
+                    settings.Current,
+                    "com.typewhisper.whisper-cpp",
+                    Path.Join(_tempRoot, "default-round-trip", "PluginData")),
                 "Models",
-                "ggml-base.bin")));
-        Assert.False(File.Exists(whisperModel));
-        Assert.Equal(Path.GetFullPath(defaultModelRoot), settings.Current.LocalModelStoragePath);
+                "ggml-base.bin")),
+            "Reset hid the model; the files are: " + string.Join(", ", FilesIn("default-round-trip")));
+        Assert.Equal(downloads, FilesIn("default-round-trip"));
+        Assert.Equal(["PluginData/com.typewhisper.parakeet-ctc/.ctc-assets.lock"], FilesIn("custom-round-trip"));
+        Assert.Empty(stayed);
+    }
+
+    [Fact]
+    public async Task MoveDownloadsAndUsePathAsync_DefaultFolderWhileInUse_ChangesNothing()
+    {
+        var (service, settings) = CreateDefaultLayoutService("default-again");
+        WriteFile("default-again/PluginData/com.typewhisper.whisper-cpp/Models/ggml-base.bin");
+
+        await service.MoveDownloadsAndUsePathAsync(Path.Join(_tempRoot, "default-again", "Models"));
+
+        Assert.Equal(["PluginData/com.typewhisper.whisper-cpp/Models/ggml-base.bin"], FilesIn("default-again"));
+        Assert.Null(settings.Current.LocalModelStoragePath);
+    }
+
+    // Earlier versions saved the picked default folder as a custom one; Reset then cleared only the path.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestoreDefaultLayoutAsync_BringsBackDownloadsInsideTheModelsFolder(bool afterReset)
+    {
+        var (service, settings) = CreateDefaultLayoutService("nested");
+        WriteFile("nested/Models/translation-de-en/config.json");
+        WriteFile("nested/Models/PluginData/com.typewhisper.whisper-cpp/Models/ggml-base.bin", "old");
+        WriteFile("nested/Models/PluginData/com.typewhisper.whisper-cpp/Models/ggml-tiny.bin");
+        WriteFile("nested/Models/Runtimes/cuda/bundle/libcudart.so.12");
+        WriteFile("nested/PluginData/com.typewhisper.whisper-cpp/Models/ggml-base.bin", "downloaded again");
+        settings.Save(new AppSettings
+        {
+            LocalModelStoragePath = afterReset ? null : Path.Join(_tempRoot, "nested", "Models"),
+        });
+
+        var stayed = await service.RestoreDefaultLayoutAsync();
+
+        Assert.Equal(
+            [
+                "Models/PluginData/com.typewhisper.whisper-cpp/Models/ggml-base.bin",
+                "Models/translation-de-en/config.json",
+                "PluginData/com.typewhisper.whisper-cpp/Models/ggml-base.bin",
+                "PluginData/com.typewhisper.whisper-cpp/Models/ggml-tiny.bin",
+                "Runtimes/cuda/bundle/libcudart.so.12",
+            ],
+            FilesIn("nested"));
+        Assert.Equal(
+            "downloaded again",
+            await File.ReadAllTextAsync(Path.Join(
+                _tempRoot, "nested", "PluginData", "com.typewhisper.whisper-cpp", "Models", "ggml-base.bin")));
+        Assert.Equal([Path.Join(_tempRoot, "nested", "Models", "PluginData", "com.typewhisper.whisper-cpp")], stayed);
+        Assert.Null(settings.Current.LocalModelStoragePath);
+    }
+
+    [Fact]
+    public async Task MoveDownloadsAndUsePathAsync_FileAlreadyInTarget_ReportsWhatStayed()
+    {
+        var (service, _) = CreateDefaultLayoutService("default-stays");
+        WriteFile("default-stays/PluginData/com.typewhisper.whisper-cpp/Models/ggml-base.bin");
+        WriteFile("default-stays/PluginData/com.typewhisper.parakeet-ctc/model/verified-assets.json", "with stamps");
+        WriteFile("default-stays/Runtimes/cuda/bundle/libcudart.so.12");
+        WriteFile("target-stays/Runtimes/cuda/bundle/libcudart.so.12");
+        WriteFile("target-stays/PluginData/com.typewhisper.parakeet-ctc/model/verified-assets.json", "without");
+
+        var stayed = await service.MoveDownloadsAndUsePathAsync(Path.Join(_tempRoot, "target-stays"));
+
+        Assert.Equal(
+            [
+                Path.Join(_tempRoot, "default-stays", "PluginData", "com.typewhisper.parakeet-ctc", "model"),
+                Path.Join(_tempRoot, "default-stays", "Runtimes", "cuda"),
+            ],
+            stayed);
+        Assert.Equal(
+            "without",
+            await File.ReadAllTextAsync(Path.Join(
+                _tempRoot, "target-stays", "PluginData", "com.typewhisper.parakeet-ctc", "model", "verified-assets.json")));
+    }
+
+    [Fact]
+    public async Task MoveDownloadsAndUsePathAsync_TargetIsTheSharedCudaFolder_Throws()
+    {
+        var (service, _) = CreateDefaultLayoutService("default-cuda-target");
+        WriteFile("default-cuda-target/Runtimes/cuda/bundle/libcudart.so.12");
+
+        await Assert.ThrowsAsync<LocalModelStorageUnavailableException>(() =>
+            service.MoveDownloadsAndUsePathAsync(Path.Join(_tempRoot, "default-cuda-target", "Runtimes", "cuda")));
+
+        Assert.Equal(["Runtimes/cuda/bundle/libcudart.so.12"], FilesIn("default-cuda-target"));
+    }
+
+    [Fact]
+    public async Task MoveDownloadsAndUsePathAsync_SourceReplacedDuringTheMove_KeepsTheNewFile()
+    {
+        var (service, settings) = CreateDefaultLayoutService("default-replaced");
+        WriteFile("default-replaced/Runtimes/cuda/bundle/libcudart.so.12", "copied");
+        // Saving the setting comes after the copy and before the cleanup.
+        settings.SettingsChanged += _ =>
+        {
+            WriteFile("default-replaced/replacement", "newer version");
+            File.Move(
+                Path.Join(_tempRoot, "default-replaced", "replacement"),
+                Path.Join(_tempRoot, "default-replaced", "Runtimes", "cuda", "bundle", "libcudart.so.12"),
+                overwrite: true);
+        };
+
+        var stayed = await service.MoveDownloadsAndUsePathAsync(Path.Join(_tempRoot, "target-replaced"));
+
+        Assert.Equal(["Runtimes/cuda/bundle/libcudart.so.12"], FilesIn("default-replaced"));
+        Assert.Equal([Path.Join(_tempRoot, "default-replaced", "Runtimes", "cuda")], stayed);
+    }
+
+    // PluginDownloadFoldersTests fails when a plugin with downloads is missing from the service.
+    [Fact]
+    public async Task MoveDownloadsAndUsePathAsync_TakesTheDownloadsOfTheBundledPlugins()
+    {
+        var (service, _) = CreateDefaultLayoutService("default-bundled");
+        string[] downloads =
+        [
+            "PluginData/com.typewhisper.gemma-local/Models/file.bin",
+            "PluginData/com.typewhisper.gigaam/Models/file.bin",
+            "PluginData/com.typewhisper.parakeet-ctc/model/file.bin",
+            "PluginData/com.typewhisper.sherpa-onnx/Models/file.bin",
+            "PluginData/com.typewhisper.sherpa-onnx/Runtimes/file.bin",
+            "PluginData/com.typewhisper.supertonic-tts/Models/file.bin",
+            "PluginData/com.typewhisper.whisper-cpp/Models/file.bin",
+            "PluginData/com.typewhisper.whisper-cpp/Runtimes/file.bin",
+        ];
+        foreach (var file in downloads)
+        {
+            WriteFile("default-bundled/" + file);
+        }
+
+        await service.MoveDownloadsAndUsePathAsync(Path.Join(_tempRoot, "target-bundled"));
+
+        Assert.Empty(FilesIn("default-bundled"));
+        Assert.Equal(downloads, FilesIn("target-bundled"));
     }
 
     [Fact]
@@ -428,6 +577,39 @@ public sealed class LocalModelStorageServiceTests : IDisposable
         service.ResetToDefault();
 
         Assert.Null(settings.Current.LocalModelStoragePath);
+    }
+
+    private (LocalModelStorageService Service, FakeSettingsService Settings) CreateDefaultLayoutService(
+        string root,
+        bool sameDrive = true)
+    {
+        var settings = new FakeSettingsService(new AppSettings { LocalModelStoragePath = null });
+        return (
+            new LocalModelStorageService(
+                settings,
+                defaultModelStoragePath: Path.Join(_tempRoot, root, "Models"),
+                defaultPluginDataPath: Path.Join(_tempRoot, root, "PluginData"))
+            {
+                TryHardLink = (source, target) => sameDrive && AtomicFileWrite.TryHardLink(source, target),
+            },
+            settings);
+    }
+
+    private void WriteFile(string relativePath, string content = "content")
+    {
+        var path = Path.Join(_tempRoot, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, content);
+    }
+
+    private string[] FilesIn(string folder)
+    {
+        var root = Path.Join(_tempRoot, folder);
+        return Directory
+            .EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Select(file => Path.GetRelativePath(root, file))
+            .Order(StringComparer.Ordinal)
+            .ToArray();
     }
 
     private sealed class FakeSettingsService : ISettingsService

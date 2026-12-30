@@ -1002,7 +1002,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
     // Wait for the current transcription lease and keep new loads out until the path
     // has been committed. Previously used engines can still have their own workers.
-    internal async Task MoveModelStorageAsync(LocalModelStorageService storage, string path)
+    internal async Task<IReadOnlyList<string>> MoveModelStorageAsync(LocalModelStorageService storage, string path)
     {
         var completion = new TaskCompletionSource<ModelFileOperationOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
         await _modelLock.WaitAsync();
@@ -1018,7 +1018,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 _storageMove = completion.Task;
             }
 
-            await storage.MoveDownloadsAndUsePathAsync(path, UnloadForMoveAsync, CancellationToken.None);
+            return await storage.MoveDownloadsAndUsePathAsync(path, UnloadForMoveAsync, CancellationToken.None);
         }
         finally
         {

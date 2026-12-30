@@ -1178,8 +1178,7 @@ public partial class DictationSectionViewModel : ObservableObject
         );
         _suppressAccelerationGuard = false;
         ModelStoragePath = _modelStorage.ResolvedModelStoragePath;
-        IsUsingCustomModelStorage =
-            AppSettings.NormalizeLocalModelStoragePath(settings.LocalModelStoragePath) is not null;
+        IsUsingCustomModelStorage = _modelStorage.IsUsingCustomPath;
         AutoPaste = settings.AutoPaste;
         NotifyFocusedFieldFeaturesAvailability();
         DictationRecoveryRetentionDays = settings.DictationRecoveryRetentionDays.ToString(CultureInfo.InvariantCulture);
@@ -1867,8 +1866,10 @@ public partial class DictationSectionViewModel : ObservableObject
         ModelStorageStatusText = Loc.Instance["Dictation.ModelStorageMoving"];
         try
         {
-            await _models.MoveModelStorageAsync(_modelStorage, folderPath);
-            ModelStorageStatusText = Loc.Instance["Dictation.ModelStorageUpdated"];
+            var stayed = await _models.MoveModelStorageAsync(_modelStorage, folderPath);
+            ModelStorageStatusText = stayed.Count == 0
+                ? Loc.Instance["Dictation.ModelStorageUpdated"]
+                : Loc.Instance.GetString("Dictation.ModelStorageUpdatedFilesStayed", string.Join('\n', stayed));
         }
         catch (LocalModelStorageUnavailableException ex)
         {
@@ -1894,9 +1895,7 @@ public partial class DictationSectionViewModel : ObservableObject
             // SettingsChanged already fires RefreshFromSettings on success, but refresh
             // explicitly so the displayed path is correct even on the no-op/equal path.
             ModelStoragePath = _modelStorage.ResolvedModelStoragePath;
-            IsUsingCustomModelStorage =
-                AppSettings.NormalizeLocalModelStoragePath(_settings.Current.LocalModelStoragePath)
-                is not null;
+            IsUsingCustomModelStorage = _modelStorage.IsUsingCustomPath;
             RefreshLocalModelCards(checkDisk: true);
         }
     }
