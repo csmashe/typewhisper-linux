@@ -72,7 +72,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         CancellationToken ct = default
     )
     {
-        if (string.IsNullOrWhiteSpace(text) || sourceLang == targetLang)
+        if (string.IsNullOrWhiteSpace(text) || TranslationLanguageCode.IsSame(sourceLang, targetLang))
         {
             return text;
         }
@@ -105,7 +105,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         CancellationToken ct = default
     )
     {
-        if (sourceLang == targetLang || texts.Count == 0)
+        if (TranslationLanguageCode.IsSame(sourceLang, targetLang) || texts.Count == 0)
         {
             return texts;
         }
@@ -200,30 +200,33 @@ public sealed class TranslationService : ITranslationService, IDisposable
         CancellationToken ct
     )
     {
-        var directModel = TranslationModelInfo.FindModel(sourceLang, targetLang);
+        // Loaded models are cached by code, so regional tags must share their base code's model.
+        var source = TranslationLanguageCode.ToBase(sourceLang);
+        var target = TranslationLanguageCode.ToBase(targetLang);
+        var directModel = TranslationModelInfo.FindModel(source, target);
         if (directModel is not null)
         {
-            var model = await GetOrLoadModelAsync(sourceLang, targetLang, ct);
+            var model = await GetOrLoadModelAsync(source, target, ct);
             return await Task.Run(() => RunInference(model, text), ct);
         }
 
         // No direct model — try a two-hop English pivot (e.g. FR→EN→DE)
         // so a single model set covers many indirect language pairs.
-        if (sourceLang != "en" && targetLang != "en")
+        if (source != "en" && target != "en")
         {
-            var toEnglish = TranslationModelInfo.FindModel(sourceLang, "en");
-            var fromEnglish = TranslationModelInfo.FindModel("en", targetLang);
+            var toEnglish = TranslationModelInfo.FindModel(source, "en");
+            var fromEnglish = TranslationModelInfo.FindModel("en", target);
 
             if (toEnglish is not null && fromEnglish is not null)
             {
-                var first = await GetOrLoadModelAsync(sourceLang, "en", ct);
+                var first = await GetOrLoadModelAsync(source, "en", ct);
                 var english = await Task.Run(() => RunInference(first, text), ct);
                 if (english is null)
                 {
                     return null;
                 }
 
-                var second = await GetOrLoadModelAsync("en", targetLang, ct);
+                var second = await GetOrLoadModelAsync("en", target, ct);
                 return await Task.Run(() => RunInference(second, english), ct);
             }
         }

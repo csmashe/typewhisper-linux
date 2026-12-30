@@ -183,6 +183,15 @@ public sealed class LinuxDictationReadbackLanguagePolicyTests
         Assert.Equal("fr", language);
     }
 
+    [Theory]
+    [InlineData("en_us", "en")]
+    [InlineData("en-GB", "EN")]
+    public void Resolve_KeepsTheSourceTag_WhenTheTargetIsTheSameLanguage(string source, string target)
+    {
+        Assert.Equal(source, LinuxDictationReadbackLanguagePolicy.Resolve(
+            source, null, false, target, [Translation(changed: false)]));
+    }
+
     [Fact]
     public void Resolve_UsesTranslationTarget_EvenWhenTranslatedTextIsUnchanged()
     {

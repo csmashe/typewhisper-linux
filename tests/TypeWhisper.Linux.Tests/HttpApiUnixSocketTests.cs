@@ -1034,6 +1034,43 @@ public sealed class HttpApiUnixSocketTests
             It.IsAny<LlmCallCapture?>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData("en_us", "en")]
+    [InlineData("en", "en-US")]
+    [InlineData("en", "EN")]
+    public async Task TargetInTheSpokenLanguageKeepsTextSegmentsAndDetectedTag(string detected, string target)
+    {
+        using var plugins = TestPluginManagerFactory.Create();
+        using var translation = new TranslationService(plugins);
+        using var fixture = CreateSegmentFixture(translation, detectedLanguage: detected);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, "verbose_json", target);
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("Hello World", json.RootElement.GetProperty("text").GetString());
+        Assert.Equal(detected, json.RootElement.GetProperty("language").GetString());
+        AssertSegments(json.RootElement, "Hello", "World");
+    }
+
+    [Fact]
+    public async Task RegionalSourceWithoutATranslationModelIsStillAnError()
+    {
+        using var plugins = TestPluginManagerFactory.Create();
+        using var translation = new TranslationService(plugins);
+        using var fixture = CreateSegmentFixture(translation, detectedLanguage: "qaa_us");
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, "json", "en");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
+    }
+
     [Fact]
     public async Task WithoutTargetLanguageSegmentsAndDetectedLanguageAreUntouched()
     {
@@ -1850,7 +1887,8 @@ public sealed class HttpApiUnixSocketTests
         ITranslationService translation,
         IReadOnlyList<PluginTranscriptionSegment>? segments = null,
         Mock<IPostProcessingPipeline>? pipeline = null,
-        Mock<IDictionaryService>? dictionary = null)
+        Mock<IDictionaryService>? dictionary = null,
+        string detectedLanguage = "en")
     {
         if (dictionary is null)
         {
@@ -1864,7 +1902,7 @@ public sealed class HttpApiUnixSocketTests
                 "Hello World", It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new PostProcessingResult { Text = "Hello World" });
         return new ApiFixture(
-            transcriptionEngine: new SegmentedTranscriptionEngine(segments),
+            transcriptionEngine: new SegmentedTranscriptionEngine(segments, detectedLanguage: detectedLanguage),
             dictionary: dictionary.Object,
             pipeline: pipeline.Object,
             translation: translation,
@@ -1905,7 +1943,8 @@ public sealed class HttpApiUnixSocketTests
     private sealed class SegmentedTranscriptionEngine(
         IReadOnlyList<PluginTranscriptionSegment>? segments = null,
         IReadOnlyList<VocabularyTokenTiming>? timings = null,
-        bool parakeet = false
+        bool parakeet = false,
+        string detectedLanguage = "en"
     ) : ITranscriptionEngineRole
     {
         public string PluginId => "test-segments";
@@ -1920,7 +1959,7 @@ public sealed class HttpApiUnixSocketTests
         public Task<PluginTranscriptionResult> TranscribeAsync(
             byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct)
         {
-            return Task.FromResult(new PluginTranscriptionResult("Hello World", "en", 4)
+            return Task.FromResult(new PluginTranscriptionResult("Hello World", detectedLanguage, 4)
             {
                 TokenTimings = timings ?? [],
                 Segments = segments ??
