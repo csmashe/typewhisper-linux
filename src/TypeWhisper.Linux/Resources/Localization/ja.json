@@ -14,6 +14,7 @@
   "About.BackupTooLarge": "このバックアップは展開すると設定バックアップの通常のサイズをはるかに超えるため、改ざんされている可能性があります。復元はキャンセルされました。",
   "About.BackupUnsafePath": "このバックアップには安全でないパスが含まれており、改ざんされている可能性があります：{0}",
   "About.BackupUnsupportedPath": "このバックアップにはサポートされていないパスが含まれており、改ざんされている可能性があります：{0}",
+  "About.CheckForNewVersionsDaily": "新しいバージョンを毎日確認する",
   "About.CheckForUpdates": "アップデートを確認",
   "About.CheckingForUpdates": "アップデートを確認しています...",
   "About.CreatingBackup": "設定のバックアップを作成しています...",

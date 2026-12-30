@@ -14,6 +14,7 @@
   "About.BackupTooLarge": "Esta copia de seguridad se expande a muchos más datos de los que contiene una copia de ajustes y puede haber sido manipulada. Se canceló la restauración.",
   "About.BackupUnsafePath": "Esta copia de seguridad contiene una ruta no segura y puede haber sido manipulada: {0}",
   "About.BackupUnsupportedPath": "Esta copia de seguridad contiene una ruta no admitida y puede haber sido manipulada: {0}",
+  "About.CheckForNewVersionsDaily": "Buscar nuevas versiones a diario",
   "About.CheckForUpdates": "Buscar actualizaciones",
   "About.CheckingForUpdates": "Buscando actualizaciones...",
   "About.CreatingBackup": "Creando copia de seguridad de los ajustes...",

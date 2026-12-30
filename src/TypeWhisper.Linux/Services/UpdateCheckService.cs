@@ -7,9 +7,9 @@ namespace TypeWhisper.Linux.Services;
 /// <summary>
 ///     Outcome of an update check. <see cref="Checked" /> distinguishes "never
 ///     run" from "ran"; <see cref="Faulted" /> marks a check that ran but failed
-///     (offline, rate-limited, no releases yet). When a check succeeds and a
-///     newer release exists, <see cref="UpdateAvailable" /> is true and
-///     <see cref="LatestVersion" />/<see cref="ReleaseUrl" /> are populated.
+///     (offline, rate-limited, no releases yet). <see cref="UpdateAvailable" />,
+///     <see cref="LatestVersion" /> and <see cref="ReleaseUrl" /> describe the newest
+///     known release; a failed check carries over what an earlier one found.
 /// </summary>
 public sealed record UpdateCheckResult
 {
@@ -45,6 +45,9 @@ public sealed class UpdateCheckService
     private static readonly TimeSpan s_failedCheckRetry = TimeSpan.FromHours(1);
     private static readonly TimeSpan s_recordingDeferral = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan s_minimumWait = TimeSpan.FromMinutes(1);
+
+    // Task.Delay doesn't count time asleep, so one long wait would end late after a suspend.
+    private static readonly TimeSpan s_maximumWait = TimeSpan.FromMinutes(15);
     internal static readonly TimeSpan s_snoozeDuration = TimeSpan.FromHours(24);
 
     private static readonly JsonSerializerOptions s_jsonOptions = new() { PropertyNameCaseInsensitive = true };
@@ -91,9 +94,22 @@ public sealed class UpdateCheckService
     public UpdateCheckResult LastResult { get; private set; } = UpdateCheckResult.NotChecked;
 
     /// <summary>
+    ///     Whether the daily checks run. The background loop follows a change at once; <see cref="CheckAsync" />
+    ///     works either way. Setting it throws if the preferences can't be written.
+    /// </summary>
+    public bool DailyChecksEnabled
+    {
+        get => _prefs.Current.CheckForUpdatesOnStartup;
+        set => _prefs.Update(current => current with { CheckForUpdatesOnStartup = value });
+    }
+
+    /// <summary>
     ///     Checks at startup, then daily for the app's lifetime. Waits out recordings, retries a
-    ///     failed check after an hour, wakes when Later ends, and stops once the opt-out is set.
-    ///     <paramref name="announce" /> returns whether the notice was shown; a failed one is retried on the next wake.
+    ///     failed check after an hour, brings the banner back when Later ends, and idles while
+    ///     <see cref="DailyChecksEnabled" /> is off.
+    ///     It compares wall-clock times in short steps; a step with nothing due does nothing.
+    ///     <paramref name="announce" /> returns whether the notice was shown; a failed one is retried
+    ///     after the next check or when Later ends.
     /// </summary>
     public async Task RunBackgroundChecksAsync(
         Func<bool> isRecording,
@@ -101,56 +117,124 @@ public sealed class UpdateCheckService
         CancellationToken cancellationToken = default
     )
     {
-        while (_prefs.Current.CheckForUpdatesOnStartup)
+        var firstPass = true;
+        DateTime? handledSnoozeEnd = null;
+
+        while (true)
         {
+            if (!DailyChecksEnabled)
+            {
+                await WaitForSwitchOnAsync(cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
             if (isRecording())
             {
                 await _delay(s_recordingDeferral, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
-            await CheckIfDueAsync(cancellationToken).ConfigureAwait(false);
-            await AnnounceIfDueAsync(announce).ConfigureAwait(false);
+            var snoozeEnd = _prefs.Current.UpdateSnoozedUntilUtc is { } until && until <= _utcNow() ? until : (DateTime?)null;
+            var snoozeEnded = snoozeEnd is not null && snoozeEnd != handledSnoozeEnd;
+            if (firstPass || snoozeEnded || _utcNow() >= NextCheckDueUtc())
+            {
+                await CheckIfDueAsync(cancellationToken).ConfigureAwait(false);
+                await AnnounceIfDueAsync(announce).ConfigureAwait(false);
+            }
+
+            firstPass = false;
+            handledSnoozeEnd = snoozeEnd;
             await _delay(TimeUntilNextWake(), cancellationToken).ConfigureAwait(false);
+        }
+        // ReSharper disable once FunctionNeverReturns -- runs until cancelled or the app exits.
+    }
+
+    // Returns when the daily checks are switched on, or after one step so the caller looks again.
+    private async Task WaitForSwitchOnAsync(CancellationToken cancellationToken)
+    {
+        var switchedOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var step = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _prefs.Changed += OnChanged;
+        try
+        {
+            // It may have been switched on before the subscription.
+            if (!DailyChecksEnabled)
+            {
+                await (await Task.WhenAny(switchedOn.Task, _delay(s_maximumWait, step.Token)).ConfigureAwait(false))
+                    .ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _prefs.Changed -= OnChanged;
+            await step.CancelAsync().ConfigureAwait(false);
+        }
+
+        return;
+
+        void OnChanged(LinuxPreferences preferences)
+        {
+            if (preferences.CheckForUpdatesOnStartup)
+            {
+                switchedOn.TrySetResult();
+            }
         }
     }
 
     private async Task CheckIfDueAsync(CancellationToken cancellationToken)
     {
-        // A failed refresh falls back to the newest known release, so a known update keeps its banner.
-        if (_utcNow() >= NextCheckDueUtc()
-            && !(await CheckAsync(cancellationToken).ConfigureAwait(false)).Faulted)
+        if (_utcNow() >= NextCheckDueUtc())
         {
+            if (!(await CheckAsync(cancellationToken).ConfigureAwait(false)).Faulted)
+            {
+                return;
+            }
+        }
+        else if (LastResult.Checked)
+        {
+            // Recomputes the banner (e.g. a snooze ended) and leaves a manual check's failure in About.
+            ResultChanged?.Invoke(LastResult);
             return;
         }
 
+        // At startup, or when a background check failed, which About doesn't report.
+        if (KnownRelease() is { } known)
+        {
+            Publish(known);
+        }
+    }
+
+    // The last successful check, from this session or else from preferences.
+    private UpdateCheckResult? KnownRelease()
+    {
         if (_lastGoodResult is { } lastGood)
         {
-            Publish(lastGood);
-            return;
+            return lastGood;
         }
 
         var known = _prefs.Current.LastKnownLatestVersion;
         if (string.IsNullOrWhiteSpace(known))
         {
-            return;
+            return null;
         }
 
-        // Re-surface the cached result so listeners recompute the banner (e.g. a snooze ended).
         var current = AppVersion.Display;
-        Publish(
-            new UpdateCheckResult
-            {
-                Checked = true,
-                UpdateAvailable = AppVersion.Compare(current, known) < 0,
-                CurrentVersion = current,
-                LatestVersion = known,
-                ReleaseUrl = string.IsNullOrWhiteSpace(_prefs.Current.LastKnownLatestUrl)
-                    ? ReleasesPage
-                    : _prefs.Current.LastKnownLatestUrl,
-            }
-        );
+        return new UpdateCheckResult
+        {
+            Checked = true,
+            UpdateAvailable = AppVersion.Compare(current, known) < 0,
+            CurrentVersion = current,
+            LatestVersion = known,
+            ReleaseUrl = string.IsNullOrWhiteSpace(_prefs.Current.LastKnownLatestUrl)
+                ? ReleasesPage
+                : _prefs.Current.LastKnownLatestUrl,
+        };
     }
+
+    // Keeps the known release, so a failed check doesn't take its banner or download link away.
+    private UpdateCheckResult FailedResult(string error) =>
+        (KnownRelease() ?? new UpdateCheckResult { Checked = true, CurrentVersion = AppVersion.Display })
+        with { Faulted = true, Error = error };
 
     private DateTime NextCheckDueUtc()
     {
@@ -179,13 +263,17 @@ public sealed class UpdateCheckService
         }
 
         var wait = wake - now;
-        return wait < s_minimumWait ? s_minimumWait : wait;
+        return wait < s_minimumWait ? s_minimumWait
+            : wait > s_maximumWait ? s_maximumWait
+            : wait;
     }
 
-    // Announces each new version once, unless the user already skipped it or said Later.
+    // Announces each new version once, unless the user already skipped it, said Later, or
+    // switched the daily checks off while this one was running.
     private async Task AnnounceIfDueAsync(Func<string, Task<bool>> announce)
     {
-        if (LastResult is not { Checked: true, Faulted: false, UpdateAvailable: true, LatestVersion: { } version }
+        if (!DailyChecksEnabled
+            || LastResult is not { Checked: true, UpdateAvailable: true, LatestVersion: { } version }
             || IsSuppressed(version)
             || string.Equals(_notifiedVersion ?? _prefs.Current.LastNotifiedUpdateVersion, version, StringComparison.OrdinalIgnoreCase))
         {
@@ -239,13 +327,7 @@ public sealed class UpdateCheckService
                 var latest = SelectHighestStable(releases, out var latestUrl);
                 if (string.IsNullOrWhiteSpace(latest))
                 {
-                    result = new UpdateCheckResult
-                    {
-                        Checked = true,
-                        Faulted = true,
-                        CurrentVersion = current,
-                        Error = "No published release was found.",
-                    };
+                    result = FailedResult("No published release was found.");
                 }
                 else
                 {
@@ -268,10 +350,7 @@ public sealed class UpdateCheckService
             catch (Exception ex)
             {
                 Debug.WriteLine($"[UpdateCheckService] Check failed: {ex.Message}");
-                result = new UpdateCheckResult
-                {
-                    Checked = true, Faulted = true, CurrentVersion = current, Error = ex.Message,
-                };
+                result = FailedResult(ex.Message);
             }
 
             // Only persist on a clean check — transient failures must not reset

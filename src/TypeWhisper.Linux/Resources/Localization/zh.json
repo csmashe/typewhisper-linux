@@ -14,6 +14,7 @@
   "About.BackupTooLarge": "此备份解压后的数据量远超任何设置备份，可能已被篡改。已取消恢复。",
   "About.BackupUnsafePath": "此备份包含不安全的路径，可能已被篡改：{0}",
   "About.BackupUnsupportedPath": "此备份包含不受支持的路径，可能已被篡改：{0}",
+  "About.CheckForNewVersionsDaily": "每天检查新版本",
   "About.CheckForUpdates": "检查更新",
   "About.CheckingForUpdates": "正在检查更新...",
   "About.CreatingBackup": "正在创建设置备份...",
