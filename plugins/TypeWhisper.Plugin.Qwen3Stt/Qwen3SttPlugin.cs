@@ -6,6 +6,7 @@
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Net;
 
 namespace TypeWhisper.Plugin.Qwen3Stt;
 
@@ -24,7 +25,10 @@ public sealed class Qwen3SttPlugin
     private string? _baseUrl;
 
     public Qwen3SttPlugin()
-        : this(new HttpClient { Timeout = TimeSpan.FromSeconds(60) })
+        : this(new HttpClient(new HttpClientHandler { Proxy = new LoopbackBypassProxy() })
+        {
+            Timeout = TimeSpan.FromSeconds(60),
+        })
     {
     }
 
