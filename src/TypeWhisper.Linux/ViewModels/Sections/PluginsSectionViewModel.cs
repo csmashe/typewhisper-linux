@@ -169,18 +169,11 @@ public partial class PluginsSectionViewModel : ObservableObject
             if (
                 refreshKind == PluginListRefreshKind.Ambient
                 && existingRows.TryGetValue(plugin.Manifest.Id, out var existingRow)
-                && (existingRow.HasUnsavedSettings || IsRefreshingModels(plugin.Manifest.Id, plugin))
+                && (existingRow.IsToggling || existingRow.HasUnsavedSettings || IsRefreshingModels(plugin.Manifest.Id, plugin))
                 && ReferenceEquals(existingRow.LoadedPlugin, plugin)
             )
             {
-                var isEnabled = _pluginManager.IsEnabled(plugin.Manifest.Id);
-                if (isEnabled && (existingRow.ShowsUnsavedWhileOffHint || existingRow.StatusFailedWhileOff))
-                {
-                    // An earlier "Settings saved." would reappear next to values that are not saved.
-                    existingRow.Status = DefaultSettingsStatus(existingRow);
-                }
-
-                existingRow.IsEnabled = isEnabled;
+                SetEnabledState(existingRow, _pluginManager.IsEnabled(plugin.Manifest.Id));
                 if (!keepStatus)
                 {
                     // The draft keeps its values; only the text around them follows the new language.
@@ -196,7 +189,7 @@ public partial class PluginsSectionViewModel : ObservableObject
 
             try
             {
-                var loc = new PluginLocalization(plugin.PluginDirectory);
+                var (name, description) = PluginLocalization.GetManifestText(plugin);
                 var hasExpandableSettings = false;
                 var settingsDefinitionFailed = false;
 
@@ -242,13 +235,9 @@ public partial class PluginsSectionViewModel : ObservableObject
                 var row = new PluginRow(
                     this,
                     plugin.Manifest.Id,
-                    LocalizeManifest(loc, "Manifest.Name", plugin.Manifest.Name),
+                    name,
                     plugin.Manifest.Version,
-                    LocalizeManifest(
-                        loc,
-                        "Manifest.Description",
-                        plugin.Manifest.Description ?? ""
-                    ),
+                    description,
                     plugin.Metadata,
                     hasExpandableSettings || settingsDefinitionFailed,
                     _pluginManager.IsEnabled(plugin.Manifest.Id)
@@ -270,6 +259,8 @@ public partial class PluginsSectionViewModel : ObservableObject
                     // Empty lets the settings load write the default once the plugin is on again.
                     row.Status = row.IsEnabled && previousRow.StatusFailedWhileOff ? string.Empty : previousRow.Status;
                     row.StatusFailedWhileOff = !row.IsEnabled && previousRow.StatusFailedWhileOff;
+                    if (previousRow.IsSaveRefused && row.CanStoreSettings)
+                        row.ShowSaveRefusal(previousRow.Status);
                 }
 
                 plugins.Add(row);
@@ -292,6 +283,15 @@ public partial class PluginsSectionViewModel : ObservableObject
                 MarkSettingsLoadFailed(row);
                 plugins.Add(row);
             }
+        }
+
+        // Settings status belongs to the expander. Toggle feedback also belongs to
+        // collapsed cards and survives refresh only for this plugin instance and state.
+        foreach (var row in plugins)
+        {
+            if (existingRows.TryGetValue(row.Id, out var previous) && previous.ToggleMessageKey is { } key
+                && ReferenceEquals(previous.LoadedPlugin, row.LoadedPlugin) && previous.IsEnabled == row.IsEnabled)
+                row.SetToggleFeedback(key, previous.IsToggling);
         }
 
         // A kept row with unsaved edits can still belong to a plugin that was just disabled.
@@ -324,6 +324,7 @@ public partial class PluginsSectionViewModel : ObservableObject
         }
 
         OnPropertyChanged(nameof(HasLoadFailures));
+        OnPropertyChanged(nameof(ToggleSaveWarning));
 
         Summary = Loc.Instance.GetString("Plugins.SummaryLoaded", plugins.Count);
         if (LoadFailures.Count > 0)
@@ -368,7 +369,7 @@ public partial class PluginsSectionViewModel : ObservableObject
         expandedPlugin.IsExpanded = true;
         // The explicit refresh reloads once on completion. Ambient notifications must
         // not start overlapping loads or replace controls while the user edits them.
-        if (IsRefreshingModels(expandedPlugin.Id, expandedPlugin.LoadedPlugin))
+        if (expandedPlugin.IsToggling || IsRefreshingModels(expandedPlugin.Id, expandedPlugin.LoadedPlugin))
             return;
         BeginObservedSettingsLoad(
             expandedPlugin,
@@ -460,7 +461,7 @@ public partial class PluginsSectionViewModel : ObservableObject
     internal void RefreshExpandedSettings()
     {
         var row = AllRows.FirstOrDefault(plugin => plugin.IsExpanded);
-        if (row is null || IsRefreshingModels(row.Id, row.LoadedPlugin))
+        if (row is null || row.IsToggling || IsRefreshingModels(row.Id, row.LoadedPlugin))
         {
             return;
         }
@@ -524,24 +525,94 @@ public partial class PluginsSectionViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(IsEnabledTabSelected));
         OnPropertyChanged(nameof(IsDisabledTabSelected));
+        OnPropertyChanged(nameof(ToggleSaveWarning));
     }
 
-    [RelayCommand]
+    private const string UnsavedToggleKey = "Plugins.ToggleNotSaved";
+
+    // A successful lifecycle change moves the card to the opposite tab. Show
+    // its warning here while that card is hidden, including after a refresh.
+    public string? ToggleSaveWarning
+    {
+        get
+        {
+            var hidden = IsEnabledTabSelected ? DisabledGroups : EnabledGroups;
+            var names = string.Join(" · ", DistinctRows(hidden)
+                .Where(row => row.ToggleMessageKey == UnsavedToggleKey)
+                .Select(row => row.Name));
+            return names.Length == 0 ? null : names + Environment.NewLine + Loc.Instance[UnsavedToggleKey];
+        }
+    }
+
+    private static bool CanToggle(PluginRow? row) => row is { IsToggling: false };
+
+    [RelayCommand(AllowConcurrentExecutions = true, CanExecute = nameof(CanToggle))]
     private async Task ToggleEnabled(PluginRow row)
     {
-        if (row.IsEnabled)
+        if (!CanToggle(row) || !ReferenceEquals(row, FindRow(row.Id))
+            || !ReferenceEquals(row.LoadedPlugin, _pluginManager.GetPlugin(row.Id)))
+            return;
+
+        var enable = !row.IsEnabled;
+        if (_pluginManager.IsEnabled(row.Id) == enable)
         {
-            await _pluginManager.DisablePluginAsync(row.Id);
+            Refresh();
+            return;
         }
-        else
+
+        var busy = !enable ? "Plugins.Disabling"
+            : row.Id == PluginManager.CtcPluginId ? "Plugins.EnablingCtc" : "Plugins.Enabling";
+        row.SetToggleFeedback(busy, true);
+        ToggleEnabledCommand.NotifyCanExecuteChanged();
+        var result = PluginToggleResult.Failed;
+        try
         {
-            await _pluginManager.EnablePluginAsync(row.Id);
+            // A plugin may do synchronous work before returning its activation task.
+            result = await Task.Run(() => enable
+                ? _pluginManager.EnablePluginAsync(row.Id)
+                : _pluginManager.DisablePluginAsync(row.Id));
         }
+        catch (Exception ex)
+        {
+            // Unexpected host failures must not escape an async UI command.
+            Trace.WriteLine($"[Plugins] Toggle of {row.Id} failed ({ex.GetType().Name}).");
+        }
+        finally
+        {
+            var actual = _pluginManager.IsEnabled(row.Id);
+            SetEnabledState(row, actual);
+            row.SetToggleFeedback(ToggleMessageKey(result, enable, actual), false);
+            ToggleEnabledCommand.NotifyCanExecuteChanged();
+            // The manager can announce a move before this continuation. An
+            // ambient refresh retained the busy row, so reload its capabilities now.
+            if (ReferenceEquals(row, FindRow(row.Id)) && (actual == enable || row.IsExpanded))
+                Refresh();
+        }
+    }
+
+    private static string? ToggleMessageKey(PluginToggleResult result, bool enable, bool actual)
+    {
+        if (result == PluginToggleResult.NotSaved)
+            return UnsavedToggleKey;
+        if (actual == enable)
+            return null;
+        if (!enable)
+            return "Plugins.DisableFailed";
+
+        return result switch
+        {
+            PluginToggleResult.Timeout => "Plugins.EnableTimedOut",
+            PluginToggleResult.Network => "Plugins.EnableNetworkFailed",
+            PluginToggleResult.FileAccess => "Plugins.EnableFileFailed",
+            _ => "Plugins.EnableFailed",
+        };
     }
 
     [RelayCommand]
     private async Task ToggleExpandedAsync(PluginRow row)
     {
+        if (row.IsToggling)
+            return;
         if (row.IsExpanded)
         {
             row.IsExpanded = false;
@@ -590,7 +661,8 @@ public partial class PluginsSectionViewModel : ObservableObject
 
         if (loaded.Instance is IPluginCollectionSettingsProvider collectionProvider)
         {
-            if (!await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, CollectionItems(row)))
+            if (!await TrySaveCollectionSettingsAsync(
+                    row, loaded, collectionProvider, CollectionItems(row), row.CaptureSettingsDraft()))
             {
                 return;
             }
@@ -618,7 +690,8 @@ public partial class PluginsSectionViewModel : ObservableObject
         PluginRow row,
         LoadedPlugin loaded,
         IPluginCollectionSettingsProvider collectionProvider,
-        IEnumerable<(string Key, List<PluginCollectionItem> Items)> collections
+        IEnumerable<(string Key, List<PluginCollectionItem> Items)> collections,
+        PluginRow.PluginSettingsDraftEntry[] submittedDraft
     )
     {
         foreach (var (key, items) in collections)
@@ -651,7 +724,21 @@ public partial class PluginsSectionViewModel : ObservableObject
                 continue;
             }
 
-            ShowSettingsFailure(row, loaded, setResult.Value.Message);
+            // Switched off meanwhile: the values can no longer be corrected, so show it like other failures.
+            if (!CanStoreSettings(row.Id))
+            {
+                ShowSettingsFailure(row, loaded, setResult.Value.Message);
+                return false;
+            }
+
+            // A refresh may replace the row while the plugin validates the submitted draft.
+            var visible = AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded));
+            if (visible is null)
+                return false;
+
+            await visible.ObservedSettingsLoad;
+            if (AllRows.Contains(visible) && submittedDraft.SequenceEqual(visible.CaptureSettingsDraft()))
+                visible.ShowSaveRefusal(setResult.Value.Message);
             return false;
         }
 
@@ -701,11 +788,18 @@ public partial class PluginsSectionViewModel : ObservableObject
     }
 
     // A refresh during the operation may have replaced the row, so the visible one gets the message too.
-    private void ShowSettingsFailure(PluginRow row, LoadedPlugin loaded, string message)
+    private void ShowSettingsFailure(PluginRow row, LoadedPlugin loaded, string message, bool besideSave = false)
     {
         var currentRow = AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded));
         foreach (var target in new[] { row, currentRow ?? row })
         {
+            // Once the plugin is off the values can't be corrected, so it shows like other failures.
+            if (besideSave && CanStoreSettings(row.Id))
+            {
+                target.ShowSaveRefusal(message);
+                continue;
+            }
+
             target.Status = message;
             target.StatusFailedWhileOff = !CanStoreSettings(row.Id);
         }
@@ -743,7 +837,8 @@ public partial class PluginsSectionViewModel : ObservableObject
                 }
 
                 if (loaded.Instance is IPluginCollectionSettingsProvider collectionProvider
-                    && !await TrySaveCollectionSettingsAsync(row, loaded, collectionProvider, submittedCollections))
+                    && !await TrySaveCollectionSettingsAsync(
+                        row, loaded, collectionProvider, submittedCollections, submittedDraft))
                 {
                     return;
                 }
@@ -1061,11 +1156,8 @@ public partial class PluginsSectionViewModel : ObservableObject
         row.IsRefreshingModels = IsRefreshingModels(pluginId, loaded);
     }
 
-    // Deferred over a snapshot of the rows: Save and Validate submit each value as it is read and
-    // reload anyway, and a reload clearing the collection meanwhile must not break the enumeration.
-    // Refresh materialises both payloads before its first await so they match the draft it baselines.
     private static IEnumerable<(string Key, string? Value)> FlatFieldValues(PluginRow row) =>
-        row.SettingFields.ToList().Select<PluginSettingFieldRow, (string Key, string? Value)>(field => (field.Key, field.Value));
+        row.SettingFields.Select<PluginSettingFieldRow, (string Key, string? Value)>(field => (field.Key, field.Value));
 
     private async Task<bool> TrySaveFlatSettingsAsync(
         PluginRow row,
@@ -1074,25 +1166,82 @@ public partial class PluginsSectionViewModel : ObservableObject
         IEnumerable<(string Key, string? Value)> fields
     )
     {
-        foreach (var field in fields)
+        // Check the same values that will be sent, even if a setter yields
+        // and the user continues typing. No plugin writes precede this check.
+        var submitted = fields.ToArray();
+        var labels = row.SettingFields.Select(field => field.Label).ToArray();
+        if (BundledPluginSettingsValidation.Check(loaded.Manifest.Id, submitted) is { } error)
         {
+            ShowSettingsFailure(row, loaded, error, besideSave: true);
+            return false;
+        }
+
+        for (var index = 0; index < submitted.Length; index++)
+        {
+            var field = submitted[index];
             var setResult = await TryInvokePluginBoundaryAsync(
                 loaded,
                 new PluginOperation("save setting", field.Key),
                 async ct =>
                 {
-                    await provider.SetSettingValueAsync(field.Key, field.Value, ct)
-                        .ConfigureAwait(false);
-                    return true;
+                    try
+                    {
+                        await provider.SetSettingValueAsync(field.Key, field.Value, ct)
+                            .ConfigureAwait(false);
+                        return true;
+                    }
+                    catch (ArgumentException)
+                    {
+                        // Untrusted exception messages can include the value, even for secrets.
+                        return false;
+                    }
+                    catch (Exception ex)
+                    {
+                        // Keep diagnostics for unexpected failures without logging the payload.
+                        throw new InvalidOperationException($"Setting write failed ({ex.GetType().Name}).");
+                    }
                 }
             );
-            // ReSharper disable once InvertIf -- guard clause; inverting would bury the failure path.
-            if (!setResult.IsSuccess)
+            if (setResult is { IsSuccess: true, Value: true })
+                continue;
+
+            // A refresh may have replaced the row; its load would overwrite the message.
+            if (AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded)) is { } loading)
+                await loading.ObservedSettingsLoad;
+            var visible = AllRows.FirstOrDefault(candidate => ReferenceEquals(candidate.LoadedPlugin, loaded));
+            if (visible is null)
+                return false;
+
+            if (!setResult.IsSuccess && index == 0)
             {
-                ShowSettingsFailure(row, loaded, Loc.Instance["Plugins.SettingsSaveFailed"]);
-                await ReloadCurrentVisibleRowAsync(row, loaded, true);
+                ShowSettingsFailure(row, loaded, Loc.Instance["Plugins.SettingsSaveFailed"], besideSave: true);
+                if (!visible.HasUnsavedSettings)
+                    await ReloadCurrentVisibleRowAsync(row, loaded, true);
+                else
+                    visible.HasPartialSettingsWrite = row.HasPartialSettingsWrite = true;
                 return false;
             }
+
+            // Even a user who restores the old values must resubmit them if a
+            // previous setter already completed before this refusal.
+            if (index > 0)
+                visible.HasPartialSettingsWrite = row.HasPartialSettingsWrite = true;
+
+            // The SDK writes one setting at a time. Only completed setters
+            // can be reported as saved. A timed-out setter may still finish.
+            var reason = Loc.Instance.GetString(
+                setResult.IsSuccess ? "Plugins.SettingRejected" : "Plugins.SettingSaveUnconfirmed",
+                labels[index]
+            );
+            ShowSettingsFailure(
+                row,
+                loaded,
+                index == 0
+                    ? reason
+                    : reason + " " + Loc.Instance.GetString("Plugins.FieldsAccepted", string.Join(", ", labels.Take(index))),
+                besideSave: true
+            );
+            return false;
         }
 
         return true;
@@ -1317,6 +1466,17 @@ public partial class PluginsSectionViewModel : ObservableObject
         }
 
         row.CaptureSettingsBaseline();
+    }
+
+    private static void SetEnabledState(PluginRow row, bool isEnabled)
+    {
+        if (isEnabled && (row.ShowsUnsavedWhileOffHint || row.StatusFailedWhileOff))
+        {
+            // An earlier "Settings saved." would reappear next to values that are not saved.
+            row.Status = DefaultSettingsStatus(row);
+        }
+
+        row.IsEnabled = isEnabled;
     }
 
     private static string DefaultSettingsStatus(PluginRow row) =>
@@ -1657,9 +1817,7 @@ public partial class PluginsSectionViewModel : ObservableObject
 
     private void RelabelDraftRow(PluginRow row, LoadedPlugin plugin)
     {
-        var loc = new PluginLocalization(plugin.PluginDirectory);
-        row.Name = LocalizeManifest(loc, "Manifest.Name", plugin.Manifest.Name);
-        row.Description = LocalizeManifest(loc, "Manifest.Description", plugin.Manifest.Description ?? "");
+        (row.Name, row.Description) = PluginLocalization.GetManifestText(plugin);
 
         if (plugin.Instance is IPluginSettingsProvider flatProvider)
         {
@@ -1711,17 +1869,6 @@ public partial class PluginsSectionViewModel : ObservableObject
 
         row.RelabelSettingsBaseline();
     }
-
-    // Plugin card name/description come from manifest.json (single-language).
-    // Resolve them through the plugin's own catalog so they follow the UI
-    // language, falling back to the manifest literal when the catalog has no
-    // entry (third-party plugins, or keys not yet translated). PluginLocalization
-    // returns the key itself on a miss, so an unchanged key signals "no entry".
-    private static string LocalizeManifest(PluginLocalization loc, string key, string fallback)
-    {
-        var localized = loc.GetString(key);
-        return string.Equals(localized, key, StringComparison.Ordinal) ? fallback : localized;
-    }
 }
 
 public sealed class PluginCategoryGroup
@@ -1756,6 +1903,22 @@ public partial class PluginRow : ObservableObject
 
     [ObservableProperty]
     private bool _isEnabled;
+
+    [ObservableProperty]
+    private bool _isToggling;
+
+    internal string? ToggleMessageKey { get; private set; }
+    public string? ToggleMessage => ToggleMessageKey is { } key ? Loc.Instance[key] : null;
+
+    internal void SetToggleFeedback(string? key, bool busy)
+    {
+        ToggleMessageKey = key;
+        IsToggling = busy;
+        OnPropertyChanged(nameof(ToggleMessage));
+        // ToggleSwitch flips before executing its command. Reassert the real
+        // state even on failure, when the IsEnabled setter has no change to publish.
+        OnPropertyChanged(nameof(IsEnabled));
+    }
 
     [ObservableProperty]
     private bool _isExpanded;
@@ -1883,6 +2046,30 @@ public partial class PluginRow : ObservableObject
     public ObservableCollection<PluginSettingFieldRow> SettingFields { get; } = [];
     public ObservableCollection<PluginCollectionRow> Collections { get; } = [];
     public ObservableCollection<PluginSettingsActionRow> Actions { get; } = [];
+    public bool IsSaveRefused
+    {
+        get;
+        private set
+        {
+            if (SetProperty(ref field, value))
+                OnPropertyChanged(nameof(ShowsStatus));
+        }
+    }
+
+    internal void ShowSaveRefusal(string message)
+    {
+        Status = string.IsNullOrWhiteSpace(message) ? Loc.Instance["Plugins.SettingsSaveFailed"] : message;
+        IsSaveRefused = true;
+    }
+
+    internal void CollectionEdited()
+    {
+        if (IsSaveRefused)
+            Status = Loc.Instance["Plugins.EditValuesHint"];
+    }
+
+    partial void OnStatusChanging(string value) => IsSaveRefused = false;
+
     public bool HasActions => Actions.Count > 0;
     public bool HasPendingAction => PendingAction is not null;
 
@@ -1912,8 +2099,10 @@ public partial class PluginRow : ObservableObject
     public bool CanStoreSettings => IsEnabled || PluginsSectionViewModel.StoresSettingsWhileOff(Id);
     public bool NeedsEnablingToSave => !CanStoreSettings && (CanEditSettings || CanValidateSettings);
     // Not NeedsEnablingToSave: it is false during a load, which would flash an old "Settings saved.".
-    public bool ShowsStatus => CanStoreSettings || StatusFailedWhileOff
-        || LoadedPlugin?.Instance is not (IPluginSettingsProvider or IPluginCollectionSettingsProvider);
+    // A refused save is shown next to the Save button instead.
+    public bool ShowsStatus => !IsSaveRefused
+        && (CanStoreSettings || StatusFailedWhileOff
+            || LoadedPlugin?.Instance is not (IPluginSettingsProvider or IPluginCollectionSettingsProvider));
     public bool ShowsSwitchOnHint => NeedsEnablingToSave && !HasUnsavedSettings;
     public bool ShowsUnsavedWhileOffHint => NeedsEnablingToSave && HasUnsavedSettings;
     public bool CanSave => CanEditSettings && CanStoreSettings;
@@ -1930,8 +2119,18 @@ public partial class PluginRow : ObservableObject
         OnPropertyChanged(nameof(CanValidate));
     }
 
+    internal bool HasPartialSettingsWrite
+    {
+        get;
+        set
+        {
+            field = value;
+            NotifySettingsAccessChanged();
+        }
+    }
+
     internal bool HasUnsavedSettings =>
-        SettingsBaseline is not null
+        HasPartialSettingsWrite || SettingsBaseline is not null
         && !SettingsBaseline.SequenceEqual(CaptureSettingsDraft());
 
     // Replaced item rows can no longer show a test result.
@@ -1945,7 +2144,7 @@ public partial class PluginRow : ObservableObject
 
     internal void CaptureSettingsBaseline()
     {
-        SettingsBaseline = CaptureSettingsDraft();
+        SetSettingsBaseline(CaptureSettingsDraft());
     }
 
     internal int CurrentSettingsLoad { get; private set; }
@@ -1961,6 +2160,7 @@ public partial class PluginRow : ObservableObject
 
     internal void SetSettingsBaseline(PluginSettingsDraftEntry[] draft)
     {
+        HasPartialSettingsWrite = false;
         SettingsBaseline = draft;
     }
 
@@ -1968,6 +2168,7 @@ public partial class PluginRow : ObservableObject
     internal void CaptureFlatSettingsBaseline()
     {
         var draft = CaptureSettingsDraft();
+        HasPartialSettingsWrite = false;
         SettingsBaseline = SettingsBaseline is null
             ? draft
             :
@@ -2094,6 +2295,10 @@ public partial class PluginRow : ObservableObject
 
     partial void OnIsEnabledChanged(bool value)
     {
+        if (!IsToggling && ToggleMessageKey is not null)
+            SetToggleFeedback(null, false);
+        if (!CanStoreSettings)
+            IsSaveRefused = false;
         foreach (var action in Actions)
         {
             action.NotifyCanRunChanged();

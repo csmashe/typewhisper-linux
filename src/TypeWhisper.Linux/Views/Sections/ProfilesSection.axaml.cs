@@ -80,9 +80,9 @@ public partial class ProfilesSection : UserControl
             {
                 var dialog = new MessageDialogWindow();
                 var confirmed = await dialog.ShowConfirmationAsync(
-                    "Delete profile",
-                    "Delete the selected profile?",
-                    "Delete"
+                    Loc.Instance["Profiles.DeleteTitle"],
+                    Loc.Instance["Profiles.DeleteMessage"],
+                    Loc.Instance["Common.Delete"]
                 );
 
                 if (confirmed)

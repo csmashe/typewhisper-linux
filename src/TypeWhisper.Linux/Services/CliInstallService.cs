@@ -19,13 +19,21 @@ public sealed record CliInstallState(
     internal object?[] StatusArgs { get; init; } = [];
 
     // Formatted when read, so a kept state follows a live language switch without a new probe.
-    public string StatusText => Loc.Instance.GetString(StatusKey, StatusArgs);
+    public string StatusText
+    {
+        get
+        {
+            var status = Loc.Instance.GetString(StatusKey, StatusArgs);
+            return UpdateAvailable ? Loc.Instance.GetString("General.CliUpdateAvailable", status) : status;
+        }
+    }
+
+    public bool UpdateAvailable { get; init; }
 
     // The launcher classification GetState already computed, so Install can reuse it for its
     // pre-copy foreign-entry check instead of re-reading the launcher file. Internal: an
     // implementation detail, not part of the public state contract.
     internal CliInstallService.LauncherEntryClassification LauncherEntry { get; init; }
-    internal bool BinaryOwned { get; init; }
 }
 
 public sealed record CliExample(string LabelKey, string Command);
@@ -111,7 +119,7 @@ public sealed class CliInstallService
         var launcherPath = Path.Join(launcherDirectory, CliFileName);
         var bundledPath = _bundledPathProvider();
         var launcherEntry = ClassifyLauncherEntry(launcherPath, installPath);
-        var binaryOwned = ClassifyBinaryEntry(installPath, launcherPath, bundledPath);
+        var binaryEntry = ClassifyBinaryEntry(installPath, launcherPath, bundledPath);
 
         return CreateState(
             bundledPath,
@@ -119,14 +127,14 @@ public sealed class CliInstallService
             launcherPath,
             launcherDirectory,
             launcherEntry,
-            binaryOwned
+            binaryEntry
         );
     }
 
     public CliInstallState Install()
     {
         var state = GetState();
-        if (state.BundledPath is null)
+        if (state.BundledPath is null || state.LauncherEntry == LauncherEntryClassification.Foreign)
         {
             return state;
         }
@@ -134,21 +142,6 @@ public sealed class CliInstallService
         var launcherDirectory =
             Path.GetDirectoryName(state.LauncherPath)
             ?? throw new InvalidOperationException("Missing CLI launcher directory.");
-        // Reuse the classification GetState already computed — nothing has touched the launcher
-        // between GetState and here, so re-reading it would only repeat the same file probe.
-        var launcherEntry = state.LauncherEntry;
-        if (launcherEntry == LauncherEntryClassification.Foreign)
-        {
-            return CreateState(
-                state.BundledPath,
-                state.InstallPath,
-                state.LauncherPath,
-                launcherDirectory,
-                launcherEntry,
-                state.BinaryOwned
-            );
-        }
-
         var installDirectory =
             Path.GetDirectoryName(state.InstallPath)
             ?? throw new InvalidOperationException("Missing CLI install directory.");
@@ -165,8 +158,8 @@ public sealed class CliInstallService
                 state.InstallPath,
                 state.LauncherPath,
                 launcherDirectory,
-                launcherEntry,
-                binaryOwned: false
+                state.LauncherEntry,
+                binaryResult.Classification
             );
         }
 
@@ -182,7 +175,7 @@ public sealed class CliInstallService
                 state.LauncherPath,
                 launcherDirectory,
                 LauncherEntryClassification.Foreign,
-                binaryOwned: true
+                ManagedFileClassification.CurrentOwned
             );
         }
 
@@ -509,9 +502,10 @@ public sealed class CliInstallService
         string launcherPath,
         string launcherDirectory,
         LauncherEntryClassification launcherEntry,
-        bool binaryOwned
+        ManagedFileClassification binaryEntry
     )
     {
+        var binaryOwned = binaryEntry is ManagedFileClassification.CurrentOwned or ManagedFileClassification.StaleOwned;
         var installed = launcherEntry == LauncherEntryClassification.Owned && binaryOwned;
         var inPath = IsDirectoryInPath(launcherDirectory);
 
@@ -539,7 +533,8 @@ public sealed class CliInstallService
             StatusKey = status.Key,
             StatusArgs = status.Args,
             LauncherEntry = launcherEntry,
-            BinaryOwned = binaryOwned,
+            // Without a bundle the probe compares against empty bytes, so it cannot identify an update.
+            UpdateAvailable = installed && bundledPath is not null && binaryEntry == ManagedFileClassification.StaleOwned,
         };
     }
 
@@ -571,20 +566,16 @@ public sealed class CliInstallService
         }
     }
 
-    private bool ClassifyBinaryEntry(string installPath, string launcherPath, string? bundledPath)
+    private ManagedFileClassification ClassifyBinaryEntry(string installPath, string launcherPath, string? bundledPath)
     {
         try
         {
             var desired = bundledPath is null ? [] : File.ReadAllBytes(bundledPath);
-            var classification = _managedFiles.Probe(
-                BuildBinarySpec(installPath, launcherPath, desired)
-            );
-            return classification is ManagedFileClassification.CurrentOwned
-                or ManagedFileClassification.StaleOwned;
+            return _managedFiles.Probe(BuildBinarySpec(installPath, launcherPath, desired));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return false;
+            return ManagedFileClassification.Foreign;
         }
     }
 

@@ -29,7 +29,7 @@
                                FontWeight="SemiBold" />
                     <TextBlock Text="{loc:Str Dashboard.Subtitle}"
                                FontSize="13"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                               Foreground="{DynamicResource TwTextMutedBrush}" />
                 </StackPanel>
             </StackPanel>
 
@@ -48,7 +48,7 @@
                                    FontWeight="SemiBold" />
                         <TextBlock Text="{loc:Str Dashboard.StatisticsHint}"
                                    FontSize="12"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    TextWrapping="Wrap" />
                     </StackPanel>
 
@@ -75,7 +75,7 @@
                     <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2"
                                Text="{loc:Str Dashboard.StatisticsRetentionHint}"
                                FontSize="11" Margin="0,8,0,0" TextWrapping="Wrap"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                               Foreground="{DynamicResource TwTextMutedBrush}" />
                 </Grid>
             </Border>
 
@@ -105,7 +105,7 @@
                                    HorizontalAlignment="Center" />
                         <TextBlock Text="{loc:Str Dashboard.Words}"
                                    FontSize="12"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    HorizontalAlignment="Center"
                                    Margin="0,4,0,0"
                                    TextWrapping="Wrap"
@@ -132,7 +132,7 @@
                                    HorizontalAlignment="Center" />
                         <TextBlock Text="{loc:Str Dashboard.Wpm}"
                                    FontSize="12"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    HorizontalAlignment="Center"
                                    Margin="0,4,0,0"
                                    TextWrapping="Wrap"
@@ -159,7 +159,7 @@
                                    HorizontalAlignment="Center" />
                         <TextBlock Text="{loc:Str Dashboard.Apps}"
                                    FontSize="12"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    HorizontalAlignment="Center"
                                    Margin="0,4,0,0"
                                    TextWrapping="Wrap"
@@ -184,7 +184,7 @@
                                    HorizontalAlignment="Center" />
                         <TextBlock Text="{loc:Str Dashboard.Saved}"
                                    FontSize="12"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    HorizontalAlignment="Center"
                                    Margin="0,4,0,0"
                                    TextWrapping="Wrap"
@@ -251,7 +251,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Str Dashboard.AvgWordsPerDictation}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -267,7 +267,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Str Dashboard.AvgDuration}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -291,7 +291,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Str Dashboard.Inserted}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -308,7 +308,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Str Dashboard.ClipboardFallback}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -325,7 +325,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{Binding InsertedBreakdownLabel}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -342,7 +342,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Str Dashboard.Failed}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -356,7 +356,7 @@
                                    FontWeight="SemiBold" />
                         <TextBlock Text="{loc:Str Dashboard.NoAppUsage}"
                                    FontSize="12"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    IsVisible="{Binding !HasTopApps}"
                                    TextWrapping="Wrap" />
                         <ItemsControl ItemsSource="{Binding TopApps}"
@@ -398,7 +398,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Str Dashboard.Cleanups}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -415,7 +415,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Str Dashboard.Snippets}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -432,7 +432,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Str Dashboard.Corrections}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -449,7 +449,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Str Dashboard.PromptActions}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -466,7 +466,7 @@
                                                FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Str Dashboard.Translations}"
                                                FontSize="11"
-                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                               Foreground="{DynamicResource TwTextMutedBrush}"
                                                TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
@@ -480,7 +480,7 @@
                 <StackPanel Spacing="10">
                     <TextBlock Text="{loc:Str Dashboard.Activity}" FontSize="16" FontWeight="SemiBold" />
                     <TextBlock Text="{loc:Str Dashboard.NoActivity}" IsVisible="{Binding !HasActivity}"
-                               FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               FontSize="12" Foreground="{DynamicResource TwTextMutedBrush}"
                                TextWrapping="Wrap" />
                     <ItemsControl ItemsSource="{Binding ActivityDays}" IsVisible="{Binding HasActivity}">
                         <ItemsControl.ItemTemplate>
@@ -503,7 +503,7 @@
                 <StackPanel Spacing="10">
                     <TextBlock Text="{loc:Str Dashboard.Languages}" FontSize="16" FontWeight="SemiBold" />
                     <TextBlock Text="{loc:Str Dashboard.NoLanguageData}" IsVisible="{Binding !HasLanguages}"
-                               FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               FontSize="12" Foreground="{DynamicResource TwTextMutedBrush}"
                                TextWrapping="Wrap" />
                     <ItemsControl ItemsSource="{Binding Languages}" IsVisible="{Binding HasLanguages}">
                         <ItemsControl.ItemTemplate>
@@ -526,7 +526,7 @@
                 <StackPanel Spacing="10">
                     <TextBlock Text="{loc:Str Dashboard.Models}" FontSize="16" FontWeight="SemiBold" />
                     <TextBlock Text="{loc:Str Dashboard.NoModelData}" IsVisible="{Binding !HasModels}"
-                               FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               FontSize="12" Foreground="{DynamicResource TwTextMutedBrush}"
                                TextWrapping="Wrap" />
                     <ItemsControl ItemsSource="{Binding Models}" IsVisible="{Binding HasModels}">
                         <ItemsControl.ItemTemplate>
@@ -595,7 +595,7 @@
                                HorizontalAlignment="Center"
                                VerticalAlignment="Center"
                                FontSize="14"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Foreground="{DynamicResource TwTextMutedBrush}"
                                IsVisible="{Binding !HasRecentActivity}" />
 
                     <ItemsControl ItemsSource="{Binding RecentActivity}"
@@ -670,7 +670,7 @@
                                    FontWeight="SemiBold" />
                         <TextBlock Text="{loc:Str Dashboard.SetupWizardHint}"
                                    FontSize="12"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    TextWrapping="Wrap" />
                     </StackPanel>
                 </DockPanel>

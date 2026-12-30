@@ -21,7 +21,7 @@
                        FontWeight="SemiBold" />
             <TextBlock Text="{Binding SourceText}"
                        TextWrapping="Wrap"
-                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                       Foreground="{DynamicResource TwTextMutedBrush}" />
         </StackPanel>
 
         <StackPanel Grid.Row="1" Margin="0,12,0,8" Spacing="6">
@@ -56,7 +56,7 @@
                         <TextBlock Grid.Column="1"
                                    Text="{Binding OutcomeLabel}"
                                    VerticalAlignment="Center"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                   Foreground="{DynamicResource TwTextMutedBrush}" />
                     </Grid>
                 </DataTemplate>
             </ListBox.ItemTemplate>

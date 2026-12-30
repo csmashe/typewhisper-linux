@@ -10,6 +10,17 @@ using TypeWhisper.PluginSDK.Models;
 
 namespace TypeWhisper.Linux.Services.Plugins;
 
+/// <summary>Safe outcomes for settings UI. Plugin exception text can contain secrets.</summary>
+public enum PluginToggleResult
+{
+    Success,
+    Failed,
+    Network,
+    Timeout,
+    FileAccess,
+    NotSaved,
+}
+
 /// <summary>
 ///     Central plugin registry and lifecycle manager. Discovers plugins, maintains
 ///     enabled/disabled state, and provides typed capability indices for LLM providers,
@@ -17,6 +28,7 @@ namespace TypeWhisper.Linux.Services.Plugins;
 /// </summary>
 public sealed class PluginManager : IDisposable
 {
+    internal const string CtcPluginId = "com.typewhisper.parakeet-ctc";
     private static readonly TimeSpan s_defaultPluginShutdownTimeout = TimeSpan.FromSeconds(5);
 
     // After a hung plugin spends the shared budget, later plugins still get this long, so a
@@ -24,7 +36,10 @@ public sealed class PluginManager : IDisposable
     private static readonly TimeSpan s_minimumPluginShutdownGrace = TimeSpan.FromMilliseconds(250);
 
     private readonly HashSet<string> _activatedPlugins = [];
-    private readonly ConcurrentDictionary<string, Task<bool>> _activationTasks = new();
+    // A successful deactivation is visible to capability listeners before the
+    // saved switch changes. Keep it distinct from a plugin that failed to start.
+    private readonly HashSet<string> _deactivatedPlugins = [];
+    private readonly ConcurrentDictionary<string, Task<PluginToggleResult>> _activationTasks = new();
     private readonly IActiveWindowService _activeWindow;
 
     private readonly List<LoadedPlugin> _allPlugins = [];
@@ -142,6 +157,19 @@ public sealed class PluginManager : IDisposable
             {
                 return [.. _allPlugins];
             }
+        }
+    }
+
+    internal InactiveLlmProvider? FindInactiveLlmProvider(string selectionId) =>
+        InactiveLlmProvider.Find(this, selectionId, _loader.PluginDataRoot);
+
+    internal bool IsSwitchedOff(LoadedPlugin plugin)
+    {
+        var id = plugin.Manifest.Id;
+        var requested = _settings.Current.PluginEnabledState.GetValueOrDefault(id, IsEnabledByDefault(plugin));
+        lock (_lock)
+        {
+            return !IsEnabledOrActivating(id) && (!requested || _deactivatedPlugins.Contains(id));
         }
     }
 
@@ -541,10 +569,10 @@ public sealed class PluginManager : IDisposable
 
     // The startup pass and an Enable from Settings share one activation. Claim before activating:
     // GetOrAdd stores a factory's task only once it returns, so a second caller would start another.
-    private async Task<bool> ActivateSharedAsync(LoadedPlugin plugin, bool atStartup = false)
+    private async Task<PluginToggleResult> ActivateSharedAsync(LoadedPlugin plugin, bool atStartup = false)
     {
         var pluginId = plugin.Manifest.Id;
-        var claim = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var claim = new TaskCompletionSource<PluginToggleResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var activation = _activationTasks.GetOrAdd(pluginId, claim.Task);
         if (activation == claim.Task)
         {
@@ -557,7 +585,7 @@ public sealed class PluginManager : IDisposable
 
             try
             {
-                claim.SetResult(alreadyActive || await ActivatePluginAsync(plugin, atStartup));
+                claim.SetResult(alreadyActive ? PluginToggleResult.Success : await ActivatePluginAsync(plugin, atStartup));
             }
             catch (Exception ex)
             {
@@ -571,7 +599,7 @@ public sealed class PluginManager : IDisposable
         }
         finally
         {
-            _activationTasks.TryRemove(new KeyValuePair<string, Task<bool>>(pluginId, activation));
+            _activationTasks.TryRemove(new KeyValuePair<string, Task<PluginToggleResult>>(pluginId, activation));
         }
     }
 
@@ -591,63 +619,38 @@ public sealed class PluginManager : IDisposable
         return plugin.Metadata.NetworkAccess == PluginNetworkAccess.Local;
     }
 
-    public async Task EnablePluginAsync(string pluginId)
+    public async Task<PluginToggleResult> EnablePluginAsync(string pluginId)
     {
         var plugin = GetPlugin(pluginId);
         if (plugin is null)
-        {
-            Trace.WriteLine($"[PluginManager] Plugin not found: {pluginId}");
-            return;
-        }
+            return PluginToggleResult.Failed;
 
-        // Short-circuit if already activated to prevent double-activation after the task
-        // is removed from _activationTasks. Serialize per plugin so concurrent callers
-        // share one Task rather than both passing the Contains check.
-        lock (_lock)
-        {
-            if (_activatedPlugins.Contains(pluginId))
-            {
-                PersistEnabledState(pluginId, true);
-                return;
-            }
-        }
+        if (IsEnabled(pluginId))
+            return PersistEnabledState(pluginId, true);
 
-        if (!await ActivateSharedAsync(plugin))
-        {
-            return;
-        }
+        var result = await ActivateSharedAsync(plugin);
+        if (result != PluginToggleResult.Success)
+            return result;
 
         RebuildCapabilityIndices();
-        PersistEnabledState(pluginId, true);
+        return PersistEnabledState(pluginId, true);
     }
 
-    public async Task DisablePluginAsync(string pluginId)
+    public async Task<PluginToggleResult> DisablePluginAsync(string pluginId)
     {
         var plugin = GetPlugin(pluginId);
         if (plugin is null)
-        {
-            return;
-        }
+            return PluginToggleResult.Failed;
 
-        bool wasActivated;
-        lock (_lock)
-        {
-            wasActivated = _activatedPlugins.Contains(pluginId);
-        }
+        if (!IsEnabled(pluginId))
+            return PersistEnabledState(pluginId, false);
 
-        if (!wasActivated)
-        {
-            PersistEnabledState(pluginId, false);
-            return;
-        }
-
-        if (!await DeactivatePluginAsync(plugin))
-        {
-            return;
-        }
+        var result = await DeactivatePluginAsync(plugin);
+        if (result != PluginToggleResult.Success)
+            return result;
 
         RebuildCapabilityIndices();
-        PersistEnabledState(pluginId, false);
+        return PersistEnabledState(pluginId, false);
     }
 
     public bool IsEnabled(string pluginId)
@@ -700,6 +703,7 @@ public sealed class PluginManager : IDisposable
         {
             _hostServices.Remove(pluginId);
             _activatedPlugins.Remove(pluginId);
+            _deactivatedPlugins.Remove(pluginId);
         }
 
         // Always unload even if Dispose throws — otherwise the collectible ALC stays rooted
@@ -760,7 +764,7 @@ public sealed class PluginManager : IDisposable
 
         if (activate)
         {
-            if (!await ActivatePluginAsync(plugin))
+            if (await ActivatePluginAsync(plugin) != PluginToggleResult.Success)
             {
                 await UnloadPluginAsync(plugin.Manifest.Id);
                 return false;
@@ -870,7 +874,7 @@ public sealed class PluginManager : IDisposable
     /// </summary>
     public event EventHandler? PluginStateChanged;
 
-    private async Task<bool> ActivatePluginAsync(LoadedPlugin plugin, bool atStartup = false)
+    private async Task<PluginToggleResult> ActivatePluginAsync(LoadedPlugin plugin, bool atStartup = false)
     {
         PluginProcessSupervisorScope? processScope = null;
         try
@@ -903,10 +907,11 @@ public sealed class PluginManager : IDisposable
             {
                 _hostServices[plugin.Manifest.Id] = hostServices;
                 _activatedPlugins.Add(plugin.Manifest.Id);
+                _deactivatedPlugins.Remove(plugin.Manifest.Id);
             }
 
             Trace.WriteLine($"[PluginManager] Activated plugin: {plugin.Manifest.Id}");
-            return true;
+            return PluginToggleResult.Success;
         }
         catch (Exception ex)
         {
@@ -914,15 +919,36 @@ public sealed class PluginManager : IDisposable
             // PluginHostServices constructor that threw before it was assigned.
             processScope?.Retire();
             CapturePluginFailure(ex, "plugin.activate", plugin);
-            Trace.WriteLine(
-                $"[PluginManager] Failed to activate plugin {plugin.Manifest.Id}: {ex.Message}"
-            );
-            _errorLog?.AddEntry(
-                $"Plugin '{plugin.Manifest.Name}' failed to activate: {ex.Message}",
-                ErrorCategory.Plugin
-            );
-            return false;
+            return ReportToggleFailure(plugin, ex, enabling: true);
         }
+    }
+
+    private PluginToggleResult ReportToggleFailure(LoadedPlugin plugin, Exception exception, bool enabling)
+    {
+        // Report the failure category without copying arbitrary provider output to the log or card.
+        var operation = enabling ? "activate" : "deactivate";
+        var message = $"Plugin '{plugin.Manifest.Name}' failed to {operation} ({exception.GetType().Name}).";
+        Trace.WriteLine($"[PluginManager] {message}");
+        _errorLog?.AddEntry(message, ErrorCategory.Plugin);
+        // Setup can wrap a network error in an IOException with context.
+        var result = PluginToggleResult.Failed;
+        for (var cause = exception; cause is not null; cause = cause.InnerException)
+        {
+            switch (cause)
+            {
+                case TimeoutException:
+                    return PluginToggleResult.Timeout;
+                // The CTC downloader wraps a truncated HTTP response in an
+                // IOException. Other plugins may encounter EOF on local files.
+                case EndOfStreamException when enabling && plugin.Manifest.Id == CtcPluginId:
+                case HttpRequestException or System.Net.Sockets.SocketException:
+                    return PluginToggleResult.Network;
+                case IOException or UnauthorizedAccessException:
+                    result = PluginToggleResult.FileAccess;
+                    break;
+            }
+        }
+        return result;
     }
 
     private void CapturePluginFailure(Exception exception, string operation, LoadedPlugin plugin)
@@ -966,7 +992,7 @@ public sealed class PluginManager : IDisposable
         };
     }
 
-    private async Task<bool> DeactivatePluginAsync(LoadedPlugin plugin)
+    private async Task<PluginToggleResult> DeactivatePluginAsync(LoadedPlugin plugin)
     {
         PluginHostServices? hostServices;
         lock (_lock)
@@ -985,22 +1011,20 @@ public sealed class PluginManager : IDisposable
             {
                 _hostServices.Remove(plugin.Manifest.Id);
                 _activatedPlugins.Remove(plugin.Manifest.Id);
+                _deactivatedPlugins.Add(plugin.Manifest.Id);
             }
 
             deactivated = true;
             Trace.WriteLine($"[PluginManager] Deactivated plugin: {plugin.Manifest.Id}");
-            return true;
+            return PluginToggleResult.Success;
         }
         catch (Exception ex)
         {
             CapturePluginFailure(ex, "plugin.deactivate", plugin);
-            Trace.WriteLine(
-                $"[PluginManager] Failed to deactivate plugin {plugin.Manifest.Id}: {ex.Message}"
-            );
             // The plugin stays active; its released workers are replaced by new adapters.
             ForgetIsolatedEngines(plugin.Manifest.Id);
             RebuildCapabilityIndices();
-            return false;
+            return ReportToggleFailure(plugin, ex, enabling: false);
         }
         finally
         {
@@ -1293,7 +1317,7 @@ public sealed class PluginManager : IDisposable
         }
     }
 
-    private void PersistEnabledState(string pluginId, bool enabled)
+    private PluginToggleResult PersistEnabledState(string pluginId, bool enabled)
     {
         try
         {
@@ -1306,12 +1330,14 @@ public sealed class PluginManager : IDisposable
                     },
                 }
             );
+            return PluginToggleResult.Success;
         }
         catch (Exception ex)
         {
             Trace.WriteLine(
                 $"[PluginManager] Failed to persist enabled state for {pluginId}: {ex.Message}"
             );
+            return PluginToggleResult.NotSaved;
         }
     }
 

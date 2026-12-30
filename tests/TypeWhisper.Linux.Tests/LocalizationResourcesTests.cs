@@ -127,6 +127,31 @@ public sealed partial class LocalizationResourcesTests
     }
 
     [Fact]
+    public void GermanDashboardAndProfiles_UseUmlautsAndThePluginDisplayName()
+    {
+        var german = Load("de");
+        Assert.Contains("Schreibaktivität", german["Dashboard.StatisticsHint"]);
+        Assert.Contains("zurück", german["Dashboard.Subtitle"]);
+        Assert.Contains("für", german["Profiles.ProcessNamesHint"]);
+        Assert.Contains("Wähle", german["ProfilesContext.SelectProfileFirst"]);
+        Assert.Contains("übernehmen", german["ProfilesContext.UseCurrentApp"]);
+        Assert.Contains("übernehmen", german["ProfilesContext.UseCurrentDomain"]);
+        Assert.Contains("Parakeet-CTC-Wortschatz", german["Dictionary.AcousticBoostingHint"]);
+        Assert.Contains("Parakeet-CTC-Wortschatz", german["Dictionary.AcousticBoostingStatusNoPlugin"]);
+    }
+
+    [Fact]
+    public void GermanProfilePrompts_UseInformalAddress()
+    {
+        foreach (var (key, text) in Load("de"))
+        {
+            if (key.StartsWith("Profiles.Browser", StringComparison.Ordinal)
+                || key is "Profiles.CleanupOverrideHint" or "Profiles.HotkeyMalformed" or "Profiles.HotkeyPromptActionRequired")
+                Assert.DoesNotMatch(@"\b(Sie|Ihnen|Ihr(?:e|en|em|er|es)?)\b", text);
+        }
+    }
+
+    [Fact]
     public void CanonicalCatalogLoadsAndIsNonEmpty()
     {
         var en = Load(CanonicalLanguage);
@@ -291,9 +316,16 @@ public sealed partial class LocalizationResourcesTests
     public void Catalogs_HaveSelectedProviderFailureStringsWithRequiredPlaceholder(string language)
     {
         var catalog = Load(language);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.NoProviderConfigure"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.ProviderWarning"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.SelectedProviderDisabled"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.SelectedProviderUnavailable"]);
+        Assert.Contains(catalog["Nav.Plugins"], catalog["Prompts.SelectedModelMissing"]);
         var keys = new[]
         {
             "Prompts.ProviderUnavailableFormat",
+            "Prompts.ProviderDisabledFormat",
+            "Prompts.SelectedProviderDisabled",
             "Prompts.SelectedProviderMissing",
             "Prompts.SelectedModelMissing",
             "Prompts.SelectedProviderUnavailable",

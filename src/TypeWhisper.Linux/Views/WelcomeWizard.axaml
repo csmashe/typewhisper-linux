@@ -38,7 +38,7 @@
                        HorizontalAlignment="Center" />
             <TextBlock Text="{loc:Str Wizard.Subtitle}" FontSize="13"
                        HorizontalAlignment="Center"
-                       Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                       Foreground="{DynamicResource TwTextMutedBrush}" />
             <!-- step dots -->
             <ItemsControl Margin="0,10,0,0" HorizontalAlignment="Center"
                           ItemsSource="{Binding StepDots}">
@@ -57,7 +57,7 @@
             </ItemsControl>
             <TextBlock Text="{Binding StepText}"
                        FontSize="10" HorizontalAlignment="Center" Margin="0,6,0,0"
-                       Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
+                       Foreground="{DynamicResource TwTextMutedBrush}" />
         </StackPanel>
 
         <!-- Content area: TabControl used as a step carousel — the strip is hidden
@@ -76,7 +76,7 @@
                     <TextBlock Text="{loc:Str Wizard.ChooseModelTitle}"
                                FontSize="18" FontWeight="SemiBold" />
                     <TextBlock TextWrapping="Wrap" FontSize="12"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Foreground="{DynamicResource TwTextMutedBrush}"
                                Text="{loc:Str Wizard.ChooseModelDescription}" />
                     <TextBlock Text="{loc:Str Wizard.AllModels}" FontWeight="SemiBold" />
                     <controls:SearchableComboBox ItemsSource="{Binding AvailableModels}"
@@ -102,7 +102,7 @@
                         </controls:SearchableComboBox.ItemTemplate>
                     </controls:SearchableComboBox>
                     <TextBlock Text="{Binding ModelStatus}" FontSize="11"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                               Foreground="{DynamicResource TwTextMutedBrush}" />
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8"
                           IsVisible="{Binding IsModelDownloading}">
                         <ProgressBar Grid.Column="0"
@@ -112,13 +112,13 @@
                         <TextBlock Grid.Column="1"
                                    Text="{Binding ModelDownloadPercentText}"
                                    FontSize="11" MinWidth="36"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                   Foreground="{DynamicResource TwTextMutedBrush}" />
                     </Grid>
 
                     <StackPanel Spacing="6" Margin="0,10,0,0">
                         <TextBlock Text="{loc:Str Wizard.WritingFocus}" FontWeight="SemiBold" />
                         <TextBlock TextWrapping="Wrap" FontSize="11"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    Text="{loc:Str Wizard.WritingFocusHint}" />
                         <ComboBox ItemsSource="{Binding IndustryPresets}"
                                   SelectedValueBinding="{Binding Id}"
@@ -144,7 +144,7 @@
                 <StackPanel Spacing="14">
                     <TextBlock Text="{loc:Str Wizard.ExtensionsTitle}" FontSize="18" FontWeight="SemiBold" />
                     <TextBlock TextWrapping="Wrap" FontSize="12"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               Foreground="{DynamicResource TwTextMutedBrush}"
                                Text="{loc:Str Wizard.ExtensionsDescription}" />
                     <Border Background="{DynamicResource ControlFillColorSecondaryBrush}"
                             CornerRadius="4" Padding="0">
@@ -159,7 +159,7 @@
                                                     <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
                                                     <TextBlock Text="{Binding Description}" FontSize="11"
                                                                TextWrapping="Wrap"
-                                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                                               Foreground="{DynamicResource TwTextMutedBrush}" />
                                                 </StackPanel>
                                                 <!-- ReSharper disable once Xaml.PossibleNullReferenceException — compiled-binding path is null-safe at runtime; analyzer cannot prove non-null -->
                                                 <ToggleSwitch Grid.Column="1"
@@ -200,12 +200,12 @@
                         <TextBlock Text="{loc:Str Wizard.ToggleHotkey}" FontWeight="SemiBold" />
                         <TextBox Text="{Binding HotkeyText}" PlaceholderText="Ctrl+Shift+Space" />
                         <TextBlock FontSize="11"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    Text="{loc:Str Wizard.HotkeyHint}" />
                         <TextBlock Text="{Binding HotkeyStatus}"
                                    FontSize="11"
                                    TextWrapping="Wrap"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                   Foreground="{DynamicResource TwTextMutedBrush}" />
                     </StackPanel>
                 </StackPanel>
             </TabItem>
@@ -222,7 +222,7 @@
                     </Grid>
                     <TextBlock Text="{Binding SetupSummary}"
                                TextWrapping="Wrap" FontSize="12"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                               Foreground="{DynamicResource TwTextMutedBrush}" />
                     <Border Background="{DynamicResource ControlFillColorSecondaryBrush}"
                             CornerRadius="4" Padding="0">
                         <ScrollViewer MaxHeight="300">
@@ -249,17 +249,17 @@
                                                                        Text="{Binding RequirementLabel}"
                                                                        FontSize="10"
                                                                        VerticalAlignment="Center"
-                                                                       Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
+                                                                       Foreground="{DynamicResource TwTextMutedBrush}" />
                                                         </Grid>
                                                         <TextBlock Text="{Binding Summary}"
                                                                    TextWrapping="Wrap"
                                                                    FontSize="12"
-                                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                                                   Foreground="{DynamicResource TwTextMutedBrush}" />
                                                         <TextBlock Text="{Binding Detail}"
                                                                    TextWrapping="Wrap"
                                                                    FontSize="11"
                                                                    IsVisible="{Binding HasDetail}"
-                                                                   Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
+                                                                   Foreground="{DynamicResource TwTextMutedBrush}" />
                                                     </StackPanel>
                                                     <StackPanel Grid.Column="2" Spacing="4"
                                                                 VerticalAlignment="Center"
@@ -284,7 +284,7 @@
                                                            TextWrapping="Wrap"
                                                            FontSize="11"
                                                            IsVisible="{Binding HasActionMessage}"
-                                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                                           Foreground="{DynamicResource TwTextMutedBrush}" />
                                             </StackPanel>
                                         </Border>
                                     </DataTemplate>
@@ -301,7 +301,7 @@
                                 <TextBlock Text="{Binding CudaBenchmarkStatus}"
                                            TextWrapping="Wrap"
                                            FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TwTextMutedBrush}" />
                             </StackPanel>
                             <Button Grid.Column="1"
                                     Content="{loc:Str Wizard.Run}"
@@ -320,7 +320,7 @@
                         <TextBlock Text="{loc:Str Wizard.FirstDictationTitle}"
                                    FontSize="18" FontWeight="SemiBold" />
                         <TextBlock TextWrapping="Wrap" FontSize="12"
-                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   Foreground="{DynamicResource TwTextMutedBrush}"
                                    Text="{loc:Str Wizard.FirstDictationDescription}" />
 
                         <Border Background="{DynamicResource ControlFillColorSecondaryBrush}"
@@ -342,7 +342,7 @@
                                 <TextBlock Text="{Binding MicTestStatus}"
                                            TextWrapping="Wrap"
                                            FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TwTextMutedBrush}" />
                             </StackPanel>
                         </Border>
 
@@ -364,7 +364,7 @@
                                 <TextBlock Text="{Binding PasteTestStatus}"
                                            TextWrapping="Wrap"
                                            FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TwTextMutedBrush}" />
                             </StackPanel>
                         </Border>
 
@@ -383,7 +383,7 @@
                                 <TextBlock Text="{Binding FirstDictationStatus}"
                                            TextWrapping="Wrap"
                                            FontSize="12"
-                                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                                           Foreground="{DynamicResource TwTextMutedBrush}" />
                                 <TextBox Text="{Binding FirstDictationText}"
                                          IsReadOnly="True"
                                          MinHeight="54"
@@ -440,7 +440,7 @@
                                        TextWrapping="Wrap" />
                             <TextBlock FontSize="11"
                                        TextWrapping="Wrap"
-                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       Foreground="{DynamicResource TwTextMutedBrush}"
                                        Text="{loc:Str Wizard.IncompleteHint}" />
                         </StackPanel>
                     </Border>

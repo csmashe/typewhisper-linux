@@ -13,7 +13,7 @@
         x:DataType="vm:MainWindowViewModel"
         Title="TypeWhisper"
         Icon="avares://typewhisper/Resources/typewhisper.ico"
-        Width="1200" Height="780"
+        Width="1200" Height="780" MinWidth="780"
         Background="{DynamicResource TwWindowBackgroundBrush}">
     <Window.Styles>
         <Style Selector="Border.nav-item">
@@ -23,6 +23,11 @@
         <Style Selector="Border.nav-item.selected">
             <Setter Property="Background" Value="{DynamicResource TwNavSelectedBrush}" />
             <Setter Property="BorderBrush" Value="{DynamicResource TwBorderAccentSubtleBrush}" />
+        </Style>
+        <!-- The editor, preview and warnings can outgrow the page. Outside editing,
+             keep the header and filters fixed while the snippet list scrolls. -->
+        <Style Selector="ScrollViewer.snippet-page:not(.editing)">
+            <Setter Property="VerticalScrollBarVisibility" Value="Disabled" />
         </Style>
     </Window.Styles>
 
@@ -46,7 +51,7 @@
                 <TextBlock DockPanel.Dock="Right"
                            Text="{Binding VersionLabel}"
                            FontSize="11"
-                           Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+                           Foreground="{DynamicResource TwTextMutedBrush}" />
             </DockPanel>
 
             <ScrollViewer Grid.Row="1"
@@ -213,7 +218,10 @@
                         <sections:DictionarySection />
                     </DataTemplate>
                     <DataTemplate DataType="vms:SnippetsSectionViewModel">
-                        <sections:SnippetsSection />
+                        <ScrollViewer Classes="snippet-page" Classes.editing="{Binding ShowEditor}"
+                                      HorizontalScrollBarVisibility="Disabled">
+                            <sections:SnippetsSection />
+                        </ScrollViewer>
                     </DataTemplate>
                     <DataTemplate DataType="vms:ProfilesSectionViewModel">
                         <sections:ProfilesSection />
