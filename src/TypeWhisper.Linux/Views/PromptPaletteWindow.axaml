@@ -19,6 +19,7 @@
     <Grid RowDefinitions="Auto,*,Auto" Margin="10">
         <TextBox Grid.Row="0"
                  x:Name="SearchBox"
+                 AutomationProperties.Name="{loc:Str PromptPalette.SearchPlaceholder}"
                  PlaceholderText="{loc:Str PromptPalette.SearchPlaceholder}"
                  TextChanged="SearchBox_OnTextChanged"
                  KeyDown="SearchBox_OnKeyDown" />

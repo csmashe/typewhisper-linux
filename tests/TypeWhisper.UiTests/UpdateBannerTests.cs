@@ -135,7 +135,8 @@ public sealed class UpdateBannerTests(UiSession ui)
             if (!shown.Contains("v" + Version, StringComparison.Ordinal))
                 problems.Add($"{language}/{sizeName}: the update label shows '{shown}' instead of the version");
             problems.AddRange(UiInspector.Inspect(window, new HashSet<string>())
-                .Where(finding => bannerText.Any(text => finding.Detail.Contains(text, StringComparison.Ordinal)))
+                .Where(finding => finding.Kind is UiInspector.UnnamedControl or UiInspector.CodeLikeName
+                    || bannerText.Any(text => finding.Detail.Contains(text, StringComparison.Ordinal)))
                 .Select(finding => $"{language}/{sizeName}: {finding.Kind} {finding.Detail} at {finding.Location}"));
             return problems;
         }

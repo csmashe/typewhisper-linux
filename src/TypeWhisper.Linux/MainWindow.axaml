@@ -129,6 +129,7 @@
                     <WrapPanel ItemSpacing="2"
                                VerticalAlignment="Center">
                         <Button Command="{Binding OpenUpdateCommand}"
+                                AutomationProperties.Name="{Binding UpdateBannerText}"
                                 Background="Transparent"
                                 BorderThickness="0"
                                 Padding="8,4"
