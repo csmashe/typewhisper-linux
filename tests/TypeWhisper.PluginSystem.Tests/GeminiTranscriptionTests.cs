@@ -142,6 +142,61 @@ public sealed class GeminiTranscriptionTests
         Assert.Equal("gemini-3.5-transcribe-live", Assert.Single(models!).LiveModelId);
     }
 
+    [Theory]
+    [InlineData("gemini-transcribe-1", "gemini-transcribe-live-1", "gemini-3.5-transcribe-live", "gemini-3.5-transcribe", "gemini-transcribe-live-1", "gemini-transcribe-1")]
+    [InlineData("gemini-3.5-transcribe", "gemini-3.5-transcribe-live", "gemini-transcribe-live-1", "gemini-transcribe-1", "gemini-3.5-transcribe-live", "gemini-3.5-transcribe")]
+    [InlineData("gemini-transcribe-1", null, "gemini-transcribe-1", "gemini-3.5-transcribe-live")]
+    [InlineData("gemini-3.5-transcribe", null, "gemini-3.5-transcribe", "gemini-transcribe-live-1")]
+    [InlineData("gemini-transcribe-2", null, "gemini-transcribe-2", "gemini-transcribe-live-1")]
+    public async Task FetchTranscriptionModelsAsync_PairsLiveModelOfTheSameVersion(
+        string modelId, string? expectedLiveModelId, params string[] listedModelIds)
+    {
+        using var client = new HttpClient(new GeminiCapturingHandler((_, _) => ModelListResponse(listedModelIds)));
+        using var sut = new GeminiPlugin(client);
+        await sut.ActivateAsync(new GeminiTestHost { Secrets = { ["api-key"] = "gemini-key" } });
+
+        var models = await sut.FetchTranscriptionModelsAsync();
+
+        Assert.Equal(expectedLiveModelId, Assert.Single(models!, model => model.Id == modelId).LiveModelId);
+    }
+
+    [Fact]
+    public async Task StartStreaming_OpensTheLiveSessionOfGeminiTranscribe1()
+    {
+        var transport = new ScriptedWebSocketTransport();
+        using var client = new HttpClient(new GeminiCapturingHandler((_, _) => ModelListResponse(
+            "gemini-3.5-transcribe",
+            "gemini-3.5-transcribe-live",
+            "gemini-transcribe-1",
+            "gemini-transcribe-live-1")));
+        using var sut = new GeminiPlugin(
+            client,
+            async (options, ct) => await WebSocketSessionPump.StartConnectedAsync(
+                new GeminiWebSocketAdapter(
+                    options.ApiKey,
+                    options.LiveModelId,
+                    options.LanguageHints,
+                    options.CustomVocabulary,
+                    options.Mode),
+                transport,
+                ct));
+        await sut.ActivateAsync(new GeminiTestHost { Secrets = { ["api-key"] = "gemini-key" } });
+        await sut.SetFetchedTranscriptionModelsAsync((await sut.FetchTranscriptionModelsAsync())!);
+        Assert.Equal(GeminiPlugin.DefaultTranscriptionModel, sut.SelectedModelId);
+
+        sut.SelectModel("gemini-transcribe-1");
+        Assert.True(sut.SupportsStreaming);
+        var starting = sut.StartStreamingAsync("en", CancellationToken.None);
+        var setupFrame = await transport.NextSentAsync();
+        transport.EnqueueText("""{"setupComplete":{}}""");
+        await using var session = await starting.WaitAsync(s_timeout);
+
+        using var setup = JsonDocument.Parse(setupFrame.Payload);
+        Assert.Equal(
+            "models/gemini-transcribe-live-1",
+            setup.RootElement.GetProperty("setup").GetProperty("model").GetString());
+    }
+
     [Fact]
     public async Task FetchTranscriptionModelsAsync_StopsWhenPageTokenRepeats()
     {
@@ -1108,6 +1163,9 @@ public sealed class GeminiTranscriptionTests
         public Task FinalizeAsync(CancellationToken ct) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
+
+    private static HttpResponseMessage ModelListResponse(params string[] modelIds) =>
+        JsonResponse(JsonSerializer.Serialize(new { models = modelIds.Select(id => new { name = "models/" + id }) }));
 
     private static HttpResponseMessage JsonResponse(string json) =>
         new(HttpStatusCode.OK)
