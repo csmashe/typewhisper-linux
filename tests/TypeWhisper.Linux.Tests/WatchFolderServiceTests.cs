@@ -2050,12 +2050,13 @@ public sealed class WatchFolderServiceTests : IDisposable
     public async Task ProcessQueue_WhenThePassIsDelayed_StartsTheQuietTimeWhenTheChangeIsSeen()
     {
         var (watchPath, options) = CreateDeletingFolder("delayed-pass");
-        var openPath = Path.Join(watchPath, "a-open.wav");
-        var changedPath = Path.Join(watchPath, "b-changed.wav");
-        File.WriteAllBytes(openPath, [1]);
-        File.WriteAllBytes(changedPath, [1]);
+        var firstPath = Path.Join(watchPath, "a.wav");
+        var secondPath = Path.Join(watchPath, "b.wav");
+        File.WriteAllBytes(firstPath, [1]);
+        File.WriteAllBytes(secondPath, [1]);
         var quietTime = TimeSpan.FromSeconds(1);
         var seenAt = 0L;
+        var openName = "";
         var waits = new ConcurrentDictionary<string, TimeSpan>();
         await using var service = new WatchFolderService(Path.Join(_tempDir, "delayed-pass-data"))
         {
@@ -2067,7 +2068,9 @@ public sealed class WatchFolderServiceTests : IDisposable
 
         await heard.WaitForProcessedAsync(2);
 
-        Assert.Equal([("a-open.wav", 1L), ("b-changed.wav", 2L)], heard.Files);
+        Assert.Equal(1L, heard.Files.Single(file => file.Name == openName).Length);
+        Assert.Equal(2L, heard.Files.Single(file => file.Name != openName).Length);
+        Assert.Equal(2, waits.Count);
         Assert.All(waits, wait => Assert.True(wait.Value >= quietTime, $"{wait}"));
         return;
 
@@ -2077,7 +2080,9 @@ public sealed class WatchFolderServiceTests : IDisposable
             {
                 // Longer than the quiet time, so a reset to the start of the pass is already over.
                 Thread.Sleep(quietTime * 2);
-                File.WriteAllBytes(changedPath, [1, 2]);
+                // The worker can start during the scan and requeue the first file behind the second.
+                openName = Path.GetFileName(path);
+                File.WriteAllBytes(path == firstPath ? secondPath : firstPath, [1, 2]);
                 seenAt = Stopwatch.GetTimestamp();
                 return new WatchFolderWriterCheck(WatchFolderWriterState.Writing, null);
             }
