@@ -2893,7 +2893,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     "millisecond"
                 );
             }
-            var commandResult = ParseVoiceCommands(context, pipelineResult.Text);
+            var commandResult = ReadVoiceCommands(pipelineResult);
             finalText = ApplyProfileStyleFormatting(context, commandResult.Text);
             var pressEnter = ProfileAutoEnterPolicy.ShouldPressEnter(
                 context.Profile?.AutoEnterMode ?? ProfileAutoEnterMode.SpokenCommand,
@@ -3042,6 +3042,13 @@ public sealed partial class DictationOrchestrator : IDisposable
                 else if (actionPluginUnavailable || promptActionUnavailable)
                 {
                     insertion = InsertionResult.ActionUnavailable;
+                }
+                else if (actionPlugin is not null
+                    && pipelineResult.VoiceCommands is { } spokenCommands
+                    && string.IsNullOrWhiteSpace(spokenCommands.Text))
+                {
+                    // Only a command was said, so the action has nothing to work on.
+                    insertion = InsertionResult.NoText;
                 }
                 else if (actionPlugin is not null)
                 {
@@ -4550,8 +4557,12 @@ public sealed partial class DictationOrchestrator : IDisposable
         return $"{label}\n{text}";
     }
 
-    private static VoiceCommandParseResult ParseVoiceCommands(RecordingContext context, string text) =>
-        VoiceCommandParser.Parse(text, context.Profile?.AutoEnterMode != ProfileAutoEnterMode.Never);
+    private static VoiceCommandParseResult ReadVoiceCommands(PostProcessingResult processed) =>
+        new(
+            VoiceCommandParser.TrimEdges(processed.Text),
+            processed.VoiceCommands?.AutoEnter == true,
+            processed.VoiceCommands?.CancelInsertion == true
+        );
 
     private string ApplyProfileStyleFormatting(RecordingContext context, string text)
     {
@@ -6561,7 +6572,10 @@ public sealed partial class DictationOrchestrator : IDisposable
                         _recordingAppTitle, _recordingAppUrl, null, profile, "", null, false,
                         null, null, selection, effectiveHints, CancellationToken.None);
                     var options = BuildPreCleanupOptions(context, language, selection.LanguageTag,
-                        effectiveHints, false, engine.SupportsTranslation, engine.ProviderId, engine.SelectedModelId);
+                        effectiveHints, false, engine.SupportsTranslation, engine.ProviderId, engine.SelectedModelId) with
+                    {
+                        VoiceCommandParser = CreateVoiceCommandParser(context, alreadyCorrected: true, skipVocabularyBooster: false),
+                    };
                     LiveCleanupDraft? newDraft = null;
                     newDraft = new LiveCleanupDraft(_cleanup, level, language, provider,
                         async (input, token) =>

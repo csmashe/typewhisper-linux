@@ -1,3 +1,4 @@
+using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 
 namespace TypeWhisper.Core.Tests.Services;
@@ -161,5 +162,33 @@ public sealed class VoiceCommandParserTests
     public void Parse_NoCommand_KeepsPunctuation(string input, string expectedText)
     {
         Assert.Equal(expectedText, VoiceCommandParser.Parse(input).Text);
+    }
+
+    [Theory]
+    [InlineData("hello presenter", "hello", true, false)]
+    [InlineData("hello new line presenter.", "hello\n", true, false)]
+    [InlineData("hello press center", "hello", true, false)]
+    [InlineData("hello press enter, uh", "hello", true, false)]
+    [InlineData("hello press enter new paragraph", "hello\n\n", true, false)]
+    [InlineData("press enter cancel", "", false, true)]
+    [InlineData("uh cancel", "", false, true)]
+    [InlineData("uh press enter", "", true, false)]
+    // A longer correction or a snippet trigger claims the words.
+    [InlineData("please do not cancel", "please do not cancel", false, false)]
+    [InlineData("order cancel", "order cancel", false, false)]
+    [InlineData("order cancel press enter", "order cancel", true, false)]
+    [InlineData("presenter mode", "presenter mode", false, false)]
+    public void ParseSpoken_ReadsTheEndingAsLaterStepsWill(string input, string expectedText, bool enter, bool cancel)
+    {
+        var result = VoiceCommandParser.ParseSpoken(
+            input,
+            recognizePressEnter: true,
+            words => words.Replace("presenter", "press enter").Replace("press center", "press enter")
+                .Replace("do not cancel", "keep"),
+            words => words.Replace("uh", "").Trim(),
+            (words, start) => words.EndsWith("order cancel") && start < words.Length
+        );
+
+        Assert.Equal(new VoiceCommandParseResult(expectedText, enter, cancel), result);
     }
 }
