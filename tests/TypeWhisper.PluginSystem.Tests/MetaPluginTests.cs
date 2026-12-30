@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Net.WebSockets;
 using TypeWhisper.Plugin.Meta;
+using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.PluginSDK.WebSockets;
 using System.Net;
@@ -788,11 +789,44 @@ public sealed class MetaPluginTests
         transport.EnqueueClose();
         await finalize.WaitAsync(TimeSpan.FromSeconds(10));
 
-        // Match StreamingTranscriptionCoordinator's append-only final accumulation.
-        var finals = events.Where(evt => evt.IsFinal && !string.IsNullOrWhiteSpace(evt.Text)).ToList();
-        Assert.Equal("Speaker A: Hello\nSpeaker B: Hi", string.Join("\n", finals.Select(evt => evt.Text.Trim())));
-        Assert.Equal(2, finals.Count);
+        Assert.Equal(["Speaker A: Hello", "Speaker B: Hi"], events.Where(evt => evt.IsFinal).Select(evt => evt.Text));
         Assert.Contains(events, evt => evt is { IsFinal: false, Text: "Speaker A: Hello\nSpeaker B: H" });
+    }
+
+    [Theory]
+    [InlineData(true, "Speaker A: Hello\nSpeaker B: Hi\nSpeaker A: Bye")]
+    [InlineData(false, "Hello Hi Bye")]
+    public async Task Realtime_HostPutsTurnsOnTheirOwnLineOnlyWithSpeakerLabels(bool speakerLabels, string expected)
+    {
+        var transport = new ScriptedWebSocketTransport();
+        transport.EnqueueText("""{"sessionId":"session"}""");
+        using var sut = new MetaPlugin(new HttpClient(), async (options, _) =>
+            await MetaRealtimeStreamingSession.CreateConnectedSessionForTests(transport, options));
+        await sut.ActivateAsync(new FakePluginHostServices());
+        await sut.SetApiKeyAsync("key");
+        sut.SetSpeakerDiarizationEnabled(speakerLabels);
+        await using var coordinator = new StreamingTranscriptionCoordinator(
+            sut, LanguageSelection.Explicit("en"), [], 1, (_, _) => { }, _ => { });
+        await coordinator.StartAsync(CancellationToken.None);
+        await transport.NextSentAsync();
+        (string Speaker, string Text)[] turns = [("A", "Hello"), ("B", "Hi"), ("A", "Bye")];
+        for (var id = 1; id <= turns.Length; id++)
+        {
+            var (speaker, text) = turns[id - 1];
+            transport.EnqueueText(JsonSerializer.Serialize(new { type = "speechStart", turnId = id }));
+            if (speakerLabels)
+                transport.EnqueueText(JsonSerializer.Serialize(new { type = "speaker", label = speaker }));
+            transport.EnqueueText(JsonSerializer.Serialize(new { type = "speechComplete", turnId = id, transcript = text }));
+        }
+
+        var finalize = coordinator.FinalizeAsync(CancellationToken.None);
+        await transport.NextSentAsync();
+        if (!speakerLabels)
+            transport.EnqueueText("""{"type":"transcript","transcript":"Hello Hi Bye","final":true}""");
+        transport.EnqueueClose();
+
+        Assert.Equal(expected, await finalize.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.False(coordinator.Faulted);
     }
 
     [Fact]
@@ -1099,7 +1133,7 @@ public sealed class MetaPluginTests
         Assert.Null(later.Transcript);
         Assert.False(collector.AllTurnsComplete);
         var complete = collector.Apply("""{"type":"speechComplete","turnId":1,"transcript":"First"}""");
-        Assert.Equal("Speaker A: First\nSpeaker B: Second", AccumulateFinals(later, complete));
+        Assert.Equal(["Speaker A: First\nSpeaker B: Second"], FinalSegments(later, complete));
         Assert.True(collector.AllTurnsComplete);
     }
 
@@ -1119,7 +1153,7 @@ public sealed class MetaPluginTests
         var late = collector.Apply(completeLaterTurnFirst ? first : second);
         var terminal = collector.Apply(
             """{"type":"transcript","transcript":"First Second","final":true}""");
-        Assert.Equal("First\nSecond", AccumulateFinals(early, late, terminal));
+        Assert.Equal(completeLaterTurnFirst ? ["First\nSecond"] : ["First", "Second"], FinalSegments(early, late, terminal));
     }
 
     [Theory]
@@ -1133,7 +1167,7 @@ public sealed class MetaPluginTests
         var first = collector.Apply(JsonSerializer.Serialize(new { type = "speechComplete", turnId = firstTurnId, transcript = "First" }));
         collector.Apply(JsonSerializer.Serialize(new { type = "speechStart", turnId = firstTurnId + 2 }));
         var third = collector.Apply(JsonSerializer.Serialize(new { type = "speechComplete", turnId = firstTurnId + 2, transcript = "Third" }));
-        Assert.Equal("First\nThird", AccumulateFinals(first, third));
+        Assert.Equal(["First", "Third"], FinalSegments(first, third));
         Assert.True(collector.AllTurnsComplete);
     }
 
@@ -1147,10 +1181,9 @@ public sealed class MetaPluginTests
             """{"type":"speechComplete","turnId":1,"transcript":"First"}"""));
     }
 
-    private static string AccumulateFinals(params MetaRealtimeUpdate[] updates) =>
-        string.Join("\n", updates.Select(update => update.Transcript)
-            .Where(transcript => transcript is { IsFinal: true } && !string.IsNullOrWhiteSpace(transcript.Text))
-            .Select(transcript => transcript!.Text.Trim()));
+    private static string[] FinalSegments(params MetaRealtimeUpdate[] updates) =>
+        [.. updates.Select(update => update.Transcript).OfType<StreamingTranscriptEvent>()
+            .Where(transcript => transcript.IsFinal).Select(transcript => transcript.Text)];
 
     [Theory]
     [InlineData("de", "A", "Sprecher A: Hallo")]
