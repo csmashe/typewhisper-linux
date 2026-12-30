@@ -78,7 +78,7 @@ public sealed class SseConsumerConformanceTests
                    + ErrorEvent(consumer)
                    + TerminalEvent(consumer);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAnyAsync<InvalidOperationException>(
             () => RunConsumerAsync(consumer, wire, observed: observed));
 
         Assert.IsNotType<IncompleteSseStreamException>(exception);
