@@ -37,7 +37,11 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private readonly UiOperationGuard _uiOperations;
     private readonly DispatcherTimer _windowTimer;
     private bool _isWindowUpdateInProgress;
-    private bool _isRelabelingSelectedProfile;
+    private bool _isKeepingDraft;
+    private bool _isRebuildingList;
+    private bool _isAskingToDiscard;
+    // The selected profile as the editor first showed it, which can differ from the stored one.
+    private Profile? _loadedProfile;
     private int _liveContextActivationCount;
     private CancellationTokenSource? _liveContextCts;
     private int _liveContextGeneration;
@@ -164,6 +168,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private string _processNameInput = "";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ListSelection))]
     private Profile? _selectedProfile;
 
     [ObservableProperty]
@@ -339,6 +344,35 @@ public partial class ProfilesSectionViewModel : ObservableObject
     }
 
     public bool HasSelectedProfile => SelectedProfile is not null;
+
+    /// <summary>The list's selection. A choice made there asks before it discards unsaved edits.</summary>
+    public Profile? ListSelection
+    {
+        get => SelectedProfile;
+        set
+        {
+            // Rebuilding the list clears its selection; that is not a user choice.
+            if (_isRebuildingList || value == SelectedProfile)
+                return;
+
+            AskBeforeDiscardingEdits(() =>
+            {
+                if (value is null)
+                    SelectedProfile = null;
+                else
+                    SelectById(value.Id);
+            });
+        }
+    }
+
+    internal bool HasUnsavedEdits =>
+        _loadedProfile is { } loaded
+        && (
+            !string.IsNullOrWhiteSpace(ProcessNameInput)
+            || !string.IsNullOrWhiteSpace(UrlPatternInput)
+            || !HasSameSettings(ApplyEdits(loaded), loaded)
+        );
+
     public int ProfileCount => Profiles.Count;
     public int EnabledProfileCount => Profiles.Count(static profile => profile.IsEnabled);
     public string Summary =>
@@ -693,7 +727,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
     partial void OnSelectedProfileChanged(Profile? value)
     {
-        if (_isRelabelingSelectedProfile)
+        if (_isKeepingDraft)
             return;
 
         NameRequired = false;
@@ -702,6 +736,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
         UrlPatternChips.Clear();
         ProcessNameInput = "";
         UrlPatternInput = "";
+        _loadedProfile = null;
 
         if (value is null)
         {
@@ -776,7 +811,106 @@ public partial class ProfilesSectionViewModel : ObservableObject
                 UrlPatternChips.Add(pattern);
         }
 
+        _loadedProfile = ApplyEdits(value);
         NotifyStateChanged();
+    }
+
+    private Profile ApplyEdits(Profile profile)
+    {
+        var targetApp = HasTargetApp ? EditTargetApp.Trim() : null;
+        return profile with
+        {
+            Name = EditName.Trim(),
+            ProcessNames = [.. ProcessNameChips],
+            UrlPatterns = [.. UrlPatternChips],
+            InputLanguage = string.IsNullOrWhiteSpace(EditLanguage) ? null : EditLanguage,
+            SelectedTask = string.IsNullOrWhiteSpace(EditTask) ? null : EditTask,
+            TranslationTarget = EditTranslationTarget,
+            WhisperModeOverride = EditWhisperModeOverride,
+            TranscriptionModelOverride = string.IsNullOrWhiteSpace(EditModelId)
+                ? null
+                : EditModelId,
+            PromptActionId = string.IsNullOrWhiteSpace(EditPromptActionId) ? null : EditPromptActionId.Trim(),
+            MemorySourceId = string.IsNullOrWhiteSpace(EditMemorySourceId) ? null : EditMemorySourceId,
+            HotkeyData = string.IsNullOrWhiteSpace(EditHotkeyData) ? null : EditHotkeyData,
+            HotkeyBehavior = EditHotkeyBehavior,
+            ContextMatchMode = EditContextMatchMode,
+            StylePreset = EditStylePreset,
+            CleanupLevelOverride = EditCleanupLevelOverride,
+            DeveloperFormattingOverride = EditDeveloperFormattingOverride,
+            AutoEnterMode = EditAutoEnterMode,
+            TargetAppProcessName = targetApp,
+            TargetAppSubmitWithoutFieldCheck = targetApp is not null && EditTargetAppSubmitWithoutFieldCheck,
+            ScreenContextOverride = EditScreenContextOverride,
+            ClipboardContextOverride = EditClipboardContextOverride,
+            Priority = EditPriority,
+            IsEnabled = EditIsEnabled,
+        };
+    }
+
+    private bool HasSameSettings(Profile edited, Profile loaded) =>
+        // Rules have no order, so one removed and added again is no change.
+        edited.ProcessNames.ToHashSet().SetEquals(loaded.ProcessNames)
+        && edited.UrlPatterns.ToHashSet().SetEquals(loaded.UrlPatterns)
+        && ResolveModelId(edited.TranscriptionModelOverride) == ResolveModelId(loaded.TranscriptionModelOverride)
+        && edited with
+        {
+            ProcessNames = loaded.ProcessNames,
+            UrlPatterns = loaded.UrlPatterns,
+            TranscriptionModelOverride = loaded.TranscriptionModelOverride,
+        } == loaded;
+
+    private string? ResolveModelId(string? modelId) =>
+        ModelManagerService.ResolveCurrentModelId(_pluginManager.TranscriptionEngines, modelId);
+
+    /// <summary>Runs <paramref name="proceed" />, first asking when it would discard unsaved edits.</summary>
+    private void AskBeforeDiscardingEdits(Action proceed)
+    {
+        if (!HasUnsavedEdits)
+        {
+            proceed();
+            return;
+        }
+
+        // The list has already moved. It can only be put back after it finishes its own change,
+        // and before the dialog opens so that the focus returns to the right row.
+        Dispatcher.UIThread.Post(() =>
+        {
+            OnPropertyChanged(nameof(ListSelection));
+            _ = ConfirmDiscardAsync(proceed);
+        });
+    }
+
+    private async Task ConfirmDiscardAsync(Action proceed)
+    {
+        // A second quick click can arrive before the first one's dialog blocks the window.
+        if (_isAskingToDiscard || SelectedProfile is not { } edited)
+            return;
+
+        _isAskingToDiscard = true;
+        try
+        {
+            await _uiOperations.RunAsync(
+                "confirm discarding profile edits",
+                Loc.Instance["Profiles.DiscardConfirm"],
+                UiFailureKind.Window,
+                async () =>
+                {
+                    var confirmed = await new MessageDialogWindow().ShowConfirmationAsync(
+                        Loc.Instance["Profiles.DiscardTitle"],
+                        Loc.Instance.GetString("Profiles.DiscardMessage", edited.Name),
+                        Loc.Instance["Profiles.DiscardConfirm"],
+                        Loc.Instance["Profiles.DiscardKeepEditing"]
+                    );
+                    if (confirmed)
+                        proceed();
+                }
+            );
+        }
+        finally
+        {
+            _isAskingToDiscard = false;
+        }
     }
 
     partial void OnEditNameChanged(string value)
@@ -893,7 +1027,9 @@ public partial class ProfilesSectionViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void AddProfile()
+    private void AddProfile() => AskBeforeDiscardingEdits(AddNewProfile);
+
+    private void AddNewProfile()
     {
         _uiOperations.Run(
             "add profile",
@@ -930,7 +1066,6 @@ public partial class ProfilesSectionViewModel : ObservableObject
         if (NameRequired)
             return;
 
-        var targetApp = HasTargetApp ? EditTargetApp.Trim() : null;
         var promptActionId = string.IsNullOrWhiteSpace(EditPromptActionId)
             ? null
             : EditPromptActionId.Trim();
@@ -971,34 +1106,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
         // Text not confirmed with Enter; a refused save above leaves it in the field.
         AddProcessNameChip();
 
-        var updated = SelectedProfile with
-        {
-            Name = EditName.Trim(),
-            ProcessNames = [.. ProcessNameChips],
-            UrlPatterns = [.. UrlPatternChips],
-            InputLanguage = string.IsNullOrWhiteSpace(EditLanguage) ? null : EditLanguage,
-            SelectedTask = string.IsNullOrWhiteSpace(EditTask) ? null : EditTask,
-            TranslationTarget = EditTranslationTarget,
-            WhisperModeOverride = EditWhisperModeOverride,
-            TranscriptionModelOverride = string.IsNullOrWhiteSpace(EditModelId)
-                ? null
-                : EditModelId,
-            PromptActionId = promptActionId,
-            MemorySourceId = string.IsNullOrWhiteSpace(EditMemorySourceId) ? null : EditMemorySourceId,
-            HotkeyData = hotkeyData,
-            HotkeyBehavior = EditHotkeyBehavior,
-            ContextMatchMode = EditContextMatchMode,
-            StylePreset = EditStylePreset,
-            CleanupLevelOverride = EditCleanupLevelOverride,
-            DeveloperFormattingOverride = EditDeveloperFormattingOverride,
-            AutoEnterMode = EditAutoEnterMode,
-            TargetAppProcessName = targetApp,
-            TargetAppSubmitWithoutFieldCheck = targetApp is not null && EditTargetAppSubmitWithoutFieldCheck,
-            ScreenContextOverride = EditScreenContextOverride,
-            ClipboardContextOverride = EditClipboardContextOverride,
-            Priority = EditPriority,
-            IsEnabled = EditIsEnabled,
-        };
+        var updated = ApplyEdits(SelectedProfile);
 
         var selectedId = SelectedProfile.Id;
         _uiOperations.Run(
@@ -1016,7 +1124,9 @@ public partial class ProfilesSectionViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void DuplicateProfile()
+    private void DuplicateProfile() => AskBeforeDiscardingEdits(DuplicateSelectedProfile);
+
+    private void DuplicateSelectedProfile()
     {
         if (SelectedProfile is null)
         {
@@ -1091,6 +1201,18 @@ public partial class ProfilesSectionViewModel : ObservableObject
             );
             if (!hotkeyValidation.IsValid)
             {
+                // The click already moved the switch; new rows show the stored state again.
+                RebuildList();
+                if (profile.Id != SelectedProfile?.Id && HasUnsavedEdits)
+                {
+                    // The reason shows in the profile's own editor, which would replace the draft.
+                    _ = new MessageDialogWindow().ShowMessageAsync(
+                        profile.Name,
+                        GetHotkeyValidationMessage(hotkeyValidation.Status)
+                    );
+                    return;
+                }
+
                 SelectById(profile.Id);
                 HotkeyValidationError = hotkeyValidation.Status;
                 return;
@@ -1106,7 +1228,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
                 _profiles.ToggleProfileEnabled(profile.Id);
                 RefreshProfiles();
             },
-            ResyncProfilesAfterFailure
+            RefreshProfiles
         );
     }
 
@@ -1243,40 +1365,67 @@ public partial class ProfilesSectionViewModel : ObservableObject
     private void RefreshProfiles()
     {
         var selected = SelectedProfile;
-        var selectedId = selected?.Id;
-        var current = _profiles.Profiles;
-        var replacement = current.FirstOrDefault(profile => profile.Id == selectedId);
-        var preserveDraft = selected is not null && replacement is not null
-            && selected with { Name = replacement.Name } == replacement;
-
-        _isRelabelingSelectedProfile = preserveDraft;
-        try
+        RebuildList();
+        if (selected is null)
         {
-            Profiles.Clear();
-            foreach (var profile in current)
-                Profiles.Add(profile);
-
-            if (selectedId is not null)
-            {
-                SelectById(selectedId);
-                return;
-            }
-
-            if (Profiles.Count > 0 && SelectedProfile is null)
+            if (Profiles.Count > 0)
                 SelectedProfile = Profiles[0];
             else
                 NotifyStateChanged();
+            return;
         }
-        finally
-        {
-            _isRelabelingSelectedProfile = false;
-            if (preserveDraft)
+
+        var replacement = Profiles.FirstOrDefault(profile => profile.Id == selected.Id);
+        // A new name, on/off state or model arrives from outside the editor and keeps the draft.
+        if (
+            replacement is not null
+            && selected with
             {
-                if (EditName == selected!.Name)
-                    EditName = replacement!.Name;
-                NotifyStateChanged();
-            }
+                Name = replacement.Name,
+                IsEnabled = replacement.IsEnabled,
+                TranscriptionModelOverride = replacement.TranscriptionModelOverride,
+                UpdatedAt = replacement.UpdatedAt,
+            } == replacement
+        )
+        {
+            KeepDraft(selected, replacement);
         }
+        else
+        {
+            SelectedProfile = replacement;
+        }
+
+        NotifyStateChanged();
+    }
+
+    private void KeepDraft(Profile selected, Profile replacement)
+    {
+        _isKeepingDraft = true;
+        SelectedProfile = replacement;
+        _isKeepingDraft = false;
+
+        if (EditName == selected.Name)
+            EditName = replacement.Name;
+        if (selected.IsEnabled != replacement.IsEnabled)
+            EditIsEnabled = replacement.IsEnabled;
+        if (ResolveModelId(EditModelId) == ResolveModelId(selected.TranscriptionModelOverride))
+            EditModelId = ResolveModelId(replacement.TranscriptionModelOverride);
+        _loadedProfile = _loadedProfile! with
+        {
+            Name = replacement.Name.Trim(),
+            IsEnabled = replacement.IsEnabled,
+            TranscriptionModelOverride = replacement.TranscriptionModelOverride,
+        };
+    }
+
+    private void RebuildList()
+    {
+        _isRebuildingList = true;
+        Profiles.Clear();
+        foreach (var profile in _profiles.Profiles)
+            Profiles.Add(profile);
+        _isRebuildingList = false;
+        OnPropertyChanged(nameof(ListSelection));
     }
 
     private void ResyncProfilesAfterFailure()
@@ -1286,11 +1435,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
         // Force the editor hooks to reload the service's committed snapshot even
         // when record value equality would otherwise suppress the assignment.
         SelectedProfile = null;
-        Profiles.Clear();
-        foreach (var profile in _profiles.Profiles)
-        {
-            Profiles.Add(profile);
-        }
+        RebuildList();
 
         SelectedProfile =
             selectedId is null
