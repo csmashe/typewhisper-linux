@@ -116,7 +116,7 @@ public sealed class DictationOrchestratorLiveCleanupTests
             TranscriptionNumberNormalizationEnabled = true,
             AppFormatter = AppFormatterService.Format,
         };
-        const string raw = "send twenty three files question mark new line tomorrow";
+        const string raw = "send twenty three files question mark new line tomorrow new paragraph";
         using var draft = enabled ? new LiveCleanupDraft(cleanup, CleanupLevel.Medium, "en",
             prompts.GetCleanupProviderSelection()!, async (text, token) =>
                 (await pipeline.ProcessAsync(text, options, token)).Text, (_, _) => { }, TimeSpan.Zero) : null;

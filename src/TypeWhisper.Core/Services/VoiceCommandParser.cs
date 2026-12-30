@@ -26,8 +26,12 @@ public static partial class VoiceCommandParser
             return new VoiceCommandParseResult(text);
         }
 
-        var current = text.Trim();
         var trailingOutput = new StringBuilder();
+        // Earlier steps may already have turned "new line" into a break.
+        var current = EdgeLineBreaks.Leading(text) + text.TrimStart();
+        current = EdgeLineBreaks.Trailing(current).Length > 0
+            ? TakeTrailingBreaks(current, trailingOutput)
+            : current.TrimEnd();
         var autoEnter = false;
         var sawCancel = false;
 
@@ -39,28 +43,28 @@ public static partial class VoiceCommandParser
             if (TryRemoveSuffix(current, s_cancelSuffix, out var withoutCancel))
             {
                 sawCancel = true;
-                current = TrimTrailingNoise(withoutCancel);
+                current = TrimBeforeCommand(withoutCancel, trailingOutput);
                 continue;
             }
 
             if (recognizePressEnter && TryRemoveSuffix(current, s_pressEnterSuffix, out var withoutEnter))
             {
                 autoEnter = true;
-                current = TrimTrailingNoise(withoutEnter);
+                current = TrimBeforeCommand(withoutEnter, trailingOutput);
                 continue;
             }
 
             if (TryRemoveSuffix(current, s_newParagraphSuffix, out var withoutParagraph))
             {
-                current = TrimTrailingNoise(withoutParagraph);
                 trailingOutput.Insert(0, "\n\n");
+                current = TrimBeforeCommand(withoutParagraph, trailingOutput);
                 continue;
             }
 
             if (TryRemoveSuffix(current, s_newLineSuffix, out var withoutLine))
             {
-                current = TrimTrailingNoise(withoutLine);
                 trailingOutput.Insert(0, "\n");
+                current = TrimBeforeCommand(withoutLine, trailingOutput);
                 continue;
             }
 
@@ -79,7 +83,7 @@ public static partial class VoiceCommandParser
     {
         var escaped = Regex.Escape(phrase).Replace(@"\ ", @"\s+");
         return new Regex(
-            $@"(?:^|\s){escaped}[\s,.;:!?]*$",
+            $@"(?<=^|\s){escaped}[\s,.;:!?]*$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled
         );
     }
@@ -96,11 +100,27 @@ public static partial class VoiceCommandParser
         return true;
     }
 
-    private static string TrimTrailingNoise(string text)
+    private static string TrimBeforeCommand(string text, StringBuilder trailingOutput)
     {
-        return TrailingNoiseRegex().Replace(text, "");
+        // Breaks after orphaned punctuation would hide it from the regex.
+        var trimmed = TakeTrailingBreaks(text, trailingOutput);
+        return TakeTrailingBreaks(OrphanedPunctuationRegex().Replace(trimmed, ""), trailingOutput);
     }
 
-    [GeneratedRegex(@"[\s,.;:!?]+$")]
-    private static partial Regex TrailingNoiseRegex();
+    /// <summary>Moves line breaks at the end of the text to the output and drops the spaces and clause marks around them.</summary>
+    private static string TakeTrailingBreaks(string text, StringBuilder trailingOutput)
+    {
+        var end = text.Length;
+        while (end > 0 && (char.IsWhiteSpace(text[end - 1]) || text[end - 1] is ',' or ';' or ':'))
+        {
+            end--;
+        }
+
+        trailingOutput.Insert(0, string.Concat(text[end..].Where(character => character is '\n' or '\r')));
+        return text[..end];
+    }
+
+    // Punctuation alone on the last line belongs to a removed command, not to a sentence.
+    [GeneratedRegex(@"(?<=^|\n)[ \t]*[,.;:!?][ \t,.;:!?]*$")]
+    private static partial Regex OrphanedPunctuationRegex();
 }

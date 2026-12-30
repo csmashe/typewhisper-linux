@@ -249,7 +249,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                     (
                         processor.Priority,
                         $"{PostProcessingStepNames.PluginPrefix}{processor.Priority})",
-                        processor.ProcessAsync
+                        async (text, ct) => EdgeLineBreaks.DropAdded(text, await processor.ProcessAsync(text, ct))
                     )
                 );
             }
@@ -273,7 +273,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                             await options.StatusCallback("AI");
                         }
 
-                        return await options.LlmHandler(text, ct);
+                        return EdgeLineBreaks.DropAdded(text, await options.LlmHandler(text, ct));
                     }
                 )
             );
@@ -357,7 +357,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
 
                         var result = await options.TranslationHandler(text, sourceLang, targetLang, ct);
                         translated = true;
-                        return result;
+                        return EdgeLineBreaks.DropAdded(text, result);
                     }
                 )
             );
@@ -412,10 +412,10 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
     // often pads them with stray punctuation. These patterns absorb the command plus
     // surrounding spaces/punctuation while preserving preceding sentence punctuation
     // ("Club?\nShould"). "new paragraph" must come before "new line" so the longer phrase wins.
-    [GeneratedRegex(@"[ \t]*\bnew\s+paragraph\b[ \t]*[.,]?[ \t]*", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"[ \t]*\bnew\s+paragraph\b[ \t]*[.,;:!?]?[ \t]*", RegexOptions.IgnoreCase)]
     private static partial Regex NewParagraphRegex();
 
-    [GeneratedRegex(@"[ \t]*\b(?:new\s+line|newline)\b[ \t]*[.,]?[ \t]*", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"[ \t]*\b(?:new\s+line|newline)\b[ \t]*[.,;:!?]?[ \t]*", RegexOptions.IgnoreCase)]
     private static partial Regex NewLineRegex();
 
     // Only high-confidence spoken-punctuation phrases: "question mark" and

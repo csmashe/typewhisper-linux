@@ -106,4 +106,60 @@ public sealed class VoiceCommandParserTests
         Assert.False(result.AutoEnter);
         Assert.False(result.CancelInsertion);
     }
+
+    [Theory]
+    [InlineData("How are you? Press enter.", "How are you?")]
+    [InlineData("Stop! press enter", "Stop!")]
+    [InlineData("I am done. Press enter.", "I am done.")]
+    [InlineData("Is it, press enter", "Is it")]
+    [InlineData("Items: \t; press enter", "Items")]
+    [InlineData("How are you?, press enter", "How are you?")]
+    [InlineData("How are you? Cancel.", "How are you?")]
+    [InlineData("How are you? New line.", "How are you?\n")]
+    [InlineData("How are you? New paragraph press enter", "How are you?\n\n")]
+    public void Parse_CommandAfterSentence_KeepsTheSentenceEnding(string input, string expectedText)
+    {
+        Assert.Equal(expectedText, VoiceCommandParser.Parse(input).Text);
+    }
+
+    [Theory]
+    [InlineData("Hello there\n", "Hello there\n", false)]
+    [InlineData("Hello there\n\n", "Hello there\n\n", false)]
+    [InlineData("Hello there,\n", "Hello there\n", false)]
+    [InlineData("How are you?\n", "How are you?\n", false)]
+    [InlineData("Hello \npress enter", "Hello\n", true)]
+    [InlineData("Hello\n\npress enter", "Hello\n\n", true)]
+    [InlineData("Hello\ncancel", "Hello\n", false)]
+    [InlineData("Hello press enter\n", "Hello\n", true)]
+    [InlineData("Hello\n! press enter", "Hello\n", true)]
+    [InlineData("Hello\n!\n\npress enter", "Hello\n\n\n", true)]
+    [InlineData("Hello\r\n!\r\npress enter", "Hello\r\n\r\n", true)]
+    [InlineData("How are you?\n\npress enter", "How are you?\n\n", true)]
+    [InlineData("  \nhello  ", "\nhello", false)]
+    [InlineData("\npress enter", "\n", true)]
+    public void Parse_ConvertedLineBreaks_Survive(string input, string expectedText, bool autoEnter)
+    {
+        var result = VoiceCommandParser.Parse(input);
+
+        Assert.Equal(expectedText, result.Text);
+        Assert.Equal(autoEnter, result.AutoEnter);
+        Assert.False(result.CancelInsertion);
+    }
+
+    [Theory]
+    [InlineData("\ncancel press enter cancel")]
+    [InlineData("\n? cancel")]
+    [InlineData("? cancel")]
+    public void Parse_CancelAfterOnlyBreaksOrPunctuation_CancelsInsertion(string input)
+    {
+        Assert.True(VoiceCommandParser.Parse(input).CancelInsertion);
+    }
+
+    [Theory]
+    [InlineData("  Hello there,  ", "Hello there,")]
+    [InlineData("Hello\n!", "Hello\n!")]
+    public void Parse_NoCommand_KeepsPunctuation(string input, string expectedText)
+    {
+        Assert.Equal(expectedText, VoiceCommandParser.Parse(input).Text);
+    }
 }
