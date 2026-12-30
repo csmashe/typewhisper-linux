@@ -231,9 +231,16 @@ public sealed class TrayIconService : IDisposable
             .GetAwaiter()
             .GetResult();
 
-        if (result.Started)
-            return result.Succeeded && result.StandardOutput.Contains("true", StringComparison.Ordinal);
+        if (!result.Started)
+            return RunManagedProbe(onFailure: false);
 
+        // On Plasma the property alone proves nothing; the managed probe also looks for the host.
+        return result.Succeeded && result.StandardOutput.Contains("true", StringComparison.Ordinal)
+                                && (!TrayHostMonitor.IsKdeSession || RunManagedProbe(onFailure: true));
+    }
+
+    private bool RunManagedProbe(bool onFailure)
+    {
         // Never trust a cached positive result at close. Share one deadline
         // across connecting and reading the property, including at UI startup.
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
@@ -243,7 +250,7 @@ public sealed class TrayIconService : IDisposable
         }
         catch (Exception)
         {
-            return false;
+            return onFailure;
         }
     }
 
