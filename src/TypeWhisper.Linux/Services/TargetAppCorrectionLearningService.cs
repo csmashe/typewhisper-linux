@@ -858,7 +858,9 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     private void TrackClearedText(ArmedState state, AtSpiTextEdit? edit)
     {
         var erasedBefore = state.ErasedInARow;
-        state.ErasedInARow = edit is { IsInsertion: false } deletion ? erasedBefore + deletion.Text.Length : 0;
+        // Code points, so one Backspace over an emoji counts as one.
+        var erased = edit is { IsInsertion: false } deletion ? deletion.Text.EnumerateRunes().Count() : 0;
+        state.ErasedInARow = edit is { IsInsertion: false } ? erasedBefore + erased : 0;
         if (edit is not { } change)
         {
             state.Cleared = null;
@@ -882,7 +884,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
         // After a longer run of deletions the user is erasing the text; a single Backspace can still
         // be the end of the fix.
-        if (change is { IsInsertion: false, Offset: 0, Text.Length: > 1 } && erasedBefore <= 1)
+        if (change.Offset == 0 && erased > 1 && erasedBefore <= 1)
         {
             state.Cleared = new ClearedText(change.Text, "", _timeProvider.GetTimestamp());
         }
@@ -1410,7 +1412,9 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
         if (finalText is not null
             && TakeSentText(state, finalText) is { } clearedText
-            && !string.Equals(clearedText, state.Baseline, StringComparison.Ordinal))
+            // The dictation sent unchanged only matters when it undoes a correction learned earlier.
+            && (state.LearnedByOriginal.Count > 0
+                || !string.Equals(clearedText, state.Baseline, StringComparison.Ordinal)))
         {
             return (clearedText, true);
         }
@@ -1642,7 +1646,7 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         // whole field. Guarded by _gate.
         public ClearedText? Cleared { get; set; }
 
-        // Characters deleted since the last insertion. Guarded by _gate.
+        // Code points deleted since the last insertion. Guarded by _gate.
         public int ErasedInARow { get; set; }
 
         // The field's latest non-empty text, from the snapshots taken after text changes, and the

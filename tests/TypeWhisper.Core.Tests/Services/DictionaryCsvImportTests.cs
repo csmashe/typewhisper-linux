@@ -19,6 +19,7 @@ public sealed class DictionaryCsvImportTests : IDisposable
     [InlineData("Term,first\nCorrection,\"old\"wrong,bad")]
     [InlineData("Term,first\nTerm,second\0binary")]
     [InlineData("Term,first\nTerm,second\u0001binary")]
+    [InlineData("EntryType,Original\nTerm,second\0binary")]
     public void InvalidFileNeverCommitsAPrefixOrNotifies(string csv)
     {
         var service = Open();
@@ -112,6 +113,21 @@ public sealed class DictionaryCsvImportTests : IDisposable
         var repeated = service.ImportCsv(service.ExportToCsv());
         Assert.Equal(0, repeated.Imported);
         Assert.Equal(3, repeated.SkippedByReason[DictionaryCsvSkip.Duplicate]);
+    }
+
+    [Fact]
+    public void ExportWithControlCharactersImportsAgain()
+    {
+        var source = Open();
+        source.UpsertCorrection("first\vsecond", "one\u0001two\v", false);
+        var csv = source.ExportToCsv();
+
+        var target = new DictionaryService(Path.Join(_directory.FullName, "target.json"));
+        var result = target.ImportCsv("\uFEFF" + csv);
+
+        Assert.Null(result.Error);
+        Assert.Equal(csv, target.ExportToCsv());
+        Assert.Equal("one\u0001two\v", Assert.Single(target.Entries).Replacement);
     }
 
     [Theory]

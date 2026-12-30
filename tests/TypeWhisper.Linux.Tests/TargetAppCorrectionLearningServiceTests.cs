@@ -66,6 +66,28 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
 
     [Theory]
     [InlineData("Jonson")]
+    [InlineData("jonson")]
+    public async Task Relearning_RestoringOneOfTwoWordsRemovesOnlyItsRule(string restored)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, TextToReturn = "Ask Jonson about sharepont today" };
+        using var service = CreateService(client, enabled: true);
+        await service.ArmAsync(client.TextToReturn);
+        client.TextToReturn = "Ask Johnson about SharePoint today";
+        client.RaiseText(s_field);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        Assert.Equal(2, _dictionary.Entries.Count);
+
+        client.TextToReturn = $"Ask {restored} about SharePoint today";
+        client.RaiseText(s_field);
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Equal("sharepont", Assert.Single(_dictionary.Entries).Original);
+    }
+
+    [Theory]
+    [InlineData("Jonson")]
     [InlineData("Johnston")]
     public async Task Relearning_RevertingAnIdleRevisionRestoresTheEarlierMapping(string correction)
     {
@@ -1981,15 +2003,69 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         Assert.Empty(_dictionary.GetCorrections());
     }
 
-    [Fact]
-    public async Task ChatField_FixEndingInBackspaceThenSent_LearnsTheSentText()
+    [Theory]
+    [InlineData("s")]
+    [InlineData("😀")]
+    public async Task ChatField_FixEndingInBackspaceThenSent_LearnsTheSentText(string erased)
     {
         var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
-        using var service = await ArmAndFixWordAsync(client, new ManualClock(), "Kubernetess");
+        using var service = await ArmAndFixWordAsync(client, new ManualClock(), "Kubernetes" + erased);
 
-        client.Delete(client.TextToReturn!.Length - 1, 1);
+        client.Delete(client.TextToReturn!.Length - erased.Length, erased.Length);
         client.Delete(0, client.TextToReturn!.Length);
         await RunSnapshotAsync(service);
+
+        Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ok")]
+    public async Task ChatField_LearnedFixUndoneAndSentBeforeFinalCommit_RemovesTheRule(string nextDraft)
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        var clock = new ManualClock();
+        using var service = await ArmAndFixWordAsync(client, clock);
+        service.RunIdleCommitForTest();
+        await AwaitCommit(service);
+        Assert.Single(_dictionary.GetCorrections());
+
+        client.Delete(14, "Kubernetes".Length);
+        client.Insert(14, "kubernets");
+        client.Delete(0, client.TextToReturn!.Length);
+        clock.Advance(10);
+        if (nextDraft.Length > 0)
+        {
+            client.Insert(0, nextDraft);
+        }
+
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
+
+        Assert.Empty(_dictionary.GetCorrections());
+    }
+
+    [Fact]
+    public async Task DictationClearedAndRetypedWithAnotherFirstLetter_LearnsTheRetypedText()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field, TextToReturn = "cubernetes" };
+        var clock = new ManualClock();
+        using var service = CreateService(
+            client,
+            new FakeSettingsService(
+                AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+            ),
+            idleCommitDelay: Timeout.InfiniteTimeSpan,
+            textSnapshotDelay: Timeout.InfiniteTimeSpan,
+            timeProvider: clock
+        );
+        await service.ArmAsync("cubernetes");
+
+        client.Delete(0, client.TextToReturn!.Length);
+        clock.Advance(50);
+        client.Insert(0, "Kubernetes");
+        client.RaiseFocus(s_otherAppField);
+        await AwaitCommit(service);
 
         Assert.Equal("Kubernetes", Assert.Single(_dictionary.GetCorrections()).Replacement);
     }

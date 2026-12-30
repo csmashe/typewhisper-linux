@@ -22,7 +22,7 @@ public sealed class CorrectionSuggestionService
         {
             Predicate<Token> matches = token => token.Trimmed.Equals(word, StringComparison.OrdinalIgnoreCase);
             var index = original.FindIndex(matches);
-            if (index >= 0 && edited[index].Trimmed == word
+            if (index >= 0
                 && original.FindLastIndex(matches) == index
                 && edited.FindIndex(matches) == index && edited.FindLastIndex(matches) == index)
                 yield return word;

@@ -11,6 +11,10 @@ public sealed partial class DictionaryService
     private const string CsvHeader =
         "EntryType,Original,Replacement,CaseSensitive,IsEnabled,IsStarred,Priority,Source,ExpandEscapes,IsRegex,CtcMinSimilarity,ExactText";
 
+    // Every export's header starts with these columns.
+    private const string OldestCsvHeader =
+        "EntryType,Original,Replacement,CaseSensitive,IsEnabled,IsStarred,Priority,Source";
+
     // Rows to read as written: "True" keeps outer spaces, "Empty" also means a replacement that deletes the phrase.
     private const int ExactTextColumn = 11;
     private const string ExactTextEmptyReplacement = "Empty";
@@ -65,7 +69,10 @@ public sealed partial class DictionaryService
     public DictionaryCsvImportResult ImportCsv(string csv)
     {
         var skipped = new Dictionary<DictionaryCsvSkip, int>();
-        if (string.IsNullOrWhiteSpace(csv) || csv.Any(ch => char.IsControl(ch) && ch is not ('\t' or '\r' or '\n')))
+        // Exported entries can hold control characters; without an export's header they mean binary data.
+        if (string.IsNullOrWhiteSpace(csv)
+            || !csv.TrimStart('\uFEFF').StartsWith(OldestCsvHeader, StringComparison.OrdinalIgnoreCase)
+            && csv.Any(ch => char.IsControl(ch) && ch is not ('\t' or '\r' or '\n')))
             return new DictionaryCsvImportResult(0, skipped, DictionaryCsvError.NotDictionary);
 
         // Validate quoting throughout the file before applying even the first correction.
