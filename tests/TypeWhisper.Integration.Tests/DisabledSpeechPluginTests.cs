@@ -176,6 +176,21 @@ public sealed class DisabledSpeechPluginTests
         });
 
     [Fact]
+    public Task AnotherDisabledPluginCannotRescueAStart() =>
+        BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture();
+            const string otherId = "integration.other-disabled";
+            var states = InstallDisabled(fixture, useAsDefault: true, otherId);
+            AddProfile(fixture, $"plugin:{otherId}:scripted-model");
+
+            Assert.Equal(0, await BoundedTest.WaitAsync(fixture.Orchestrator.StartAsync()));
+            Assert.Equal(0, fixture.AudioBoundary.OpenCount);
+            Assert.Contains(Name, states.Last(s => s is { ShowFeedback: true, FeedbackIsError: true }).FeedbackText);
+            Assert.Empty(fixture.History.Records);
+        });
+
+    [Fact]
     public Task HotkeyOnlyOverrideCanHelpOnlyWhenForced() =>
         BoundedTest.RunAsync(async () =>
         {
@@ -298,25 +313,30 @@ public sealed class DisabledSpeechPluginTests
         });
 
     private static ConcurrentQueue<DictationOverlayState> InstallDisabled(
-        OrchestratorCompositionFixture fixture, bool useAsDefault)
+        OrchestratorCompositionFixture fixture, bool useAsDefault, params string[] otherIds)
     {
-        var manifest = new PluginManifest
-        {
-            Id = PluginId, Name = Name, Version = "1.0", AssemblyName = "test.dll",
-            PluginClass = nameof(RecordingTranscriptionPlugin), NetworkAccess = PluginNetworkAccess.Local,
-            Categories = [PluginCategory.Transcription],
-        };
-        var loaded = new LoadedPlugin(manifest, new RecordingTranscriptionPlugin { PluginId = PluginId },
-            new PluginAssemblyLoadContext(typeof(RecordingTranscriptionPlugin).Assembly.Location),
-            IntegrationEnvironment.Root, PluginLoader.ResolveMetadata(manifest));
-        PluginManagerTestAccess.SetLoadedPlugins(fixture.PluginManager, [loaded], []);
+        string[] ids = [PluginId, .. otherIds];
+        PluginManagerTestAccess.SetLoadedPlugins(fixture.PluginManager, [.. ids.Select(DisabledPlugin)], []);
         fixture.Settings.Update(settings => settings with
         {
             SelectedModelId = useAsDefault ? Model : settings.SelectedModelId,
-            PluginEnabledState = new Dictionary<string, bool> { [PluginId] = false },
+            PluginEnabledState = ids.ToDictionary(id => id, _ => false),
         });
         var states = new ConcurrentQueue<DictationOverlayState>();
         fixture.Orchestrator.OverlayStateChanged += (_, state) => states.Enqueue(state);
         return states;
+    }
+
+    private static LoadedPlugin DisabledPlugin(string id)
+    {
+        var manifest = new PluginManifest
+        {
+            Id = id, Name = Name, Version = "1.0", AssemblyName = "test.dll",
+            PluginClass = nameof(RecordingTranscriptionPlugin), NetworkAccess = PluginNetworkAccess.Local,
+            Categories = [PluginCategory.Transcription],
+        };
+        return new LoadedPlugin(manifest, new RecordingTranscriptionPlugin { PluginId = id },
+            new PluginAssemblyLoadContext(typeof(RecordingTranscriptionPlugin).Assembly.Location),
+            IntegrationEnvironment.Root, PluginLoader.ResolveMetadata(manifest));
     }
 }

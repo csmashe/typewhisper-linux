@@ -140,6 +140,48 @@ public sealed class SherpaOnnxMissingSpeechTests
         Assert.Equal("w0 w1", result.Text);
     }
 
+    // The stretch also holds sound, so its words are only made up where the recording is silent.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // No known words to compare the level with.
+    public void OnlyWordsHeardInSilence_AreLeftOut(bool startKnown)
+    {
+        var recording = new Recording(8, word => word.Start < 1);
+        Array.Clear(recording.Audio, 3 * SampleRate, 5 * SampleRate);
+        var result = Parakeet(samples =>
+        {
+            var chunk = recording.DecodeStretch(samples, (_, _, _) => true);
+            if (samples.Length == recording.Audio.Length)
+                return startKnown ? chunk : new SherpaDecodeChunk("");
+            return recording.StartOf(samples) > 0
+                ? new SherpaDecodeChunk("")
+                : new SherpaDecodeChunk(
+                    chunk.Text + " real0 real1 made0 made1",
+                    [.. chunk.Tokens!, "▁real0", "▁real1", "▁made0", "▁made1"],
+                    [.. chunk.Timestamps!, 2f, 2.5f, 3.6f, 4.2f],
+                    [.. chunk.Durations!, 0.3f, 0.3f, 0.3f, 0.3f]
+                );
+        }).Decode(recording.Audio, parseCanaryPayload: false, CancellationToken.None);
+
+        Assert.Equal("w0 w1 real0 real1", result.Text);
+    }
+
+    // sherpa writes an unknown token without a space before it.
+    [Fact]
+    public void ARecoveredWordAfterAnUnknownToken_StaysAttached()
+    {
+        var recording = new Recording(18);
+        recording.Words[14] = recording.Words[14] with { Text = "John" };
+        recording.Words[15] = recording.Words[15] with { Text = "<unk>son" };
+        var result = Parakeet(samples =>
+        {
+            var chunk = recording.DecodeStretch(samples, (start, _, word) => word.Start is < 6 or > 12 || start > 0);
+            return chunk with { Text = chunk.Text.Replace(" <unk>", "<unk>") };
+        }).Decode(recording.Audio, parseCanaryPayload: false, CancellationToken.None);
+
+        Assert.Contains(" w13 John'son w16 ", result.Text);
+    }
+
     // The word before the gap has no duration and is said again inside it, and the retry hears only the second one.
     [Fact]
     public void ARepeatOfTheWordBeforeAGap_IsNotTakenForThatWord()

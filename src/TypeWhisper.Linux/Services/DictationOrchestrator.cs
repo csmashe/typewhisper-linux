@@ -897,7 +897,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             // A forced profile, on the other hand, already determines the effective model.
             var startupModel = startupForcedMatch?.Profile?.TranscriptionModelOverride ?? _settings.Current.SelectedModelId;
             if (_models.GetDisabledSpeechPlugin(startupModel) is { } disabled
-                && (startupForcedMatch is not null || !HasAutomaticModelOverride(disabled.Id)))
+                && (startupForcedMatch is not null || !HasAutomaticModelOverride()))
             {
                 var message = disabled.Message;
                 ReportStatus(message);
@@ -2236,15 +2236,14 @@ public sealed partial class DictationOrchestrator : IDisposable
             : promptProcessing.TryDescribeSelectedProviderProblem(action.ProviderOverride);
     }
 
-    private bool HasAutomaticModelOverride(string disabledPluginId)
+    private bool HasAutomaticModelOverride()
     {
-        var disabledPrefix = ModelManagerService.GetPluginModelId(disabledPluginId, "");
         // MatchProfile excludes hotkey-only profiles from the global fallback.
         return _profiles.Profiles.Any(profile =>
             profile is { IsEnabled: true, TranscriptionModelOverride: { Length: > 0 } choice }
-            && !choice.StartsWith(disabledPrefix, StringComparison.Ordinal)
             && (profile is { ProcessNames.Count: > 0 } or { UrlPatterns.Count: > 0 }
-                || string.IsNullOrWhiteSpace(profile.HotkeyData)));
+                || string.IsNullOrWhiteSpace(profile.HotkeyData))
+            && _models.GetDisabledSpeechPlugin(choice) is null);
     }
 
     /// <summary>

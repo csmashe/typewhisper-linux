@@ -10,7 +10,7 @@ public sealed partial class ParakeetCtcCandidateSearchTests
     [
         "the", "a", "Postgres", "SQL", "cluster", "in", "Kubanesis", "Type", "Visper", "uses",
         "open", "AI", "GitHub", "actions", "re-sharper", "it's", "Grafana", "dashboards",
-        "Kestrel", "hosts", "über", "Straße", "42", "v2", "TypeWhisper", "x", "configuration",
+        "Kestrel", "Kestrel²", "hosts", "über", "Straße", "42", "v2", "TypeWhisper", "x", "configuration",
     ];
 
     private static readonly string[] s_terms =

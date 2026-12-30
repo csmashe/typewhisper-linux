@@ -213,6 +213,7 @@ public class SupertonicTtsPluginTests
     [InlineData("مرحبا بالعالم", "ar", "ar")]
     [InlineData("۱۲۳ سلام دنیا", "fa", "en")]
     [InlineData("1234!", null, "en")]
+    [InlineData("𝐇𝐞𝐥𝐥𝐨", "en", "en")]
     public async Task ReadableScriptsKeepWorking(string text, string? language, string expected)
     {
         var synth = new FakeSupertonicSynthesizer();
@@ -512,6 +513,7 @@ public class SupertonicTtsPluginTests
     [InlineData("Version 2.5 of the program")]
     [InlineData("email anna.schmidt@example.org")]
     [InlineData("visit docs.example.com/reports?year=2026")]
+    [InlineData("visit example.com?x=1")]
     [InlineData("ask Mrs. Jones")]
     [InlineData("talk to Dr. Smith")]
     public void ChunkText_DoesNotTreatInternalPunctuationAsASentenceEnd(string phrase)
@@ -529,6 +531,9 @@ public class SupertonicTtsPluginTests
     [InlineData("！")]
     [InlineData("？")]
     [InlineData("、")]
+    [InlineData("!")]
+    [InlineData("?")]
+    [InlineData("OK!")]
     public void ChunkText_PrefersJapanesePunctuationWithoutSpaces(string boundary)
     {
         var first = new string('あ', 112) + boundary;

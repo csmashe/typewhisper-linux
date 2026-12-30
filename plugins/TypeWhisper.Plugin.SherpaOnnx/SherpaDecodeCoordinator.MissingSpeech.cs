@@ -54,6 +54,7 @@ internal sealed partial class SherpaDecodeCoordinator
                 if (TryCreateTimedWords(result, result.Text.Trim(), stretch) is not { } heard)
                     continue;
                 var missing = SelectMissing(words, next, heard, stretch, gapStart, gapEnd);
+                missing.RemoveAll(word => !IsAudible(word, levels, chunk, threshold.Value));
                 if (missing.Count == 0 || WordRate(missing, levels, chunk, stretch, gapStart, gapEnd, threshold.Value) < MinimumWordRate)
                     continue;
 
@@ -116,6 +117,17 @@ internal sealed partial class SherpaDecodeCoordinator
             .Where(i => levels[i] >= threshold)
             .Select(i => LevelTime(chunk, i))
             .Where(time => time >= start && time < end);
+
+    // Parakeet's times drift, so nearby sound counts. Without known words the threshold is 0, which digital
+    // silence must still fail.
+    private static bool IsAudible(TimedWord word, float[] levels, SherpaChunkWindow chunk, double threshold) =>
+        AudibleTimes(
+            levels,
+            chunk,
+            word.Start - MaximumSeamShiftSeconds,
+            word.EmittedEnd + MaximumSeamShiftSeconds,
+            Math.Max(threshold, double.Epsilon)
+        ).Any();
 
     // The part of a gap from its first to its last audible moment, or null when it holds no missing speech.
     private static (double Start, double End)? FindAudible(

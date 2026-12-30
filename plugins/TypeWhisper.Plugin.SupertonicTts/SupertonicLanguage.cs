@@ -21,7 +21,8 @@ internal static class SupertonicLanguage
         var ambiguousHan = 0;
         var runHan = 0;
         var hasKanaOrHangul = false;
-        foreach (var rune in text.EnumerateRunes())
+        // PreprocessText turns styled letters such as "𝐇" into plain ones.
+        foreach (var rune in text.Normalize(NormalizationForm.FormKC).EnumerateRunes())
         {
             if (!Rune.IsLetter(rune))
             {

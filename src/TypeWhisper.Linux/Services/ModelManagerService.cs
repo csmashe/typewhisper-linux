@@ -280,7 +280,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             : modelId;
     }
 
-    internal sealed record DisabledSpeechPlugin(string Id, string Name, string Model)
+    internal sealed record DisabledSpeechPlugin(string Name, string Model)
     {
         public string Message => Localization.Loc.Instance.GetString("Dictation.SpeechPluginDisabled", Name);
     }
@@ -312,7 +312,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             // The package directory may disappear between discovery and dictation.
         }
 
-        return new DisabledSpeechPlugin(id, name, model);
+        return new DisabledSpeechPlugin(name, model);
     }
 
     /// <summary>
@@ -619,10 +619,10 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     /// </summary>
     private async Task PrepareModelFilesAsync(string? modelId, CancellationToken cancellationToken)
     {
-        // A loaded model needs no files checked, which also keeps dictation working when its
+        // A reusable model needs no files checked, which also keeps dictation working when its
         // storage has gone away since the load.
         if (modelId is null
-            || modelId == ActiveModelId
+            || IsLoadedAsRequested(modelId)
             || GetTranscriptionPlugin(modelId) is not { SupportsModelDownload: true } plugin)
         {
             return;
@@ -728,7 +728,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     private bool IsLoadedAsRequested(string? modelId) =>
         modelId is not null
         && modelId == ActiveModelId
-        && ActiveTranscriptionPlugin is not null
+        && ActiveEngineSelectionIsCurrent
         && _activeModelAccelerationPreference == GetAccelerationPreference(_settings.Current.LocalModelAcceleration);
 
     /// <summary>

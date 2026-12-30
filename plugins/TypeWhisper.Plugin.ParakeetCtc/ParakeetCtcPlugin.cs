@@ -500,13 +500,16 @@ public sealed partial class ParakeetCtcPlugin : IVocabularyRescorerPlugin
                 yield break;
 
             var end = index + term.Length;
-            if ((index == 0 || !char.IsLetterOrDigit(text[index - 1]))
-                && (end == text.Length || !char.IsLetterOrDigit(text[end])))
+            if ((index == 0 || !IsWordCharacter(text[index - 1]))
+                && (end == text.Length || !IsWordCharacter(text[end])))
                 yield return index;
 
             from = index + 1;
         }
     }
+
+    // As WordRegex: IsLetterOrDigit would leave out other numbers, such as "²".
+    private static bool IsWordCharacter(char c) => char.IsLetter(c) || char.IsNumber(c);
 
     internal static IReadOnlyList<VocabularyReplacement> SelectReplacements(
         IReadOnlyList<(

@@ -223,6 +223,11 @@ internal sealed partial class SupertonicOnnxSynthesizer : ISupertonicSynthesizer
     [GeneratedRegex(@"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|e\.g|i\.e)\.\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex AbbreviationRegex();
 
+    private static bool IsJapanese(char c) =>
+        c is >= '\u3005' and <= '\u30FF' // Kana, brackets and iteration marks
+            or >= '\u3400' and <= '\u4DBF' or >= '\u4E00' and <= '\u9FFF' // Han
+            or >= '\uFF66' and <= '\uFF9F'; // Half-width Katakana
+
     private static int FindSplitIndex(string text, int maxLength)
     {
         // This is called only when text exceeds the limit, so text[split] is available.
@@ -243,6 +248,8 @@ internal sealed partial class SupertonicOnnxSynthesizer : ISupertonicSynthesizer
                 case '.' when followedBySpace && AbbreviationRegex().IsMatch(text.AsSpan(0, split)):
                     continue;
                 case '.' or '!' or '?' or ';' when followedBySpace:
+                // Japanese may write no space after these.
+                case '!' or '?' when IsJapanese(text[split]) || (split > 1 && IsJapanese(text[split - 2])):
                     return split;
             }
 

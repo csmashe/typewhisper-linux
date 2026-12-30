@@ -259,7 +259,7 @@ internal sealed partial class SherpaDecodeCoordinator
     {
         var tokenTimings = KeepStartsInOrder(words.SelectMany(word => word.Tokens));
         return new SherpaDecodeResult(
-            JoinWords(words),
+            SpellAsText(words),
             null,
             AreOrdered(tokenTimings, audioSamples.Length / (double)SampleRate) ? tokenTimings : []
         );
@@ -729,9 +729,6 @@ internal sealed partial class SherpaDecodeCoordinator
 
         return true;
     }
-
-    private static string JoinWords(List<TimedWord> words) =>
-        string.Join(' ', words.Select(word => word.Text));
 
     // Spaces timed words as their chunks' texts did, so they match a chunk that has only text.
     private static string SpellAsText(List<TimedWord> words) =>
