@@ -108,22 +108,66 @@ public sealed class LlmRequestRetryPolicyTests
     }
 
     [Theory]
-    [InlineData(PluginRequestFailureKind.Network)]
-    [InlineData(PluginRequestFailureKind.Timeout)]
-    [InlineData(PluginRequestFailureKind.RateLimit)]
-    [InlineData(PluginRequestFailureKind.ServerError)]
-    public async Task TransientFailure_RetriesTwiceAndRethrowsLast(PluginRequestFailureKind kind)
+    [InlineData(PluginRequestFailureKind.Network, null)]
+    [InlineData(PluginRequestFailureKind.Timeout, 408)]
+    [InlineData(PluginRequestFailureKind.RateLimit, 429)]
+    [InlineData(PluginRequestFailureKind.ServerError, 503)]
+    public async Task TransientFailure_RetriesTwiceAndRethrowsLast(PluginRequestFailureKind kind, int? status)
     {
         var attempts = 0;
         PluginRequestException? last = null;
         var ex = await Assert.ThrowsAsync<PluginRequestException>(() => LlmRequestRetryPolicy.ExecuteAsync<string>(_ =>
         {
             attempts++;
-            last = new PluginRequestException($"failure {attempts}", kind, retryAfter: TimeSpan.Zero);
+            last = new PluginRequestException($"failure {attempts}", kind, status, retryAfter: TimeSpan.Zero);
             throw last;
         }, CancellationToken.None));
         Assert.Equal(3, attempts);
         Assert.Same(last, ex);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ClientTimeout_IsNotRetriedAndNoLongerTransient(bool streaming, bool afterFirst)
+    {
+        var attempts = 0;
+        var timeout = new PluginRequestException("timed out", PluginRequestFailureKind.Timeout);
+        Assert.True(timeout.IsTransient);
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(async () =>
+        {
+            if (!streaming)
+            {
+                await LlmRequestRetryPolicy.ExecuteAsync<string>(_ =>
+                {
+                    attempts++;
+                    throw timeout;
+                }, CancellationToken.None);
+                return;
+            }
+
+            await foreach (var _ in LlmRequestRetryPolicy.ExecuteStreamingAsync(_ => Attempt(), CancellationToken.None))
+            {
+            }
+        });
+
+        Assert.Equal(1, attempts);
+        Assert.Equal(PluginRequestFailureKind.Timeout, error.FailureKind);
+        Assert.False(error.IsTransient);
+        Assert.Equal("timed out", error.Message);
+        Assert.Same(timeout, error.InnerException);
+        return;
+
+        async IAsyncEnumerable<string> Attempt()
+        {
+            attempts++;
+            await Task.Yield();
+            if (afterFirst)
+                yield return "first";
+            throw timeout;
+        }
     }
 
     [Fact]

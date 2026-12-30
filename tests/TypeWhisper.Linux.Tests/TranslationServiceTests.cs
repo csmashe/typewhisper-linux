@@ -5,6 +5,7 @@ using TypeWhisper.Core.Services;
 using TypeWhisper.Core.Translation;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
+using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.Tests;
@@ -77,6 +78,142 @@ public sealed class TranslationServiceTests
 
         await Assert.ThrowsAsync<SegmentTranslationMismatchException>(() =>
             service.TranslateSegmentsAsync(["Hello", "World"], "en", "de"));
+    }
+
+    [Theory]
+    [InlineData(PluginRequestFailureKind.Network, null)]
+    [InlineData(PluginRequestFailureKind.Timeout, 408)]
+    [InlineData(PluginRequestFailureKind.RateLimit, 429)]
+    [InlineData(PluginRequestFailureKind.ServerError, 503)]
+    [InlineData(PluginRequestFailureKind.ServerError, 529)]
+    public async Task TransientErrorIsRetriedUpToTwice(PluginRequestFailureKind kind, int? status)
+    {
+        var failure = new PluginRequestException("busy", kind, status);
+        using var recovering = new RetryScenario(request => request == 1 ? throw failure : "Hallo");
+        var capture = new LlmCallCapture();
+
+        Assert.Equal("Hallo", await recovering.Service.TranslateAsync("Hello", "en", "de", capture));
+        Assert.Equal(2, recovering.Requests.Count);
+        Assert.Equal("Hallo", Assert.Single(capture.Calls).ResponseReceived);
+
+        using var broken = new RetryScenario(_ => throw failure);
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            broken.Service.TranslateAsync("Hello", "en", "de"));
+        Assert.Same(failure, error);
+        Assert.Equal(3, broken.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData(PluginRequestFailureKind.InvalidRequest, 400)]
+    [InlineData(PluginRequestFailureKind.Authentication, 401)]
+    [InlineData(PluginRequestFailureKind.OutputTruncated, null)]
+    [InlineData(PluginRequestFailureKind.Timeout, null)]
+    public async Task PermanentErrorAndClientTimeoutAreNotRetried(PluginRequestFailureKind kind, int? status)
+    {
+        using var scenario = new RetryScenario(_ => throw new PluginRequestException("no", kind, status));
+
+        var text = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            scenario.Service.TranslateAsync("Hello", "en", "de"));
+        var segments = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            scenario.Service.TranslateSegmentsAsync(["Hello"], "en", "de"));
+
+        Assert.Equal(2, scenario.Requests.Count);
+        Assert.All([text, segments], error =>
+        {
+            Assert.Equal(kind, error.FailureKind);
+            Assert.False(error.IsTransient);
+        });
+    }
+
+    [Fact]
+    public async Task RetryAfterIsHonouredUnlessItIsTooLong()
+    {
+        var retryAfter = TimeSpan.FromSeconds(1);
+        var sentAt = new List<long>();
+        using var scenario = new RetryScenario(request =>
+        {
+            sentAt.Add(System.Diagnostics.Stopwatch.GetTimestamp());
+            return request == 1
+                ? throw new PluginRequestException("wait", PluginRequestFailureKind.RateLimit, 429, retryAfter)
+                : "Hallo";
+        });
+        Assert.Equal("Hallo", await scenario.Service.TranslateAsync("Hello", "en", "de"));
+        // Without the header, the wait is a quarter of a second.
+        Assert.True(System.Diagnostics.Stopwatch.GetElapsedTime(sentAt[0], sentAt[1]) > retryAfter * 0.9);
+
+        using var tooLong = new RetryScenario(_ => throw new PluginRequestException(
+            "wait", PluginRequestFailureKind.RateLimit, 429, TimeSpan.FromHours(1)));
+        await Assert.ThrowsAsync<PluginRequestException>(() => tooLong.Service.TranslateAsync("Hello", "en", "de"));
+        Assert.Single(tooLong.Requests);
+    }
+
+    [Fact]
+    public async Task OnlyTheFailedSegmentBatchIsRepeated()
+    {
+        // 32 segments fit in a batch.
+        var texts = Enumerable.Range(0, 80).Select(id => $"cue {id}").ToList();
+        using var scenario = new RetryScenario((request, json) => request == 2
+            ? throw new PluginRequestException("overloaded", PluginRequestFailureKind.ServerError, 529)
+            : json.Replace("cue", "Satz"));
+
+        var translated = await scenario.Service.TranslateSegmentsAsync(texts, "en", "de");
+
+        Assert.Equal(texts.Select(text => text.Replace("cue", "Satz")), translated);
+        Assert.Equal(4, scenario.Requests.Count);
+        Assert.Equal(scenario.Requests[1], scenario.Requests[2]);
+        Assert.Equal(3, scenario.Requests.Distinct().Count());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationEndsTheWaitBeforeARetry(bool segments)
+    {
+        using var user = new CancellationTokenSource();
+        using var scenario = new RetryScenario(_ => throw new PluginRequestException(
+            "wait", PluginRequestFailureKind.RateLimit, 429, TimeSpan.FromSeconds(10)));
+
+        Task translation = segments
+            ? scenario.Service.TranslateSegmentsAsync(["Hello"], "en", "de", ct: user.Token)
+            : scenario.Service.TranslateAsync("Hello", "en", "de", ct: user.Token);
+        Assert.False(translation.IsCompleted);
+        await user.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => translation.WaitAsync(TimeSpan.FromSeconds(8), CancellationToken.None));
+        Assert.Single(scenario.Requests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationReachesTheRunningRequest(bool segments)
+    {
+        using var user = new CancellationTokenSource();
+        var provider = CreateProvider();
+        provider.Setup(p => p.ProcessAsync(It.IsAny<string>(), It.IsAny<string>(), "test", It.IsAny<CancellationToken>()))
+            .Returns<string, string, string, CancellationToken>(async (_, _, _, token) =>
+            {
+                await Task.Delay(Timeout.Infinite, token);
+                return "";
+            });
+        using var manager = TestPluginManagerFactory.Create(llmProviders: [provider.Object]);
+        using var service = new TranslationService(manager);
+
+        Task translation = segments
+            ? service.TranslateSegmentsAsync(["Hello"], "en", "de", ct: user.Token)
+            : service.TranslateAsync("Hello", "en", "de", ct: user.Token);
+        await user.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => translation.WaitAsync(TimeSpan.FromSeconds(30), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task SameLanguageTextIsReturnedWithoutARequest()
+    {
+        using var scenario = new RetryScenario(_ => "unexpected");
+
+        Assert.Equal("Hello", await scenario.Service.TranslateAsync("Hello", "en", "en"));
+        Assert.Empty(scenario.Requests);
     }
 
     [Theory]
@@ -220,6 +357,39 @@ public sealed class TranslationServiceTests
         finally
         {
             File.Delete(path);
+        }
+    }
+
+    // Answers each request, counted from 1, and records what was sent.
+    private sealed class RetryScenario : IDisposable
+    {
+        private readonly PluginManager _manager;
+
+        public RetryScenario(Func<int, string> answer) : this((request, _) => answer(request))
+        {
+        }
+
+        public RetryScenario(Func<int, string, string> answer)
+        {
+            var provider = CreateProvider();
+            provider.Setup(p => p.ProcessAsync(
+                    It.IsAny<string>(), It.IsAny<string>(), "test", It.IsAny<CancellationToken>()))
+                .Returns<string, string, string, CancellationToken>((_, text, _, _) =>
+                {
+                    Requests.Add(text);
+                    return Task.FromResult(answer(Requests.Count, text));
+                });
+            _manager = TestPluginManagerFactory.Create(llmProviders: [provider.Object]);
+            Service = new TranslationService(_manager);
+        }
+
+        public TranslationService Service { get; }
+        public List<string> Requests { get; } = [];
+
+        public void Dispose()
+        {
+            Service.Dispose();
+            _manager.Dispose();
         }
     }
 
