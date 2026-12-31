@@ -5369,17 +5369,20 @@ public sealed partial class DictationOrchestrator : IDisposable
             dictation.IsWaitingForTurn = true;
         }
 
-        // A newer recording has its own status; the message comes if the overlay is given back.
-        if (!IsContextStillOwningOverlay(context))
+        var message = Localization.Loc.Instance["Overlay.WaitingForPreviousDictation"];
+        lock (_recordingSessionLock)
         {
-            return;
+            // A newer recording has its own status; the message comes if the overlay is given back.
+            // Sent under the lock, because a new recording takes it before it sends its status.
+            if (context.CancelToken.IsCancellationRequested || !IsSessionStillOwningOverlayLocked(context.SessionId))
+            {
+                return;
+            }
+
+            StatusMessage?.Invoke(this, message);
         }
 
-        ReportStatus(
-            context,
-            Localization.Loc.Instance["Overlay.WaitingForPreviousDictation"],
-            DictationOverlayPhase.Transcribing
-        );
+        ShowStatus(context, message, DictationOverlayPhase.Transcribing);
     }
 
     // Wait a short beat before firing the synthesized paste/type so the
@@ -5752,6 +5755,11 @@ public sealed partial class DictationOrchestrator : IDisposable
             return;
         }
 
+        ShowStatus(context, message, phase);
+    }
+
+    private void ShowStatus(RecordingContext context, string message, DictationOverlayPhase phase)
+    {
         SetOverlayState(context, state =>
             state with
             {

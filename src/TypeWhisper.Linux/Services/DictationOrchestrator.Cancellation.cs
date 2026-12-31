@@ -62,9 +62,14 @@ public sealed partial class DictationOrchestrator
     // A wait or an action can last minutes, and the dictation reports nothing more until it is over.
     private void RestoreRunningStatus()
     {
-        var running = _cancellation.NewestRunning();
-        if (running is { IsActionRunning: true } or { IsWaitingForTurn: true, IsCommitted: false })
-            StatusMessage?.Invoke(this, Loc.Instance[RunningStatusKey(running)]);
+        // Under the lock for the same reason as the waiting message itself.
+        lock (_recordingSessionLock)
+        {
+            var running = _cancellation.NewestRunning();
+            if (running is ({ IsActionRunning: true } or { IsWaitingForTurn: true, IsCommitted: false })
+                && IsSessionStillOwningOverlayLocked(running.SessionId))
+                StatusMessage?.Invoke(this, Loc.Instance[RunningStatusKey(running)]);
+        }
     }
 
     private static string RunningStatusKey(CancellableDictation dictation) =>
