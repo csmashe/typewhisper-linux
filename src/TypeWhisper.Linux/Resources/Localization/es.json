@@ -583,7 +583,7 @@
   "Dictation.StatusPressHotkey": "Pulsa tu atajo de teclado o haz clic en Alternar para empezar a grabar.",
   "Dictation.StatusReady": "Listo",
   "Dictation.StatusRecording": "Grabando… pulsa el atajo de teclado de nuevo para detener.",
-  "Dictation.StatusReplacedFormat": "No está en la lista de modelos del proveedor. El dictado usa {0} en su lugar.",
+  "Dictation.StatusReplacedFormat": "No está en la lista de modelos del proveedor. El dictado usa «{0}» en su lugar.",
   "Dictation.StatusStopped": "Detenido. Procesando…",
   "Dictation.SpeechPluginDisabled": "{0} está desactivado. Actívalo en Plugins.",
   "Dictation.TranslationUnsupported": "{0} no puede traducir al inglés. Elige un modelo que admita traducción o cambia la tarea a transcribir.",

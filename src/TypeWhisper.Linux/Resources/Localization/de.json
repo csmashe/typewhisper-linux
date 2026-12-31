@@ -583,7 +583,7 @@
   "Dictation.StatusPressHotkey": "Drücken Sie Ihren Hotkey oder klicken Sie auf Umschalten, um die Aufnahme zu starten.",
   "Dictation.StatusReady": "Bereit",
   "Dictation.StatusRecording": "Aufnahme… drücken Sie den Hotkey erneut zum Stoppen.",
-  "Dictation.StatusReplacedFormat": "Nicht in der Modellliste des Anbieters. Das Diktat verwendet stattdessen {0}.",
+  "Dictation.StatusReplacedFormat": "Nicht in der Modellliste des Anbieters. Das Diktat verwendet stattdessen „{0}“.",
   "Dictation.StatusStopped": "Gestoppt. Wird verarbeitet…",
   "Dictation.SpeechPluginDisabled": "{0} ist deaktiviert. Unter „Plugins“ einschalten.",
   "Dictation.TranslationUnsupported": "{0} kann nicht ins Englische übersetzen. Wählen Sie ein Modell mit Übersetzungsunterstützung oder stellen Sie die Aufgabe auf Transkribieren.",

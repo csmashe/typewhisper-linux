@@ -89,6 +89,8 @@ public sealed partial class VoxtralPlugin
 
     public string? SelectedModelId { get; private set; }
 
+    public string? TranscriptionModelForUnlistedSelection(string modelId) => ResolveTranscriptionModel(modelId);
+
     // Mistral documents no OpenAI-style translations endpoint; re-enable only with a documented implementation.
     public bool SupportsTranslation => false;
     public LanguageSelectionSupport AutomaticDetectionSupport => LanguageSelectionSupport.Supported;

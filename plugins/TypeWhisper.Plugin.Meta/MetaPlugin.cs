@@ -177,8 +177,12 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
     public IReadOnlyList<PluginModelInfo> TranscriptionModels =>
         ModelInfos(_fetchedTranscriptionModels, s_fallbackTranscriptionModels);
 
-    public string? SelectedModelId =>
-        ResolveSelection(_savedModelId, TranscriptionModels, DefaultTranscriptionModelId);
+    public string? SelectedModelId => ResolveTranscriptionModel(_savedModelId);
+
+    public string? TranscriptionModelForUnlistedSelection(string modelId) => ResolveTranscriptionModel(modelId);
+
+    private string? ResolveTranscriptionModel(string? saved) =>
+        ResolveSelection(saved, TranscriptionModels, DefaultTranscriptionModelId);
 
     public bool SupportsTranslation => false;
     // Speaker numbers restart in every request, so joined chunks would mix up the speakers.
