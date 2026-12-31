@@ -207,7 +207,7 @@ public sealed class ClaudePluginTests
         });
 
         Assert.Equal(["Hel"], chunks);
-        Assert.Equal("Overloaded", ex.Message);
+        Assert.Equal("Anthropic API returned 529:", ex.Message);
     }
 
     [Fact]
@@ -257,14 +257,16 @@ public sealed class ClaudePluginTests
     }
 
     [Theory]
-    [InlineData("""{"type":"error","error":{"type":"overloaded_error","message":"boom"}}""", "boom")]
-    [InlineData("""{"type":"error","error":{"type":"overloaded_error"}}""", "Anthropic streaming error.")]
-    [InlineData("""{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}""", null)]
-    [InlineData("""{"type":"message_stop"}""", null)]
-    [InlineData("not json", null)]
-    public void ParseStreamError_DetectsErrorFrames(string payload, string? expected)
+    [InlineData("""{"type":"error","error":{"type":"overloaded_error","message":"boom"}}""", true)]
+    [InlineData("""{"type":"error","error":{"type":"overloaded_error","message":"\ud800"}}""", true)]
+    [InlineData("""{"type":"error"}""", true)]
+    [InlineData("""{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}""", false)]
+    [InlineData("""{"type":"message_stop"}""", false)]
+    [InlineData("[]", false)]
+    [InlineData("not json", false)]
+    public void IsStreamError_DetectsErrorFrames(string payload, bool expected)
     {
-        Assert.Equal(expected, ClaudePlugin.ParseStreamError(payload));
+        Assert.Equal(expected, ClaudePlugin.IsStreamError(payload));
     }
 
     private const string ValidKey = "sk-ant-test";
@@ -411,34 +413,60 @@ public sealed class ClaudePluginTests
     [InlineData("api_error", 500)]
     [InlineData("timeout_error", 504)]
     [InlineData("overloaded_error", 529)]
-    public async Task ErrorEvent_IsClassifiedLikeTheHttpError(string type, int status)
+    public Task ErrorEvent_IsReportedLikeTheHttpError(string type, int status) =>
+        AssertEventLikeHttpAsync($$$"""{"type":"error","error":{"type":"{{{type}}}","message":"dictated words"}}""", status);
+
+    [Fact]
+    public Task UnscopedKeyEvent_IsReportedLikeTheHttpError() => AssertEventLikeHttpAsync(UnscopedKeyBody, 400);
+
+    [Fact]
+    public async Task ErrorEventWithAnUnpairedSurrogate_IsStillClassified()
     {
-        var body = $$$"""{"type":"error","error":{"type":"{{{type}}}","message":"problem"}}""";
-        var http = await FailAsync(Json(body, (HttpStatusCode)status), streaming: false);
+        var (error, _) = await FailAsync(Json(
+            """
+            event: error
+            data: {"type":"error","error":{"type":"overloaded_error","message":"\ud800"}}
+
+
+            """), streaming: false);
+
+        Assert.Equal(PluginRequestFailureKind.ServerError, error.FailureKind);
+        Assert.True(error.IsTransient);
+    }
+
+    private static async Task AssertEventLikeHttpAsync(string body, int status)
+    {
+        var (http, httpLog) = await FailAsync(Json(body, (HttpStatusCode)status), streaming: false);
 
         foreach (var streaming in new[] { false, true })
         {
-            var inStream = await FailAsync(Json($"event: error\ndata: {body}\n\n"), streaming);
+            var (inStream, log) = await FailAsync(Json($"event: error\ndata: {body}\n\n"), streaming);
+            Assert.Equal(http.Message, inStream.Message);
             Assert.Equal(http.FailureKind, inStream.FailureKind);
             Assert.Equal(http.HttpStatusCode, inStream.HttpStatusCode);
             Assert.Equal(http.IsTransient, inStream.IsTransient);
-            Assert.Equal("problem", inStream.Message);
+            Assert.Equal(httpLog, log);
         }
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ErrorEvent_DoesNotRevealTheApiKey(bool streaming)
+    [InlineData("overloaded_error", false)]
+    [InlineData("overloaded_error", true)]
+    [InlineData("invalid_request_error", false)]
+    [InlineData("new_error", false)]
+    [InlineData("new_error", true)]
+    public async Task ErrorEvent_RevealsNeitherDictatedWordsNorTheApiKey(string type, bool streaming)
     {
-        const string sse = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"bad key: sk-ant-secret\"}}\n\n";
-        using var client = new HttpClient(new CapturingHandler((_, _) => Json(sse)));
-        using var sut = new ClaudePlugin(client);
-        await sut.SetApiKeyAsync("sk-ant-secret");
+        var data = $$$"""{"type":"error","error":{"type":"{{{type}}}","message":"dictated words {{{ValidKey}}}"}}""";
 
-        var error = await Assert.ThrowsAsync<PluginRequestException>(() => AskAsync(sut, streaming));
+        var (error, log) = await FailAsync(Json($"event: error\ndata: {data}\n\n"), streaming);
 
-        Assert.Equal("bad key: [redacted]", error.Message);
+        Assert.NotEmpty(log);
+        Assert.All(log.Append(error.ToString()), text =>
+        {
+            Assert.DoesNotContain("dictated", text);
+            Assert.DoesNotContain(ValidKey, text);
+        });
     }
 
     [Theory]
@@ -447,7 +475,7 @@ public sealed class ClaudePluginTests
     [InlineData("not json")]
     public async Task UnknownErrorEvent_IsNotTransient(string data)
     {
-        var error = await FailAsync(Json($"event: error\ndata: {data}\n\n"), streaming: false);
+        var (error, _) = await FailAsync(Json($"event: error\ndata: {data}\n\n"), streaming: false);
 
         Assert.Equal(PluginRequestFailureKind.Unknown, error.FailureKind);
         Assert.Null(error.HttpStatusCode);
@@ -473,10 +501,14 @@ public sealed class ClaudePluginTests
         Assert.Null(error.HttpStatusCode);
     }
 
-    private static async Task<PluginRequestException> FailAsync(HttpResponseMessage response, bool streaming)
+    private static async Task<(PluginRequestException Error, string[] Log)> FailAsync(
+        HttpResponseMessage response, bool streaming)
     {
-        using var sut = await ActivatedAsync(new CapturingHandler((_, _) => response));
-        return await Assert.ThrowsAsync<PluginRequestException>(() => AskAsync(sut, streaming));
+        var host = new TestPluginHostServices();
+        using var sut = await ActivatedAsync(new CapturingHandler((_, _) => response), host);
+        host.Messages.Clear();
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() => AskAsync(sut, streaming));
+        return (error, [.. host.Messages]);
     }
 
     private static async Task AskAsync(ClaudePlugin sut, bool streaming)

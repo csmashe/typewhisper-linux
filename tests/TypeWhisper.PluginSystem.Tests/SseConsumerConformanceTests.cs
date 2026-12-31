@@ -83,16 +83,23 @@ public sealed class SseConsumerConformanceTests
             () => RunConsumerAsync(consumer, wire, observed: observed));
 
         Assert.IsNotType<IncompleteSseStreamException>(exception);
-        if (consumer == Consumer.BufferedChatGpt)
+        // ReSharper disable once SwitchStatementHandlesSomeKnownEnumValuesWithDefault -- the other consumers show the provider's text.
+        switch (consumer)
         {
-            Assert.DoesNotContain("partial-secret", exception.Message);
-            Assert.DoesNotContain("provider-secret", exception.Message);
-        }
-        else
-        {
-            Assert.Equal(["partial-secret"], observed);
-            // Proves the structured provider-error branch ran, not a generic abort.
-            Assert.Contains("provider-secret", exception.Message, StringComparison.Ordinal);
+            case Consumer.BufferedChatGpt:
+                Assert.DoesNotContain("partial-secret", exception.Message);
+                Assert.DoesNotContain("provider-secret", exception.Message);
+                break;
+            case Consumer.ClaudeMessages:
+                Assert.Equal(["partial-secret"], observed);
+                Assert.Equal(529, Assert.IsType<PluginRequestException>(exception).HttpStatusCode);
+                Assert.DoesNotContain("provider-secret", exception.Message);
+                break;
+            default:
+                Assert.Equal(["partial-secret"], observed);
+                // Proves the structured provider-error branch ran, not a generic abort.
+                Assert.Contains("provider-secret", exception.Message, StringComparison.Ordinal);
+                break;
         }
     }
 

@@ -198,7 +198,9 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         using var reader = new StreamReader(stream);
 
         await foreach (var delta in SseEventDecoder.ReadValidatedAsync(
-            reader, new ClaudeMessagesSsePolicy(apiKey, requireFinishedTextAnswer), ct))
+            reader,
+            new ClaudeMessagesSsePolicy(data => CreateStreamFailure(data, modelId), requireFinishedTextAnswer),
+            ct))
         {
             yield return delta;
         }
@@ -218,7 +220,6 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
     private async Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request, HttpCompletionOption completionOption, string? modelId, CancellationToken ct)
     {
-        var formatError = ErrorFormatter(modelId);
         var unscopedKey = false;
         // The client timeout ends at the headers, so an error whose body never arrives would hang.
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -229,13 +230,12 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
                 _httpClient, request, completionOption, limit.Token, (response, body) =>
                 {
                     unscopedKey = response.StatusCode == HttpStatusCode.BadRequest && IsUnscopedKeyError(body);
-                    return formatError(response, body);
+                    return DescribeError(response, modelId);
                 });
         }
         catch (PluginRequestException ex) when (unscopedKey)
         {
-            throw new PluginRequestException(
-                Loc.L("Errors.UnscopedApiKey"), PluginRequestFailureKind.Configuration, ex.HttpStatusCode, innerException: ex);
+            throw UnscopedKey(ex.HttpStatusCode, ex);
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
@@ -272,17 +272,19 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         }
     }
 
+    private PluginRequestException UnscopedKey(int? status, Exception? inner = null) =>
+        new(Loc.L("Errors.UnscopedApiKey"), PluginRequestFailureKind.Configuration, status, innerException: inner);
+
     // A Messages 404 means the model isn't available to this account, e.g. a retired one.
-    private Func<HttpResponseMessage, string, string> ErrorFormatter(string? modelId) =>
-        (errorResponse, _) =>
-        {
-            // A model list failure is shown by the validation, or logged as a warning by the daily refresh.
-            if (modelId is not null)
-                _host?.Log(PluginLogLevel.Error, $"Anthropic API error {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}");
-            return modelId is not null && errorResponse.StatusCode == HttpStatusCode.NotFound
-                ? Loc.L("Errors.ModelNotFound", modelId)
-                : $"Anthropic API returned {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}";
-        };
+    private string DescribeError(HttpResponseMessage errorResponse, string? modelId)
+    {
+        // A model list failure is shown by the validation, or logged as a warning by the daily refresh.
+        if (modelId is not null)
+            _host?.Log(PluginLogLevel.Error, $"Anthropic API error {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}");
+        return modelId is not null && errorResponse.StatusCode == HttpStatusCode.NotFound
+            ? Loc.L("Errors.ModelNotFound", modelId)
+            : $"Anthropic API returned {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}";
+    }
 
     private static PluginRequestException IncompleteMessage() =>
         new("Anthropic returned an invalid or incomplete message.", PluginRequestFailureKind.OutputIncomplete);
@@ -362,48 +364,28 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         return null;
     }
 
-    /// <summary>
-    ///     Returns a provider error message when a single Messages SSE
-    ///     <c>data:</c> payload is an <c>error</c> frame, otherwise <c>null</c>.
-    ///     Used by the streaming reader to surface a post-200 stream failure as a
-    ///     thrown exception. Reflection-free (A18) via <see cref="JsonDocument" />.
-    /// </summary>
-    internal static string? ParseStreamError(string dataPayload)
+    /// <summary>Whether a Messages SSE <c>data:</c> payload is an <c>error</c> frame.</summary>
+    internal static bool IsStreamError(string dataPayload)
     {
-        JsonDocument doc;
         try
         {
-            doc = JsonDocument.Parse(dataPayload);
+            using var doc = JsonDocument.Parse(dataPayload);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("type", out var type)
+                && type.ValueKind == JsonValueKind.String
+                && type.ValueEquals("error");
         }
         catch (JsonException)
         {
-            return null;
-        }
-
-        using (doc)
-        {
-            var root = doc.RootElement;
-            if (!root.TryGetProperty("type", out var typeEl)
-                || typeEl.ValueKind != JsonValueKind.String
-                || typeEl.GetString() != "error")
-            {
-                return null;
-            }
-
-            if (root.TryGetProperty("error", out var error)
-                && error.ValueKind == JsonValueKind.Object
-                && error.TryGetProperty("message", out var message)
-                && message.ValueKind == JsonValueKind.String)
-            {
-                return message.GetString() ?? "Anthropic streaming error.";
-            }
-
-            return "Anthropic streaming error.";
+            return false;
         }
     }
 
-    /// <summary>Classifies an <c>error</c> event like the same error sent as an HTTP status.</summary>
-    private static PluginRequestException CreateStreamFailure(string message, string dataPayload, string apiKey)
+    /// <summary>
+    ///     Reports an <c>error</c> event like the same error sent as an HTTP status. Anthropic's own
+    ///     text could repeat dictated words, so it is never shown or logged.
+    /// </summary>
+    private PluginRequestException CreateStreamFailure(string dataPayload, string modelId)
     {
         var (kind, status) = ParseStreamErrorType(dataPayload) switch
         {
@@ -420,8 +402,17 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
             "overloaded_error" => (PluginRequestFailureKind.ServerError, 529),
             _ => (PluginRequestFailureKind.Unknown, (int?)null),
         };
-        return new PluginRequestException(
-            message.Replace(apiKey, "[redacted]", StringComparison.Ordinal), kind, status);
+        if (status is not { } code)
+        {
+            _host?.Log(PluginLogLevel.Error, "Anthropic API error of an unknown type in the stream");
+            return new PluginRequestException("Anthropic streaming error.", kind);
+        }
+
+        using var sameHttpError = new HttpResponseMessage((HttpStatusCode)code);
+        var message = DescribeError(sameHttpError, modelId);
+        return code == 400 && IsUnscopedKeyError(dataPayload)
+            ? UnscopedKey(code)
+            : new PluginRequestException(message.TrimEnd(), kind, code);
     }
 
     private static string? ParseStreamErrorType(string dataPayload)
@@ -435,7 +426,8 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
                 && error.TryGetProperty("type", out var type)
                 && type.ValueKind == JsonValueKind.String ? type.GetString() : null;
         }
-        catch (JsonException)
+        // GetString throws InvalidOperationException on an unpaired surrogate escape.
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
             return null;
         }
@@ -443,7 +435,8 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
 
     // One instance per stream: it tracks what arrived. requireFinishedTextAnswer also rejects other
     // blocks than text and thinking, and a missing stop reason.
-    private sealed class ClaudeMessagesSsePolicy(string apiKey, bool requireFinishedTextAnswer)
+    private sealed class ClaudeMessagesSsePolicy(
+        Func<string, PluginRequestException> createFailure, bool requireFinishedTextAnswer)
         : ISseEventPolicy<string>
     {
         private bool _sawText;
@@ -456,18 +449,9 @@ public sealed class ClaudePlugin : ILlmProviderPlugin, IPluginSettingsProvider, 
         public SsePolicyDecision<string> Evaluate(SseEvent sseEvent)
         {
             // Also catch `event: error` frames whose payload isn't parseable
-            // JSON, which ParseStreamError alone would miss.
-            if (ParseStreamError(sseEvent.Data) is { } error)
-            {
-                return new SsePolicyDecision<string>(
-                    Error: CreateStreamFailure(error, sseEvent.Data, apiKey));
-            }
-
-            if (sseEvent.EventType == "error")
-            {
-                return new SsePolicyDecision<string>(
-                    Error: CreateStreamFailure("Anthropic streaming error.", sseEvent.Data, apiKey));
-            }
+            // JSON, which IsStreamError alone would miss.
+            if (IsStreamError(sseEvent.Data) || sseEvent.EventType == "error")
+                return new SsePolicyDecision<string>(Error: createFailure(sseEvent.Data));
 
             var payloadType = ParseStreamEventType(sseEvent.Data);
             // ReSharper disable once ConvertIfStatementToSwitchStatement -- both cases would need `when` guards; the separate checks read more plainly.
