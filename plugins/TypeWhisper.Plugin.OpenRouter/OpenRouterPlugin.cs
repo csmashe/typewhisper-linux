@@ -41,9 +41,13 @@ public sealed partial class OpenRouterPlugin
     private const string LegacyFallbackDefaultLlmModelId = "openai/gpt-4o";
     internal const string DefaultTranscriptionModelId = "openai/whisper-large-v3-turbo";
 
+    // Room for the tokens a model's chat template adds around the prompt.
+    private const int ChatTemplateTokens = 1024;
+
     private static readonly JsonSerializerOptions s_jsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
     };
 
     private readonly HttpClient _httpClient;
@@ -267,26 +271,46 @@ public sealed partial class OpenRouterPlugin
             ? SelectedLlmModelId
             : model;
 
-        // OpenRouter's batch body emits the same chat.completion shape as the
-        // shared helper: a scaled max_tokens budget, and temperature only in custom
-        // mode (provider default otherwise). It sets no extra headers, so the
-        // shared streaming helper is a lossless route.
-        var source = OpenAiChatHelper.SendChatCompletionStreamingAsync(
-            _httpClient,
-            BaseUrl,
-            ApiKey!,
-            modelId,
-            systemPrompt,
-            userText,
-            new OpenAiChatRequestOptions
+        var (limit, fallbackLimit) = OutputLimitsFor(modelId, systemPrompt, userText);
+        // Read once, so a retry keeps the same settings.
+        var apiKey = ApiKey!;
+        var options = CreateChatOptions();
+        if (fallbackLimit is { } smallerLimit)
+        {
+            var refusal = new CreditRefusalHandler(_httpClient);
+            using var client = new HttpClient(refusal);
+            client.Timeout = _httpClient.Timeout;
+            await using var deltas = Stream(client, limit).GetAsyncEnumerator(ct);
+            var refused = false;
+            var hasDelta = false;
+            try
             {
-                ProviderName = "OpenRouter",
-                Temperature = TemperatureMode == TemperatureModeCustom ? TemperatureValue : null,
-            },
-            ct);
+                hasDelta = await deltas.MoveNextAsync();
+            }
+            catch (PluginRequestException ex) when (SmallerLimitMayHelp(ex, refusal))
+            {
+                refused = true;
+            }
 
-        await foreach (var delta in source)
+            if (!refused)
+            {
+                for (; hasDelta; hasDelta = await deltas.MoveNextAsync())
+                    yield return deltas.Current;
+                yield break;
+            }
+
+            ct.ThrowIfCancellationRequested();
+            limit = smallerLimit;
+        }
+
+        await foreach (var delta in Stream(_httpClient, limit))
             yield return delta;
+        yield break;
+
+        IAsyncEnumerable<string> Stream(HttpClient client, int maxTokens) =>
+            OpenAiChatHelper.SendChatCompletionStreamingAsync(
+                client, BaseUrl, apiKey, modelId, systemPrompt, userText,
+                options with { MaxOutputTokens = maxTokens }, ct);
     }
 
     // API key / catalog management
@@ -581,7 +605,10 @@ public sealed partial class OpenRouterPlugin
                     model.Id,
                     string.IsNullOrWhiteSpace(model.Name) ? model.Id : model.Name,
                     model.Pricing?.Prompt ?? "0",
-                    model.Pricing?.Completion ?? "0"))
+                    model.Pricing?.Completion ?? "0",
+                    model.Reasoning is { Mandatory: true } or { DefaultEnabled: true },
+                    model.TopProvider?.MaxCompletionTokens,
+                    new[] { model.ContextLength, model.TopProvider?.ContextLength }.Min()))
                 .Where(model => !string.IsNullOrWhiteSpace(model.Id))
                 .ToList();
 
@@ -739,24 +766,77 @@ public sealed partial class OpenRouterPlugin
 
     // Network paths
 
-    private Task<string> SendChatCompletionAsync(
+    private async Task<string> SendChatCompletionAsync(
         string model,
         string systemPrompt,
         string userText,
-        CancellationToken ct) =>
-        OpenAiChatHelper.SendChatCompletionAsync(
-            _httpClient,
-            BaseUrl,
-            ApiKey!,
-            model,
-            systemPrompt,
-            userText,
-            new OpenAiChatRequestOptions
+        CancellationToken ct)
+    {
+        var (limit, fallbackLimit) = OutputLimitsFor(model, systemPrompt, userText);
+        // Read once, so a retry keeps the same settings.
+        var apiKey = ApiKey!;
+        var options = CreateChatOptions();
+        // ReSharper disable once InvertIf -- inverting would duplicate the plain send below.
+        if (fallbackLimit is { } smallerLimit)
+        {
+            var refusal = new CreditRefusalHandler(_httpClient);
+            using var client = new HttpClient(refusal);
+            client.Timeout = _httpClient.Timeout;
+            try
             {
-                ProviderName = "OpenRouter",
-                Temperature = TemperatureMode == TemperatureModeCustom ? TemperatureValue : null,
-            },
-            ct);
+                return await Send(client, limit);
+            }
+            catch (PluginRequestException ex) when (SmallerLimitMayHelp(ex, refusal))
+            {
+                ct.ThrowIfCancellationRequested();
+                limit = smallerLimit;
+            }
+        }
+
+        return await Send(_httpClient, limit);
+
+        Task<string> Send(HttpClient client, int maxTokens) =>
+            OpenAiChatHelper.SendChatCompletionAsync(
+                client, BaseUrl, apiKey, model, systemPrompt, userText,
+                options with { MaxOutputTokens = maxTokens }, ct);
+    }
+
+    private OpenAiChatRequestOptions CreateChatOptions() =>
+        new()
+        {
+            ProviderName = "OpenRouter",
+            ScaleOutputTokens = false,
+            Temperature = TemperatureMode == TemperatureModeCustom ? TemperatureValue : null,
+        };
+
+    // Thinking counts against max_tokens, so models that think unasked get room for it. OpenRouter holds
+    // credit for the whole limit up front, so those also have a limit without that room to fall back to.
+    private (int Limit, int? Fallback) OutputLimitsFor(string modelId, string systemPrompt, string userText)
+    {
+        var listed = _fetchedModels.FirstOrDefault(
+            model => string.Equals(model.Id, modelId, StringComparison.OrdinalIgnoreCase));
+        var ceiling = listed?.MaxCompletionTokens is > 0 and var maximum ? maximum : int.MaxValue;
+        var plain = Math.Min(LlmOutputTokenBudget.Calculate(systemPrompt, userText), ceiling);
+
+        // The free router's list entry doesn't say, but it often picks a model that thinks.
+        if (listed?.ThinksByDefault != true
+            && !string.Equals(modelId, DefaultLlmModelId, StringComparison.OrdinalIgnoreCase))
+        {
+            return (plain, null);
+        }
+
+        // The prompt shares the window, and its UTF-8 bytes are never fewer than its tokens.
+        var context = listed?.ContextLength is > 0 and var window ? window : int.MaxValue;
+        var room = context - ChatTemplateTokens
+            - Encoding.UTF8.GetByteCount(systemPrompt) - Encoding.UTF8.GetByteCount(userText);
+        var reserved = Math.Min(LlmOutputTokenBudget.CalculateWithReasoningReserve(systemPrompt, userText), ceiling);
+        var withReserve = Math.Max(plain, Math.Min(reserved, room));
+        return (withReserve, withReserve > plain ? plain : null);
+    }
+
+    // Only a refused request carries the status, so this never matches once text has arrived.
+    private static bool SmallerLimitMayHelp(PluginRequestException ex, CreditRefusalHandler refusal) =>
+        ex.HttpStatusCode == 402 && !refusal.KeyLimitReached;
 
     // OpenAI's gpt-* transcribe models accept only json/text; verbose_json is whisper-only there
     private static bool SupportsVerboseTimestamps(string model)
@@ -966,17 +1046,23 @@ public sealed partial class OpenRouterPlugin
 
     private static List<OpenRouterFetchedModel> NormalizeFetchedModels(IEnumerable<OpenRouterFetchedModel> models)
     {
-        var normalized = models
+        var distinct = models
             .Where(model => !string.IsNullOrWhiteSpace(model.Id))
             .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
-            .Where(model => !string.Equals(model.Id, DefaultLlmModelId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var normalized = distinct
+            .Where(model => !IsFreeRouter(model))
             .OrderBy(model => model.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         if (normalized.Count == 0)
             return [];
 
-        return [s_defaultFetchedModel, .. normalized];
+        var context = distinct.Find(IsFreeRouter)?.ContextLength;
+        return [s_defaultFetchedModel with { ContextLength = context }, .. normalized];
+
+        static bool IsFreeRouter(OpenRouterFetchedModel model) =>
+            string.Equals(model.Id, DefaultLlmModelId, StringComparison.OrdinalIgnoreCase);
     }
 
     private static List<OpenRouterFetchedModel> NormalizeFetchedTranscriptionModels(IEnumerable<OpenRouterFetchedModel> models) =>
@@ -1212,9 +1298,16 @@ public sealed partial class OpenRouterPlugin
         string Id,
         string Name,
         OpenRouterPricing? Pricing,
-        OpenRouterArchitecture? Architecture);
+        OpenRouterArchitecture? Architecture,
+        int? ContextLength,
+        OpenRouterReasoning? Reasoning,
+        OpenRouterTopProvider? TopProvider);
 
     private sealed record OpenRouterPricing(string? Prompt, string? Completion);
 
     private sealed record OpenRouterArchitecture(string? Modality);
+
+    private sealed record OpenRouterReasoning(bool? Mandatory, bool? DefaultEnabled);
+
+    private sealed record OpenRouterTopProvider(int? ContextLength, int? MaxCompletionTokens);
 }
