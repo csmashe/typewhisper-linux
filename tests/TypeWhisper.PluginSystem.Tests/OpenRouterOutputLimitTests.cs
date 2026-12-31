@@ -27,7 +27,10 @@ public sealed class OpenRouterOutputLimitTests
           {"id":"made-up/capped-thinker","reasoning":{"mandatory":true},"top_provider":{"max_completion_tokens":8192}},
           {"id":"made-up/tiny-thinker","reasoning":{"mandatory":true},"top_provider":{"max_completion_tokens":1500}},
           {"id":"made-up/tiny-plain","top_provider":{"max_completion_tokens":1500}},
-          {"id":"openrouter/free","top_provider":{"max_completion_tokens":null}}
+          {"id":"made-up/small-window","context_length":40000,"reasoning":{"mandatory":true},"top_provider":{"context_length":null}},
+          {"id":"made-up/small-provider-window","context_length":200000,"reasoning":{"mandatory":true},"top_provider":{"context_length":40000}},
+          {"id":"made-up/tiny-window","context_length":16000,"reasoning":{"mandatory":true}},
+          {"id":"openrouter/free","context_length":200000,"top_provider":{"max_completion_tokens":null}}
         ]}
         """;
 
@@ -78,6 +81,36 @@ public sealed class OpenRouterOutputLimitTests
                 LlmOutputTokenBudget.Calculate("system", text),
             ],
             server.Limits);
+    }
+
+    [Theory]
+    [InlineData("made-up/small-window", 40_000, 'a', 24_000)]
+    [InlineData("made-up/small-provider-window", 40_000, 'a', 24_000)]
+    [InlineData("made-up/small-window", 40_000, '\u8a9e', 8_000)]
+    [InlineData("made-up/tiny-window", 16_000, 'a', 4)]
+    [InlineData("openrouter/free", 200_000, 'a', 180_000)]
+    public async Task Reserve_ShrinksToLeaveRoomForThePrompt(string model, int window, char letter, int length)
+    {
+        var server = new StandInServer();
+        using var sut = await ActivateAsync(server);
+        var text = new string(letter, length);
+
+        await sut.ProcessAsync("system", text, model, CancellationToken.None);
+
+        // No tokenizer makes more tokens than there are UTF-8 bytes.
+        var room = window - Encoding.UTF8.GetByteCount("system" + text);
+        Assert.InRange(Assert.Single(server.Limits), LlmOutputTokenBudget.Calculate("system", text) + 1, room - 1);
+    }
+
+    [Fact]
+    public async Task Reserve_IsDroppedWhenThePromptFillsTheWindow()
+    {
+        var server = new StandInServer();
+        using var sut = await ActivateAsync(server);
+
+        await sut.ProcessAsync("system", new string('a', 60_000), "made-up/small-window", CancellationToken.None);
+
+        Assert.Equal([LlmOutputTokenBudget.MaximumTokens], server.Limits);
     }
 
     [Theory]
@@ -244,8 +277,11 @@ public sealed class OpenRouterOutputLimitTests
         await second.ActivateAsync(host);
         await AskAsync(second, Thinker, streaming: false);
         await AskAsync(second, "made-up/capped-thinker", streaming: false);
+        await AskAsync(second, "made-up/tiny-window", streaming: false);
 
-        Assert.Equal([ReservedLimit, 8192], server.Limits);
+        var limits = server.Limits.ToList();
+        Assert.Equal([ReservedLimit, 8192], limits[..2]);
+        Assert.InRange(limits[2], PlainLimit + 1, 16_000);
     }
 
     [Fact]

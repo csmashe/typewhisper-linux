@@ -40,6 +40,9 @@ public sealed class OpenRouterPlugin
     private const string LegacyFallbackDefaultLlmModelId = "openai/gpt-4o";
     internal const string DefaultTranscriptionModelId = "openai/whisper-large-v3-turbo";
 
+    // Room for the tokens a model's chat template adds around the prompt.
+    private const int ChatTemplateTokens = 1024;
+
     private static readonly JsonSerializerOptions s_jsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -603,7 +606,8 @@ public sealed class OpenRouterPlugin
                     model.Pricing?.Prompt ?? "0",
                     model.Pricing?.Completion ?? "0",
                     model.Reasoning is { Mandatory: true } or { DefaultEnabled: true },
-                    model.TopProvider?.MaxCompletionTokens))
+                    model.TopProvider?.MaxCompletionTokens,
+                    new[] { model.ContextLength, model.TopProvider?.ContextLength }.Min()))
                 .Where(model => !string.IsNullOrWhiteSpace(model.Id))
                 .ToList();
 
@@ -820,7 +824,12 @@ public sealed class OpenRouterPlugin
             return (plain, null);
         }
 
-        var withReserve = Math.Min(LlmOutputTokenBudget.CalculateWithReasoningReserve(systemPrompt, userText), ceiling);
+        // The prompt shares the window, and its UTF-8 bytes are never fewer than its tokens.
+        var context = listed?.ContextLength is > 0 and var window ? window : int.MaxValue;
+        var room = context - ChatTemplateTokens
+            - Encoding.UTF8.GetByteCount(systemPrompt) - Encoding.UTF8.GetByteCount(userText);
+        var reserved = Math.Min(LlmOutputTokenBudget.CalculateWithReasoningReserve(systemPrompt, userText), ceiling);
+        var withReserve = Math.Max(plain, Math.Min(reserved, room));
         return (withReserve, withReserve > plain ? plain : null);
     }
 
@@ -985,17 +994,23 @@ public sealed class OpenRouterPlugin
 
     private static List<OpenRouterFetchedModel> NormalizeFetchedModels(IEnumerable<OpenRouterFetchedModel> models)
     {
-        var normalized = models
+        var distinct = models
             .Where(model => !string.IsNullOrWhiteSpace(model.Id))
             .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
-            .Where(model => !string.Equals(model.Id, DefaultLlmModelId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var normalized = distinct
+            .Where(model => !IsFreeRouter(model))
             .OrderBy(model => model.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         if (normalized.Count == 0)
             return [];
 
-        return [s_defaultFetchedModel, .. normalized];
+        var context = distinct.Find(IsFreeRouter)?.ContextLength;
+        return [s_defaultFetchedModel with { ContextLength = context }, .. normalized];
+
+        static bool IsFreeRouter(OpenRouterFetchedModel model) =>
+            string.Equals(model.Id, DefaultLlmModelId, StringComparison.OrdinalIgnoreCase);
     }
 
     private static List<OpenRouterFetchedModel> NormalizeFetchedTranscriptionModels(IEnumerable<OpenRouterFetchedModel> models) =>
@@ -1232,6 +1247,7 @@ public sealed class OpenRouterPlugin
         string Name,
         OpenRouterPricing? Pricing,
         OpenRouterArchitecture? Architecture,
+        int? ContextLength,
         OpenRouterReasoning? Reasoning,
         OpenRouterTopProvider? TopProvider);
 
@@ -1241,5 +1257,5 @@ public sealed class OpenRouterPlugin
 
     private sealed record OpenRouterReasoning(bool? Mandatory, bool? DefaultEnabled);
 
-    private sealed record OpenRouterTopProvider(int? MaxCompletionTokens);
+    private sealed record OpenRouterTopProvider(int? ContextLength, int? MaxCompletionTokens);
 }
