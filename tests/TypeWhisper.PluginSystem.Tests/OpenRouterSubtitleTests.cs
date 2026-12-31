@@ -120,15 +120,16 @@ public sealed class OpenRouterSubtitleTests
         };
         using var sut = await RefreshedAsync(server, clock);
 
-        await Record.ExceptionAsync(() => TranscribeAsync(sut));
-        await Record.ExceptionAsync(() => TranscribeAsync(sut));
+        _ = await Record.ExceptionAsync(() => TranscribeAsync(sut));
+        _ = await Record.ExceptionAsync(() => TranscribeAsync(sut));
         Assert.Equal(timedOfTwo, Timed());
         Assert.Equal(2 + timedOfTwo, server.Bodies.Count);
 
         clock.Advance(TimeSpan.FromMinutes(5));
-        await Record.ExceptionAsync(() => TranscribeAsync(sut));
+        _ = await Record.ExceptionAsync(() => TranscribeAsync(sut));
         Assert.Equal(timedOfTwo + 1, Timed());
 
+        // ReSharper disable once SeparateLocalFunctionsWithJumpStatement -- a trailing `return;` added purely to separate the local function is noise.
         int Timed() => server.Bodies.Count(body => body.TryGetProperty("response_format", out _));
     }
 
@@ -342,6 +343,31 @@ public sealed class OpenRouterSubtitleTests
 
         Assert.Equal("Hello there.", result.Text);
         Assert.Equal(expected is null ? [] : [expected], result.Segments.Select(segment => segment.Text));
+    }
+
+    [Theory]
+    [InlineData("""
+        "words":[{"word":"<|speaker:0|>","start":0,"end":0.1},{"word":"[loud","start":0.1,"end":0.2},{"word":"noise]","start":0.2,"end":0.5}]
+        """, null)]
+    [InlineData("""
+        "words":[{"word":"<|speaker:0|> [loud","start":0,"end":0.2},{"word":"noise]","start":0.2,"end":0.5}]
+        """, null)]
+    [InlineData("""
+        "words":[{"word":"<|speaker:0|>","start":0,"end":0.1},{"word":"[loud","start":0.1,"end":0.2,"type":"audio_event"},
+         {"word":"noise]","start":0.2,"end":0.5,"type":"audio_event"},{"word":"Loud","start":1,"end":1.5},{"word":"noise.","start":1.5,"end":2}]
+        """, 1.0)]
+    public async Task FishAudio_SplitSoundWithTheSpokenWords_IsNotMistakenForThem(string times, double? expectedStart)
+    {
+        var server = new StandInServer(FishModel, Abilities("""["json"]""", null, "other/model"))
+        {
+            Answer = _ => Json($$"""{"text":"<|speaker:0|> [loud noise] Loud noise.",{{times}}}"""),
+        };
+        using var sut = await RefreshedAsync(server);
+
+        var result = await TranscribeAsync(sut);
+
+        Assert.Equal("Loud noise.", result.Text);
+        Assert.Equal(expectedStart is { } start ? [start] : [], result.Segments.Select(segment => segment.Start));
     }
 
     [Fact]
@@ -604,6 +630,7 @@ public sealed class OpenRouterSubtitleTests
     private sealed class StandInServer(string model, string abilities) : HttpMessageHandler
     {
         public string[] Models { get; set; } = [model];
+        // ReSharper disable once MemberHidesStaticFromOuterClass -- the answer that the outer method writes, always read through a server.
         public Func<HttpResponseMessage> Abilities { get; set; } = () => Json(abilities);
         public TimeSpan AbilitiesDelay { get; init; }
         public TimeSpan ModelsDelay { get; init; }

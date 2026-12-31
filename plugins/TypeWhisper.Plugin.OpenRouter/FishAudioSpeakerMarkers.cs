@@ -9,6 +9,8 @@ namespace TypeWhisper.Plugin.OpenRouter;
 /// </summary>
 internal static partial class FishAudioSpeakerMarkers
 {
+    private const string Marker = "<|speaker:0|>";
+
     public static bool AppliesTo(string model) => model.StartsWith("fish-audio/", StringComparison.Ordinal);
 
     public static string Remove(string text) => MarkerRun().Replace(text, match =>
@@ -34,13 +36,16 @@ internal static partial class FishAudioSpeakerMarkers
     /// </summary>
     public static string Remove(string piece, ref bool afterMarker)
     {
-        const string marker = "<|speaker:0|>";
         const string sound = "[x]";
         if (afterMarker && piece.AsSpan().TrimStart().StartsWith("["))
-            piece = marker + piece;
-        afterMarker = !Remove((afterMarker ? marker : "") + piece + sound).EndsWith(sound, StringComparison.Ordinal);
+            piece = Marker + piece;
+        afterMarker = !Remove((afterMarker ? Marker : "") + piece + sound).EndsWith(sound, StringComparison.Ordinal);
         return Remove(piece);
     }
+
+    /// <summary>Whether a sound description after a marker is still open at the end of the piece, as in "[loud".</summary>
+    public static bool EndsInSound(string piece, bool afterMarker) =>
+        !Remove((afterMarker ? Marker : "") + piece + "]").EndsWith(']');
 
     // Korean separates words with spaces, so Hangul is not included.
     private static bool IsWrittenWithoutSpaces(int codePoint) => codePoint is

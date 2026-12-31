@@ -133,12 +133,18 @@ internal static class OpenRouterWords
             }
 
             var text = wordText.GetString()!;
-            if (removeSpeakerMarkers)
-                text = FishAudioSpeakerMarkers.Remove(text, ref afterMarker);
             // An audio event is a sound such as "(laughter)", not speech.
             var isEvent = word.TryGetProperty("type", out var type)
                 && type.ValueKind == JsonValueKind.String
                 && type.ValueEquals("audio_event");
+            if (removeSpeakerMarkers)
+            {
+                // The words of a split description can be the same as the spoken ones.
+                if (!isEvent && FishAudioSpeakerMarkers.EndsInSound(text, afterMarker))
+                    return [];
+                text = FishAudioSpeakerMarkers.Remove(text, ref afterMarker);
+            }
+
             result.Add((new WordCues.Word(text, Milliseconds(word, "start"), Milliseconds(word, "end")), isEvent));
         }
 
