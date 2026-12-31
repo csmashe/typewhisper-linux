@@ -160,11 +160,14 @@ public sealed class DictationInsertionOrderTests
         var older = await run.StartSlowAsync("older");
         var newer = await run.DictateAsync("newer");
         await run.WaitForStatusAsync(Waiting);
+        var messages = new ConcurrentQueue<string>();
+        run.Fixture.Orchestrator.StatusMessage += (_, message) => messages.Enqueue(message);
         Assert.True(await run.Fixture.Orchestrator.StartAsync() > 0);
 
         await BoundedTest.WaitAsync(run.Fixture.Orchestrator.CancelAsync());
 
         Assert.Equal(Waiting, run.Statuses.Last());
+        Assert.Equal([Loc.Instance["Overlay.Canceled"], Waiting], messages.TakeLast(2));
         older.Release.SetResult();
         await BoundedTest.WaitAsync(Task.WhenAll(older.Stop, newer.Stop));
         Assert.Equal(["older ", "newer "], run.Fixture.InsertionPlatform.Typed);

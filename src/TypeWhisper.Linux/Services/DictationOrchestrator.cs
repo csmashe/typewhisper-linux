@@ -1799,6 +1799,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                         }
 
                         StatusMessage?.Invoke(this, Localization.Loc.Instance["Overlay.Canceled"]);
+                        RestoreWaitingStatus();
                         _models.PluginManager.EventBus.Publish(
                             new RecordingStoppedEvent
                             {

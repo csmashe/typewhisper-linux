@@ -43,11 +43,19 @@ public sealed partial class DictationOrchestrator
         if (TryReturnOverlayToOlderDictation(context))
         {
             StatusMessage?.Invoke(this, message);
+            RestoreWaitingStatus();
             return;
         }
 
         ReportStatus(context, message);
         ShowFeedback(context, message, false, true);
+    }
+
+    // The wait can last minutes, and a waiting dictation reports nothing more until its turn.
+    private void RestoreWaitingStatus()
+    {
+        if (_cancellation.NewestRunning() is { IsWaitingForTurn: true, IsCommitted: false })
+            StatusMessage?.Invoke(this, Loc.Instance["Overlay.WaitingForPreviousDictation"]);
     }
 
     /// <summary>
