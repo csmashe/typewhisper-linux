@@ -447,7 +447,7 @@ public class App : Application
             catch (Exception ex)
             {
                 // Non-fatal: continue without remote-toggle IPC.
-                Debug.WriteLine($"[App] Control socket start failed: {ex.Message}");
+                Trace.WriteLine($"[App] Control socket start failed: {ex.Message}");
             }
 
             // Wait for the UI to start accepting page requests. Even a non-fatal

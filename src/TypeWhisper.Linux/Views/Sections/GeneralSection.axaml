@@ -230,7 +230,8 @@
                             Padding="18,12">
                         <TextBlock Text="{Binding ApiStatusText}"
                                    FontSize="12"
-                                   Foreground="{DynamicResource TwTextSecondaryBrush}" />
+                                   Foreground="{DynamicResource TwTextSecondaryBrush}"
+                                   TextWrapping="Wrap" />
                     </Border>
                 </Grid>
             </Border>

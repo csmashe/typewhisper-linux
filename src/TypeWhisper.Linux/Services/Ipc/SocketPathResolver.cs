@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using TypeWhisper.Core;
 
 namespace TypeWhisper.Linux.Services.Ipc;
@@ -18,6 +19,10 @@ internal static partial class SocketPathResolver
 {
     private const string ControlSocketFileName = "control.sock";
     private const string ApiSocketFileName = "api.sock";
+    private const string RuntimeSubdirectory = "typewhisper";
+
+    // sockaddr_un.sun_path holds 108 bytes, including the terminating NUL.
+    private const int MaxSocketPathBytes = 107;
 
     /// <summary>
     ///     The profile that still has to move to the data folder, if any. An older instance that runs
@@ -77,6 +82,28 @@ internal static partial class SocketPathResolver
         return ResolveSocketDirectory(DefaultFallbackDirectory);
     }
 
+    /// <summary>
+    ///     Explains which folder makes <paramref name="socketPath" /> too long for a Unix socket,
+    ///     or returns null when the path fits.
+    /// </summary>
+    internal static string? DescribeTooLongPath(string socketPath)
+    {
+        var excess = Encoding.UTF8.GetByteCount(socketPath) - MaxSocketPathBytes;
+        if (excess <= 0)
+        {
+            return null;
+        }
+
+        // The path may be another instance's, so its layout tells the source, not our environment.
+        var socketDirectory = Path.GetDirectoryName(socketPath);
+        var folder = Path.GetDirectoryName(socketDirectory) ?? "";
+        var source = Path.GetFileName(socketDirectory) == RuntimeSubdirectory
+            ? "XDG_RUNTIME_DIR"
+            : "the data folder, used because XDG_RUNTIME_DIR is not set or not usable";
+        return $"the folder path is too long for the control socket: {folder} ({source}). "
+               + $"It can have at most {Encoding.UTF8.GetByteCount(folder) - excess} bytes.";
+    }
+
     private static string ResolveSocketPath(string fallbackDirectory, string socketFileName)
     {
         return Path.Join(ResolveSocketDirectory(fallbackDirectory), socketFileName);
@@ -88,7 +115,7 @@ internal static partial class SocketPathResolver
         var xdg = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
         if (!string.IsNullOrEmpty(xdg) && Directory.Exists(xdg))
         {
-            var dir = Path.Join(xdg, "typewhisper");
+            var dir = Path.Join(xdg, RuntimeSubdirectory);
             try
             {
                 PreparePrivateDirectory(dir, uid);
