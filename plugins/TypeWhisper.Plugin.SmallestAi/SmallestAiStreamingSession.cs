@@ -25,12 +25,14 @@ internal sealed class SmallestAiStreamingSession : IStreamingSession, IStreaming
     public static async Task<SmallestAiStreamingSession> ConnectAsync(
         string apiKey,
         string? language,
-        CancellationToken ct
+        CancellationToken ct,
+        IWebSocketTransportFactory? transportFactory = null
     )
     {
         var pump = await WebSocketSessionPump.ConnectAsync(
             new SmallestAiWebSocketAdapter(apiKey, language),
-            ct
+            ct,
+            transportFactory: transportFactory
         );
         return new SmallestAiStreamingSession(pump);
     }
