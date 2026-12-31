@@ -102,4 +102,10 @@ public sealed record ActionPluginExecutionResult(
     string? Url,
     string? Icon,
     int DisplayDurationMilliseconds
-);
+)
+{
+    /// <summary>Why the host stopped waiting for the plugin, for the History entry. Null when the plugin answered.</summary>
+    internal string? AbandonReason { get; init; }
+
+    internal bool IsCanceled { get; init; }
+}

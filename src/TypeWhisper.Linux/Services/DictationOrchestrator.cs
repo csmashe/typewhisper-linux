@@ -698,7 +698,8 @@ public sealed partial class DictationOrchestrator : IDisposable
     ///     Cancels one dictation: the live recording if there is one, otherwise the newest dictation
     ///     that is still being transcribed or post-processed. A cancelled dictation leaves no text,
     ///     History entry or event; only one that was already finished and waited for an earlier
-    ///     dictation keeps its text in History. Once its text is being delivered it can't be cancelled any more.
+    ///     dictation keeps its text in History. Once its text is being delivered only an action
+    ///     plugin that is still working on it can be cancelled.
     /// </summary>
     public Task CancelAsync()
     {
@@ -742,7 +743,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     internal string StateLabelAfterCancel => _cancellation.NewestRunning() switch
     {
         null => "idle",
-        { IsCommitted: true } => "injecting",
+        { IsCommitted: true, IsActionRunning: false } => "injecting",
         _ => "transcribing",
     };
 
@@ -1799,7 +1800,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                         }
 
                         StatusMessage?.Invoke(this, Localization.Loc.Instance["Overlay.Canceled"]);
-                        RestoreWaitingStatus();
+                        RestoreRunningStatus();
                         _models.PluginManager.EventBus.Publish(
                             new RecordingStoppedEvent
                             {
@@ -2968,6 +2969,24 @@ public sealed partial class DictationOrchestrator : IDisposable
             // can still be cancelled before anything outside the app sees it and doesn't announce
             // "Inserting…" minutes before it can deliver. Cancellation here flows to the pipeline's
             // own handler, and the terminal safety net still releases this session's slot.
+            // The text is finished, so History keeps it when it can't be inserted any more.
+            void KeepUndeliveredText(string? recording) => AddHistoryRecord(
+                context,
+                Guid.NewGuid().ToString(),
+                context.RecordingStart == default ? DateTime.UtcNow : context.RecordingStart,
+                rawText,
+                finalText,
+                duration,
+                result,
+                recording,
+                InsertionResult.NoText,
+                pipelineResult,
+                cleanupLevel,
+                engineProviderId,
+                engineModelId,
+                promptActionUnavailable
+            );
+
             var insertionTurn = _insertionOrder.WaitForTurnAsync(context.SessionId, cancelToken);
             var queued = !insertionTurn.IsCompleted;
             try
@@ -2980,23 +2999,8 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
             catch (OperationCanceledException) when (queued)
             {
-                // The text is finished, so History keeps it. The recording is deleted with the cancel.
-                AddHistoryRecord(
-                    context,
-                    Guid.NewGuid().ToString(),
-                    context.RecordingStart == default ? DateTime.UtcNow : context.RecordingStart,
-                    rawText,
-                    finalText,
-                    duration,
-                    result,
-                    wavPath: null,
-                    InsertionResult.NoText,
-                    pipelineResult,
-                    cleanupLevel,
-                    engineProviderId,
-                    engineModelId,
-                    promptActionUnavailable
-                );
+                // The recording is deleted with the cancel.
+                KeepUndeliveredText(recording: null);
                 throw;
             }
 
@@ -3116,6 +3120,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 {
                     _telemetry.Finish(context.SessionId, "canceled");
                     Trace.WriteLine("[Dictation] Insertion suppressed: session locked or inactive.");
+                    KeepUndeliveredText(wavPath);
                     ReportCanceled(context);
                     return;
                 }
@@ -3150,9 +3155,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                         context,
                         finalText,
                         rawText,
-                        result?.DetectedLanguage,
-                        cancelToken
-                    );
+                        result?.DetectedLanguage
+                    ).ConfigureAwait(false);
                     insertion = actionExecutionResult.Success
                         ? InsertionResult.ActionHandled
                         : InsertionResult.ActionFailed;
@@ -3391,7 +3395,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 cleanupLevel,
                 engineProviderId,
                 engineModelId,
-                promptActionUnavailable
+                promptActionUnavailable,
+                actionExecutionResult?.AbandonReason
             );
             _telemetry.Finish(context.SessionId, insertionFailed ? "insertion_failed" : "ok");
         }
@@ -4969,30 +4974,6 @@ public sealed partial class DictationOrchestrator : IDisposable
         );
     }
 
-    private Task<ActionPluginExecutionResult> ExecuteActionPluginAsync(
-        IActionPlugin actionPlugin,
-        RecordingContext context,
-        string inputText,
-        string rawText,
-        string? detectedLanguage,
-        CancellationToken cancelToken
-    )
-    {
-        return _actionPluginExecutionHost.ExecuteAsync(
-            actionPlugin,
-            inputText,
-            new ActionContext(
-                context.AppTitle,
-                context.AppProcess,
-                context.AppUrl,
-                detectedLanguage,
-                rawText
-            ),
-            context.AppTitle,
-            cancelToken
-        );
-    }
-
     /// <summary>
     ///     Gate for arming silent target-app correction learning: the feature is enabled,
     ///     the text went into the field directly (typed or pasted — not a clipboard
@@ -5218,7 +5199,8 @@ public sealed partial class DictationOrchestrator : IDisposable
         CleanupLevel cleanupLevel,
         string engineUsed,
         string? modelUsed,
-        bool promptActionUnavailable
+        bool promptActionUnavailable,
+        string? failureReason = null
     )
     {
         try
@@ -5241,7 +5223,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 ) with
                 {
                     InsertionStatus = ToTextInsertionStatus(insertion),
-                    InsertionFailureReason = InsertionFailureReasonFor(insertion, promptActionUnavailable),
+                    InsertionFailureReason = failureReason ?? InsertionFailureReasonFor(insertion, promptActionUnavailable),
                     CleanupLevelUsed = cleanupLevel,
                     CleanupApplied = WasPipelineStepChanged(
                         pipelineResult,
@@ -5953,11 +5935,13 @@ public sealed partial class DictationOrchestrator : IDisposable
             return;
         }
 
+        var isError = result is { Success: false, IsCanceled: false };
+
         SetOverlayState(
             context,
-            state => FeedbackState(state, result.Message, !result.Success, result)
+            state => FeedbackState(state, result.Message, isError, result)
         );
-        TryRunSessionTerminalFeedback(context, !result.Success, isCanceled: false);
+        TryRunSessionTerminalFeedback(context, isError, result.IsCanceled);
     }
 
     private void TryRunSessionTerminalFeedback(

@@ -43,7 +43,7 @@ public sealed partial class DictationOrchestrator
         if (TryReturnOverlayToOlderDictation(context))
         {
             StatusMessage?.Invoke(this, message);
-            RestoreWaitingStatus();
+            RestoreRunningStatus();
             return;
         }
 
@@ -51,12 +51,19 @@ public sealed partial class DictationOrchestrator
         ShowFeedback(context, message, false, true);
     }
 
-    // The wait can last minutes, and a waiting dictation reports nothing more until its turn.
-    private void RestoreWaitingStatus()
+    // A wait or an action can last minutes, and the dictation reports nothing more until it is over.
+    private void RestoreRunningStatus()
     {
-        if (_cancellation.NewestRunning() is { IsWaitingForTurn: true, IsCommitted: false })
-            StatusMessage?.Invoke(this, Loc.Instance["Overlay.WaitingForPreviousDictation"]);
+        var running = _cancellation.NewestRunning();
+        if (running is { IsActionRunning: true } or { IsWaitingForTurn: true, IsCommitted: false })
+            StatusMessage?.Invoke(this, Loc.Instance[RunningStatusKey(running)]);
     }
+
+    private static string RunningStatusKey(CancellableDictation dictation) =>
+        dictation.IsActionRunning ? "Overlay.ProcessingPromptAction"
+        : dictation.IsCommitted ? "Overlay.Inserting"
+        : dictation.IsWaitingForTurn ? "Overlay.WaitingForPreviousDictation"
+        : "Overlay.Processing";
 
     /// <summary>
     ///     Shows the older dictation that is still running, if any, in place of the cancelled one, so
@@ -92,9 +99,8 @@ public sealed partial class DictationOrchestrator
                 NotificationIconName = null,
                 FeedbackDurationMilliseconds = null,
                 IsRecording = false,
-                StatusText = Loc.Instance[older.IsCommitted ? "Overlay.Inserting"
-                    : older.IsWaitingForTurn ? "Overlay.WaitingForPreviousDictation" : "Overlay.Processing"],
-                Phase = older.IsCommitted ? DictationOverlayPhase.Injecting : DictationOverlayPhase.Transcribing,
+                StatusText = Loc.Instance[RunningStatusKey(older)],
+                Phase = older is { IsCommitted: true, IsActionRunning: false } ? DictationOverlayPhase.Injecting : DictationOverlayPhase.Transcribing,
                 PartialText = null,
                 LlmResponseText = null,
                 SessionStartedAtUtc = null,
