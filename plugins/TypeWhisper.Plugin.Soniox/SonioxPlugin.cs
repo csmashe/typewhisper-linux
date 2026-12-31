@@ -10,6 +10,7 @@ using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.Plugins.Shared.Catalog;
+using TypeWhisper.Plugins.Shared.Net;
 
 namespace TypeWhisper.Plugin.Soniox;
 
@@ -35,12 +36,13 @@ public sealed class SonioxPlugin
     internal const int MaximumContextCharacters = 8_000;
     internal const int MaximumContextTextCharacters = 4_000;
     private const string ApiKeySecretName = "api-key";
-    private const int DefaultMaxPollAttempts = 3600;
     private const int MaxSubtitleSegmentCharacters = 84;
     private const int MinSentenceSegmentCharacters = 20;
     private const int MaximumErrorCharacters = 300;
     private const double MaxSubtitleSegmentDurationSeconds = 6.0;
     private const double SubtitleSegmentPauseSplitSeconds = 0.75;
+
+    private static readonly TimeSpan s_pollLimit = TimeSpan.FromHours(2);
 
     // Short first delay so brief clips return fast; back off toward a cap so long
     // recordings do not hammer the API.
@@ -86,7 +88,9 @@ public sealed class SonioxPlugin
     private readonly HttpClient _httpClient;
     private readonly TimeSpan _initialPollDelay;
     private readonly TimeSpan _maxPollDelay;
+    // Only tests set this; the app is bound by s_pollLimit.
     private readonly int _maxPollAttempts;
+    private readonly TimeProvider _pollClock;
     private readonly TimeSpan _cleanupBudget;
     private readonly TimeSpan _regionProbeTimeout;
     private readonly SemaphoreSlim _apiKeyWriteLock = new(1, 1);
@@ -118,7 +122,7 @@ public sealed class SonioxPlugin
     internal SonioxPlugin(
         HttpClient httpClient,
         TimeSpan? pollDelay = null,
-        int maxPollAttempts = DefaultMaxPollAttempts,
+        int maxPollAttempts = int.MaxValue,
         TimeSpan? cleanupBudget = null,
         TimeSpan? regionProbeTimeout = null,
         TimeProvider? timeProvider = null,
@@ -137,6 +141,7 @@ public sealed class SonioxPlugin
 
         _regionProbeTimeout = resolvedRegionProbeTimeout;
         _httpClient = httpClient;
+        _pollClock = timeProvider ?? TimeProvider.System;
         _initialPollDelay = pollDelay ?? s_defaultInitialPollDelay;
         _maxPollDelay = pollDelay ?? s_defaultMaxPollDelay;
         _maxPollAttempts = maxPollAttempts;
@@ -324,8 +329,10 @@ public sealed class SonioxPlugin
             transcriptionId = await CreateTranscriptionAsync(
                 fileId, asyncModelId, normalizedLanguageHints, CreateRequestContext(prompt, contextText),
                 region.BaseUrl, apiKey, ct);
-            var completedDetails = await WaitUntilCompletedAsync(transcriptionId, region.BaseUrl, apiKey, ct);
-            var transcriptJson = await FetchTranscriptAsync(transcriptionId, region.BaseUrl, apiKey, ct);
+            using var polling = new ProviderJobPolling(
+                "Soniox", s_pollLimit, PollTimeoutMessage(transcriptionId), _pollClock, ct);
+            var completedDetails = await WaitUntilCompletedAsync(polling, transcriptionId, region.BaseUrl, apiKey);
+            var transcriptJson = await FetchTranscriptAsync(polling, transcriptionId, region.BaseUrl, apiKey);
             return ParseTranscript(transcriptJson, completedDetails, fallbackLanguage);
         }
         finally
@@ -1045,17 +1052,18 @@ public sealed class SonioxPlugin
             ?? throw new InvalidOperationException("Soniox transcription response did not include a transcription id.");
     }
 
-    private async Task<JsonElement> WaitUntilCompletedAsync(string transcriptionId, string baseUrl, string apiKey, CancellationToken ct)
+    private async Task<JsonElement> WaitUntilCompletedAsync(
+        ProviderJobPolling polling, string transcriptionId, string baseUrl, string apiKey)
     {
         var delay = _initialPollDelay;
         for (var attempt = 0; attempt < _maxPollAttempts; attempt++)
         {
-            ct.ThrowIfCancellationRequested();
-
-            using var request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/v1/transcriptions/{transcriptionId}");
-            AddAuthorization(request, apiKey);
-
-            var json = await SendJsonAsync(request, "Soniox transcription status", ct);
+            var json = await polling.GetJsonAsync(async token =>
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/v1/transcriptions/{transcriptionId}");
+                AddAuthorization(request, apiKey);
+                return await SendJsonAsync(request, "Soniox transcription status", token);
+            });
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             var status = GetString(root, "status");
@@ -1071,26 +1079,30 @@ public sealed class SonioxPlugin
             if (attempt >= _maxPollAttempts - 1 || delay <= TimeSpan.Zero)
                 continue;
 
-            await Task.Delay(delay, ct);
+            await polling.DelayAsync(delay);
             delay = NextPollDelay(delay, _maxPollDelay);
         }
 
-        throw new TimeoutException(
-            $"Soniox transcription {transcriptionId} did not complete within the configured polling window.");
+        throw new TimeoutException(PollTimeoutMessage(transcriptionId));
     }
+
+    private static string PollTimeoutMessage(string transcriptionId) =>
+        $"Soniox transcription {transcriptionId} did not complete within the configured polling window.";
 
     internal static TimeSpan NextPollDelay(TimeSpan current, TimeSpan max) =>
         TimeSpan.FromTicks((long)Math.Min(current.Ticks * 1.5, max.Ticks));
 
-    private async Task<string> FetchTranscriptAsync(string transcriptionId, string baseUrl, string apiKey, CancellationToken ct)
-    {
-        using var request = new HttpRequestMessage(
-            HttpMethod.Get,
-            $"{baseUrl}/v1/transcriptions/{transcriptionId}/transcript");
-        AddAuthorization(request, apiKey);
+    private Task<string> FetchTranscriptAsync(
+        ProviderJobPolling polling, string transcriptionId, string baseUrl, string apiKey) =>
+        polling.GetJsonAsync(async token =>
+        {
+            using var request = new HttpRequestMessage(
+                HttpMethod.Get,
+                $"{baseUrl}/v1/transcriptions/{transcriptionId}/transcript");
+            AddAuthorization(request, apiKey);
 
-        return await SendJsonAsync(request, "Soniox transcript retrieval", ct);
-    }
+            return await SendJsonAsync(request, "Soniox transcript retrieval", token);
+        });
 
     private async Task<string> SendJsonAsync(HttpRequestMessage request, string operation, CancellationToken ct)
     {
@@ -1442,7 +1454,8 @@ public sealed class SonioxPlugin
         try
         {
             using var doc = JsonDocument.Parse(json);
-            return ExtractApiError(doc.RootElement);
+            // Reading a field from anything but an object throws.
+            return doc.RootElement.ValueKind == JsonValueKind.Object ? ExtractApiError(doc.RootElement) : json;
         }
         catch (JsonException)
         {
