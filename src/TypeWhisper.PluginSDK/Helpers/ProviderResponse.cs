@@ -36,7 +36,8 @@ internal static class ProviderResponse
     ///     Buffers the body of a failed answer, or empties it when it doesn't arrive whole in time: the
     ///     status already says what failed. A partial body could hold part of a key that redaction misses.
     /// </summary>
-    internal static async Task BufferErrorBodyAsync(
+    /// <returns>Whether the body arrived whole.</returns>
+    internal static async Task<bool> BufferErrorBodyAsync(
         HttpResponseMessage response, CancellationToken ct, HttpClient? client = null)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -44,16 +45,19 @@ internal static class ProviderResponse
             client is not null && client.Timeout != Timeout.InfiniteTimeSpan && client.Timeout < s_errorBodyLimit
                 ? client.Timeout
                 : s_errorBodyLimit);
+        var arrived = true;
         try
         {
             await response.Content.LoadIntoBufferAsync(MaxErrorBodyBytes, limit.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or IOException)
         {
+            arrived = false;
             response.Content.Dispose();
             response.Content = new ByteArrayContent([]);
         }
 
         ct.ThrowIfCancellationRequested();
+        return arrived;
     }
 }

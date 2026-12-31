@@ -223,11 +223,12 @@ public sealed class UnfinishedErrorAnswerTests
     }
 
     [Fact]
-    public async Task KeyChecksThatReadTheErrorBody_KeepTheStatus()
+    public async Task KeyChecksThatReadTheErrorBody_JudgeWithoutIt()
     {
+        // A working ElevenLabs key without one permission gets a 401 too, so the key isn't blamed.
         using var elevenLabsClient = Client(_ => Answer(401, Body.Silent), s_short);
         using var elevenLabs = new ElevenLabsPlugin(elevenLabsClient);
-        Assert.Equal(Plugin.ElevenLabs.ApiKeyCheck.Invalid,
+        Assert.Equal(Plugin.ElevenLabs.ApiKeyCheck.Unavailable,
             await elevenLabs.ValidateApiKeyAsync("test-key").WaitAsync(s_guard));
 
         using var xaiClient = Client(_ => Answer(403, Body.Silent), s_short);
