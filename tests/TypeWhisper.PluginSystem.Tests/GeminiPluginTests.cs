@@ -75,6 +75,10 @@ public sealed class GeminiPluginTests
     [InlineData("gemini-2.5-computer-use-preview", false)]
     [InlineData("gemini-2.5-flash-native-audio", false)]
     [InlineData("gemini-deep-research-preview", false)]
+    [InlineData("gemini-nano-banana-2.1", false)]
+    [InlineData("models/gemini-nano-banana-3", false)]
+    [InlineData("gemini-decision-1", false)]
+    [InlineData("models/gemini-decision-2", false)]
     [InlineData("models/GEMINI-3.7-FLASH", true)]
     [InlineData("gemma-3-27b-it", true)]
     [InlineData("", false)]
@@ -105,6 +109,32 @@ public sealed class GeminiPluginTests
         Assert.Equal("Gemma 4 31B IT", sut.SupportedModels[^1].DisplayName);
     }
 
+    [Theory]
+    [InlineData("gemini-nano-banana-2.1")]
+    [InlineData("gemini-nano-banana-3")]
+    [InlineData("gemini-decision-1")]
+    [InlineData("gemini-decision-2")]
+    public async Task ActivateAsync_WithASavedModelThatCannotWriteText_UsesTheListsDefault(string savedModel)
+    {
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "gemini-key" } };
+        host.SetSetting("selectedLLMModel", savedModel);
+        host.SetSetting<List<GeminiFetchedModel>>("fetchedLlmModels.v2",
+        [
+            new GeminiFetchedModel(savedModel, null),
+            new GeminiFetchedModel("gemini-3.7-flash", "Gemini 3.7 Flash"),
+            new GeminiFetchedModel("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
+        ]);
+        using var sut = new GeminiPlugin();
+
+        await sut.ActivateAsync(host);
+
+        Assert.Equal(
+            ["gemini-3.7-flash", "gemini-3.1-pro-preview"],
+            sut.SupportedModels.Select(model => model.Id).ToArray());
+        Assert.Equal("gemini-3.7-flash", await sut.GetSettingValueAsync("selectedLLMModel"));
+        Assert.Equal(savedModel, host.GetSetting<string>("selectedLLMModel"));
+    }
+
     [Fact]
     public async Task FetchLlmModelsAsync_UsesCompatibleEndpointAndFiltersSparseResults()
     {
@@ -123,6 +153,10 @@ public sealed class GeminiPluginTests
                     { "id": "models/gemma-4-31b-it", "display_name": "Gemma 4 31B IT" },
                     { "id": "gemini-3.7-flash", "display_name": "Duplicate" },
                     { "id": "models/gemini-3.1-flash-image", "display_name": "Nano Banana" },
+                    { "id": "models/gemini-nano-banana-2.1", "display_name": "Nano Banana 2.1" },
+                    { "id": "models/gemini-nano-banana-3", "display_name": "Nano Banana 3" },
+                    { "id": "models/gemini-decision-1", "display_name": "Gemini Decision 1" },
+                    { "id": "models/gemini-decision-2", "display_name": "Gemini Decision 2" },
                     { "id": "models/gemini-embedding-2", "display_name": "Embedding" },
                     { "id": "models/veo-3.1-generate-preview", "display_name": "Veo" }
                   ]
