@@ -594,15 +594,14 @@ internal sealed partial class SherpaDecodeCoordinator
                 && !b.Exists(other => CanBeSameAudio(word, other))
             );
             foreach (var word in missedByLater)
-                InsertBefore(other => other.Start > word.Start, word);
+                InsertInOrder(a, word);
             var missedByEarlier = b.Where(word =>
                 word.Midpoint < cut
                 && word.Start > sharedStart + EdgeFrameSeconds / 2
                 && !a.Exists(other => CanBeSameAudio(word, other))
             );
-            // Backwards, so words that start together keep their order.
-            foreach (var word in missedByEarlier.Reverse())
-                InsertBefore(other => other.Start >= word.Start, word);
+            foreach (var word in missedByEarlier)
+                InsertInOrder(b, word);
         }
         else
         {
@@ -631,9 +630,11 @@ internal sealed partial class SherpaDecodeCoordinator
         words.AddRange(next.Skip(b.Count));
         return;
 
-        void InsertBefore(Predicate<TimedWord> isLater, TimedWord word)
+        // Words that start together keep their chunk's order.
+        void InsertInOrder(List<TimedWord> chunk, TimedWord word)
         {
-            var index = region.FindIndex(isLater);
+            var position = chunk.IndexOf(word);
+            var index = region.FindIndex(other => other.Start > word.Start || chunk.IndexOf(other) > position);
             region.Insert(index < 0 ? region.Count : index, word);
         }
     }
@@ -718,8 +719,10 @@ internal sealed partial class SherpaDecodeCoordinator
             || (pairs is [var (i, j)] && Math.Min(a[i].Key.Length, b[j].Key.Length) < MinimumLoneRespelledLength)
         )
             return [];
-        var last = a[pairs[^1].A];
-        return last.Start >= sharedStart && last.KnownEnd - b[pairs[0].B].Start > TouchingSeconds ? pairs : [];
+        var (firstA, firstB) = (a[pairs[0].A], b[pairs[0].B]);
+        var (lastA, lastB) = (a[pairs[^1].A], b[pairs[^1].B]);
+        var overlap = Math.Min(lastA.KnownEnd, lastB.KnownEnd) - Math.Max(firstA.Start, firstB.Start);
+        return lastA.Start >= sharedStart && overlap > TouchingSeconds ? pairs : [];
     }
 
     private static bool AreAlike(string a, string b) => EditDistance(a, b) * 3 <= Math.Max(a.Length, b.Length);

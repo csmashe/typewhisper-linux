@@ -943,6 +943,41 @@ public sealed class SherpaOnnxChunkingTests
         AssertTimingsValid(result, audio);
     }
 
+    [Fact]
+    public void Transducer_MissedWordStartingWithAKeptWord_KeepsItsChunksOrder()
+    {
+        var (laterMissed, laterAudio) = DecodeSeam(
+            Heard("Northern in", (-0.1, 0.4), (-0.1, 0.08)),
+            Heard("please", (0.9, 0.2))
+        );
+        var (earlierMissed, earlierAudio) = DecodeSeam(
+            Heard("others", (-1.2, 0.3)),
+            Heard("Northern in", (-0.1, 0.8), (-0.1, 0.08))
+        );
+
+        Assert.Equal("Northern in please", laterMissed.Text);
+        Assert.Equal("others Northern in", earlierMissed.Text);
+        AssertTimingsValid(laterMissed, laterAudio);
+        AssertTimingsValid(earlierMissed, earlierAudio);
+    }
+
+    [Fact]
+    public void Transducer_AlikeWordsTheLaterChunkHeardFirst_AreBothKept()
+    {
+        // The later chunk's words end before the earlier chunk's alike words start.
+        var (one, _) = DecodeSeam(
+            Heard("production stop", (-0.2, 0.1), (0.0, 0.1)),
+            Heard("productions", (-0.4, 0.1))
+        );
+        var (two, _) = DecodeSeam(
+            Heard("production designs stop", (-0.24, 0.06), (-0.16, 0.06), (0.0, 0.1)),
+            Heard("productions design", (-0.44, 0.06), (-0.36, 0.06))
+        );
+
+        Assert.Equal("production productions", one.Text);
+        Assert.Equal("production designs design", two.Text);
+    }
+
     [Theory]
     // Real decode (Parakeet TDT v3): "stairs" is the end of "upstairs".
     [InlineData("from upstairs", -0.90, 0.16, -0.74, 0.40, "stairs Mr.", -0.34, 0.32, 0.14, 0.40, "from upstairs Mr.")]
