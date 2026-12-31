@@ -1,3 +1,4 @@
+using System.IO.Pipelines;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -63,8 +64,7 @@ public sealed class ClaudePluginTests
             using var doc = JsonDocument.Parse(body!);
             Assert.Equal(LlmOutputTokenBudget.CalculateWithReasoningReserve("system", input), doc.RootElement.GetProperty("max_tokens").GetInt32());
             Assert.True(doc.RootElement.GetProperty("max_tokens").GetInt32() > 2048);
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
-                """{"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"}]}""") };
+            return Streamed("""{"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"}]}""");
         }));
         var sut = new ClaudePlugin(client);
         await sut.ActivateAsync(new TestPluginHostServices { Secrets = { ["api-key"] = "key" } });
@@ -149,12 +149,8 @@ public sealed class ClaudePluginTests
     [Fact]
     public async Task ProcessStreamingAsync_ToggleOff_YieldsSingleBulkChunk()
     {
-        var handler = new CapturingHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent(
-                """{"stop_reason":"end_turn","content":[{"type":"text","text":"bulk"}]}""",
-                Encoding.UTF8, "application/json"),
-        });
+        var handler = new CapturingHandler((_, _) => Streamed(
+            """{"stop_reason":"end_turn","content":[{"type":"text","text":"bulk"}]}"""));
 
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "sk-ant-test" } };
         host.SetSetting("streamResponses", false);
@@ -201,7 +197,7 @@ public sealed class ClaudePluginTests
         await sut.ActivateAsync(host);
 
         var chunks = new List<string>();
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var ex = await Assert.ThrowsAsync<PluginRequestException>(async () =>
         {
             await foreach (var chunk in sut.ProcessStreamingAsync(
                 "system", "user", "model", CancellationToken.None))
@@ -211,7 +207,7 @@ public sealed class ClaudePluginTests
         });
 
         Assert.Equal(["Hel"], chunks);
-        Assert.Equal("Overloaded", ex.Message);
+        Assert.Equal("Anthropic API returned 529:", ex.Message);
     }
 
     [Fact]
@@ -261,14 +257,16 @@ public sealed class ClaudePluginTests
     }
 
     [Theory]
-    [InlineData("""{"type":"error","error":{"type":"overloaded_error","message":"boom"}}""", "boom")]
-    [InlineData("""{"type":"error","error":{"type":"overloaded_error"}}""", "Anthropic streaming error.")]
-    [InlineData("""{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}""", null)]
-    [InlineData("""{"type":"message_stop"}""", null)]
-    [InlineData("not json", null)]
-    public void ParseStreamError_DetectsErrorFrames(string payload, string? expected)
+    [InlineData("""{"type":"error","error":{"type":"overloaded_error","message":"boom"}}""", true)]
+    [InlineData("""{"type":"error","error":{"type":"overloaded_error","message":"\ud800"}}""", true)]
+    [InlineData("""{"type":"error"}""", true)]
+    [InlineData("""{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}""", false)]
+    [InlineData("""{"type":"message_stop"}""", false)]
+    [InlineData("[]", false)]
+    [InlineData("not json", false)]
+    public void IsStreamError_DetectsErrorFrames(string payload, bool expected)
     {
-        Assert.Equal(expected, ClaudePlugin.ParseStreamError(payload));
+        Assert.Equal(expected, ClaudePlugin.IsStreamError(payload));
     }
 
     private const string ValidKey = "sk-ant-test";
@@ -313,7 +311,7 @@ public sealed class ClaudePluginTests
         {
             using var doc = JsonDocument.Parse(body!);
             Assert.Equal(expected, doc.RootElement.GetProperty("model").GetString());
-            return Json("""{"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}""");
+            return Streamed("""{"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}""");
         }));
 
         Assert.Equal("ok", await sut.ProcessAsync("system", "user", model, CancellationToken.None));
@@ -343,34 +341,187 @@ public sealed class ClaudePluginTests
     [Fact]
     public async Task ProcessAsync_SkipsThinkingBlocksAndJoinsTextBlocks()
     {
-        using var sut = await ActivatedAsync(new CapturingHandler((_, _) => Json(
+        using var sut = await ActivatedAsync(new CapturingHandler((_, _) => Streamed(
             """{"stop_reason":"end_turn","content":[{"type":"thinking","thinking":"private"},{"type":"redacted_thinking","data":"x"},{"type":"text","text":" Hello "},{"type":"text","text":"team. "}]}""")));
 
         Assert.Equal("Hello team.", await sut.ProcessAsync("system", "user", "", CancellationToken.None));
     }
 
     [Theory]
-    [InlineData("", PluginRequestFailureKind.EmptyResponse)]
-    [InlineData("not json", PluginRequestFailureKind.OutputIncomplete)]
-    [InlineData("[]", PluginRequestFailureKind.OutputIncomplete)]
     [InlineData("{}", PluginRequestFailureKind.OutputIncomplete)]
     [InlineData("""{"content":[{"type":"text","text":"no stop reason"}]}""", PluginRequestFailureKind.OutputIncomplete)]
-    [InlineData("""{"stop_reason":"end_turn","content":[42]}""", PluginRequestFailureKind.OutputIncomplete)]
-    [InlineData("""{"stop_reason":"end_turn","content":{}}""", PluginRequestFailureKind.OutputIncomplete)]
     [InlineData("""{"stop_reason":"end_turn","content":[]}""", PluginRequestFailureKind.EmptyResponse)]
     [InlineData("""{"stop_reason":"end_turn","content":[{"type":"thinking","thinking":"hidden"}]}""", PluginRequestFailureKind.EmptyResponse)]
     [InlineData("""{"stop_reason":"end_turn","content":[{"type":"text","text":"   "}]}""", PluginRequestFailureKind.EmptyResponse)]
-    [InlineData("""{"stop_reason":"end_turn","content":[{"type":"text","text":null}]}""", PluginRequestFailureKind.OutputIncomplete)]
     [InlineData("""{"stop_reason":"end_turn","content":[{"type":"tool_use","id":"t","name":"n","input":{}}]}""", PluginRequestFailureKind.OutputIncomplete)]
+    [InlineData("""{"stop_reason":"end_turn","content":[{"type":"text","text":"partial"},{"type":"tool_use","id":"t","name":"n","input":{}}]}""", PluginRequestFailureKind.OutputIncomplete)]
     [InlineData("""{"stop_reason":"tool_use","content":[{"type":"text","text":"partial"}]}""", PluginRequestFailureKind.OutputIncomplete)]
     [InlineData("""{"stop_reason":"pause_turn","content":[{"type":"text","text":"partial"}]}""", PluginRequestFailureKind.OutputIncomplete)]
     [InlineData("""{"stop_reason":"refusal","content":[{"type":"text","text":"partial"}]}""", PluginRequestFailureKind.OutputIncomplete)]
     [InlineData("""{"stop_reason":"max_tokens","content":[]}""", PluginRequestFailureKind.OutputTruncated)]
     [InlineData("""{"stop_reason":"model_context_window_exceeded","content":[]}""", PluginRequestFailureKind.OutputTruncated)]
-    public void ParseMessage_RejectsInvalidOrUnfinishedAnswers(string body, PluginRequestFailureKind kind)
+    public async Task ProcessAsync_RejectsInvalidOrUnfinishedAnswers(string message, PluginRequestFailureKind kind)
     {
-        var error = Assert.Throws<PluginRequestException>(() => ClaudePlugin.ParseMessage(body));
+        using var sut = await ActivatedAsync(new CapturingHandler((_, _) => Streamed(message)));
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            sut.ProcessAsync("system", "user", "", CancellationToken.None));
+
         Assert.Equal(kind, error.FailureKind);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("not a stream")]
+    [InlineData("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n")]
+    public async Task ProcessAsync_RejectsAStreamThatEndsEarly(string body)
+    {
+        using var sut = await ActivatedAsync(new CapturingHandler((_, _) => Json(body)));
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            sut.ProcessAsync("system", "user", "", CancellationToken.None));
+
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, error.FailureKind);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_AsksForAStreamWhateverTheSettingSays(bool streamResponses)
+    {
+        var host = new TestPluginHostServices();
+        host.SetSetting("streamResponses", streamResponses);
+        using var sut = await ActivatedAsync(new CapturingHandler((_, body) =>
+        {
+            using var doc = JsonDocument.Parse(body!);
+            Assert.True(doc.RootElement.GetProperty("stream").GetBoolean());
+            return Streamed("""{"stop_reason":"end_turn","content":[{"type":"text","text":" whole answer "}]}""");
+        }), host);
+
+        Assert.Equal("whole answer", await sut.ProcessAsync("system", "user", "", CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("invalid_request_error", 400)]
+    [InlineData("authentication_error", 401)]
+    [InlineData("billing_error", 402)]
+    [InlineData("permission_error", 403)]
+    [InlineData("not_found_error", 404)]
+    [InlineData("conflict_error", 409)]
+    [InlineData("request_too_large", 413)]
+    [InlineData("rate_limit_error", 429)]
+    [InlineData("api_error", 500)]
+    [InlineData("timeout_error", 504)]
+    [InlineData("overloaded_error", 529)]
+    public Task ErrorEvent_IsReportedLikeTheHttpError(string type, int status) =>
+        AssertEventLikeHttpAsync($$$"""{"type":"error","error":{"type":"{{{type}}}","message":"dictated words"}}""", status);
+
+    [Fact]
+    public Task UnscopedKeyEvent_IsReportedLikeTheHttpError() => AssertEventLikeHttpAsync(UnscopedKeyBody, 400);
+
+    [Fact]
+    public async Task ErrorEventWithAnUnpairedSurrogate_IsStillClassified()
+    {
+        var (error, _) = await FailAsync(Json(
+            """
+            event: error
+            data: {"type":"error","error":{"type":"overloaded_error","message":"\ud800"}}
+
+
+            """), streaming: false);
+
+        Assert.Equal(PluginRequestFailureKind.ServerError, error.FailureKind);
+        Assert.True(error.IsTransient);
+    }
+
+    private static async Task AssertEventLikeHttpAsync(string body, int status)
+    {
+        var (http, httpLog) = await FailAsync(Json(body, (HttpStatusCode)status), streaming: false);
+
+        foreach (var streaming in new[] { false, true })
+        {
+            var (inStream, log) = await FailAsync(Json($"event: error\ndata: {body}\n\n"), streaming);
+            Assert.Equal(http.Message, inStream.Message);
+            Assert.Equal(http.FailureKind, inStream.FailureKind);
+            Assert.Equal(http.HttpStatusCode, inStream.HttpStatusCode);
+            Assert.Equal(http.IsTransient, inStream.IsTransient);
+            Assert.Equal(httpLog, log);
+        }
+    }
+
+    [Theory]
+    [InlineData("overloaded_error", false)]
+    [InlineData("overloaded_error", true)]
+    [InlineData("invalid_request_error", false)]
+    [InlineData("new_error", false)]
+    [InlineData("new_error", true)]
+    public async Task ErrorEvent_RevealsNeitherDictatedWordsNorTheApiKey(string type, bool streaming)
+    {
+        var data = $$$"""{"type":"error","error":{"type":"{{{type}}}","message":"dictated words {{{ValidKey}}}"}}""";
+
+        var (error, log) = await FailAsync(Json($"event: error\ndata: {data}\n\n"), streaming);
+
+        Assert.NotEmpty(log);
+        Assert.All(log.Append(error.ToString()), text =>
+        {
+            Assert.DoesNotContain("dictated", text);
+            Assert.DoesNotContain(ValidKey, text);
+        });
+    }
+
+    [Theory]
+    [InlineData("""{"type":"error","error":{"type":"new_error","message":"problem"}}""")]
+    [InlineData("""{"type":"error"}""")]
+    [InlineData("not json")]
+    public async Task UnknownErrorEvent_IsNotTransient(string data)
+    {
+        var (error, _) = await FailAsync(Json($"event: error\ndata: {data}\n\n"), streaming: false);
+
+        Assert.Equal(PluginRequestFailureKind.Unknown, error.FailureKind);
+        Assert.Null(error.HttpStatusCode);
+        Assert.False(error.IsTransient);
+    }
+
+    // The headers end the client timeout, so an error whose body never arrives needs its own limit.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ErrorWhoseBodyNeverArrives_TimesOut(bool streaming)
+    {
+        using var client = new HttpClient(new CapturingHandler((_, _) =>
+            new HttpResponseMessage((HttpStatusCode)529) { Content = new StreamContent(new Pipe().Reader.AsStream()) }));
+        client.Timeout = TimeSpan.FromMilliseconds(200);
+        using var sut = new ClaudePlugin(client);
+        await sut.SetApiKeyAsync("key");
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            AskAsync(sut, streaming).WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Equal(PluginRequestFailureKind.Timeout, error.FailureKind);
+        Assert.Null(error.HttpStatusCode);
+    }
+
+    private static async Task<(PluginRequestException Error, string[] Log)> FailAsync(
+        HttpResponseMessage response, bool streaming)
+    {
+        var host = new TestPluginHostServices();
+        using var sut = await ActivatedAsync(new CapturingHandler((_, _) => response), host);
+        host.Messages.Clear();
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() => AskAsync(sut, streaming));
+        return (error, [.. host.Messages]);
+    }
+
+    private static async Task AskAsync(ClaudePlugin sut, bool streaming)
+    {
+        if (!streaming)
+        {
+            await sut.ProcessAsync("system", "user", "", CancellationToken.None);
+            return;
+        }
+
+        await foreach (var _ in sut.ProcessStreamingAsync("system", "user", "", CancellationToken.None))
+        {
+        }
     }
 
     [Theory]
@@ -785,6 +936,52 @@ public sealed class ClaudePluginTests
         var model = Assert.Single(sut.SupportedModels);
         Assert.Equal("claude-kept", model.Id);
         Assert.Equal("claude-kept", model.DisplayName);
+    }
+
+    /// <summary>Sends a Messages API answer as the stream Anthropic sends for it.</summary>
+    private static HttpResponseMessage Streamed(string message)
+    {
+        using var doc = JsonDocument.Parse(message);
+        var sse = new StringBuilder();
+        Add("message_start", new { message = new { id = "msg" } });
+        if (doc.RootElement.TryGetProperty("content", out var content))
+        {
+            foreach (var block in content.EnumerateArray())
+            {
+                var type = block.GetProperty("type").GetString();
+                Add("content_block_start", new { content_block = new { type } });
+                switch (type)
+                {
+                    case "text":
+                        // Split, because a real answer arrives in several pieces.
+                        var text = block.GetProperty("text").GetString()!;
+                        foreach (var part in new[] { text[..(text.Length / 2)], text[(text.Length / 2)..] })
+                            Add("content_block_delta", new { delta = new { type = "text_delta", text = part } });
+                        break;
+                    case "thinking":
+                        var thinking = block.GetProperty("thinking").GetString();
+                        Add("content_block_delta", new { delta = new { type = "thinking_delta", thinking } });
+                        break;
+                }
+
+                Add("content_block_stop", new { });
+            }
+        }
+
+        if (doc.RootElement.TryGetProperty("stop_reason", out var reason))
+            Add("message_delta", new { delta = new { stop_reason = reason.GetString() } });
+        Add("message_stop", new { });
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sse.ToString(), Encoding.UTF8, "text/event-stream"),
+        };
+
+        void Add(string type, object fields)
+        {
+            var data = JsonSerializer.SerializeToNode(fields)!.AsObject();
+            data["type"] = type;
+            sse.Append($"event: {type}\ndata: {data.ToJsonString()}\n\n");
+        }
     }
 
     private sealed class AsyncHandler(

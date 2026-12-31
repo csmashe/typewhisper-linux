@@ -182,7 +182,8 @@ public sealed class LlmStreamPumpTests
     [InlineData(PluginRequestFailureKind.Authentication, 401)]
     [InlineData(PluginRequestFailureKind.Permission, 403)]
     [InlineData(PluginRequestFailureKind.Configuration, null)]
-    public async Task ThrowIfNonRetryableFault_AccountDecision_Rethrows(
+    [InlineData(PluginRequestFailureKind.Timeout, null)]
+    public async Task ThrowIfNonRetryableFault_AccountDecisionOrClientTimeout_Rethrows(
         PluginRequestFailureKind kind,
         int? status
     )
@@ -199,6 +200,7 @@ public sealed class LlmStreamPumpTests
     [InlineData(PluginRequestFailureKind.InvalidRequest, 400, false)]
     [InlineData(PluginRequestFailureKind.Unknown, null, false)]
     [InlineData(PluginRequestFailureKind.RateLimit, 429, true)]
+    [InlineData(PluginRequestFailureKind.Timeout, 408, true)]
     [InlineData(PluginRequestFailureKind.Permission, 403, true)]
     public async Task ThrowIfNonRetryableFault_StreamSpecificOrTransientFault_KeepsBatchFallback(
         PluginRequestFailureKind kind,

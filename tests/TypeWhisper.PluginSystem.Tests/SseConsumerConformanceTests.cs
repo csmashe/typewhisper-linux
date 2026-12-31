@@ -5,6 +5,7 @@ using System.Text.Json;
 using TypeWhisper.Plugin.Claude;
 using TypeWhisper.Plugin.OpenAi;
 using TypeWhisper.Plugin.Xai;
+using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 
 namespace TypeWhisper.PluginSystem.Tests;
@@ -82,16 +83,23 @@ public sealed class SseConsumerConformanceTests
             () => RunConsumerAsync(consumer, wire, observed: observed));
 
         Assert.IsNotType<IncompleteSseStreamException>(exception);
-        if (consumer == Consumer.BufferedChatGpt)
+        // ReSharper disable once SwitchStatementHandlesSomeKnownEnumValuesWithDefault -- the other consumers show the provider's text.
+        switch (consumer)
         {
-            Assert.DoesNotContain("partial-secret", exception.Message);
-            Assert.DoesNotContain("provider-secret", exception.Message);
-        }
-        else
-        {
-            Assert.Equal(["partial-secret"], observed);
-            // Proves the structured provider-error branch ran, not a generic abort.
-            Assert.Contains("provider-secret", exception.Message, StringComparison.Ordinal);
+            case Consumer.BufferedChatGpt:
+                Assert.DoesNotContain("partial-secret", exception.Message);
+                Assert.DoesNotContain("provider-secret", exception.Message);
+                break;
+            case Consumer.ClaudeMessages:
+                Assert.Equal(["partial-secret"], observed);
+                Assert.Equal(529, Assert.IsType<PluginRequestException>(exception).HttpStatusCode);
+                Assert.DoesNotContain("provider-secret", exception.Message);
+                break;
+            default:
+                Assert.Equal(["partial-secret"], observed);
+                // Proves the structured provider-error branch ran, not a generic abort.
+                Assert.Contains("provider-secret", exception.Message, StringComparison.Ordinal);
+                break;
         }
     }
 
@@ -104,10 +112,10 @@ public sealed class SseConsumerConformanceTests
                    + "event: error\ndata: not-json\n\n"
                    + TerminalEvent(Consumer.ClaudeMessages);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => RunConsumerAsync(Consumer.ClaudeMessages, wire));
 
-        Assert.IsNotType<IncompleteSseStreamException>(exception);
+        Assert.Equal(PluginRequestFailureKind.Unknown, exception.FailureKind);
     }
 
     [Theory]

@@ -61,6 +61,7 @@ public static class LlmResponseTruncationGuard
         Incomplete($"{providerName} refused to answer.");
 
     /// <summary>Rejects a token-limited Anthropic message response.</summary>
+    // ReSharper disable once UnusedMember.Global -- public SDK method that other plugins may call.
     public static void ThrowIfAnthropicResponseTruncated(
         JsonElement root,
         string providerName)
