@@ -1181,7 +1181,7 @@ public sealed class GeminiPlugin
         string.IsNullOrWhiteSpace(modelId) ? null : NormalizeModelId(modelId);
 
     // A live sibling is only claimed when the listing actually carries it, so a fetched catalog
-    // never advertises streaming for a model that has no -live counterpart.
+    // never advertises streaming for a model that has no live counterpart.
     private static List<GeminiFetchedTranscriptionModel> NormalizeFetchedTranscriptionModels(
         IEnumerable<GeminiNativeModel> models)
     {
@@ -1224,13 +1224,16 @@ public sealed class GeminiPlugin
             .ThenByDescending(model => model.Id, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+    // Matches the older gemini-3.5-transcribe-live layout and the newer gemini-transcribe-live-1.
     private static string? ResolveLiveSibling(
         string transcriptionModelId,
         IReadOnlyList<string> liveModelIds) =>
-        liveModelIds.FirstOrDefault(liveModelId => string.Equals(
-            liveModelId,
-            transcriptionModelId + "-live",
-            StringComparison.OrdinalIgnoreCase));
+        liveModelIds.FirstOrDefault(liveModelId =>
+            string.Equals(liveModelId, transcriptionModelId + "-live", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(
+                liveModelId,
+                transcriptionModelId.Replace("-transcribe-", "-transcribe-live-", StringComparison.OrdinalIgnoreCase),
+                StringComparison.OrdinalIgnoreCase));
 
     private static string ResolveDefaultTranscriptionModelId(
         IReadOnlyList<GeminiFetchedTranscriptionModel> models) =>
