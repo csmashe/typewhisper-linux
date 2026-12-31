@@ -70,6 +70,24 @@ public class ProviderJobCleanupTests
     }
 
     [Theory]
+    [InlineData(AssemblyAi, ".")]
+    [InlineData(AssemblyAi, "..")]
+    [InlineData(Speechmatics, ".")]
+    [InlineData(Speechmatics, "..")]
+    public async Task AJobIdThatLeadsToAnotherPathIsRefused(string provider, string id)
+    {
+        using var run = await Run.StartAsync(provider);
+        run.Server.OnCreate = async _ => await Answer(201, $$"""{"id":"{{id}}"}""");
+        run.Server.OnPoll = _ => throw new InvalidOperationException("No status check expected.");
+
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => run.TranscribeAsync());
+        await run.FirstTriesAsync();
+
+        Assert.DoesNotContain("No status check", ex.Message);
+        Assert.Empty(run.Server.Deletes);
+    }
+
+    [Theory]
     [MemberData(nameof(Providers))]
     public async Task AChangedKeyOrRegionDoesNotAffectARunningJob(string provider)
     {

@@ -244,7 +244,8 @@ public sealed class SpeechmaticsPlugin
         var submitJson = await submitResponse.Content.ReadAsStringAsync(ct);
 
         using var submitDoc = JsonDocument.Parse(submitJson);
-        if (submitDoc.RootElement.GetProperty("id").GetString() is not { Length: > 0 } id)
+        // Dots are not escaped, and in a URL they would lead out of the job's own path.
+        if (submitDoc.RootElement.GetProperty("id").GetString() is not { Length: > 0 } id || id is "." or "..")
             throw new InvalidOperationException("No job ID in Speechmatics response");
 
         var jobId = Uri.EscapeDataString(id);

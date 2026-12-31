@@ -424,6 +424,10 @@ public sealed class AssemblyAiPlugin
             (errorResponse, errorBody) => ErrorMessage("submit", errorResponse.StatusCode, errorBody));
         using var doc = await ReadObjectAsync(response, ct);
         var id = Uri.EscapeDataString(RequiredString(doc.RootElement, "id"));
+        // Not escaped, and in a URL they would lead out of the job's own path.
+        if (id is "." or "..")
+            throw InvalidResponse();
+
         // AssemblyAI does not say whether a job deleted in progress still stores its text at the end.
         return new ProviderJob($"{BaseUrl}/v2/transcript/{id}", apiKey) { HasEnded = HasEnded };
     }
