@@ -1499,7 +1499,7 @@ public partial class PluginsSectionViewModel : ObservableObject
             var entry = PluginRow.CaptureFlatField(index, field.WithStoredValue(value.Value ?? string.Empty));
             // The plugin cleared the choice, for example a model of the previous server.
             if (index < savedCount && field.IsDropdownKind && string.IsNullOrEmpty(value.Value)
-                && !string.IsNullOrEmpty(submitted[index].Value) && field.FindOption(string.Empty) is null)
+                && field.FindOption(string.Empty) is null)
             {
                 entry = entry with { Value = string.Empty, SelectedOption = null };
             }

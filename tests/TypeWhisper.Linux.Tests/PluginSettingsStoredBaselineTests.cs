@@ -318,6 +318,33 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
         Assert.False(row.HasUnsavedSettings);
     }
 
+    [Fact]
+    public async Task SavesAfterAClearedChoice_KeepNoChoice()
+    {
+        var plugin = new FakeStoringPlugin { ClearsModel = true };
+        var (vm, row) = await ExpandAsync(plugin);
+        row.Collections[0].AddItemCommand.Execute(null);
+        var server = row.Collections[0].Items.Single();
+        // An edit during each save keeps the card from reloading.
+        plugin.DuringSetItems = key =>
+        {
+            if (key == "servers")
+            {
+                SetName(server, Name(server) + "+");
+            }
+        };
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+        plugin.ClearsModel = false;
+
+        for (var save = 0; save < 2; save++)
+        {
+            await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+            Assert.Equal("", Field(row, "model").Value);
+            Assert.Equal("", plugin.Values["model"]);
+        }
+    }
+
     [Theory]
     [InlineData("http://mine", "http://outside")]
     [InlineData("http://host/team2", "http://host/team")]
@@ -566,7 +593,7 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
 
         public Dictionary<string, string?> Values { get; } =
             new() { ["streaming"] = "true", ["token"] = "", ["timeout"] = "300", ["model"] = "old-1" };
-        public bool ClearsModel { get; init; }
+        public bool ClearsModel { get; set; }
         public Action<string>? DuringSetItems { get; set; }
         public Action<string>? AfterSetItems { get; set; }
         public string? RejectKey { get; set; }
