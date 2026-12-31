@@ -34,6 +34,7 @@
   "Error.TranslationUnsupported": "MAI Transcribeは翻訳に対応していません。",
   "Error.AudioTooLarge": "音声ファイルがMAI Transcribeには大きすぎます。2時間未満かつ250 MB未満のWAV音声を使用してください。",
   "Error.NetworkUnreachable": "Azure Speechに接続できませんでした。エンドポイントとネットワーク接続を確認してください。",
+  "Error.Redirected": "Azure Speechがリクエストを別のアドレスに転送しました。APIキーを保護するため、TypeWhisperが停止しました。",
   "Error.Timeout": "Azure Speechの文字起こしリクエストがタイムアウトしました。",
   "Error.Authentication": "Azure SpeechがAPIキーを拒否しました。選択したSpeechリソースのキーとエンドポイントを確認してください。",
   "Error.SizeLimit": "音声ファイルがAzure Speechには大きすぎます。2時間未満かつ250 MB未満のWAV音声を使用してください。",

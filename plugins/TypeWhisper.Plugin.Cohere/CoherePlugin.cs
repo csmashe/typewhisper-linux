@@ -55,7 +55,7 @@ public sealed class CoherePlugin
     private volatile string _selectedModelId = Transcribe2ModelId;
 
     public CoherePlugin()
-        : this(new HttpClient { Timeout = TimeSpan.FromSeconds(120) })
+        : this(NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120)))
     {
     }
 

@@ -544,7 +544,7 @@ public sealed class GroqPlugin
         }
     }
 
-    private static HttpClient CreateHttpClient() => new() { Timeout = TimeSpan.FromSeconds(30) };
+    private static HttpClient CreateHttpClient() => NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(30));
 
     public void Dispose()
     {

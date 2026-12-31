@@ -806,6 +806,21 @@ public sealed partial class LlmCleanupServiceTests
         );
     }
 
+    [Fact]
+    public async Task CleanAsync_ConfigurationFailureFromTheProvider_IsLogged()
+    {
+        var provider = new FakeLlmProviderPlugin("unused")
+        {
+            ProcessException = new PluginRequestException("Redirected.", PluginRequestFailureKind.Configuration, 307),
+        };
+        var entries = new List<string>();
+        var sut = CreateService([provider], RecordingErrorLog(entries));
+
+        await sut.CleanAsync("uh hello", CleanupLevel.Medium);
+
+        Assert.Equal("AI cleanup failed and fell back to Light cleanup: Redirected.", Assert.Single(entries));
+    }
+
     private static IErrorLogService RecordingErrorLog(List<string> entries)
     {
         var errorLog = new Mock<IErrorLogService>();

@@ -109,7 +109,7 @@ public sealed class GeminiPlugin
 
     public GeminiPlugin()
         : this(
-            new HttpClient { Timeout = TimeSpan.FromMinutes(5) },
+            NoRedirectHttp.CreateClient(TimeSpan.FromMinutes(5)),
             refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }

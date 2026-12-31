@@ -803,7 +803,7 @@ public sealed class SonioxPlugin
         {
             throw;
         }
-        catch (HttpRequestException)
+        catch (Exception ex) when (ex is HttpRequestException or PluginRequestException)
         {
             return (KeyCheckFailure.Unavailable, null);
         }
@@ -1534,7 +1534,7 @@ public sealed class SonioxPlugin
         return false;
     }
 
-    private static HttpClient CreateHttpClient() => new() { Timeout = TimeSpan.FromMinutes(5) };
+    private static HttpClient CreateHttpClient() => NoRedirectHttp.CreateClient(TimeSpan.FromMinutes(5));
 
     private sealed record SonioxTimedToken(string Text, double Start, double End);
 

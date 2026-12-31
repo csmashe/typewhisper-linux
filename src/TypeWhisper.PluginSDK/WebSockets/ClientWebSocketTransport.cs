@@ -15,6 +15,10 @@ public sealed class ClientWebSocketTransportFactory : IWebSocketTransportFactory
 
 public sealed class ClientWebSocketTransport : IWebSocketTransport
 {
+    // A followed redirect would take keys in custom headers, and everything sent later, to another host.
+    private static readonly HttpMessageInvoker s_invoker = CreateInvoker(useProxy: true);
+    private static readonly HttpMessageInvoker s_loopbackInvoker = CreateInvoker(useProxy: false);
+
     private readonly WebSocket _socket;
     private readonly ClientWebSocket? _clientSocket;
     private int _disposed;
@@ -57,8 +61,7 @@ public sealed class ClientWebSocketTransport : IWebSocketTransport
         }
 
         // .NET would otherwise send ws:// traffic for this computer through the user's proxy.
-        if (LoopbackEndpoint.IsLoopback(new UriBuilder(options.Uri) { Scheme = Uri.UriSchemeHttp }.Uri))
-            _clientSocket.Options.Proxy = null;
+        var loopback = LoopbackEndpoint.IsLoopback(new UriBuilder(options.Uri) { Scheme = Uri.UriSchemeHttp }.Uri);
 
         if (options.Headers is not null)
         {
@@ -75,7 +78,16 @@ public sealed class ClientWebSocketTransport : IWebSocketTransport
         _clientSocket.Options.CollectHttpResponseDetails = true;
         try
         {
-            await _clientSocket.ConnectAsync(options.Uri, ct);
+            await _clientSocket.ConnectAsync(options.Uri, loopback ? s_loopbackInvoker : s_invoker, ct);
+        }
+        catch (WebSocketException ex) when (
+            _clientSocket.HttpStatusCode is >= HttpStatusCode.MultipleChoices and < HttpStatusCode.BadRequest)
+        {
+            throw new PluginRequestException(
+                "The service sent the request to another address. TypeWhisper stopped to protect the API key.",
+                PluginRequestFailureKind.Configuration,
+                (int)_clientSocket.HttpStatusCode,
+                innerException: ex);
         }
         catch (WebSocketException ex) when (_clientSocket.HttpStatusCode >= HttpStatusCode.BadRequest)
         {
@@ -84,6 +96,9 @@ public sealed class ClientWebSocketTransport : IWebSocketTransport
                 new HttpRequestException(ex.Message, ex, _clientSocket.HttpStatusCode));
         }
     }
+
+    private static HttpMessageInvoker CreateInvoker(bool useProxy) =>
+        new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = useProxy });
 
     public async ValueTask SendAsync(
         WebSocketOutboundMessage message,

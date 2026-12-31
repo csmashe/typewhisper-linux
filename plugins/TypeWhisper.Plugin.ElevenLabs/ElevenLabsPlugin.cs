@@ -8,6 +8,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -413,9 +414,10 @@ public sealed class ElevenLabsPlugin
         {
             throw;
         }
-        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or IOException)
+        catch (Exception ex) when (ex is HttpRequestException or PluginRequestException
+            or OperationCanceledException or IOException)
         {
-            // Transport failure or client timeout: the key was never checked.
+            // Transport failure, redirect or client timeout: the key was never checked.
             return ApiKeyCheck.Unavailable;
         }
     }
@@ -773,7 +775,7 @@ public sealed class ElevenLabsPlugin
         return false;
     }
 
-    private static HttpClient CreateHttpClient() => new() { Timeout = TimeSpan.FromSeconds(120) };
+    private static HttpClient CreateHttpClient() => NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120));
 
     private sealed record ElevenLabsModelEntry(
         string Id,

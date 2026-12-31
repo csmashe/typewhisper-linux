@@ -1,6 +1,7 @@
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.PluginSDK.WebSockets;
@@ -104,6 +105,9 @@ internal static class OpenAiRealtimeSpeech
     private static TimeSpan RequestTimeout { get; } = TimeSpan.FromMinutes(5);
     private static TimeSpan CloseTimeout { get; } = TimeSpan.FromSeconds(2);
 
+    // The same handling as ClientWebSocketTransport, which older hosts lack.
+    private static readonly HttpMessageInvoker s_handshakeInvoker = new(NoRedirectHttp.CreateHandler(useCookies: false));
+
     internal static async Task<byte[]> SynthesizeAsync(
         Func<CancellationToken, Task<IWebSocketTransport>> connect,
         string text,
@@ -151,8 +155,13 @@ internal static class OpenAiRealtimeSpeech
         socket.Options.CollectHttpResponseDetails = true;
         try
         {
-            await socket.ConnectAsync(uri, ct);
+            await socket.ConnectAsync(uri, s_handshakeInvoker, ct);
             return new ClientWebSocketTransport(socket);
+        }
+        catch (WebSocketException ex) when (ex.InnerException is PluginRequestException redirected)
+        {
+            socket.Dispose();
+            throw redirected;
         }
         catch (WebSocketException ex) when (socket.HttpStatusCode != 0)
         {

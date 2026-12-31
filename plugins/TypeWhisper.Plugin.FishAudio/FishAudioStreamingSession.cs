@@ -1,6 +1,7 @@
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.RegularExpressions;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.WebSockets;
 
@@ -16,6 +17,9 @@ internal sealed class FishAudioStreamingSession : IStreamingSession, IStreamingS
 {
     // Covers the upgrade, the config and Fish Audio's session_started.
     private static readonly TimeSpan s_startTimeout = TimeSpan.FromSeconds(15);
+
+    // The same handling as ClientWebSocketTransport, which older hosts lack.
+    private static readonly HttpMessageInvoker s_handshakeInvoker = new(NoRedirectHttp.CreateHandler(useCookies: false));
 
     private readonly WebSocketSessionPump _pump;
 
@@ -51,7 +55,12 @@ internal sealed class FishAudioStreamingSession : IStreamingSession, IStreamingS
         {
             try
             {
-                await socket.ConnectAsync(options.Uri, deadline.Token);
+                await socket.ConnectAsync(options.Uri, s_handshakeInvoker, deadline.Token);
+            }
+            catch (WebSocketException ex) when (ex.InnerException is PluginRequestException redirected)
+            {
+                socket.Dispose();
+                throw redirected;
             }
             catch (WebSocketException ex) when (!deadline.IsCancellationRequested)
             {

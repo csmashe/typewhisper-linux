@@ -10,6 +10,9 @@
         <InternalsVisibleTo Include="TypeWhisper.PluginSystem.Tests" />
     </ItemGroup>
     <ItemGroup>
+        <Compile Include="..\Shared\Net\NoRedirectHttp.cs" Link="Shared\Net\NoRedirectHttp.cs" />
+    </ItemGroup>
+    <ItemGroup>
         <Compile Include="..\Shared\Net\ApiKeyValidation.cs" Link="Net\ApiKeyValidation.cs" />
     </ItemGroup>
     <ItemGroup>

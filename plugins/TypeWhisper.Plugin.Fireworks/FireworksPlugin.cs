@@ -8,6 +8,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -79,7 +80,7 @@ public sealed class FireworksPlugin
 
     public FireworksPlugin()
         : this(
-            new HttpClient { Timeout = TimeSpan.FromSeconds(30) },
+            NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(30)),
             refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }

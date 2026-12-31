@@ -45,7 +45,7 @@ public sealed class DeepgramPlugin
         },
     ];
 
-    public DeepgramPlugin() : this(new HttpClient()) { }
+    public DeepgramPlugin() : this(NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(100))) { }
 
     internal DeepgramPlugin(HttpClient httpClient) => _httpClient = httpClient;
 

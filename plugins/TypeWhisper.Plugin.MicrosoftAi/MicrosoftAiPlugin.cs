@@ -6,6 +6,7 @@ using System.Buffers.Binary;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 
@@ -71,7 +72,7 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
     private bool _speakerDiarizationEnabled;
 
     public MicrosoftAiPlugin()
-        : this(new HttpClient { Timeout = TimeSpan.FromSeconds(180) })
+        : this(NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(180)))
     {
     }
 
@@ -690,6 +691,11 @@ public sealed class MicrosoftAiPlugin : ITranscriptionEnginePlugin,
         try
         {
             response = await _httpClient.SendAsync(request, ct);
+        }
+        catch (PluginRequestException ex)
+        {
+            throw new PluginRequestException(
+                Loc.L("Error.Redirected"), ex.FailureKind, ex.HttpStatusCode, innerException: ex);
         }
         catch (HttpRequestException ex)
         {
