@@ -1750,7 +1750,11 @@ public sealed partial class DictationOrchestrator : IDisposable
             // StartAsync's own future stop cannot reach this point until this one
             // has passed it (audit §2 H3).
             _insertionOrder.Reserve(recordingContext.SessionId);
-            insertionOrderSessionId = recordingContext.SessionId;
+            var orderedSessionId = recordingContext.SessionId;
+            insertionOrderSessionId = orderedSessionId;
+            // A cancelled dictation inserts nothing, so a teardown that hangs must not hold up the next one.
+            await using var releaseOnCancel = recordingContext.CancelToken.Register(() =>
+                _insertionOrder.Release(orderedSessionId));
 
             _toggleGate.Release();
             gateReleased = true;
@@ -1815,6 +1819,7 @@ public sealed partial class DictationOrchestrator : IDisposable
 
                     if (captureStopFault is not null)
                     {
+                        _insertionOrder.Release(recordingContext.SessionId);
                         _models.PluginManager.EventBus.Publish(
                             new RecordingStoppedEvent { DurationSeconds = 0 }
                         );
@@ -1866,6 +1871,12 @@ public sealed partial class DictationOrchestrator : IDisposable
                             CancellationToken.None
                         );
                         throw new OperationCanceledException(recordingContext.CancelToken);
+                    }
+
+                    if (shortSpeechDecision != LinuxShortSpeechDecision.Transcribe)
+                    {
+                        // Nothing to insert, whatever the teardown below does.
+                        _insertionOrder.Release(recordingContext.SessionId);
                     }
 
                     // Transcribe intentionally falls through to the normal transcription path below.

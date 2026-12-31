@@ -90,6 +90,42 @@ public sealed class DictationInsertionOrderTests
         Assert.False(run.Fixture.Orchestrator.HasDictationInFlight);
     });
 
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData(16_000, true)] // Cancelled while recording
+    [InlineData(320, false)] // Too short
+    [InlineData(16_000, false)] // No speech
+    public Task EarlierRecordingWhoseStreamWillNotClose_LetsTheLaterOneThrough(int silentSamples, bool cancel) =>
+        BoundedTest.RunAsync(async () =>
+        {
+            await using var run = new Run();
+            var fixture = run.Fixture;
+            using var stream = new StreamThatWillNotClose();
+            fixture.Plugin.SupportsStreaming = true;
+            fixture.Plugin.CustomStreamingSession = stream;
+            fixture.Settings.Update(current => current with
+            {
+                LiveTranscriptionEnabled = true, LiveTranscriptionStreamingEnabled = true,
+            });
+            // A recording only streams on an engine that is already active.
+            await fixture.Provider.GetRequiredService<ModelManagerService>()
+                .LoadModelAsync(fixture.Settings.Current.SelectedModelId!);
+            Assert.True(await fixture.Orchestrator.StartAsync("plain") > 0);
+            fixture.Audio.ProcessAudioBufferForTest(new float[silentSamples]);
+            await BoundedTest.WaitAsync(stream.Opened.Task);
+            var older = cancel ? fixture.Orchestrator.CancelAsync() : fixture.Orchestrator.StopAsync();
+            await BoundedTest.WaitAsync(stream.Closing.Task);
+            fixture.Settings.Update(current => current with { LiveTranscriptionEnabled = false });
+
+            var newer = await run.DictateAsync("newer");
+
+            await BoundedTest.WaitAsync(newer.Stop);
+            Assert.Equal(["newer "], fixture.InsertionPlatform.Typed);
+            Assert.False(older.IsCompleted);
+            stream.Dispose();
+            await BoundedTest.WaitAsync(older);
+        });
+
     [Fact]
     [Trait("Category", "Integration")]
     public Task Escape_CancelsTheWaitingDictationFirstAndHistoryKeepsItsText() => BoundedTest.RunAsync(async () =>
@@ -260,7 +296,8 @@ public sealed class DictationInsertionOrderTests
                 if (Interlocked.Exchange(ref first, 0) == 0)
                     return;
                 entered.Set();
-                release.Task.Wait();
+                // Ends by itself, so a failed test leaves no blocked thread behind.
+                release.Task.Wait(TimeSpan.FromSeconds(5));
             };
             var stop = Task.Run(async () =>
             {
@@ -305,6 +342,34 @@ public sealed class DictationInsertionOrderTests
 
         private static T Field<T>(object owner, string name) =>
             (T)owner.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(owner)!;
+    }
+
+    /// <summary>Blocks in the callback that is to stop it.</summary>
+    private sealed class StreamThatWillNotClose : IStreamingSession, IDisposable
+    {
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Opened { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Closing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public event Action<StreamingTranscriptEvent>? TranscriptReceived { add { } remove { } }
+
+        public Task SendAudioAsync(ReadOnlyMemory<byte> pcm16Audio, CancellationToken ct)
+        {
+            if (!Opened.Task.IsCompleted)
+            {
+                ct.Register(() =>
+                {
+                    Closing.TrySetResult();
+                    _release.Task.Wait(TimeSpan.FromSeconds(10));
+                });
+                Opened.TrySetResult();
+            }
+            return Task.CompletedTask;
+        }
+
+        public Task FinalizeAsync(CancellationToken ct) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public void Dispose() => _release.TrySetResult();
     }
 
     private sealed class StatusReadingAction(Func<string> readStatus) : IActionPlugin
