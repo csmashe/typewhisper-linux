@@ -802,16 +802,18 @@ public sealed class OpenRouterPlugin
 
         var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_httpClient, request, ct);
         var json = await response.Content.ReadAsStringAsync(ct);
-        return ParseTranscriptionResponse(json);
+        return ParseTranscriptionResponse(json, FishAudioSpeakerMarkers.AppliesTo(model));
     }
 
-    private static PluginTranscriptionResult ParseTranscriptionResponse(string json)
+    private static PluginTranscriptionResult ParseTranscriptionResponse(string json, bool removeSpeakerMarkers)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
         var text = root.TryGetProperty("text", out var textElement)
             ? textElement.GetString()?.Trim() ?? ""
             : "";
+        if (removeSpeakerMarkers)
+            text = FishAudioSpeakerMarkers.Remove(text);
 
         var duration = 0.0;
         if (root.TryGetProperty("duration", out var durationElement)
@@ -826,12 +828,12 @@ public sealed class OpenRouterPlugin
             duration = usageSeconds;
         }
 
-        var segments = ParseSegments(root);
+        var segments = ParseSegments(root, removeSpeakerMarkers);
 
         return new PluginTranscriptionResult(text, null, duration, null) { Segments = segments };
     }
 
-    private static List<PluginTranscriptionSegment> ParseSegments(JsonElement root)
+    private static List<PluginTranscriptionSegment> ParseSegments(JsonElement root, bool removeSpeakerMarkers)
     {
         var segments = new List<PluginTranscriptionSegment>();
         if (!root.TryGetProperty("segments", out var segmentArray)
@@ -855,7 +857,15 @@ public sealed class OpenRouterPlugin
                 continue;
             }
 
-            segments.Add(new PluginTranscriptionSegment(segmentText.GetString()!, start, end)
+            var text = segmentText.GetString()!;
+            if (removeSpeakerMarkers)
+            {
+                text = FishAudioSpeakerMarkers.Remove(text);
+                if (text.Length == 0)
+                    continue;
+            }
+
+            segments.Add(new PluginTranscriptionSegment(text, start, end)
             {
                 NoSpeechProbability = segment.TryGetProperty("no_speech_prob", out var probability)
                     && probability.ValueKind == JsonValueKind.Number

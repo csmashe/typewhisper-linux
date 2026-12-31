@@ -1,7 +1,10 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services.Plugins;
+using TypeWhisper.Linux.Services.SpokenCommand;
 using TypeWhisper.Plugin.OpenRouter;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
@@ -649,6 +652,91 @@ public class OpenRouterPluginTests
 
         Assert.Empty(result.Segments);
         Assert.Equal(2, result.DurationSeconds);
+    }
+
+    private const string FishAudioFreeModel = "fish-audio/transcribe-2-pro:free";
+
+    [Theory]
+    [InlineData("<|speaker:0|> [voice from the audio] The meeting starts at 9.", "The meeting starts at 9.")]
+    [InlineData("<|speaker:0|> Die Besprechung beginnt um 9 Uhr.", "Die Besprechung beginnt um 9 Uhr.")]
+    [InlineData("<|speaker:0|> Hello. <|speaker:1|> [laughing] Hi. <|speaker:12|> Bye.", "Hello. Hi. Bye.")]
+    [InlineData("<|speaker:0|>Hello.<|speaker:1|>[laughing]Hi.<|speaker:0|>Bye.", "Hello. Hi. Bye.")]
+    [InlineData("<|speaker:0|> [music] [door closes][laughing]  Hello", "Hello")]
+    [InlineData("One <|speaker:0|> [music] <|speaker:1|> two", "One two")]
+    [InlineData("One two <|speaker:1|> [music]", "One two")]
+    [InlineData("<|speaker:0|>会议九点开始。 <|speaker:1|> [笑声] 好的<|speaker:0|>谢谢", "会议九点开始。好的谢谢")]
+    [InlineData("<|speaker:0|>会議は九時です<|speaker:1|> はい、𠮷 <|speaker:0|> 𠮷", "会議は九時ですはい、𠮷𠮷")]
+    [InlineData("会议<|speaker:1|>OK<|speaker:0|>好的", "会议 OK 好的")]
+    [InlineData("안녕하세요.<|speaker:1|>네", "안녕하세요. 네")]
+    [InlineData("<|speaker:0|> One\n\ntwo  three\n<|speaker:1|> four <|speaker:0|>\r\nfive", "One\n\ntwo  three\nfour\r\nfive")]
+    [InlineData("One\n<|speaker:0|> [music]\ntwo", "One\n\ntwo")]
+    [InlineData("One <|speaker:0|>\n[TODO] two", "One\n[TODO] two")]
+    [InlineData("<|speaker:0|> Use [TODO] here and array[0].", "Use [TODO] here and array[0].")]
+    [InlineData("[TODO] <b>bold</b> a < b |> c <|speaker|> <|speaker:x|>", "[TODO] <b>bold</b> a < b |> c <|speaker|> <|speaker:x|>")]
+    [InlineData("<|speaker:0|> [open bracket", "[open bracket")]
+    [InlineData("<|speaker:0|>", "")]
+    [InlineData(" <|speaker:0|> [silence] ", "")]
+    public async Task TranscribeAsync_RemovesFishAudioSpeakerMarkers(string text, string expected)
+    {
+        var result = await TranscribeAsync(FishAudioFreeModel, new { text });
+
+        Assert.Equal(expected, result.Text);
+    }
+
+    [Theory]
+    [InlineData("fish-audio/transcribe-1", true)]
+    [InlineData("fish-audio/transcribe-1:free", true)]
+    [InlineData("fish-audio/transcribe-1-pro", true)]
+    [InlineData("fish-audio/transcribe-2-pro", true)]
+    [InlineData("openai/whisper-large-v3-turbo", false)]
+    [InlineData("other/fish-audio/transcribe-1", false)]
+    [InlineData("fish-audio-tools/transcribe", false)]
+    public async Task TranscribeAsync_RemovesSpeakerMarkersOnlyForFishAudioModels(string model, bool removed)
+    {
+        const string text = "<|speaker:0|> [music] Hello";
+
+        var result = await TranscribeAsync(model, new
+        {
+            text,
+            segments = new[]
+            {
+                new { text, start = 0, end = 1 },
+                new { text = "<|speaker:1|> [music]", start = 1, end = 2 },
+                new { text = " Use [TODO]", start = 2, end = 3 },
+            },
+        });
+
+        Assert.Equal(removed ? "Hello" : text, result.Text);
+        Assert.Equal(
+            removed ? ["Hello", " Use [TODO]"] : [text, "<|speaker:1|> [music]", " Use [TODO]"],
+            result.Segments.Select(segment => segment.Text));
+    }
+
+    [Fact]
+    public async Task TranscribeAsync_FishAudioTextStartsSpokenCommandsAgain()
+    {
+        var command = await TranscribeAsync(
+            FishAudioFreeModel, new { text = "<|speaker:0|> [voice from the audio] TypeWhisper, write a reply." });
+        var cancel = await TranscribeAsync(FishAudioFreeModel, new { text = "<|speaker:0|> Cancel." });
+        var lineBreak = await TranscribeAsync(FishAudioFreeModel, new { text = "<|speaker:0|> New line hello" });
+
+        Assert.True(SpokenCommandKeyphrase.TryStrip(command.Text, "TypeWhisper", out var instruction));
+        Assert.Equal("write a reply.", instruction);
+        Assert.True(VoiceCommandParser.Parse(cancel.Text).CancelInsertion);
+        var processed = await new PostProcessingPipeline().ProcessAsync(
+            lineBreak.Text, new PipelineOptions { NormalizeSpokenLineBreaks = true });
+        Assert.Equal("\nhello", processed.Text);
+    }
+
+    private static async Task<PluginTranscriptionResult> TranscribeAsync(string model, object response)
+    {
+        using var httpClient = new HttpClient(new CapturingHandler((_, _) => JsonResponse(JsonSerializer.Serialize(response))));
+        using var sut = new OpenRouterPlugin(httpClient);
+        await sut.ActivateAsync(new TestPluginHostServices { Secrets = { ["api-key"] = "openrouter-key" } });
+        sut.SetFetchedTranscriptionModels([new OpenRouterFetchedModel(model, model, "0", "0")]);
+        sut.SelectModel(model);
+
+        return await sut.TranscribeAsync([1], null, false, null, CancellationToken.None);
     }
 
     [Fact]
