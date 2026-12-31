@@ -1,6 +1,8 @@
 using Avalonia.Controls;
+using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using CommunityToolkit.Mvvm.Input;
 using TypeWhisper.Linux.ViewModels.Sections;
 
 namespace TypeWhisper.Linux.Views.Sections;
@@ -52,6 +54,35 @@ public partial class PluginsSection : UserControl
             },
             DispatcherPriority.Loaded
         );
+    }
+
+    // Refresh and Validate save first, so each of the three buttons can be refused.
+    private void OnSettingsButtonClick(object? sender, RoutedEventArgs e)
+    {
+        // The command starts after this event.
+        if (sender is Button { DataContext: PluginRow row, Command: IAsyncRelayCommand command } button)
+            Dispatcher.UIThread.Post(() => _ = ShowSaveRefusalAsync(button, row.Id, command));
+    }
+
+    private async Task ShowSaveRefusalAsync(Button clicked, string pluginId, IAsyncRelayCommand command)
+    {
+        await (command.ExecutionTask ?? Task.CompletedTask).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        // Wait for the layout with the message.
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            // A list refresh during the save replaces the button, and a plugin with two categories is listed twice.
+            this.GetVisualDescendants()
+                .OfType<Button>()
+                .Where(button =>
+                    button is { DataContext: PluginRow { IsSaveRefused: true } row, IsEffectivelyVisible: true }
+                    && row.Id == pluginId
+                    && ReferenceEquals(button.Command, command)
+                )
+                .OrderByDescending(button => ReferenceEquals(button, clicked))
+                .FirstOrDefault()
+                ?.FindAncestorOfType<Grid>()
+                ?.BringIntoView();
+        }, DispatcherPriority.Background);
     }
 
     // Re-poll providers for current models when a *model* setting dropdown opens

@@ -39,6 +39,105 @@ public sealed class SettingsLayoutTests(UiSession ui)
         Assert.True(issues.Count == 0, string.Join("\n", issues));
     }
 
+    /// <summary>Settings rows put the text above the control when there is too little room beside it.</summary>
+    [Theory]
+    [InlineData("en")]
+    [InlineData("de")]
+    [InlineData("es")]
+    [InlineData("ru")]
+    [InlineData("ja")]
+    [InlineData("zh")]
+    public async Task SettingsRowsAreReadableInNarrowWindows(string language)
+    {
+        var issues = await ui.Session.Dispatch(() => MeasureRows(language), CancellationToken.None);
+        Assert.True(issues.Count == 0, string.Join("\n", issues));
+    }
+
+    private List<string> MeasureRows(string language)
+    {
+        var originalLanguage = Loc.Instance.CurrentLanguage;
+        Loc.Instance.CurrentLanguage = language;
+        var main = ui.Services.GetRequiredService<MainWindowViewModel>();
+        var shortcuts = ui.Services.GetRequiredService<ShortcutsSectionViewModel>();
+        var appearance = ui.Services.GetRequiredService<AppearanceSectionViewModel>();
+        var advanced = ui.Services.GetRequiredService<AdvancedSectionViewModel>();
+        var oldPlacement = appearance.SelectedLiveTextPlacement;
+        var oldLog = advanced.DiagnosticLogEnabled;
+        var window = new MainWindow(main) { Height = 600 };
+        var issues = new List<string>();
+        window.Show();
+        try
+        {
+            // Rows that are hidden by default.
+            appearance.SelectedLiveTextPlacement = appearance.LiveTextPlacements.Single(option => option.IsFloating);
+            advanced.DiagnosticLogEnabled = true;
+            foreach (var page in new object[] { shortcuts, appearance, advanced })
+            {
+                main.SelectedItem = main.NavItems.Single(item => ReferenceEquals(item.Content, page));
+                MainWindowRenderTests.Settle();
+                var section = window.GetVisualDescendants().OfType<UserControl>().Single(control => ReferenceEquals(control.DataContext, page));
+                if (page == shortcuts)
+                    // Collapsed by default, and whether integration is offered depends on the machine.
+                    foreach (var hidden in section.GetVisualDescendants().OfType<Button>()
+                                 .Where(button => button.Command == shortcuts.RemoveIntegrationCommand)
+                                 .SelectMany(button => button.GetVisualAncestors().TakeWhile(ancestor => ancestor != section)))
+                        hidden.IsVisible = true;
+                foreach (var width in new[] { 780, 800, 900, 960 })
+                {
+                    window.Width = width;
+                    MainWindowRenderTests.Settle();
+                    Assert.Equal(width, window.ClientSize.Width);
+                    issues.AddRange(RowIssues(section, language).Select(issue => $"{section.GetType().Name} {width}: {issue}"));
+                }
+            }
+            return issues;
+        }
+        finally
+        {
+            window.Close();
+            appearance.SelectedLiveTextPlacement = oldPlacement;
+            advanced.DiagnosticLogEnabled = oldLog;
+            Loc.Instance.CurrentLanguage = originalLanguage;
+        }
+    }
+
+    private static IEnumerable<string> RowIssues(Control section, string language)
+    {
+        foreach (var text in section.GetVisualDescendants().OfType<TextBlock>()
+                     // Shell commands are one long line at every width.
+                     .Where(text => text is { IsEffectivelyVisible: true, Text.Length: > 0 } and not SelectableTextBlock))
+        {
+            var lines = text.TextLayout.TextLines;
+            if (text.Bounds.Width < 1 || text.TextLayout.Width > text.Bounds.Width + 1.5 || lines.Any(line => line.HasCollapsed))
+                yield return $"'{text.Text}' needs {text.TextLayout.Width:F0}px but has {text.Bounds.Width:F0}px";
+            else if (lines.Count >= 4 && text.Bounds.Width < 5 * text.FontSize)
+                yield return $"'{text.Text}' takes {lines.Count} lines in {text.Bounds.Width:F0}px";
+            // Japanese and Chinese wrap between any two characters.
+            if (language is not ("ja" or "zh") && lines.Select(line => line.FirstTextSourceIndex + line.Length).Any(end =>
+                    end > 0 && end < text.Text!.Length && char.IsLetter(text.Text[end - 1]) && char.IsLetter(text.Text[end])))
+                yield return $"'{text.Text}' has a word split across lines in {text.Bounds.Width:F0}px";
+        }
+
+        foreach (var control in section.GetVisualDescendants().OfType<Control>()
+                     .Where(control => control is { IsEffectivelyVisible: true, TemplatedParent: null }
+                         && control.FindAncestorOfType<ScrollViewer>() is not null))
+        {
+            var card = control.GetVisualAncestors().OfType<Border>()
+                .FirstOrDefault(border => border is { TemplatedParent: null, CornerRadius.TopLeft: > 0 });
+            if (card is not null && control is not SelectableTextBlock
+                && control.TranslatePoint(new Point(control.Bounds.Width, 0), card)!.Value.X > card.Bounds.Width + 0.5)
+                yield return $"{control.GetType().Name} '{AutomationProperties.GetName(control) ?? (control as ContentControl)?.Content}' extends past its card";
+        }
+
+        foreach (var row in section.GetVisualDescendants().OfType<Grid>().Where(grid => grid is { IsEffectivelyVisible: true, TemplatedParent: null }))
+        {
+            var children = row.Children.Where(child => child.IsVisible).ToArray();
+            for (var i = 0; i < children.Length; i++)
+                if (children.Skip(i + 1).Any(other => other.Bounds.Intersects(children[i].Bounds)))
+                    yield return $"'{children[i].GetVisualDescendants().Prepend(children[i]).OfType<TextBlock>().FirstOrDefault()?.Text}' overlaps the control beside it";
+        }
+    }
+
     private List<string> Render(string language, int width)
     {
         var originalLanguage = Loc.Instance.CurrentLanguage;

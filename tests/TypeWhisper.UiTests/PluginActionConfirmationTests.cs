@@ -1,5 +1,8 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Logging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -138,6 +141,146 @@ public sealed class PluginActionConfirmationTests(UiSession ui)
                 Unseed();
             }
         }, CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData("en", 780, 780)]
+    [InlineData("de", 780, 780)]
+    [InlineData("es", 780, 780)]
+    [InlineData("ru", 780, 780)]
+    [InlineData("ja", 780, 780)]
+    [InlineData("zh", 780, 780)]
+    [InlineData("de", 780, 420)]
+    [InlineData("ru", 800, 780)]
+    [InlineData("ru", 900, 780)]
+    [InlineData("ru", 960, 780)]
+    [InlineData("en", 1200, 780)]
+    public async Task RefusedSave_ScrollsTheWholeReasonIntoView(string language, int width, int height)
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            // About the longest reason a bundled plugin gives.
+            const string reason =
+                "Webhook 'Team notifications': the URL can't contain a user name or password. Use an Authorization header instead.";
+            var originalLanguage = Loc.Instance.CurrentLanguage;
+            Loc.Instance.CurrentLanguage = language;
+            var plugin = new UiSettingsPlugin { SaveRefusal = reason };
+            Seed(plugin);
+            var main = ui.Services.GetRequiredService<MainWindowViewModel>();
+            var plugins = ui.Services.GetRequiredService<PluginsSectionViewModel>();
+            var window = new MainWindow(main) { Width = width, Height = height };
+            window.Show();
+            try
+            {
+                main.SelectedItem = main.NavItems.Single(item => ReferenceEquals(item.Content, plugins));
+                MainWindowRenderTests.Settle();
+                Assert.Equal(PluginRevealResult.Revealed,
+                    Await(plugins.RevealPluginAsync(plugin.PluginId, Task.CompletedTask, Task.CompletedTask)));
+                var row = Assert.Single(plugins.EnabledGroups.SelectMany(group => group.Plugins));
+                Assert.Single(row.Collections).AddItemCommand.Execute(null);
+                MainWindowRenderTests.Settle();
+                // The sample has no model list, so show the third button that takes up room.
+                window.GetVisualDescendants().OfType<Button>()
+                    .Single(button => button.Command == plugins.RefreshModelCatalogCommand).IsVisible = true;
+                var save = Assert.IsType<Button>(VisibleButton(window, plugins.SaveSettingsCommand));
+                MainWindowRenderTests.Settle();
+
+                // Both times Save is scrolled just into view, so a taller message would end up below the window.
+                for (var attempt = 0; attempt < 2; attempt++)
+                {
+                    save.FindAncestorOfType<ScrollViewer>()!.ScrollToHome();
+                    MainWindowRenderTests.Settle();
+                    save.BringIntoView();
+                    MainWindowRenderTests.Settle();
+                    var point = save.TranslatePoint(new Point(save.Bounds.Width / 2, save.Bounds.Height / 2), window)!.Value;
+                    window.MouseDown(point, MouseButton.Left);
+                    window.MouseUp(point, MouseButton.Left);
+                    WaitUntil(() => !plugins.SaveSettingsCommand.IsRunning && row.IsSaveRefused);
+                    MainWindowRenderTests.Settle();
+
+                    var message = Assert.Single(window.GetVisualDescendants().OfType<TextBlock>(),
+                        block => block is { IsEffectivelyVisible: true, Text: reason });
+                    Assert.Equal(AutomationLiveSetting.Polite, AutomationProperties.GetLiveSetting(message));
+                    AssertInView(message);
+                    AssertInView(save);
+                    Assert.False(new Rect(message.TranslatePoint(default, window)!.Value, message.Bounds.Size)
+                        .Intersects(new Rect(save.TranslatePoint(default, window)!.Value, save.Bounds.Size)));
+                    if (width < 940)
+                        Assert.True(message.Bounds.Width > 300, $"The message is only {message.Bounds.Width:F0}px wide.");
+                }
+            }
+            finally
+            {
+                window.Close();
+                Unseed();
+                Loc.Instance.CurrentLanguage = originalLanguage;
+            }
+        }, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task RefusedSave_IsScrolledIntoViewAfterTheListWasRebuiltDuringTheSave()
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            const string reason = "Script '(unnamed)': name is required.";
+            var originalLanguage = Loc.Instance.CurrentLanguage;
+            Loc.Instance.CurrentLanguage = "en";
+            var gate = new TaskCompletionSource();
+            var plugin = new UiSettingsPlugin { SaveRefusal = reason, SaveGate = gate.Task };
+            Seed(plugin);
+            var main = ui.Services.GetRequiredService<MainWindowViewModel>();
+            var plugins = ui.Services.GetRequiredService<PluginsSectionViewModel>();
+            var window = new MainWindow(main) { Width = 780, Height = 780 };
+            window.Show();
+            try
+            {
+                main.SelectedItem = main.NavItems.Single(item => ReferenceEquals(item.Content, plugins));
+                MainWindowRenderTests.Settle();
+                Assert.Equal(PluginRevealResult.Revealed,
+                    Await(plugins.RevealPluginAsync(plugin.PluginId, Task.CompletedTask, Task.CompletedTask)));
+                var row = Assert.Single(plugins.EnabledGroups.SelectMany(group => group.Plugins));
+                Assert.Single(row.Collections).AddItemCommand.Execute(null);
+                MainWindowRenderTests.Settle();
+                var save = Assert.IsType<Button>(VisibleButton(window, plugins.SaveSettingsCommand));
+                var viewer = save.FindAncestorOfType<ScrollViewer>()!;
+                save.BringIntoView();
+                MainWindowRenderTests.Settle();
+                var point = save.TranslatePoint(new Point(save.Bounds.Width / 2, save.Bounds.Height / 2), window)!.Value;
+                window.MouseDown(point, MouseButton.Left);
+                window.MouseUp(point, MouseButton.Left);
+                MainWindowRenderTests.Settle();
+                Assert.True(plugins.SaveSettingsCommand.IsRunning);
+
+                Loc.Instance.CurrentLanguage = "de";
+                MainWindowRenderTests.Settle();
+                Assert.NotSame(save, VisibleButton(window, plugins.SaveSettingsCommand));
+                viewer.ScrollToHome();
+                MainWindowRenderTests.Settle();
+                gate.SetResult();
+                WaitUntil(() => !plugins.SaveSettingsCommand.IsRunning);
+                MainWindowRenderTests.Settle();
+
+                AssertInView(Assert.Single(window.GetVisualDescendants().OfType<TextBlock>(),
+                    block => block is { IsEffectivelyVisible: true, Text: reason }));
+            }
+            finally
+            {
+                gate.TrySetResult();
+                window.Close();
+                Unseed();
+                Loc.Instance.CurrentLanguage = originalLanguage;
+            }
+        }, CancellationToken.None);
+    }
+
+    private static void AssertInView(Control control)
+    {
+        var bounds = control.GetTransformedBounds()!.Value;
+        var visible = bounds.Bounds.TransformToAABB(bounds.Transform).Intersect(bounds.Clip);
+        // A clicked button is still drawn slightly smaller.
+        Assert.True(visible.Height > control.Bounds.Height - 1.5 && visible.Width > control.Bounds.Width - 1.5,
+            $"{control.GetType().Name} is {control.Bounds.Size}, but only {visible.Size} is in view.");
     }
 
     private static Button? ConfirmButton(Window window, PluginsSectionViewModel plugins) =>
