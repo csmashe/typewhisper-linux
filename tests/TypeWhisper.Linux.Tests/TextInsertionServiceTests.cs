@@ -1557,6 +1557,137 @@ public sealed class TextInsertionServiceTests
         );
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task InsertTextAsync_auto_enter_does_not_wait_long_for_an_app_that_never_reports(
+        bool reports, bool focusKnown)
+    {
+        var field = new AtSpiElementRef(":1.7", "/org/a11y/atspi/accessible/42");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = reports || focusKnown ? field : null,
+            TextByElement = { [field] = "new text" },
+        };
+        var watch = new Stopwatch();
+        var untilEnter = TimeSpan.Zero;
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            PasteSucceeds = true,
+            OnPasteSent = () =>
+            {
+                watch.Start();
+                if (reports)
+                {
+                    client.RaiseTextChanged(field);
+                }
+            },
+            OnEnterSent = () => untilEnter = watch.Elapsed,
+        };
+        var sut = new TextInsertionService(platform, pasteConfirmation: new AtSpiPasteConfirmation(client));
+
+        await sut.InsertTextAsync("new text", autoEnter: true);
+
+        Assert.True(platform.EnterSent);
+        Assert.True(untilEnter < TimeSpan.FromSeconds(1), $"Enter came {untilEnter.TotalSeconds:0.00} s after the paste.");
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
+    [Theory]
+    [InlineData(false, 500)]
+    [InlineData(true, 600)]
+    public async Task InsertTextAsync_auto_enter_unconfirmed_app_gets_the_short_wait_but_the_restore_the_full_one(
+        bool isKde, int shortWaitMs)
+    {
+        var order = new List<string>();
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            IsKdePlasma = isKde,
+            PasteSucceeds = true,
+            OnPasteSent = () => order.Add("paste"),
+            OnEnterSent = () => order.Add("enter"),
+        };
+        platform.OnDelay = delay =>
+        {
+            if (delay >= TimeSpan.FromMilliseconds(500))
+            {
+                order.Add($"delay {delay.TotalMilliseconds} on {platform.Clipboard}");
+            }
+        };
+        var confirmation = new FakePasteConfirmationSource
+        {
+            TargetHasConfirmed = false,
+            OnWait = () => order.Add("wait"),
+        };
+        var sut = new TextInsertionService(platform, pasteConfirmation: confirmation);
+
+        var result = await sut.InsertTextAsync("new text", autoEnter: true);
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.Equal(["paste", "wait", "enter", "delay 2000 on new text"], order);
+        Assert.Equal(TimeSpan.FromMilliseconds(shortWaitMs), confirmation.LastWatch!.LastTimeout);
+        Assert.True(confirmation.LastWatch.Disposed);
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_text_change_from_an_early_enter_does_not_shorten_the_restore_wait()
+    {
+        // The field already held the words, so the change Enter makes looks like a landed paste.
+        var field = new AtSpiElementRef(":1.7", "/org/a11y/atspi/accessible/42");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = field,
+            TextByElement = { [field] = "new text\n" },
+        };
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            PasteSucceeds = true,
+            OnEnterSent = () => client.RaiseTextChanged(field),
+        };
+        var sut = new TextInsertionService(platform, pasteConfirmation: new AtSpiPasteConfirmation(client));
+
+        await sut.InsertTextAsync("new text", autoEnter: true);
+
+        Assert.True(platform.EnterSent);
+        Assert.Contains(TimeSpan.FromSeconds(2), platform.Delays);
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
+    [Fact]
+    public void AtSpiPasteConfirmation_remembers_only_the_app_that_confirmed()
+    {
+        var field = new AtSpiElementRef(":1.7", "/org/a11y/atspi/accessible/42") { ConnectionId = 1 };
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = field, TextByElement = { [field] = "new text" } };
+        var sut = new AtSpiPasteConfirmation(client);
+
+        Assert.False(HasConfirmed(field));
+        using (sut.BeginWatch("new text", "firefox"))
+        {
+            client.RaiseTextChanged(field);
+        }
+
+        Assert.True(HasConfirmed(field));
+        Assert.True(HasConfirmed(field with { ObjectPath = "/org/a11y/atspi/accessible/43" }));
+        Assert.False(HasConfirmed(field with { BusName = ":1.8" }));
+        Assert.False(HasConfirmed(field with { ConnectionId = 2 }));
+        Assert.False(HasConfirmed(null));
+        // Firefox doesn't report losing focus, so its field still counts as focused in the next app.
+        Assert.False(HasConfirmed(field, "slack"));
+        return;
+
+        bool HasConfirmed(AtSpiElementRef? focused, string processName = "firefox")
+        {
+            client.CurrentFocusedElement = focused;
+            using var watch = sut.BeginWatch("new text", processName);
+            return watch!.TargetHasConfirmed;
+        }
+    }
+
     [Fact]
     public async Task InsertTextAsync_auto_enter_waits_for_confirmed_paste_without_floor_delay()
     {
@@ -6786,7 +6917,7 @@ public sealed class TextInsertionServiceTests
 
         public bool IsPasteAvailable => PasteAvailable;
 
-        public bool IsKdePlasma => false;
+        public bool IsKdePlasma { get; init; }
         public int MaxDirectTypingLength { get; init; } = int.MaxValue;
 
         public bool IsModifierHeld { get; set; }
@@ -7023,6 +7154,8 @@ public sealed class TextInsertionServiceTests
         // When true, BeginWatch returns null — models the AT-SPI client not running.
         public bool SourceNotRunning { get; init; }
 
+        public bool TargetHasConfirmed { get; init; } = true;
+
         // Invoked from BeginWatch so ordering tests can record when arming happened
         // relative to the platform's paste call.
         public Action? OnBeginWatch { get; init; }
@@ -7038,7 +7171,7 @@ public sealed class TextInsertionServiceTests
         // the fake's other init properties and IPasteConfirmationSource; no test sets it yet.
         public bool? HasFocusedElement { get; init; }
 
-        public IPasteWatch? BeginWatch(string expectedText)
+        public IPasteWatch? BeginWatch(string expectedText, string? targetProcessName)
         {
             BeginWatchCalled = true;
             LastExpectedText = expectedText;
@@ -7048,7 +7181,7 @@ public sealed class TextInsertionServiceTests
                 return null;
             }
 
-            LastWatch = new FakePasteWatch { Result = Result, OnWait = OnWait };
+            LastWatch = new FakePasteWatch { Result = Result, OnWait = OnWait, TargetHasConfirmed = TargetHasConfirmed };
             return LastWatch;
         }
     }
@@ -7057,6 +7190,7 @@ public sealed class TextInsertionServiceTests
     {
         public bool? Result { get; init; }
         public Action? OnWait { get; init; }
+        public bool TargetHasConfirmed { get; init; }
 
         public bool WaitCalled { get; private set; }
         public int WaitCallCount { get; private set; }

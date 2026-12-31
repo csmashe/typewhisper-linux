@@ -648,7 +648,7 @@ public sealed class TextInsertionService
         // Arm the confirmation watch BEFORE the keystroke: the target's text-changed
         // fires while the paste chord is being processed, so a subscription made in the restore
         // step (after the paste) misses it every time and waits out the full timeout.
-        var pasteWatch = _pasteConfirmation?.BeginWatch(text);
+        var pasteWatch = _pasteConfirmation?.BeginWatch(text, request.TargetProcessName);
 
         // Until the watch is handed to RestorePreviousClipboardAsync (which owns its disposal),
         // any throw from the paste/enter path must still release the AT-SPI subscription.
@@ -691,7 +691,11 @@ public sealed class TextInsertionService
                 // must not overtake that read and submit an empty or stale field. The gate result
                 // is passed to restore so it does not start a second full timeout.
                 var stopwatch = s_pasteDiagEnabled ? Stopwatch.StartNew() : null;
-                deliveryConfirmed = await AwaitPasteDeliveryAsync(pasteWatch);
+                // An app that never confirmed a paste probably can't, so Enter gets only the floor delay there.
+                var shortWait = pasteWatch is { TargetHasConfirmed: false };
+                deliveryConfirmed = shortWait
+                    ? await pasteWatch!.WaitAsync(PasteFloorDelay, CancellationToken.None) == true
+                    : await AwaitPasteDeliveryAsync(pasteWatch);
                 PasteDiag(
                     $"enter gate: {(deliveryConfirmed.Value ? "confirmed" : "floor")} after {stopwatch?.ElapsedMilliseconds ?? 0} ms"
                 );
@@ -705,6 +709,14 @@ public sealed class TextInsertionService
                     LogInsertionFallback(
                         $"Auto paste sent {pasteShortcut}, but Enter could not be sent."
                     );
+                }
+
+                if (shortWait && deliveryConfirmed is false)
+                {
+                    // The restore still gets the full time, so a slow app doesn't paste the old clipboard.
+                    // The watch can't end this wait: Enter changes the text too, and the field may already
+                    // have held the same words.
+                    await _platform.DelayAsync(s_pasteConfirmTimeout);
                 }
             }
 
@@ -1233,15 +1245,14 @@ public sealed class TextInsertionService
             && await watch.WaitAsync(s_pasteConfirmTimeout, CancellationToken.None) == true;
         if (!confirmed)
         {
-            await _platform.DelayAsync(
-                _platform.IsKdePlasma
-                    ? s_clipboardRestoreDelayKde
-                    : s_clipboardRestoreDelayDefault
-            );
+            await _platform.DelayAsync(PasteFloorDelay);
         }
 
         return confirmed;
     }
+
+    private TimeSpan PasteFloorDelay =>
+        _platform.IsKdePlasma ? s_clipboardRestoreDelayKde : s_clipboardRestoreDelayDefault;
 
     private async Task<bool> TrySendPasteAsync(
         bool useTerminalShortcut,
