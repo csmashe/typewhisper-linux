@@ -136,6 +136,44 @@ public sealed class OpenRouterSubtitleTests
         AssertTimed(server.Bodies[0], "");
     }
 
+    [Fact]
+    public async Task Whisper_WordsAreNotRead()
+    {
+        const string whisper = "openai/whisper-large-v3-turbo";
+        var server = new StandInServer(whisper, Abilities("""["json"]""", null))
+        {
+            Answer = _ => Json("""{"text":"Hello.","words":[{"word":"Hello.","start":0,"end":1}]}"""),
+        };
+        using var sut = await RefreshedAsync(server);
+
+        var result = await TranscribeAsync(sut);
+
+        Assert.Empty(result.Segments);
+        Assert.Empty(result.TokenTimings);
+    }
+
+    [Theory]
+    [InlineData("openai/whisper-large-v3-turbo", TranscriptionPurpose.Verbatim)]
+    [InlineData("openai/whisper-large-v3-turbo", TranscriptionPurpose.Dictation)]
+    [InlineData("groq/whisper-large-v3", TranscriptionPurpose.Verbatim)]
+    [InlineData("together/whisper-large-v3", TranscriptionPurpose.Verbatim)]
+    public async Task RefusedWhisper_FailsAtOnceAndKeepsAskingForTimes(string model, TranscriptionPurpose purpose)
+    {
+        var server = new StandInServer(model, Abilities("[\"verbose_json\"]", "[\"word\"]", model))
+        {
+            Answer = _ => Json("{}", HttpStatusCode.BadRequest),
+        };
+        using var sut = await RefreshedAsync(server);
+
+        for (var request = 1; request <= 2; request++)
+        {
+            var error = await Assert.ThrowsAsync<PluginRequestException>(() => TranscribeAsync(sut, purpose));
+            Assert.Equal(400, error.HttpStatusCode);
+            Assert.Equal(request, server.Bodies.Count);
+            AssertTimed(server.Bodies[^1], "segment");
+        }
+    }
+
     [Theory]
     [InlineData(400, 2)]
     [InlineData(401, 1)]

@@ -969,7 +969,7 @@ public sealed partial class OpenRouterPlugin
             {
                 return await Send();
             }
-            catch (PluginRequestException ex) when (ex.HttpStatusCode == 400)
+            catch (PluginRequestException ex) when (ex.HttpStatusCode == 400 && !SupportsVerboseTimestamps(model))
             {
                 // The provider may refuse only the times; the text matters more.
                 ct.ThrowIfCancellationRequested();
@@ -1026,21 +1026,23 @@ public sealed partial class OpenRouterPlugin
             ?? (root.TryGetProperty("usage", out var usage) ? Seconds(usage, "seconds") : null)
             ?? 0;
 
-        var segments = ParseSegments(root, removeSpeakerMarkers, out var complete);
+        var segments = ParseSegments(root, removeSpeakerMarkers);
+        List<VocabularyTokenTiming> timings = [];
         // Whisper's segments are always kept as they are.
         if (!SupportsVerboseTimestamps(model))
         {
             // A segment without any length can't be shown.
-            complete &= segments.RemoveAll(segment => segment.End <= segment.Start) == 0;
-            if (!CarryText(segments, text, complete) || (removeSpeakerMarkers && HasSplitSound(segments, text)))
+            segments.RemoveAll(segment => segment.End <= segment.Start);
+            if (!TranscriptCoverage.IsComplete(text, segments.Select(segment => segment.Text))
+                || (removeSpeakerMarkers && HasSplitSound(segments, text)))
                 segments = [];
-        }
 
-        // Words that were asked for come first: some models send one segment for the whole recording.
-        var lengthSeconds = Math.Max(duration, segments.Count > 0 ? segments.Max(segment => segment.End) : 0);
-        var (cues, timings) = OpenRouterWords.Read(root, text, lengthSeconds, removeSpeakerMarkers);
-        if (cues.Count > 0 && (preferWords || segments.Count == 0))
-            segments = cues;
+            // Words that were asked for come first: some models send one segment for the whole recording.
+            var lengthSeconds = Math.Max(duration, segments.Count > 0 ? segments.Max(segment => segment.End) : 0);
+            (var cues, timings) = OpenRouterWords.Read(root, text, lengthSeconds, removeSpeakerMarkers);
+            if (cues.Count > 0 && (preferWords || segments.Count == 0))
+                segments = cues;
+        }
 
         var reportedLanguage = root.TryGetProperty("language", out var languageElement)
             && languageElement.ValueKind == JsonValueKind.String ? languageElement.GetString()!.Trim() : null;
@@ -1093,12 +1095,6 @@ public sealed partial class OpenRouterPlugin
         && TryReadDouble(element, name, out var seconds)
         && double.IsFinite(seconds) && seconds >= 0 ? seconds : null;
 
-    // Subtitles without part of the text would be wrong. A service may write numbers differently in the text and
-    // in the segments, so only the amount is compared, and less strictly while no segment was left out.
-    private static bool CarryText(List<PluginTranscriptionSegment> segments, string text, bool complete) =>
-        segments.Sum(segment => segment.Text.EnumerateRunes().Count(OpenRouterWords.IsLetter))
-            >= text.EnumerateRunes().Count(OpenRouterWords.IsLetter) * (complete ? 0.9 : 1);
-
     // A Fish Audio sound description split between segments, as in "[loud" and "noise] Hello", stays in them. The
     // text doesn't have it.
     private static bool HasSplitSound(List<PluginTranscriptionSegment> segments, string text) =>
@@ -1107,11 +1103,8 @@ public sealed partial class OpenRouterPlugin
             && segment.Text.IndexOf(']', start) < 0
             && !text.Contains(segment.Text[start..].TrimEnd(), StringComparison.Ordinal));
 
-    // Complete is false when a segment was left out because its text or times are unusable.
-    private static List<PluginTranscriptionSegment> ParseSegments(
-        JsonElement root, bool removeSpeakerMarkers, out bool complete)
+    private static List<PluginTranscriptionSegment> ParseSegments(JsonElement root, bool removeSpeakerMarkers)
     {
-        complete = true;
         var afterMarker = false;
         var segments = new List<PluginTranscriptionSegment>();
         if (!root.TryGetProperty("segments", out var segmentArray)
@@ -1132,7 +1125,6 @@ public sealed partial class OpenRouterPlugin
                 || endElement.ValueKind != JsonValueKind.Number
                 || !endElement.TryGetDouble(out var end) || !double.IsFinite(end) || end < start)
             {
-                complete = false;
                 continue;
             }
 
