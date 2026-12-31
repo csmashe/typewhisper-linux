@@ -856,6 +856,19 @@ public sealed class SherpaOnnxChunkingTests
         AssertTimingsValid(result, audio);
     }
 
+    [Fact]
+    public void Transducer_AlikeNeighboursAfterAWordFromBeforeTheSharedAudio_AreBothKept()
+    {
+        // Only "production", which starts before the shared audio, overlaps its counterpart.
+        var (result, audio) = DecodeSeam(
+            Heard("production designs", (-0.80, 0.60), (-0.15, 0.15)),
+            Heard("productions design", (-0.40, 0.10), (0.10, 0.10))
+        );
+
+        Assert.Equal("production designs design", result.Text);
+        AssertTimingsValid(result, audio);
+    }
+
     [Theory]
     // Two alike words, each heard by one chunk only: they follow one another, however close.
     [InlineData("Reed", -0.35, 0.33, "read", 0.00, 0.30)]

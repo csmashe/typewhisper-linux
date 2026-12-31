@@ -713,7 +713,9 @@ internal sealed partial class SherpaDecodeCoordinator
         double earlierEnd
     )
     {
-        var pairs = AlignSeam(a, b, sharedStart, earlierEnd, AreAlike);
+        var pairs = AlignSeam(a, b, sharedStart, earlierEnd, AreAlike)
+            .SkipWhile(pair => a[pair.A].Start < sharedStart)
+            .ToList();
         if (
             pairs.Count == 0
             || (pairs is [var (i, j)] && Math.Min(a[i].Key.Length, b[j].Key.Length) < MinimumLoneRespelledLength)
@@ -722,7 +724,7 @@ internal sealed partial class SherpaDecodeCoordinator
         var (firstA, firstB) = (a[pairs[0].A], b[pairs[0].B]);
         var (lastA, lastB) = (a[pairs[^1].A], b[pairs[^1].B]);
         var overlap = Math.Min(lastA.KnownEnd, lastB.KnownEnd) - Math.Max(firstA.Start, firstB.Start);
-        return lastA.Start >= sharedStart && overlap > TouchingSeconds ? pairs : [];
+        return overlap > TouchingSeconds ? pairs : [];
     }
 
     private static bool AreAlike(string a, string b) => EditDistance(a, b) * 3 <= Math.Max(a.Length, b.Length);
