@@ -79,8 +79,8 @@ internal static class TranscriptionLanguageSelectionInvoker
             ? TranscriptionUploadSplitter.TranscribeAsync(wavAudio, upload, ct)
             : upload(wavAudio, ct)).ConfigureAwait(false);
 
-        // Some providers return only text. Count PCM frames, excluding any extra WAV chunks.
-        return result.DurationSeconds == 0 && TranscriptionUploadSplitter.Pcm16Wav.TryParse(wavAudio, out var audio)
+        // Providers may report no length, a rounded one or the end of the last word.
+        return TranscriptionUploadSplitter.Pcm16Wav.TryParse(wavAudio, out var audio) && audio.FrameCount > 0
             ? result with { DurationSeconds = audio.FrameCount / (double)audio.SampleRate }
             : result;
     }
