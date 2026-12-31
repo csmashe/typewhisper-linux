@@ -10,6 +10,9 @@
         <InternalsVisibleTo Include="TypeWhisper.PluginSystem.Tests" />
     </ItemGroup>
     <ItemGroup>
+        <Compile Include="..\Shared\Net\ApiKeyValidation.cs" Link="Net\ApiKeyValidation.cs" />
+    </ItemGroup>
+    <ItemGroup>
         <ProjectReference Include="..\..\src\TypeWhisper.PluginSDK\TypeWhisper.PluginSDK.csproj" />
     </ItemGroup>
     <ItemGroup>

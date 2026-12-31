@@ -200,6 +200,29 @@ public class GeminiModelRefreshTests
         Assert.Null(host.GetSetting<DateTimeOffset?>(FetchedAtSetting));
     }
 
+    [Theory]
+    [InlineData(LlmCatalogPath)]
+    [InlineData(NativeCatalogPath)]
+    [InlineData(null)]
+    public async Task RefreshModelsButton_ReportsFailureAfterApplyingTheSuccessfulList(string? failed)
+    {
+        var handler = new CatalogHandler
+        {
+            FailingPath = failed,
+            Status = failed is null ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK,
+        };
+        var host = new RefreshTestHost { Secrets = { ["api-key"] = "key-a" } };
+        using var sut = CreatePlugin(handler, new SteppingClock(s_start), refreshAutomatically: false);
+        await sut.ActivateAsync(host);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
+
+        Assert.Equal([LlmCatalogPath, NativeCatalogPath], handler.Paths);
+        Assert.Equal(failed == NativeCatalogPath ? 1 : 0, sut.FetchedLlmModels.Count);
+        Assert.Equal(failed == LlmCatalogPath ? 1 : 0, sut.FetchedTranscriptionModels.Count);
+        Assert.Null(sut.ModelCatalogFetchedAt);
+    }
+
     [Fact]
     public async Task RefreshModelsButton_RecordsTheFetchDate()
     {

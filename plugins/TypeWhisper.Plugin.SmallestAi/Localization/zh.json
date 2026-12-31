@@ -3,6 +3,7 @@
   "Settings.ApiKeyDescription": "用于Pulse转录和流式传输，以及Lightning语音合成。",
   "Settings.EnterApiKey": "请先输入API密钥。",
   "Settings.ApiKeyValid": "API密钥有效。",
+  "Settings.ApiKeyUnavailable": "暂时无法通过 Smallest AI 验证 API 密钥。请检查网络连接，稍后重试。",
   "Settings.ApiKeyInvalid": "API密钥无效。",
   "Settings.NotConfiguredApiKeyRequired": "插件未配置。需要API密钥。",
   "Manifest.Name": "Smallest AI",

@@ -47,6 +47,13 @@ public interface ITranscriptionEngineRole
     /// <summary>Currently selected model ID, or null if none selected.</summary>
     string? SelectedModelId { get; }
 
+    /// <summary>
+    ///     The <see cref="TranscriptionModels" /> entry this engine uses in place of a saved model ID the
+    ///     list lacks, for the host to show; the saved selection stays. Null when there is no substitute.
+    /// </summary>
+    // ReSharper disable once UnusedParameter.Global
+    string? TranscriptionModelForUnlistedSelection(string modelId) => null;
+
     /// <summary>Whether this provider supports translation (audio to English).</summary>
     bool SupportsTranslation { get; }
 

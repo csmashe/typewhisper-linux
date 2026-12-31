@@ -19,6 +19,7 @@
   "Settings.TextNormalization": "テキストの正規化",
   "Settings.TextNormalizationDescription": "読み上げる前に数字と記号を正規化します。",
   "Settings.EnterApiKey": "先にAPIキーを入力してください。",
+  "Settings.ApiKeyUnavailable": "xAI で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
   "Settings.ApiKeyNoTeamAccess": "xAI は API キーを受け付けましたが、そのチームはまだ API を利用できません。新しいチームには先にクレジットまたはライセンスが必要です。console.x.ai で追加してから、もう一度テストしてください。",
   "Settings.ApiKeyForbidden": "xAI は API キーを受け付けましたが、アクセスを拒否しました。キーにモデル一覧の取得権限がないか、キーまたはそのチームがブロックされている可能性があります。console.x.ai でキーの権限を確認してから、もう一度テストしてください。",

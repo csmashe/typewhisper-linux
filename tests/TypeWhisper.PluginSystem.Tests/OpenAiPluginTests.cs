@@ -300,8 +300,8 @@ public partial class OpenAiPluginTests
         }));
         using var sut = new OpenAiPlugin(client);
         await sut.ActivateAsync(host);
-        await sut.RefreshModelCatalogAsync();
-        // The refresh succeeded and the catalog request was made with it, but failed.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
+        // The token refresh succeeded and the catalog request was made with it, but failed.
         Assert.Equal([ChatGptTokenEndpoint, ChatGptModelsEndpoint], requestedUris);
         Assert.Equal("fresh", host.Secrets["oauth-access-token"]);
         Assert.Equal("gpt-future", sut.SelectedLlmModelId);
@@ -531,7 +531,7 @@ public partial class OpenAiPluginTests
         using var sut = new OpenAiPlugin(client, clock: s_beforeTranscriptionShutdown);
         await sut.ActivateAsync(host);
         Assert.Equal("gpt-future", sut.SelectedLlmModelId);
-        await sut.RefreshModelCatalogAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
         Assert.Equal("gpt-future", sut.SelectedLlmModelId);
         Assert.Equal("gpt-future", host.GetSetting<string>(selectionKey));
         Assert.Equal("whisper-1", sut.SelectedModelId);
@@ -1677,6 +1677,69 @@ public partial class OpenAiPluginTests
             ? new OpenAiResponsesClient(httpClient, new Uri(expectedUri), new Dictionary<string, string> { ["api-key"] = "key" })
             : new OpenAiResponsesClient(httpClient, "https://example.test/", "key");
         Assert.Equal("ok", await client.ProcessAsync("system", "user", "model", null, CancellationToken.None, 0.7));
+    }
+
+    [Theory]
+    [InlineData("""{"status":"failed","error":{"message":"The model ran out of memory."},"output_text":"partial"}""", "The model ran out of memory.")]
+    [InlineData("""{"error":{"message":"model m1 not loaded"}}""", "model m1 not loaded")]
+    [InlineData("""{"output":[{"content":[{"type":"refusal","refusal":"I cannot help with that."}]}]}""", "I cannot help with that.")]
+    [InlineData("""{"output_text":"partial","output":[{"content":[{"type":"refusal","refusal":"Denied"}]}]}""", "Denied")]
+    public async Task ResponsesEndpoint_ReportsTheProviderFailureWithoutRetrying(string json, string reason)
+    {
+        var calls = 0;
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            Assert.Equal("/v1/responses", request.RequestUri!.AbsolutePath);
+            calls++;
+            return Task.FromResult(JsonResponse(json));
+        }));
+        using var sut = new OpenAiPlugin(client);
+        await sut.ActivateAsync(new TestPluginHostServices { Secrets = { ["api-key"] = "sk-test" } });
+
+        // ReSharper disable AccessToDisposedClosure -- both the stream and its fallback finish inside this using scope before sut is disposed.
+        var source = LlmRequestRetryPolicy.ExecuteStreamingAsync(
+            ct => sut.ProcessStreamingAsync("system", "user", "gpt-5.5", ct), CancellationToken.None);
+        var failure = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            DictationOrchestrator.RunPromptActionStreamWithFallbackAsync(source,
+                () => sut.ProcessAsync("system", "user", "gpt-5.5", CancellationToken.None), _ => { }, CancellationToken.None));
+        // ReSharper restore AccessToDisposedClosure
+
+        Assert.Contains("OpenAI", failure.Message);
+        Assert.Contains(reason, failure.Message);
+        Assert.DoesNotContain("partial", failure.Message);
+        Assert.False(failure.IsTransient);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public void ResponsesParser_NullErrorKeepsTheDirectOutputText()
+    {
+        Assert.Equal("answer", OpenAiResponsesClient.ParseResponse(
+            """{"status":"completed","error":null,"output_text":" answer ","output":[{"content":[{"type":"text","text":"other"}]}]}"""));
+    }
+
+    [Fact]
+    public async Task ResponsesEndpoint_RedactsDecodedSecretsBeforeTruncatingARefusal()
+    {
+        var key = new string('z', 100);
+        var refusal = "Cannot\n  comply. query/secret query%2Fsecret default-secret " + new string('x', 180) + key + new string('y', 100);
+        var part = new { type = "refusal", refusal };
+        var json = JsonSerializer.Serialize(new { output = new[] { new { content = new[] { part } } } });
+        using var client = new HttpClient(new CapturingHandler((_, _) => Task.FromResult(JsonResponse(json))));
+        client.DefaultRequestHeaders.Add("x-token", "default-secret");
+        var responses = new OpenAiResponsesClient(client, new Uri("https://example.test/responses?key=query%2Fsecret"),
+            new Dictionary<string, string> { ["api-key"] = key });
+
+        var failure = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            responses.ProcessAsync("system", "user", "m1", null, CancellationToken.None));
+
+        Assert.Contains("refus", failure.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Cannot comply.", failure.Message);
+        Assert.DoesNotContain("secret", failure.Message);
+        Assert.DoesNotContain("zzz", failure.Message);
+        Assert.True(failure.Message.Length <= 300);
+        Assert.EndsWith("…", failure.Message);
+        Assert.False(failure.IsTransient);
     }
 
     [Theory]

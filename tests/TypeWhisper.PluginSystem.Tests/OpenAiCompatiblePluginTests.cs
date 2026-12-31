@@ -156,6 +156,7 @@ public sealed class OpenAiCompatiblePluginTests
         await sut.ActivateAsync(host);
         var role = additional ? Assert.Single(sut.AdditionalTranscriptionEngines) : sut;
         Assert.Equal(mode == "batch", role.SupportsTranslation);
+        Assert.Equal(mode == "batch", role.SupportsHostSplitting);
         if (mode == "realtime")
         {
             var error = await Assert.ThrowsAsync<PluginRequestException>(() => role.TranscribeAsync([], "de", true, null, CancellationToken.None));
@@ -768,6 +769,41 @@ public sealed class OpenAiCompatiblePluginTests
     }
 
     [Theory]
+    [InlineData(false, """{"status":"failed","error":{"message":"Model failed: opaque\u002Dcredential"}}""", "Model failed")]
+    [InlineData(false, """{"error":{"message":"Model unavailable: opaque-credential"}}""", "Model unavailable")]
+    [InlineData(true, """{"output":[{"content":[{"type":"refusal","refusal":"Denied opaque-credential"}]}]}""", "Denied")]
+    public async Task ResponsesEndpoint_NamesTheProviderAndRedactsItsKey(bool useProfile, string json, string reason)
+    {
+        const string key = "opaque-credential";
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return ModelCatalogResponse("m1");
+            Assert.Equal("/v1/responses", request.RequestUri!.AbsolutePath);
+            Assert.Equal(key, request.Headers.Authorization?.Parameter);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
+        }));
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = key } };
+        host.SetSetting("baseUrl", "https://example.test");
+        host.SetSetting("textApi", "responses");
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+        ILlmProviderRole role = sut;
+        if (useProfile)
+        {
+            var item = ProfileItem("Work server", "https://work.test", apiKey: key, llmModel: "m1", textApi: "responses");
+            Assert.True((await sut.SetItemsAsync("profiles", [item])).IsSuccess);
+            role = Assert.Single(sut.AdditionalLlmProviders);
+        }
+
+        var failure = await Assert.ThrowsAsync<PluginRequestException>(() => ProcessTextOptionsAsync(role, streaming: true));
+        Assert.Contains(role.ProviderName, failure.Message);
+        Assert.Contains(reason, failure.Message);
+        Assert.DoesNotContain(key, failure.Message);
+        Assert.False(failure.IsTransient);
+    }
+
+    [Theory]
     [InlineData(false, "<think>plan</think> answer ", "answer")]
     [InlineData(true, "<think>plan</think> answer ", "answer")]
     [InlineData(false, "<think>plan</think>", null)]
@@ -984,8 +1020,8 @@ public sealed class OpenAiCompatiblePluginTests
     [Theory]
     [InlineData("lan-key", HttpStatusCode.Unauthorized, "Settings.ApiKeyWithheldRejected")]
     [InlineData("lan-key", HttpStatusCode.Forbidden, "Settings.ApiKeyWithheldRejected")]
-    [InlineData("lan-key", HttpStatusCode.InternalServerError, "Settings.CouldNotConnect")]
-    [InlineData(null, HttpStatusCode.Unauthorized, "Settings.CouldNotConnect")]
+    [InlineData("lan-key", HttpStatusCode.InternalServerError, "Settings.CatalogHttpError")]
+    [InlineData(null, HttpStatusCode.Unauthorized, "Settings.ApiKeyRequired")]
     public async Task Validate_RejectedWithoutTheWithheldKey_NamesTheReason(string? key, HttpStatusCode status, string expectedKey)
     {
         using var client = new HttpClient(new CapturingHandler((_, _) => new HttpResponseMessage(status)));
@@ -999,13 +1035,14 @@ public sealed class OpenAiCompatiblePluginTests
         var validation = (await sut.ValidateAsync())!;
 
         Assert.False(validation.IsSuccess);
-        Assert.Equal(host.Localization.GetString(expectedKey), validation.Message);
+        Assert.Equal(host.Localization.GetString(expectedKey, (int)status), validation.Message);
     }
 
     // [::ffff:127.0.0.2] reaches this computer but, like a LAN address, isn't a loopback URL, so the key is withheld.
     [Theory]
     [MemberData(nameof(Rejections))]
-    public async Task RejectedRequest_BlamesTheKeyOnlyWhenItWasSent(string request, bool profile, int status, bool withheld)
+    public async Task RejectedRequest_BlamesTheKeyOnlyWhenItWasSent(
+        string request, bool profile, int status, bool withheld, string? key)
     {
         using var server = new System.Net.Sockets.TcpListener(IPAddress.Parse("127.0.0.2"), 0);
         server.Start();
@@ -1019,7 +1056,7 @@ public sealed class OpenAiCompatiblePluginTests
             while (await reader.ReadLineAsync() is { Length: > 0 } header)
                 keySeen |= header.Contains("saved-key", StringComparison.Ordinal);
             await stream.WriteAsync(Encoding.ASCII.GetBytes(
-                $"HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+                $"HTTP/1.1 {status} Refused saved-key\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
             // Closing with an unread request body would reset the connection before the client sees the status.
             await reader.ReadToEndAsync();
         });
@@ -1034,7 +1071,6 @@ public sealed class OpenAiCompatiblePluginTests
                 new() { Id = "openai-compatible-lan", Name = "LAN", BaseUrl = baseUrl, TextApi = textApi,
                     TranscriptionMode = mode, SelectedModelId = "m1", SelectedLlmModelId = "m1" },
             });
-            host.Secrets["api-key.openai-compatible-lan"] = "saved-key";
         }
         else
         {
@@ -1042,14 +1078,15 @@ public sealed class OpenAiCompatiblePluginTests
             host.SetSetting("selectedModel", "m1");
             host.SetSetting("textApi", textApi);
             host.SetSetting("transcriptionMode", mode);
-            host.Secrets["api-key"] = "saved-key";
         }
+        if (key is not null)
+            host.Secrets[profile ? "api-key.openai-compatible-lan" : "api-key"] = key;
         using var sut = new OpenAiCompatiblePlugin();
         await sut.ActivateAsync(host);
         var llm = profile ? Assert.Single(sut.AdditionalLlmProviders) : sut;
         var stt = profile ? Assert.Single(sut.AdditionalTranscriptionEngines) : sut;
 
-        var error = await Assert.ThrowsAnyAsync<Exception>(() => request switch
+        var failure = await Assert.ThrowsAsync<PluginRequestException>(() => request switch
         {
             "batch" or "realtime-recorded" => stt.TranscribeAsync([], null, false, null, CancellationToken.None),
             "realtime-live" => stt.StartStreamingAsync(null, CancellationToken.None),
@@ -1057,29 +1094,56 @@ public sealed class OpenAiCompatiblePluginTests
         });
         await serverTask.WaitAsync(TimeSpan.FromSeconds(10));
 
-        Assert.Equal(!withheld, keySeen);
+        Assert.Equal(!withheld && !string.IsNullOrWhiteSpace(key), keySeen);
+        Assert.Equal(status, failure.HttpStatusCode);
+        Assert.DoesNotContain("saved-key", failure.ToString());
+        Assert.DoesNotContain("status code '101'", failure.ToString());
         if (withheld)
         {
-            Assert.Equal(host.Localization.GetString("Settings.ApiKeyWithheldRejected"), error.Message);
-            var failure = Assert.IsType<PluginRequestException>(error);
-            Assert.Equal(status, failure.HttpStatusCode);
+            Assert.Equal(host.Localization.GetString("Settings.ApiKeyWithheldRejected"), failure.Message);
             Assert.Equal(status == 401 ? PluginRequestFailureKind.Authentication : PluginRequestFailureKind.Permission,
                 failure.FailureKind);
         }
         else if (mode == "realtime")
-            Assert.Contains($"'{status}'", error.Message);
+        {
+            var (kind, reason) = status switch
+            {
+                400 => (PluginRequestFailureKind.InvalidRequest, "API error 400"),
+                401 when string.IsNullOrWhiteSpace(key) => (PluginRequestFailureKind.Authentication, "No API key"),
+                401 => (PluginRequestFailureKind.Authentication, "Invalid API key"),
+                403 => (PluginRequestFailureKind.Permission, "forbidden"),
+                404 => (PluginRequestFailureKind.InvalidRequest, "not found"),
+                408 => (PluginRequestFailureKind.Timeout, "timed out"),
+                413 => (PluginRequestFailureKind.RequestTooLarge, "too large"),
+                429 => (PluginRequestFailureKind.RateLimit, "Rate limit reached"),
+                500 => (PluginRequestFailureKind.ServerError, "API error 500"),
+                503 => (PluginRequestFailureKind.ServerError, "service unavailable"),
+                _ => throw new ArgumentOutOfRangeException(nameof(status)),
+            };
+            Assert.Equal(kind, failure.FailureKind);
+            Assert.Contains(reason, failure.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(status is 408 or 429 or 500 or 503, failure.IsTransient);
+        }
         else
-            Assert.StartsWith(status == 401 ? "Invalid API key" : "API error 403", error.Message);
+            Assert.StartsWith(status == 401 ? "Invalid API key" : "API error 403", failure.Message);
     }
 
-    public static TheoryData<string, bool, int, bool> Rejections()
+    public static TheoryData<string, bool, int, bool, string?> Rejections()
     {
-        var data = new TheoryData<string, bool, int, bool>();
+        var data = new TheoryData<string, bool, int, bool, string?>();
         foreach (var request in new[] { "batch", "realtime-live", "realtime-recorded", "chat", "chat-streaming", "responses" })
             foreach (var profile in new[] { false, true })
                 foreach (var status in new[] { 401, 403 })
                     foreach (var withheld in new[] { true, false })
-                        data.Add(request, profile, status, withheld);
+                        data.Add(request, profile, status, withheld, "saved-key");
+        foreach (var request in new[] { "realtime-live", "realtime-recorded" })
+            foreach (var profile in new[] { false, true })
+            {
+                foreach (var status in new[] { 400, 404, 408, 413, 429, 500, 503 })
+                    data.Add(request, profile, status, false, "saved-key");
+                data.Add(request, profile, 401, false, null);
+                data.Add(request, profile, 401, false, "  ");
+            }
         return data;
     }
 
@@ -1123,6 +1187,398 @@ public sealed class OpenAiCompatiblePluginTests
     }
 
     [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    public async Task CatalogCheck_ReportsRejectedKeyWithoutLeakingIt(HttpStatusCode status)
+    {
+        using var client = new HttpClient(new CapturingHandler((_, _) => new HttpResponseMessage(status)
+        {
+            Content = new StringContent("secret-from-body"),
+        }));
+        var host = CachedDefaultHost();
+        host.Localization = OpenAiCompatibleLocalization();
+        host.Secrets["api-key"] = "secret-from-key";
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+
+        var result = (await sut.ValidateAsync())!;
+        Assert.False(result.IsSuccess);
+        Assert.Equal(host.Localization.GetString("Settings.ApiKeyRejected"), result.Message);
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
+        Assert.Equal(result.Message, failure.Message);
+        Assert.DoesNotContain("secret", failure.Message);
+        Assert.Equal("m1", Assert.Single(sut.FetchedModels).Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CatalogCheck_UpdatesEveryReachableServerAndNamesFailedProfiles(bool validate)
+    {
+        var host = CachedProfileHost();
+        host.Localization = OpenAiCompatibleLocalization();
+        host.Secrets["api-key.openai-compatible-profile"] = "profile-key";
+        host.SetSetting("baseUrl", "https://default.test");
+        var profiles = host.GetSetting<List<OpenAiCompatibleProfile>>("additionalProfiles")!;
+        profiles.Add(new OpenAiCompatibleProfile { Id = "next", Name = "Next", BaseUrl = "https://next.test" });
+        host.SetSetting("additionalProfiles", profiles);
+        var requested = new List<string>();
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            var server = request.RequestUri!.Host;
+            requested.Add(server);
+            return server == "localhost"
+                ? new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                : ModelCatalogResponse(server);
+        }));
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+        var before = host.CapabilitiesChangedCount;
+
+        string message;
+        if (validate)
+        {
+            var result = (await sut.ValidateAsync())!;
+            Assert.False(result.IsSuccess);
+            message = result.Message;
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
+            message = error.Message;
+        }
+
+        Assert.Equal(["default.test", "localhost", "next.test"], requested);
+        Assert.Contains("Profile", message);
+        Assert.Contains(host.Localization.GetString("Settings.ApiKeyRejected"), message);
+        Assert.DoesNotContain("profile-key", message);
+        Assert.DoesNotContain("localhost", message);
+        Assert.Equal("default.test", Assert.Single(sut.FetchedModels).Id);
+        var saved = host.GetSetting<List<OpenAiCompatibleProfile>>("additionalProfiles")!;
+        Assert.Equal("m1", saved[0].SelectedModelId);
+        Assert.Equal("next.test", saved[1].SelectedModelId);
+        Assert.Equal(before + 1, host.CapabilitiesChangedCount);
+    }
+
+    [Fact]
+    public async Task CatalogCheck_SavedProfileWarnsAndCanBeValidatedWithoutADefault()
+    {
+        var host = new TestPluginHostServices { Localization = OpenAiCompatibleLocalization() };
+        var requests = new List<string?>();
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            requests.Add(request.Headers.Authorization?.Parameter);
+            return new HttpResponseMessage(HttpStatusCode.Forbidden);
+        }));
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+
+        var saved = await sut.SetItemsAsync("profiles", [ProfileItem("Notebook", "https://private.test", "bad-key")]);
+        Assert.True(saved.IsSuccess);
+        Assert.Contains("Notebook", saved.Message);
+        Assert.Contains(host.Localization.GetString("Settings.ApiKeyRejected"), saved.Message);
+        Assert.DoesNotContain("bad-key", saved.Message);
+        var validation = (await sut.ValidateAsync())!;
+        Assert.False(validation.IsSuccess);
+        Assert.Contains("Notebook", validation.Message);
+        Assert.Equal(["bad-key", "bad-key"], requests);
+    }
+
+    [Fact]
+    public async Task CatalogCheck_WithheldProfileKeyIsNeverSentOrCalledInvalid()
+    {
+        var host = new TestPluginHostServices { Localization = OpenAiCompatibleLocalization() };
+        host.SetSetting("baseUrl", "https://default.test");
+        var headers = new List<string>();
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            headers.Add(request.Headers.ToString());
+            return request.RequestUri!.Scheme == "https"
+                ? ModelCatalogResponse("working")
+                : new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        }));
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+        await sut.SetItemsAsync("profiles", [ProfileItem("Office", "http://lan.test", "never-send")]);
+
+        var result = (await sut.ValidateAsync())!;
+        Assert.False(result.IsSuccess);
+        Assert.Contains("Office", result.Message);
+        Assert.Contains(host.Localization.GetString("Settings.ApiKeyWithheldRejected"), result.Message);
+        Assert.DoesNotContain(headers, value => value.Contains("never-send", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task CatalogCheck_RejectedDefaultStillChecksAllProfilesAndReportsEachFailure()
+    {
+        var host = CachedProfileHost();
+        host.Localization = OpenAiCompatibleLocalization();
+        host.SetSetting("baseUrl", "https://default.test");
+        host.Secrets["api-key"] = "private-default";
+        var profiles = host.GetSetting<List<OpenAiCompatibleProfile>>("additionalProfiles")!;
+        profiles.Add(new OpenAiCompatibleProfile { Id = "local", Name = "Office", BaseUrl = "https://office.test" });
+        profiles.Add(new OpenAiCompatibleProfile { Id = "last", Name = "Last", BaseUrl = "https://last.test" });
+        host.SetSetting("additionalProfiles", profiles);
+        using var client = new HttpClient(new CapturingHandler((request, _) => request.RequestUri!.Host switch
+        {
+            "default.test" => new HttpResponseMessage(HttpStatusCode.Forbidden),
+            "localhost" => throw new HttpRequestException("do not echo"),
+            "office.test" => new HttpResponseMessage(HttpStatusCode.TooManyRequests),
+            _ => ModelCatalogResponse("current"),
+        }));
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+
+        var validation = (await sut.ValidateAsync())!;
+
+        Assert.False(validation.IsSuccess);
+        Assert.Contains(host.Localization.GetString("Settings.ApiKeyRejected"), validation.Message);
+        Assert.Contains("Profile", validation.Message);
+        Assert.Contains("Office", validation.Message);
+        Assert.Contains("429", validation.Message);
+        Assert.DoesNotContain("private-default", validation.Message);
+        Assert.DoesNotContain("do not echo", validation.Message);
+        var saved = host.GetSetting<List<OpenAiCompatibleProfile>>("additionalProfiles")!;
+        Assert.Equal("current", saved.Last().SelectedModelId);
+        Assert.Equal("m1", saved.First().SelectedModelId);
+    }
+
+    [Fact]
+    public async Task CatalogCheck_MixedConnectionsOnlyWithholdTheRemoteHttpKey()
+    {
+        var host = new TestPluginHostServices { Localization = OpenAiCompatibleLocalization() };
+        host.SetSetting("baseUrl", "https://default.test");
+        host.Secrets["api-key"] = "https-key";
+        var requests = new List<(string Host, string? Key)>();
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            requests.Add((request.RequestUri!.Host, request.Headers.Authorization?.Parameter));
+            return ModelCatalogResponse("model");
+        }));
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+        await sut.SetItemsAsync("profiles", [ProfileItem("Office", "http://lan.test", "http-key")]);
+        requests.Clear();
+        var result = (await sut.ValidateAsync())!;
+        Assert.True(result.IsSuccess);
+        Assert.Equal([("default.test", (string?)"https-key"), ("lan.test", null)], requests);
+        Assert.Equal(host.Localization.GetString("Settings.ConnectionOkMixed", 2), result.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CatalogCheck_SupersededProfileRejectionIsDiscarded(bool save)
+    {
+        var host = CachedProfileHost();
+        host.Localization = OpenAiCompatibleLocalization();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var client = new HttpClient(new AsyncHandler(async (request, token) =>
+        {
+            if (request.RequestUri!.Host == "new.test")
+                return ModelCatalogResponse("new");
+            started.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        }));
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+        var saving = save ? sut.SetItemsAsync("profiles",
+            [ProfileItem("Old", "https://old.test", "old-key", id: "openai-compatible-profile")]) : null;
+        var operation = saving ?? sut.RefreshModelCatalogAsync();
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await sut.SetItemsAsync("profiles",
+                [ProfileItem("New", "https://new.test", "new-key", id: "openai-compatible-profile")]);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        await operation.WaitAsync(TimeSpan.FromSeconds(5));
+        if (saving is not null)
+            Assert.Empty((await saving).Message);
+        Assert.Equal("new", Assert.Single(sut.AdditionalTranscriptionEngines).SelectedModelId);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task CatalogCheck_OverlappingSavesKeepKeysWithTheirEndpoints(bool cancelWaitingSave, bool untouchedKey)
+    {
+        const string id = "openai-compatible-profile";
+        var host = CachedProfileHost();
+        host.Secrets["api-key." + id] = "first-key";
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.BeforeStoreSecretAsync = async () =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        };
+        var requests = new System.Collections.Concurrent.ConcurrentQueue<(string Host, string? Key)>();
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            requests.Enqueue((request.RequestUri!.Host, request.Headers.Authorization?.Parameter));
+            return ModelCatalogResponse(request.RequestUri.Host);
+        }));
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+        var rotating = sut.SetItemsAsync("profiles", [ProfileItem("New", "https://new.test", "new-key", id: id)]);
+        using var cts = new CancellationTokenSource();
+        Task<PluginSettingsValidationResult> reverting;
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+            // A null key is the editor's marker for an untouched secret.
+            reverting = sut.SetItemsAsync("profiles",
+                [ProfileItem("Profile", "http://localhost:9999", untouchedKey ? null : "first-key", id: id)], cts.Token);
+            Assert.False(reverting.IsCompleted);
+            if (cancelWaitingSave)
+            {
+                await cts.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reverting.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        await rotating.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+        if (!cancelWaitingSave)
+        {
+            var outcome = await reverting.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+            Assert.Equal(!untouchedKey, outcome.IsSuccess);
+        }
+
+        var retained = cancelWaitingSave || untouchedKey;
+        var expectedKey = retained ? "new-key" : "first-key";
+        var expectedHost = retained ? "new.test" : "localhost";
+        await sut.RefreshModelCatalogAsync(CancellationToken.None);
+        Assert.Equal(expectedKey, host.Secrets["api-key." + id]);
+        Assert.Equal(expectedHost, new Uri(Assert.Single(host.GetSetting<List<OpenAiCompatibleProfile>>(
+            "additionalProfiles")!).BaseUrl).Host);
+        Assert.Equal(expectedHost, Assert.Single(sut.AdditionalTranscriptionEngines).SelectedModelId);
+        Assert.All(requests, request => Assert.Equal(request.Host == "localhost" ? "first-key" : "new-key", request.Key));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CatalogCheck_RoleRequestWaitsForCommittedOrRolledBackCredentials(bool cancelSave)
+    {
+        const string id = "openai-compatible-profile";
+        var host = CachedProfileHost();
+        host.Secrets["api-key." + id] = "old-key";
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.BeforeStoreSecretAsync = async () =>
+        {
+            // Hold the second secret write after the first one has updated the key cache.
+            if (host.StoredSecrets.Count != 1)
+                return;
+            started.TrySetResult();
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        };
+        var calls = new List<(string Host, string? Key)>();
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return ModelCatalogResponse("m1");
+            calls.Add((request.RequestUri!.Host, request.Headers.Authorization?.Parameter));
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"choices":[{"message":{"content":"ok"}}]}"""),
+            };
+        }));
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+        var role = Assert.Single(sut.AdditionalLlmProviders);
+        using var cts = new CancellationTokenSource();
+        var saving = sut.SetItemsAsync("profiles", [
+            ProfileItem("New", "https://new.test", "new-key", id: id),
+            ProfileItem("Other", "https://other.test", "other-key"),
+        ], cts.Token);
+        Task<string> call;
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+            call = role.ProcessAsync("system", "user", "m1", CancellationToken.None);
+            if (cancelSave)
+                await cts.CancelAsync();
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        if (cancelSave)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => saving);
+        else
+            await saving;
+        Assert.Equal("ok", await call.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None));
+        var expectedKey = cancelSave ? "old-key" : "new-key";
+        Assert.Equal((cancelSave ? "localhost" : "new.test", expectedKey), Assert.Single(calls));
+        Assert.Equal(expectedKey, host.Secrets["api-key." + id]);
+        Assert.Equal(cancelSave ? 1 : 2, host.Secrets.Count);
+    }
+
+    [Fact]
+    public async Task CatalogCheck_ChangingProfileDuringValidationDiscardsTheOldResult()
+    {
+        var host = CachedProfileHost();
+        host.Localization = OpenAiCompatibleLocalization();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = new List<(string Host, string? Key)>();
+        using var client = new HttpClient(new AsyncHandler(async (request, token) =>
+        {
+            var server = request.RequestUri!.Host;
+            requests.Add((server, request.Headers.Authorization?.Parameter));
+            if (server != "localhost")
+                return ModelCatalogResponse("new");
+            started.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        }));
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+        var validation = sut.ValidateAsync();
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await sut.SetItemsAsync("profiles",
+                [ProfileItem("New", "https://new.test", "new-key", id: "openai-compatible-profile")]);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        var result = (await validation)!;
+        Assert.False(result.IsSuccess);
+        Assert.Equal(host.Localization.GetString("Settings.ConnectionChanged"), result.Message);
+        Assert.Equal([("localhost", null), ("new.test", "new-key")], requests);
+        Assert.Equal("new", Assert.Single(sut.AdditionalTranscriptionEngines).SelectedModelId);
+    }
+
+    [Fact]
+    public async Task CatalogCheck_MalformedCatalogCannotEraseThePreviousList()
+    {
+        var host = CachedDefaultHost();
+        using var client = new HttpClient(new CapturingHandler((_, _) => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"data":[{"id":null}]}"""),
+        }));
+        using var sut = new OpenAiCompatiblePlugin(client);
+        await sut.ActivateAsync(host);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
+        Assert.Equal("m1", Assert.Single(sut.FetchedModels).Id);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task RefreshModelCatalogAsync_DeadlineRetainsCacheAndContinuesToNextProfile(bool defaultTimesOut)
@@ -1155,7 +1611,8 @@ public sealed class OpenAiCompatiblePluginTests
         await sut.ActivateAsync(host);
         var notifications = host.CapabilitiesChangedCount;
 
-        await sut.RefreshModelCatalogAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        await Assert.ThrowsAsync<TimeoutException>(() => sut.RefreshModelCatalogAsync())
+            .WaitAsync(TimeSpan.FromSeconds(10));
 
         var saved = host.GetSetting<List<OpenAiCompatibleProfile>>("additionalProfiles")!;
         Assert.Equal(defaultTimesOut ? "new" : "m1", saved[0].SelectedModelId);
@@ -3291,7 +3748,7 @@ public sealed class OpenAiCompatiblePluginTests
         );
 
         failModelRequests = true;
-        await sut.RefreshModelCatalogAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
 
         Assert.Equal(["default-m1", "default-m2"], sut.FetchedModels.Select(m => m.Id));
         Assert.Equal("default-m2", sut.SelectedTranscriptionModelId);
@@ -3369,7 +3826,7 @@ public sealed class OpenAiCompatiblePluginTests
         var sut = new OpenAiCompatiblePlugin(httpClient);
         await sut.ActivateAsync(host);
 
-        await sut.RefreshModelCatalogAsync(CancellationToken.None);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
 
         var profile = Assert.Single(await sut.GetItemsAsync("profiles"));
         Assert.Equal("m1", profile.Values["selectedModel"]);
@@ -3454,7 +3911,7 @@ public sealed class OpenAiCompatiblePluginTests
         var sut = new OpenAiCompatiblePlugin(httpClient);
         await sut.ActivateAsync(host);
 
-        await sut.RefreshModelCatalogAsync(CancellationToken.None);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
 
         var profile = Assert.Single(await sut.GetItemsAsync("profiles"));
         Assert.Equal("m1", profile.Values["selectedModel"]);
@@ -3745,8 +4202,12 @@ public sealed class OpenAiCompatiblePluginTests
 
         private int _secretOperations;
 
-        public Task StoreSecretAsync(string key, string value)
+        public Func<Task>? BeforeStoreSecretAsync { get; set; }
+
+        public async Task StoreSecretAsync(string key, string value)
         {
+            if (BeforeStoreSecretAsync is not null)
+                await BeforeStoreSecretAsync();
             // Two independent injection seams: the counter-based one fails the Nth operation,
             // the flags fail every write. Count the attempt first so the counter stays accurate.
             ThrowIfInjectedFailure();
@@ -3756,7 +4217,6 @@ public sealed class OpenAiCompatiblePluginTests
             StoredSecrets.Add((key, value));
             SecretOperations.Add(("store", key));
             Secrets[key] = value;
-            return Task.CompletedTask;
         }
 
         private void ThrowIfInjectedFailure()

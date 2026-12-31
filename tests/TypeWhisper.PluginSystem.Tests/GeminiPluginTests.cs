@@ -502,6 +502,111 @@ public sealed class GeminiPluginTests
             && entry.Message.Contains("503", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.OK)]
+    public async Task ValidateAsync_DoesNotReportThePreviousKeysResultAfterAnEdit(HttpStatusCode status)
+    {
+        var handler = new BlockingHandler(new HttpResponseMessage(status));
+        using var client = new HttpClient(handler);
+        using var sut = new GeminiPlugin(client);
+        await sut.SetApiKeyAsync("old-synthetic-key");
+
+        var validation = sut.ValidateAsync();
+        try
+        {
+            await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await sut.SetApiKeyAsync("new-synthetic-key");
+        }
+        finally
+        {
+            handler.Release();
+        }
+
+        var result = await validation.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotNull(result);
+        Assert.False(result.IsSuccess);
+        Assert.Equal("Settings.ApiKeyChanged", result.Message);
+        Assert.Equal("new-synthetic-key", sut.ApiKey);
+    }
+
+    [Theory]
+    [InlineData("""{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}""", "Settings.ApiKeyInvalid")]
+    [InlineData("""[{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}]""", "Settings.ApiKeyInvalid")]
+    [InlineData("[]", "Settings.ApiKeyUnavailable")]
+    [InlineData("""{"error":{"message":"API_KEY_INVALID"}}""", "Settings.ApiKeyUnavailable")]
+    [InlineData("""{"error":{"details":[{"reason":"INVALID_ARGUMENT"}]}}""", "Settings.ApiKeyUnavailable")]
+    [InlineData("not JSON", "Settings.ApiKeyUnavailable")]
+    public async Task ValidateAsync_OnlyTreatsAnExplicitBadRequestReasonAsRejection(string body, string expected)
+    {
+        var handler = new CapturingHandler((_, _) => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent(body),
+        });
+        using var client = new HttpClient(handler);
+        using var sut = new GeminiPlugin(client);
+        await sut.SetApiKeyAsync("synthetic-key");
+
+        var result = await sut.ValidateAsync();
+        Assert.NotNull(result);
+        Assert.False(result.IsSuccess);
+        Assert.Equal(expected, result.Message);
+    }
+
+    [Theory]
+    [InlineData(400, """{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}""", "Settings.ApiKeyInvalid")]
+    [InlineData(401, "{}", "Settings.ApiKeyInvalid")]
+    [InlineData(402, "{}", "Settings.ApiKeyUnavailable")]
+    [InlineData(403, """{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}""", "Settings.ApiKeyInvalid")]
+    [InlineData(403, """{"error":{"details":[{"reason":"SERVICE_DISABLED"}]}}""", "Settings.ApiKeyUnavailable")]
+    [InlineData(404, "{}", "Settings.ApiKeyUnavailable")]
+    [InlineData(429, "{}", "Settings.ApiKeyUnavailable")]
+    [InlineData(500, "{}", "Settings.ApiKeyUnavailable")]
+    [InlineData(null, "", "Settings.ApiKeyUnavailable")]
+    public async Task ValidateAsync_ChecksTheKeyAtTheNativeAddressAndAFailureChangesNothing(
+        int? nativeStatus, string nativeBody, string expected)
+    {
+        const string key = "synthetic-key";
+        List<string> urls = [];
+        using var client = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            urls.Add(request.RequestUri!.AbsoluteUri);
+            // The compatible address rejects a key with a message only.
+            if (request.RequestUri.AbsolutePath != "/v1beta/models")
+            {
+                return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent("""[{"error":{"code":400,"message":"Please pass a valid API key"}}]"""),
+                };
+            }
+
+            Assert.Equal(key, Assert.Single(request.Headers.GetValues("x-goog-api-key")));
+            Assert.Null(request.Headers.Authorization);
+            return nativeStatus is { } status
+                ? new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(nativeBody) }
+                : throw new HttpRequestException("synthetic connection failure");
+        }));
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = key } };
+        using var sut = new GeminiPlugin(client);
+        await sut.ActivateAsync(host);
+        await sut.SetFetchedLlmModelsAsync([new GeminiFetchedModel("gemini-3.7-flash", null)]);
+        await sut.SetFetchedTranscriptionModelsAsync([new GeminiFetchedTranscriptionModel("gemini-3.5-transcribe", null, null)]);
+        host.ResetTracking();
+
+        var result = await sut.ValidateAsync();
+
+        Assert.NotNull(result);
+        Assert.False(result.IsSuccess);
+        Assert.Equal(expected, result.Message);
+        Assert.Equal(["https://generativelanguage.googleapis.com/v1beta/models?pageSize=1"], urls);
+        Assert.Equal(key, sut.ApiKey);
+        Assert.Equal(key, host.Secrets["api-key"]);
+        Assert.Equal("gemini-3.7-flash", Assert.Single(sut.FetchedLlmModels).Id);
+        Assert.Equal("gemini-3.5-transcribe", Assert.Single(sut.FetchedTranscriptionModels).Id);
+        Assert.Equal(0, host.SetSettingCount);
+        Assert.Equal(0, host.NotifyCapabilitiesChangedCount);
+    }
+
     [Fact]
     public async Task ValidateApiKeyAsync_ReturnsFalseForUnauthorizedResponse()
     {
@@ -632,7 +737,7 @@ public sealed class GeminiPluginTests
     public async Task RefreshModelCatalogAsync_PersistsAndRestoresCatalog()
     {
         using var client = new HttpClient(new CapturingHandler((_, _) => JsonResponse(
-            """{"data":[{"id":"models/gemma-3-27b-it","display_name":"Gemma 3"},{"id":"gemini-3.7-flash"}]}""")));
+            """{"models":[],"data":[{"id":"models/gemma-3-27b-it","display_name":"Gemma 3"},{"id":"gemini-3.7-flash"}]}""")));
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "gemini-key" } };
         using var sut = new GeminiPlugin(client);
         await sut.ActivateAsync(host);
@@ -659,7 +764,7 @@ public sealed class GeminiPluginTests
         using var client = new HttpClient(new CapturingHandler((request, body) =>
         {
             if (request.Method == HttpMethod.Get)
-                return JsonResponse("""{"data":[{"id":"gemma-3-27b-it"},{"id":"gemini-3.7-flash"}]}""");
+                return JsonResponse("""{"models":[],"data":[{"id":"gemma-3-27b-it"},{"id":"gemini-3.7-flash"}]}""");
             capturedBody = body;
             return JsonResponse("""{"choices":[{"message":{"content":"ok"}}]}""");
         }));
@@ -692,7 +797,7 @@ public sealed class GeminiPluginTests
         using var client = new HttpClient(new CapturingHandler((request, body) =>
         {
             if (request.Method == HttpMethod.Get)
-                return JsonResponse("""{"data":[{"id":"gemini-2.5-pro"},{"id":"gemini-3.7-flash-lite"}]}""");
+                return JsonResponse("""{"models":[],"data":[{"id":"gemini-2.5-pro"},{"id":"gemini-3.7-flash-lite"}]}""");
             using var json = JsonDocument.Parse(body!);
             requestedModels.Add(json.RootElement.GetProperty("model").GetString()!);
             return JsonResponse("""{"choices":[{"message":{"content":"Hallo"}}]}""");
@@ -764,7 +869,7 @@ public sealed class GeminiPluginTests
             [new GeminiFetchedModel("gemma-3-27b-it", "Gemma 3"), new GeminiFetchedModel("gemini-2.5-pro", "Gemini 2.5 Pro")]);
         await sut.SetSettingValueAsync("selectedLLMModel", "gemma-3-27b-it");
         host.ResetTracking();
-        await sut.RefreshModelCatalogAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
         Assert.Equal(["gemma-3-27b-it", "gemini-2.5-pro"], sut.SupportedModels.Select(model => model.Id));
         Assert.Equal("gemma-3-27b-it", await sut.GetSettingValueAsync("selectedLLMModel"));
         Assert.Equal("gemma-3-27b-it", host.GetSetting<string>("selectedLLMModel"));
@@ -829,14 +934,12 @@ public sealed class GeminiPluginTests
         using var client = new HttpClient(new CapturingHandler((request, _) =>
         {
             var path = request.RequestUri!.AbsolutePath;
-            paths.Add(path);
+            paths.Add(request.RequestUri.PathAndQuery);
             if (!catalogAvailable && paths.Count > 1)
                 return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
 
             return path switch
             {
-                // The first compat call is the key probe, the second the chat catalog.
-                "/v1beta/openai/models" when paths.Count == 1 => JsonResponse("{}"),
                 "/v1beta/openai/models" => JsonResponse(
                     """{"data":[{"id":"gemini-3.7-flash"},{"id":"gemma-3-27b-it"},{"id":"veo-3"}]}"""),
                 _ => JsonResponse(
@@ -853,7 +956,7 @@ public sealed class GeminiPluginTests
             catalogAvailable ? "Settings.ApiKeyValidFetched: 2, 1" : "Settings.ApiKeyValid",
             result.Message);
         Assert.Equal(
-            ["/v1beta/openai/models", "/v1beta/openai/models", "/v1beta/models"],
+            ["/v1beta/models?pageSize=1", "/v1beta/openai/models", "/v1beta/models?pageSize=1000"],
             paths);
         Assert.Equal(catalogAvailable ? 2 : 0, sut.FetchedLlmModels.Count);
         Assert.Equal(catalogAvailable ? 1 : 0, sut.FetchedTranscriptionModels.Count);

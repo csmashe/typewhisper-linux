@@ -3,9 +3,11 @@
 // Plugin types are instantiated by the host via reflection and invoked through plugin interfaces
 // and JSON settings binding; the analyzer cannot see those consumers, so these .Global inspections misfire.
 
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -994,29 +996,37 @@ public sealed class GeminiPlugin
 
     internal bool RefreshesModelsAutomatically => _modelRefresh.Enabled;
 
-    internal async Task<bool> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
+    internal async Task<bool?> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
     {
         var normalized = NormalizeApiKey(apiKey);
         if (normalized is null)
             return false;
 
-        using var request = CreateAuthenticatedRequest(HttpMethod.Get, $"{BaseUrl}/models", normalized);
+        // The OpenAI-compatible address rejects a key with only a message; the native one gives a reason.
+        using var request = CreateNativeRequest(HttpMethod.Get, $"{NativeBaseUrl}/models?pageSize=1", normalized);
+        using var response = await ApiKeyValidation.TrySendAsync(_httpClient, request, ct);
+        if (response?.StatusCode is not (HttpStatusCode.BadRequest or HttpStatusCode.Forbidden))
+            return ApiKeyValidation.Classify(response);
+
+        // Gemini also answers other problems, such as a disabled API, with HTTP 400 or 403.
+        // Only the structured reason identifies a rejected key.
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
-            return response.IsSuccessStatusCode;
+            using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
+            var root = json.RootElement;
+            if (root.ValueKind == JsonValueKind.Array)
+                root = root.EnumerateArray().FirstOrDefault();
+            var rejected = root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Array
+                && details.EnumerateArray().Any(detail => detail.ValueKind == JsonValueKind.Object
+                    && detail.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String
+                    && reason.ValueEquals("API_KEY_INVALID"));
+            return rejected ? false : null;
         }
-        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        catch (JsonException)
         {
-            return false;
-        }
-        catch (HttpRequestException)
-        {
-            return false;
-        }
-        catch (InvalidOperationException)
-        {
-            return false;
+            return null;
         }
     }
 
@@ -1488,11 +1498,11 @@ public sealed class GeminiPlugin
     {
         // The button loads the same lists; a background refresh would only repeat the requests.
         _modelRefresh.Cancel();
-        await RefreshCatalogAsync(ct);
+        await RefreshCatalogAsync(ct, reportFailure: true);
     }
 
     private async Task<(int? LlmCount, int? TranscriptionCount)> RefreshCatalogAsync(
-        CancellationToken ct, long? expectedRevision = null, bool automatic = false)
+        CancellationToken ct, long? expectedRevision = null, bool automatic = false, bool reportFailure = false)
     {
         var revision = expectedRevision ?? Interlocked.Read(ref _connectionRevision);
         var llmModels = await FetchLlmModelsAsync(ct);
@@ -1508,8 +1518,11 @@ public sealed class GeminiPlugin
 
         // Both requests answered, so the lists are current even when one came back empty and the
         // saved list stayed. A failed request leaves the date alone, and the hourly check retries.
+        ct.ThrowIfCancellationRequested();
         if (llmModels is not null && transcriptionModels is not null)
             await RecordCatalogFetchedAsync(revision, automatic, ct);
+        else if (reportFailure && revision == Interlocked.Read(ref _connectionRevision))
+            throw new InvalidOperationException(Loc.L("Settings.CatalogRefreshFailed"));
 
         return (llmCount, transcriptionCount);
     }
@@ -1550,15 +1563,16 @@ public sealed class GeminiPlugin
         if (string.IsNullOrWhiteSpace(apiKey))
             return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterApiKey"));
 
-        if (!await ValidateApiKeyAsync(apiKey, ct))
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
+        var valid = await ValidateApiKeyAsync(apiKey, ct);
 
         // Under the gate, so a key saved meanwhile keeps the refresh it started.
         await _configurationGate.WaitAsync(ct);
         try
         {
             if (Interlocked.Read(ref _connectionRevision) != revision)
-                return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
+                return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyChanged"));
+            if (valid != true)
+                return ApiKeyValidation.Failure(Loc, valid);
 
             _modelRefresh.Cancel();
         }
@@ -1569,7 +1583,7 @@ public sealed class GeminiPlugin
 
         var (llmCount, transcriptionCount) = await RefreshCatalogAsync(ct, revision);
         if (Interlocked.Read(ref _connectionRevision) != revision)
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
+            return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyChanged"));
 
         return new PluginSettingsValidationResult(
             true,

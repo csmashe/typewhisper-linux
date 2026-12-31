@@ -249,6 +249,7 @@ public partial class OpenAiPluginTests
         clock.Now = new DateTimeOffset(2027, 2, 26, 0, 0, 0, TimeSpan.Zero);
 
         Assert.Equal("gpt-transcribe", sut.SelectedModelId);
+        Assert.Equal("gpt-transcribe", sut.TranscriptionModelForUnlistedSelection("whisper-1"));
         Assert.False(sut.SupportsTranslation);
         Assert.DoesNotContain(
             sut.TranscriptionModels,

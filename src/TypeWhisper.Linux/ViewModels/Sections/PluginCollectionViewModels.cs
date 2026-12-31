@@ -2,6 +2,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Globalization;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.PluginSDK;
 
@@ -147,11 +148,16 @@ public partial class PluginCollectionRow : ObservableObject
 
     private void AddSeededItem(Dictionary<string, string?> seed)
     {
-        Items.Add(CreateItemRow(new PluginCollectionItem(seed)));
+        AddItemRow(CreateItemRow(new PluginCollectionItem(seed)));
+    }
+
+    internal void AddItemRow(PluginCollectionItemRow item)
+    {
+        Items.Add(item);
         OnPropertyChanged(nameof(HasNoMatches));
     }
 
-    private PluginCollectionItemRow CreateItemRow(PluginCollectionItem item) =>
+    internal PluginCollectionItemRow CreateItemRow(PluginCollectionItem item) =>
         new(ItemFields, item, ItemLabelFieldKey)
         {
             OwnerCollection = this,
@@ -221,6 +227,10 @@ public partial class PluginCollectionRow : ObservableObject
 public partial class PluginCollectionItemRow : ObservableObject
 {
     private readonly PluginSettingFieldRow? _labelField;
+
+    // Secrets whose save has no confirmed result, and the server addresses they were submitted with.
+    private readonly List<PluginSettingFieldRow> _unconfirmedSecrets = [];
+    private readonly Dictionary<PluginSettingFieldRow, string> _submittedAddresses = [];
 
     public PluginCollectionItemRow(
         IReadOnlyList<PluginSettingDefinition> itemFields,
@@ -359,10 +369,83 @@ public partial class PluginCollectionItemRow : ObservableObject
             && field.Value.Contains(query, StringComparison.OrdinalIgnoreCase)
         );
 
+    /// <summary>
+    ///     True when <paramref name="stored" /> holds every visible value of <paramref name="submitted" />, so
+    ///     taking its ID cannot replace someone else's values. Blank values may have been filled in by the plugin.
+    /// </summary>
+    internal bool WasStoredAs(PluginCollectionItem submitted, PluginCollectionItem stored)
+    {
+        var filled = Fields
+            .Where(field => field is { IsHidden: false, IsSecretKind: false, IsSecretMultiline: false })
+            .Select(field => (Field: field, Submitted: ValueOf(submitted, field), Stored: ValueOf(stored, field)))
+            .Where(pair => pair.Submitted.Length > 0)
+            .ToList();
+        return filled.Any(pair => pair.Field.IsTextKind || pair.Field.IsMultilineKind)
+            && filled.All(pair => pair.Stored == pair.Submitted
+                || (IsAddressField(pair.Field, pair.Submitted) && pair.Stored == ShortenAddress(pair.Submitted))
+                || (pair.Field.IsTextKind && !ReferenceEquals(pair.Field, _labelField) && IsSameNumber(pair.Stored, pair.Submitted)));
+
+        // Plugins store "0.30" as "0.3".
+        static bool IsSameNumber(string left, string right) =>
+            decimal.TryParse(left, CultureInfo.InvariantCulture, out var leftNumber)
+            && decimal.TryParse(right, CultureInfo.InvariantCulture, out var rightNumber)
+            && leftNumber == rightNumber;
+
+        static string ValueOf(PluginCollectionItem item, PluginSettingFieldRow field) =>
+            item.Values.GetValueOrDefault(field.Key)?.Trim() ?? string.Empty;
+
+        // Plugins drop a trailing "/" or "/v1" from a server address.
+        static string ShortenAddress(string address)
+        {
+            address = address.TrimEnd('/');
+            return address.EndsWith("/v1", StringComparison.OrdinalIgnoreCase) ? address[..^3] : address;
+        }
+    }
+
+    private bool IsAddressField(PluginSettingFieldRow field, string value) =>
+        field is { IsHidden: false, IsTextKind: true }
+        && !ReferenceEquals(field, _labelField)
+        && value.Contains("://", StringComparison.Ordinal);
+
+    /// <summary>
+    ///     Ties the secrets still pending from <paramref name="submitted" /> to its server address. The
+    ///     plugin may have stored them, so they are cleared, not sent on, once the address is another.
+    /// </summary>
+    internal void TieUnconfirmedSecrets(PluginCollectionItem submitted)
+    {
+        _unconfirmedSecrets.Clear();
+        _submittedAddresses.Clear();
+        _unconfirmedSecrets.AddRange(Fields.Where(field =>
+            field is { IsSecretKind: true, IsUserModified: true, IsEditedSinceSubmission: false, Value.Length: > 0 }));
+        foreach (var field in Fields)
+        {
+            if (submitted.Values.GetValueOrDefault(field.Key)?.Trim() is { } address && IsAddressField(field, address))
+            {
+                _submittedAddresses[field] = address;
+            }
+        }
+
+        ClearSecretsOfChangedAddress();
+    }
+
+    private void ClearSecretsOfChangedAddress()
+    {
+        if (_submittedAddresses.All(pair => pair.Key.Value.Trim() == pair.Value))
+        {
+            return;
+        }
+
+        // Setting a value removes the field from the list.
+        foreach (var secret in _unconfirmedSecrets.ToList())
+        {
+            secret.Value = string.Empty;
+            secret.ResetUserModifiedState();
+        }
+    }
+
     public string HiddenId
     {
         get => Fields.FirstOrDefault(f => f.Key == "__id")?.Value ?? string.Empty;
-        // ReSharper disable once UnusedMember.Global  paired write accessor for the collection-item identity property (mirrors the __id field); not currently called in-tree
         set
         {
             var idField = Fields.FirstOrDefault(f => f.Key == "__id");
@@ -375,6 +458,7 @@ public partial class PluginCollectionItemRow : ObservableObject
         get
         {
             var value = _labelField?.Value;
+            // ReSharper disable once ConvertIfStatementToReturnStatement -- the merged ternary would nest the placeholder choice.
             if (string.IsNullOrWhiteSpace(value))
             {
                 return Loc.Instance[_labelField is null ? "Plugins.NewItem" : "Plugins.UnnamedItem"];
@@ -399,6 +483,9 @@ public partial class PluginCollectionItemRow : ObservableObject
         if (e.PropertyName != nameof(PluginSettingFieldRow.Value))
             return;
 
+        // A secret typed since the save belongs to the address shown now.
+        if (sender is PluginSettingFieldRow field && !_unconfirmedSecrets.Remove(field))
+            ClearSecretsOfChangedAddress();
         OwnerCollection?.OwnerRow.CollectionEdited();
         if (ReferenceEquals(sender, _labelField))
             OnPropertyChanged(nameof(HeaderText));
@@ -409,8 +496,16 @@ public sealed partial class PluginSettingFieldRow
 {
     public bool IsUserModified { get; private set; }
 
+    internal bool IsEditedSinceSubmission { get; private set; }
+
+    internal void MarkSubmitted()
+    {
+        IsEditedSinceSubmission = false;
+    }
+
     internal void ResetUserModifiedState()
     {
         IsUserModified = false;
+        IsEditedSinceSubmission = false;
     }
 }

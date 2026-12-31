@@ -51,7 +51,7 @@ public static class OpenAiApiHelper
 
             using (response)
             {
-                var body = RedactMessage(await response.Content.ReadAsStringAsync(ct), httpClient, request);
+                var body = OpenAiErrorMessage.Redact(await response.Content.ReadAsStringAsync(ct), request, httpClient);
                 var status = (int)response.StatusCode;
                 var message = errorMessage?.Invoke(response, body) ?? status switch
                 {
@@ -73,7 +73,7 @@ public static class OpenAiApiHelper
         {
             ct.ThrowIfCancellationRequested();
             throw new PluginRequestException(
-                Summarize(RedactMessage($"Network error: {ex.Message}", httpClient, request)),
+                OpenAiErrorMessage.Summarize($"Network error: {ex.Message}", request, httpClient),
                 PluginRequestFailureKind.Network,
                 innerException: ex
             );
@@ -91,7 +91,7 @@ public static class OpenAiApiHelper
     internal static PluginRequestException CreateFailure(
         string message, int? status, HttpClient httpClient, HttpRequestMessage request, TimeSpan? retryAfter = null) =>
         new(
-            Summarize(RedactMessage(message, httpClient, request)),
+            OpenAiErrorMessage.Summarize(message, request, httpClient),
             status switch
             {
                 401 => PluginRequestFailureKind.Authentication,
@@ -151,48 +151,6 @@ public static class OpenAiApiHelper
             PluginRequestFailureKind.Network, innerException: ex);
     }
 
-    private static string RedactMessage(string message, HttpClient client, HttpRequestMessage request)
-    {
-        // ReSharper disable once LoopCanBeConvertedToQuery -- explicit loop kept; the Aggregate form reads worse for a rolling string rewrite.
-        foreach (var header in request.Headers.Concat(client.DefaultRequestHeaders))
-        {
-            if (!header.Key.Contains("key", StringComparison.OrdinalIgnoreCase)
-                && !header.Key.Contains("token", StringComparison.OrdinalIgnoreCase)
-                && !header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            // ReSharper disable once LoopCanBeConvertedToQuery -- explicit loop kept; the Aggregate form reads worse for a rolling string rewrite.
-            foreach (var value in header.Value)
-            {
-                var secret = value.Contains(' ') ? value[(value.IndexOf(' ') + 1)..] : value;
-                if (!string.IsNullOrEmpty(secret))
-                    message = message.Replace(secret, "[redacted]", StringComparison.Ordinal);
-            }
-        }
-
-        // ReSharper disable once InvertIf -- inverting would duplicate the return below; kept nested for clarity.
-        if (request.RequestUri is { } uri)
-        {
-            // ReSharper disable once LoopCanBeConvertedToQuery -- explicit loop kept; the Aggregate form reads worse for a rolling string rewrite.
-            foreach (var part in uri.Query.TrimStart('?').Split('&'))
-            {
-                var pair = part.Split('=', 2);
-                if (pair.Length != 2
-                    || (!pair[0].Contains("key", StringComparison.OrdinalIgnoreCase)
-                        && !pair[0].Contains("token", StringComparison.OrdinalIgnoreCase)))
-                    continue;
-
-                var secret = Uri.UnescapeDataString(pair[1]);
-                if (pair[1].Length > 0 && !string.Equals(pair[1], secret, StringComparison.Ordinal))
-                    message = message.Replace(pair[1], "[redacted]", StringComparison.Ordinal);
-                if (secret.Length > 0)
-                    message = message.Replace(secret, "[redacted]", StringComparison.Ordinal);
-            }
-        }
-
-        return message;
-    }
-
     /// <summary>Extracts a string from an OpenAI-style JSON error or falls back to the raw body.</summary>
     /// <param name="errorBody">The error response body.</param>
     /// <returns>The extracted message with whitespace collapsed and trimmed, capped at 300 characters
@@ -208,21 +166,15 @@ public static class OpenAiApiHelper
                 if (error.ValueKind == JsonValueKind.Object
                     && error.TryGetProperty("message", out var message)
                     && message.ValueKind == JsonValueKind.String)
-                    return Summarize(message.GetString() ?? errorBody);
+                    return OpenAiErrorMessage.Summarize(message.GetString() ?? errorBody);
                 if (error.ValueKind == JsonValueKind.String)
-                    return Summarize(error.GetString() ?? errorBody);
+                    return OpenAiErrorMessage.Summarize(error.GetString() ?? errorBody);
             }
         }
         catch (JsonException)
         {
         }
 
-        return Summarize(errorBody);
-    }
-
-    private static string Summarize(string message)
-    {
-        message = string.Join(' ', message.Split(default(char[]), StringSplitOptions.RemoveEmptyEntries));
-        return message.Length > 300 ? message[..299] + "…" : message;
+        return OpenAiErrorMessage.Summarize(errorBody);
     }
 }

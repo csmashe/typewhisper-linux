@@ -19,6 +19,7 @@
   "Settings.TextNormalization": "Textnormalisierung",
   "Settings.TextNormalizationDescription": "Zahlen und Symbole vor der Sprachausgabe normalisieren.",
   "Settings.EnterApiKey": "Geben Sie zuerst einen API-Schlüssel ein.",
+  "Settings.ApiKeyUnavailable": "Der API-Schlüssel konnte bei xAI nicht überprüft werden. Prüfen Sie Ihre Internetverbindung und versuchen Sie es später erneut.",
   "Settings.ApiKeyInvalid": "API-Schlüssel ist ungültig.",
   "Settings.ApiKeyNoTeamAccess": "xAI hat den API-Schlüssel akzeptiert, aber sein Team kann die API noch nicht nutzen. Neue Teams brauchen zuerst Guthaben oder eine Lizenz: Füge sie unter console.x.ai hinzu und teste dann erneut.",
   "Settings.ApiKeyForbidden": "xAI hat den API-Schlüssel akzeptiert, aber den Zugriff verweigert. Der Schlüssel darf eventuell keine Modelle auflisten, oder der Schlüssel bzw. sein Team ist gesperrt. Prüfe die Berechtigungen des Schlüssels unter console.x.ai und teste dann erneut.",

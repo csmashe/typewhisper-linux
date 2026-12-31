@@ -167,6 +167,24 @@ public sealed class PluginSettingsActionsViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task ActionSave_ShowsTheValueThePluginStored()
+    {
+        var plugin = new FakeActionsPlugin { HoldUntilCancelled = true, NormalizeValue = value => value.Trim() };
+        var (vm, row) = await CreateExpandedAsync(plugin);
+        row.SettingFields.Single().Value = " edited ";
+
+        var run = vm.RunSettingsActionCommand.ExecuteAsync(row.Actions[0]);
+        await plugin.Started.Task.WaitAsync(s_hangGuard);
+
+        Assert.Equal("edited", row.SettingFields.Single().Value);
+        Assert.False(row.HasUnsavedSettings);
+        row.SettingFields.Single().Value = " edited ";
+        Assert.True(row.HasUnsavedSettings);
+        vm.CancelSettingsActionCommand.Execute(row);
+        await run.WaitAsync(s_hangGuard);
+    }
+
+    [Fact]
     public async Task UnsavedCollectionEdits_SurviveAnAction()
     {
         var plugin = new FakeCollectionActionsPlugin();
@@ -340,6 +358,77 @@ public sealed class PluginSettingsActionsViewModelTests : IDisposable
         await run.WaitAsync(s_hangGuard);
 
         Assert.True(plugin.Cancelled);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CatalogSettings_SaveAndValidateSubmitOneSnapshotAndKeepLaterEdits(bool validate)
+    {
+        var plugin = new FakeCatalogPlugin { HoldFlatSave = true };
+        var (vm, row) = await CreateExpandedAsync(plugin);
+        var fields = row.Collections.Single().Items.Single().Fields;
+        var name = fields.Single(field => field.Key == "name");
+        var key = fields.Single(field => field.Key == "api-key");
+        name.Value = "submitted";
+        key.Value = "submitted-key";
+        var operation = validate
+            ? vm.ValidateSettingsCommand.ExecuteAsync(row)
+            : vm.SaveSettingsCommand.ExecuteAsync(row);
+        await plugin.SaveStarted.Task.WaitAsync(s_hangGuard);
+        row.SettingFields.Single().Value = "next-model";
+        name.Value = "later";
+        key.Value = "later-key";
+        plugin.SaveRelease.SetResult();
+        await operation.WaitAsync(s_hangGuard);
+
+        Assert.Equal("submitted", plugin.CollectionValue);
+        Assert.Equal("submitted-key", plugin.CollectionKey);
+        Assert.Equal(validate ? "submitted-key" : null, plugin.ValidatedKey);
+        Assert.Equal("old-model", plugin.SelectedModel);
+        Assert.Equal("next-model", CurrentRow(vm).SettingFields.Single().Value);
+        var current = CurrentRow(vm).Collections.Single().Items.Single().Fields;
+        Assert.Equal("later", current.Single(field => field.Key == "name").Value);
+        Assert.Equal("later-key", current.Single(field => field.Key == "api-key").Value);
+        Assert.True(CurrentRow(vm).HasUnsavedSettings);
+    }
+
+    [Fact]
+    public async Task CatalogSettings_ValidateKeepsNewSecretTypedDuringValidation()
+    {
+        var plugin = new FakeCatalogPlugin { HoldValidation = true };
+        var (vm, row) = await CreateExpandedAsync(plugin);
+        var key = row.Collections.Single().Items.Single().Fields.Single(field => field.Key == "api-key");
+        key.Value = "submitted-key";
+        var operation = vm.ValidateSettingsCommand.ExecuteAsync(row);
+        await plugin.Started.Task.WaitAsync(s_hangGuard);
+        key.Value = "next-key";
+        InvokeRefresh(vm);
+        plugin.Release.SetResult();
+        await operation.WaitAsync(s_hangGuard);
+
+        Assert.Equal("submitted-key", plugin.ValidatedKey);
+        Assert.Equal("next-key", CurrentRow(vm).Collections.Single().Items.Single()
+            .Fields.Single(field => field.Key == "api-key").Value);
+        Assert.True(CurrentRow(vm).HasUnsavedSettings);
+    }
+
+    [Fact]
+    public async Task SaveSettings_SavedCatalogWarningSurvivesReloadAndClearsOnRetry()
+    {
+        const string warning = "Profiles saved. Office rejected the key.";
+        var plugin = new FakeCatalogPlugin { SaveMessage = warning };
+        var (vm, row) = await CreateExpandedAsync(plugin);
+        row.Collections.Single().Items.Single().Fields.Single(field => field.Key == "name").Value = "Office";
+
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.Equal(warning, CurrentRow(vm).Status);
+        Assert.Equal("Office", plugin.CollectionValue);
+        Assert.False(CurrentRow(vm).HasUnsavedSettings);
+        plugin.SaveMessage = "";
+        await vm.SaveSettingsCommand.ExecuteAsync(CurrentRow(vm));
+        Assert.Equal(Loc.Instance["Plugins.SettingsSaved"], CurrentRow(vm).Status);
     }
 
     [Fact]
@@ -661,9 +750,13 @@ public sealed class PluginSettingsActionsViewModelTests : IDisposable
         public int RefreshCount { get; private set; }
         public int SaveCount { get; private set; }
         public bool FailRefresh { get; set; }
+        public string SaveMessage { get; set; } = "";
         public bool HoldRefresh { get; init; }
         public bool HoldSave { get; init; }
         public bool HoldFlatSave { get; init; }
+        public bool HoldValidation { get; init; }
+        public string? CollectionKey { get; private set; }
+        public string? ValidatedKey { get; private set; }
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource SaveStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -673,7 +766,10 @@ public sealed class PluginSettingsActionsViewModelTests : IDisposable
         public string CollectionValue { get; private set; } = "saved";
 
         public IReadOnlyList<PluginCollectionDefinition> GetCollectionDefinitions() =>
-            [new("items", "Items", null, [new PluginSettingDefinition("name", "Name", Kind: PluginSettingKind.Text)], "name")];
+            [new("items", "Items", null, [
+                new PluginSettingDefinition("name", "Name", Kind: PluginSettingKind.Text),
+                new PluginSettingDefinition("api-key", "Key", IsSecret: true),
+            ], "name")];
 
         public Task<IReadOnlyList<PluginCollectionItem>> GetItemsAsync(string collectionKey, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<PluginCollectionItem>>(
@@ -686,8 +782,9 @@ public sealed class PluginSettingsActionsViewModelTests : IDisposable
                 await SaveRelease.Task.WaitAsync(ct);
             if (string.IsNullOrEmpty(items.Single().Values["name"]))
                 return new PluginSettingsValidationResult(false, "Name required");
+            CollectionKey = items.Single().Values["api-key"] ?? CollectionKey;
             CollectionValue = items.Single().Values["name"] ?? "";
-            return new PluginSettingsValidationResult(true, "saved");
+            return new PluginSettingsValidationResult(true, SaveMessage);
         }
 
         public IReadOnlyList<PluginSettingDefinition> GetSettingDefinitions() =>
@@ -703,14 +800,15 @@ public sealed class PluginSettingsActionsViewModelTests : IDisposable
         public Task<string?> GetSettingValueAsync(string key, CancellationToken ct = default) =>
             Task.FromResult<string?>(SelectedModel);
 
-        public Task SetSettingValueAsync(string key, string? value, CancellationToken ct = default)
+        public async Task SetSettingValueAsync(string key, string? value, CancellationToken ct = default)
         {
             SaveCount++;
+            if (HoldFlatSave)
+            {
+                SaveStarted.TrySetResult();
+                await SaveRelease.Task.WaitAsync(ct);
+            }
             SelectedModel = value ?? "";
-            if (!HoldFlatSave)
-                return Task.CompletedTask;
-            SaveStarted.TrySetResult();
-            return SaveRelease.Task.WaitAsync(ct);
         }
 
         public async Task RefreshModelCatalogAsync(CancellationToken ct = default)
@@ -729,8 +827,14 @@ public sealed class PluginSettingsActionsViewModelTests : IDisposable
         public Task ActivateAsync(IPluginHostServices host) => Task.CompletedTask;
         public Task DeactivateAsync() => Task.CompletedTask;
         public void Dispose() { }
-        public Task<PluginSettingsValidationResult?> ValidateAsync(CancellationToken ct = default) =>
-            Task.FromResult<PluginSettingsValidationResult?>(null);
+        public async Task<PluginSettingsValidationResult?> ValidateAsync(CancellationToken ct = default)
+        {
+            ValidatedKey = CollectionKey;
+            Started.TrySetResult();
+            if (HoldValidation)
+                await Release.Task.WaitAsync(ct);
+            return new PluginSettingsValidationResult(true, "Checked");
+        }
     }
 
 }

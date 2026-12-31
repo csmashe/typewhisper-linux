@@ -17,7 +17,11 @@ public partial class DictationSection : UserControl
         // actually on screen; deactivate when navigated away from to avoid
         // holding the audio device open unnecessarily.
         AttachedToVisualTree += (_, _) =>
-            (DataContext as DictationSectionViewModel)?.ActivatePreview();
+        {
+            var viewModel = DataContext as DictationSectionViewModel;
+            viewModel?.RefreshDroppedModel();
+            viewModel?.ActivatePreview();
+        };
         DetachedFromVisualTree += (_, _) =>
             (DataContext as DictationSectionViewModel)?.DeactivatePreview();
     }

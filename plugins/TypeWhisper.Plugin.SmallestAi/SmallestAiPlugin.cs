@@ -5,6 +5,7 @@
 
 using System.Net.Http.Headers;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -206,7 +207,7 @@ public sealed partial class SmallestAiPlugin
         hostToNotify?.NotifyCapabilitiesChanged();
     }
 
-    internal async Task<bool> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
+    internal async Task<bool?> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
     {
         var normalized = NormalizeApiKey(apiKey);
         if (normalized is null)
@@ -215,28 +216,9 @@ public sealed partial class SmallestAiPlugin
         using var request = new HttpRequestMessage(HttpMethod.Post, PulseEndpoint);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", normalized);
         request.Content = CreateWavContent([0]);
-
-        try
-        {
-            using var response = await _httpClient.SendAsync(request, ct);
-            if (response.IsSuccessStatusCode)
-                return true;
-
-            var statusCode = (int)response.StatusCode;
-            return statusCode is 400 or 415 or 422;
-        }
-        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
-        {
-            return false;
-        }
-        catch (HttpRequestException)
-        {
-            return false;
-        }
-        catch (InvalidOperationException)
-        {
-            return false;
-        }
+        // The intentionally short WAV can fail audio validation after authentication.
+        return await ApiKeyValidation.CheckAsync(_httpClient, request, ct,
+            static status => (int)status is 400 or 415 or 422);
     }
 
     internal static PluginTranscriptionResult ParseTranscriptionResponse(string json, string? fallbackLanguage)
@@ -488,8 +470,8 @@ public sealed partial class SmallestAiPlugin
             return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterApiKey"));
 
         var valid = await ValidateApiKeyAsync(ApiKey, ct);
-        if (!valid)
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
+        if (valid != true)
+            return ApiKeyValidation.Failure(Loc, valid);
 
         // A disabled plugin has no host to cache voices in; they load once it is enabled.
         if (_host is null)
