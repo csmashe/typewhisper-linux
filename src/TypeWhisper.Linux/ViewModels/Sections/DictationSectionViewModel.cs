@@ -1840,6 +1840,9 @@ public partial class DictationSectionViewModel : ObservableObject
         OnPropertyChanged(nameof(AccelerationStatusText));
         OnPropertyChanged(nameof(ShowCudaLibraryPathAction));
 
+        // A canceled download of GPU files counts only for the setting it was for.
+        RefreshLocalModelCards(checkDisk: false);
+
         // Reload so EnsureModelLoadedAsync re-evaluates; AccelerationStatus surfaces
         // RequiresRestart when the process-pinned runtime no longer matches.
         if (
@@ -1923,7 +1926,7 @@ public partial class DictationSectionViewModel : ObservableObject
         }
         catch (ModelDownloadCanceledException)
         {
-            // The user canceled the download of the GPU files.
+            // The user canceled a download of the model itself.
         }
         catch (Exception ex)
         {
@@ -2081,6 +2084,14 @@ public partial class DictationSectionViewModel : ObservableObject
             LocalModelAcceleration = AppSettings.LocalModelAccelerationNvidiaCuda;
             CudaSetupStatus = Loc.Instance["Dictation.CudaDownloaded"];
             StatusText = Loc.Instance["Dictation.CudaDownloadedShort"];
+
+            // With CUDA already chosen, nothing above moved a model whose own download was canceled.
+            if (SelectedModel is { } selected
+                && ReferenceEquals(SelectedModelPlugin, plugin)
+                && _models.IsAccelerationDownloadCanceled(selected.ModelId))
+            {
+                _ = DownloadAndLoadSelectedModelAsync(selected);
+            }
         }
         catch (Exception ex)
         {

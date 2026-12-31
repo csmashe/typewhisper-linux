@@ -1384,12 +1384,18 @@ public sealed partial class WhisperCppPlugin
         var (_, provisioner, installer) = ResolveGpuRuntimes(_host);
 
         // The two stages map to a single monotonic 0→1 bar for the host: cudart + cuBLAS
-        // are the bulk on a cold host, so weight them 70% and the native build 30%.
+        // are the bulk on a cold host, so weight them 70% and the native build 30%. With the
+        // libraries already there, the native build is the whole download.
+        var librariesShare = await Task
+            .Run(() => provisioner.IsProfileSatisfied(CudaRuntimeProfile.WhisperCublas), ct)
+            .ConfigureAwait(false)
+            ? 0.0
+            : 0.7;
         // 1. Preload cudart + cuBLAS, downloading any the host doesn't provide.
         await provisioner
             .EnsureReadyAsync(
                 CudaRuntimeProfile.WhisperCublas,
-                ProvisionProgress("CUDA libraries", progress, 0.0, 0.7),
+                ProvisionProgress("CUDA libraries", progress, 0.0, librariesShare),
                 ct
             )
             .ConfigureAwait(false);
@@ -1397,7 +1403,7 @@ public sealed partial class WhisperCppPlugin
         // 2. Download + extract whisper.cpp's CUDA native build on first use.
         await installer
             .EnsureInstalledAsync(
-                ProvisionProgress("whisper.cpp GPU runtime", progress, 0.7, 1.0),
+                ProvisionProgress("whisper.cpp GPU runtime", progress, librariesShare, 1.0),
                 ct
             )
             .ConfigureAwait(false);
