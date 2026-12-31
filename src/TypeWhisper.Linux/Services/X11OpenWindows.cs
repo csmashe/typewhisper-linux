@@ -16,11 +16,15 @@ internal static partial class X11OpenWindows
     private const string Lib = "libX11.so.6";
 
     private static readonly TimeSpan s_repeatInterval = TimeSpan.FromMilliseconds(5);
+    private static readonly TimeSpan s_restDelay = TimeSpan.FromMilliseconds(500);
 
     // Dropdowns and menus are windows of their own here.
-    private static readonly ConcurrentDictionary<WindowBase, nint> s_windows = new();
+    private static readonly ConcurrentDictionary<WindowBase, OpenWindow> s_windows = new();
 
-    internal static ICollection<WindowBase> Visible => s_windows.Keys;
+    // Opened at startup and never closed: opening it at the logout can take 25 ms on a busy machine.
+    private static readonly Lazy<nint> s_display = new(() => X11StickyWindow.XOpenDisplay(null));
+
+    private static readonly Lazy<Task> s_unmapping = new(StartThread);
 
     /// <summary>Call before the first window opens.</summary>
     public static void Register() =>
@@ -29,7 +33,10 @@ internal static partial class X11OpenWindows
         {
             if (e.GetNewValue<bool>())
             {
-                s_windows[window] = window.TryGetPlatformHandle()?.Handle ?? 0;
+                s_windows[window] = new OpenWindow(
+                    window.TryGetPlatformHandle()?.Handle ?? 0,
+                    window is Window { ShowActivated: true }
+                );
             }
             else
             {
@@ -38,39 +45,59 @@ internal static partial class X11OpenWindows
         });
 
     /// <summary>
-    ///     Runs the same calls once without a window. The first time takes several milliseconds longer,
-    ///     which can be too late at a logout.
+    ///     Connects to the X server and runs the same calls once without a window. The first time takes
+    ///     several milliseconds longer, which can be too late at a logout.
     /// </summary>
     public static void WarmUp() => Task.Run(() =>
     {
-        _ = s_windows.Values;
-        Unmap([[0]]);
+        _ = ToUnmap(s_restDelay).ToArray();
+        Unmap([[default]]);
     });
 
-    /// <summary>Returns once the X server has handled the request. Any thread; never throws.</summary>
-    public static void UnmapAll() => Unmap([s_windows.Values]);
+    /// <summary>
+    ///     Starts unmapping on a thread of its own; only the first call does. It repeats until the app closes
+    ///     its windows, because the window manager can map a window that was just being shown after the first
+    ///     pass. The task ends once the X server has handled the first pass; it never fails.
+    /// </summary>
+    public static Task StartUnmapping() => s_unmapping.Value;
 
     /// <summary>
-    ///     Repeats <see cref="UnmapAll" /> in the background until <paramref name="isDone" />. The window
-    ///     manager can map a window that was just being shown after the first pass.
+    ///     The windows that can have the focus come first. gnome-shell asks XWayland for the time on every
+    ///     unmap, so each further window makes it more likely to hang. It drops one that never had the
+    ///     focus without asking, even after XWayland is gone.
     /// </summary>
-    public static void KeepUnmapping(Func<bool> isDone) =>
-        new Thread(() => Unmap(PassesUntil(isDone))) { IsBackground = true, Name = "X11 unmap" }.Start();
+    internal static IEnumerable<KeyValuePair<WindowBase, OpenWindow>> ToUnmap(TimeSpan elapsed) =>
+        s_windows.Where(entry => elapsed >= s_restDelay || entry.Value.TakesFocus);
 
-    private static IEnumerable<ICollection<nint>> PassesUntil(Func<bool> isDone)
+    private static Task StartThread()
     {
-        while (!isDone())
+        var firstPass = new TaskCompletionSource();
+        new Thread(() =>
         {
-            yield return s_windows.Values;
+            Unmap(PassesUntilClose(firstPass));
+            firstPass.TrySetResult();
+        }) { IsBackground = true, Name = "X11 unmap" }.Start();
+        return firstPass.Task;
+    }
+
+    private static IEnumerable<IEnumerable<KeyValuePair<WindowBase, OpenWindow>>> PassesUntilClose(
+        TaskCompletionSource firstPass
+    )
+    {
+        var start = Stopwatch.GetTimestamp();
+        while (!App.ClosePermitted)
+        {
+            yield return ToUnmap(Stopwatch.GetElapsedTime(start));
+            firstPass.TrySetResult();
             Thread.Sleep(s_repeatInterval);
         }
     }
 
-    private static void Unmap(IEnumerable<ICollection<nint>> passes)
+    private static void Unmap(IEnumerable<IEnumerable<KeyValuePair<WindowBase, OpenWindow>>> passes)
     {
         try
         {
-            var display = X11StickyWindow.XOpenDisplay(null);
+            var display = s_display.Value;
             if (display == 0)
             {
                 return;
@@ -79,21 +106,22 @@ internal static partial class X11OpenWindows
             foreach (var windows in passes)
             {
                 // A window that is gone only causes an X error, which Avalonia's handler ignores.
-                foreach (var window in windows)
+                foreach (var (_, window) in windows)
                 {
-                    _ = XUnmapWindow(display, window);
+                    _ = XUnmapWindow(display, window.Handle);
                 }
 
                 _ = XSync(display, false);
             }
-
-            _ = X11StickyWindow.XCloseDisplay(display);
         }
         catch (Exception ex)
         {
             Trace.WriteLine($"[X11OpenWindows] Unmap failed: {ex.Message}");
         }
     }
+
+    // Read when the window opens: its properties belong to the UI thread.
+    internal readonly record struct OpenWindow(nint Handle, bool TakesFocus);
 
     [LibraryImport(Lib)]
     private static partial int XUnmapWindow(IntPtr display, nint window);

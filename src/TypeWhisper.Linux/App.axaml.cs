@@ -61,7 +61,7 @@ public class App : Application
     ///     note there); ShutdownAndExitAsync sets this just before its final
     ///     desktop.Shutdown(). Only the UI thread sets it.
     /// </summary>
-    private static bool ClosePermitted { get; set; }
+    internal static bool ClosePermitted { get; private set; }
 
     // A manual reopen supersedes a close-time tray probe that is still in flight.
     private static int s_windowRequest;
@@ -1240,8 +1240,7 @@ public class App : Application
             s_sigtermShutdown ??= SigtermShutdown.Register(
                 () =>
                 {
-                    X11OpenWindows.UnmapAll();
-                    X11OpenWindows.KeepUnmapping(() => ClosePermitted);
+                    X11OpenWindows.StartUnmapping().Wait();
                     Dispatcher.UIThread.Post(() =>
                     {
                         if (ShuttingDown)
