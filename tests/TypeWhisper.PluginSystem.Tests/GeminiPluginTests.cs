@@ -414,6 +414,60 @@ public sealed class GeminiPluginTests
         Assert.IsType<JsonException>(error.InnerException, exactMatch: false);
     }
 
+    [Theory]
+    [InlineData(false, """{"error":{"code":402,"message":"Credits depleted."}}""", "Credits depleted.")]
+    [InlineData(true, """{"error":{"code":402,"message":"Credits depleted."}}""", "Credits depleted.")]
+    [InlineData(false, """[{"error":{"code":402,"message":"Credits depleted."}}]""", "Credits depleted.")]
+    [InlineData(true, """[{"error":{"code":402,"message":"Credits depleted."}}]""", "Credits depleted.")]
+    [InlineData(false, """{"error":[{"code":402,"message":"Credits depleted."}]}""", "Credits depleted.")]
+    [InlineData(true, """{"error":[{"code":402,"message":"Credits depleted."}]}""", "Credits depleted.")]
+    [InlineData(false, """[{"error":{"message":"Key gemini-key is suspended."}}]""", "Key [redacted] is suspended.")]
+    [InlineData(true, """[{"error":{"message":"Key gemini-key is suspended."}}]""", "Key [redacted] is suspended.")]
+    [InlineData(false, "[]", "[]")]
+    [InlineData(true, "[]", "[]")]
+    [InlineData(false, """["text"]""", """["text"]""")]
+    [InlineData(true, """["text"]""", """["text"]""")]
+    [InlineData(false, """[{"error":{"message":"\ud800"}}]""", """[{"error":{"message":"\ud800"}}]""")]
+    [InlineData(true, """[{"error":{"message":"\ud800"}}]""", """[{"error":{"message":"\ud800"}}]""")]
+    public async Task Prompts_ShowTheReasonForARefusal(bool streaming, string body, string expected)
+    {
+        var requestCount = 0;
+        using var client = new HttpClient(new CapturingHandler((_, _) =>
+        {
+            requestCount++;
+            var response = new HttpResponseMessage(HttpStatusCode.PaymentRequired)
+            {
+                Content = new StringContent(body),
+            };
+            response.Headers.TryAddWithoutValidation("Retry-After", "42");
+            return response;
+        }));
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "gemini-key" } };
+        using var sut = new GeminiPlugin(client);
+        await sut.ActivateAsync(host);
+
+        var failure = await Assert.ThrowsAsync<PluginRequestException>(async () =>
+        {
+            if (!streaming)
+            {
+                await sut.ProcessAsync("system", "user", "gemini-3.7-flash", CancellationToken.None);
+                return;
+            }
+
+            await foreach (var _ in sut.ProcessStreamingAsync(
+                               "system", "user", "gemini-3.7-flash", CancellationToken.None))
+            {
+                // Draining the stream is what surfaces the error.
+            }
+        });
+
+        Assert.Equal($"API error 402: {expected}", failure.Message);
+        Assert.Equal(PluginRequestFailureKind.InvalidRequest, failure.FailureKind);
+        Assert.Equal(402, failure.HttpStatusCode);
+        Assert.Equal(TimeSpan.FromSeconds(42), failure.RetryAfter);
+        Assert.Equal(1, requestCount);
+    }
+
     [Fact]
     public async Task ProcessAsync_UsesCuratedDefaultWhenModelIsBlank()
     {

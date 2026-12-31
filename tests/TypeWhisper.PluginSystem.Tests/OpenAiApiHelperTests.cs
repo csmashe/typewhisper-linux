@@ -207,6 +207,42 @@ public sealed class OpenAiApiHelperTests
         Assert.DoesNotContain("\t", ex.Message);
     }
 
+    [Theory]
+    [InlineData("{0}")]
+    [InlineData("[{0}]")]
+    public async Task EscapedKeyAcrossTheLengthLimit_IsRedacted(string format)
+    {
+        const string key = "secret-0123456789-0123456789-0123456789";
+        var error = $"{{\"error\":{{\"message\":\"{new string('x', 270)} {key.Replace("-", "\\u002d")}\"}}}}";
+        using var client = new HttpClient(new AsyncHandler((_, _) => Task.FromResult(
+            new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent(format.Replace("{0}", error)),
+            })));
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://example.test/api");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        var ex = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            OpenAiApiHelper.SendWithErrorHandlingAsync(client, request, CancellationToken.None));
+        Assert.DoesNotContain("secret", ex.Message);
+        Assert.EndsWith(" [redacted]", ex.Message);
+    }
+
+    [Fact]
+    public async Task ErrorList_IsReadAndCapped()
+    {
+        using var client = new HttpClient(new AsyncHandler((_, _) => Task.FromResult(
+            new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent($"[{{\"error\":{{\"message\":\"{new string('x', 500)}\"}}}}]"),
+            })));
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://example.test/api");
+        var ex = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            OpenAiApiHelper.SendWithErrorHandlingAsync(client, request, CancellationToken.None));
+        Assert.StartsWith("API error 400: xxx", ex.Message);
+        Assert.Equal(300, ex.Message.Length);
+        Assert.EndsWith("…", ex.Message);
+    }
+
     [Fact]
     public async Task PrivateOperationCancellation_IsTimeout()
     {
