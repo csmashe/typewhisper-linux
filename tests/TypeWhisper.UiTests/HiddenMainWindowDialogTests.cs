@@ -101,13 +101,56 @@ public sealed class HiddenMainWindowDialogTests(UiSession ui)
                 Return(main);
                 await SettleAsync();
                 Assert.False(question.IsCompleted);
-                Assert.True(dialog.IsVisible);
+                // Modal to the returned window again.
+                Assert.True(dialog is { IsVisible: true, IsDialog: true });
+                Assert.Same(main, dialog.Owner);
+
+                Leave(main, leaving);
+                Return(main);
+                await SettleAsync();
+                Assert.False(question.IsCompleted);
+                Assert.Same(main, dialog.Owner);
             }
 
             Click(dialog, answer ? "OkButton" : "CancelButton");
             Assert.Equal(answer, await question.WaitAsync(s_limit));
             Assert.Equal(leaving == MainState.Minimized || answerAfterReturn, main.IsVisible);
             Assert.Single(dialogs);
+        });
+
+    [Fact]
+    public Task Answered_question_does_not_come_back_with_the_main_window() =>
+        WithMainWindow(MainState.Visible, async (main, dialogs) =>
+        {
+            var question = new MessageDialogWindow().ShowConfirmationAsync("Title", "Delete?");
+            main!.Hide();
+            Click(Assert.Single(dialogs), "OkButton");
+            Assert.True(await question.WaitAsync(s_limit));
+
+            Return(main);
+            await SettleAsync();
+            Assert.Empty(main.OwnedWindows);
+            Assert.Single(dialogs);
+        });
+
+    [Fact]
+    public Task Repeated_messages_do_not_stack_while_the_main_window_is_hidden() =>
+        WithMainWindow(MainState.Hidden, async (main, dialogs) =>
+        {
+            var repeated = new[] { "disk full", "disk full", "no network", "disk full" }
+                .Select(message => new MessageDialogWindow().ShowMessageAsync("Failed", message)).ToList();
+            await SettleAsync();
+            Assert.Equal(["disk full", "no network"], dialogs.Select(MessageOf));
+            Assert.All(repeated, shown => Assert.False(shown.IsCompleted));
+
+            Click(dialogs[0], "OkButton");
+            await Task.WhenAll(repeated[0], repeated[1], repeated[3]).WaitAsync(s_limit);
+            Assert.False(repeated[2].IsCompleted);
+
+            var later = new MessageDialogWindow().ShowMessageAsync("Failed", "disk full");
+            await SettleAsync();
+            Assert.False(main!.IsVisible || later.IsCompleted);
+            Assert.Equal(3, dialogs.Count);
         });
 
     [Theory]

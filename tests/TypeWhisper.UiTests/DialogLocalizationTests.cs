@@ -31,12 +31,14 @@ public sealed class DialogLocalizationTests(UiSession ui)
             // ProfilesSection resolves its operation guard through the application service provider.
             var services = typeof(Program).GetProperty(nameof(Program.Services))!;
             var previous = Program.Services;
+            var profiles = ui.Services.GetRequiredService<ProfilesSectionViewModel>();
             var opened = new List<MessageDialogWindow>();
             using var subscription = Window.WindowOpenedEvent.AddClassHandler<MessageDialogWindow>(
                 (dialog, _) => opened.Add(dialog));
             try
             {
                 services.SetValue(null, ui.Services);
+                profiles.SelectedProfile = new Profile { Id = "fixture", Name = "sample" };
                 var history = ui.Services.GetRequiredService<HistorySectionViewModel>();
                 var record = new TranscriptionRecord
                 {
@@ -44,7 +46,7 @@ public sealed class DialogLocalizationTests(UiSession ui)
                 };
                 var button = new Button { Tag = new HistoryRecordRow(record, history) };
                 Control section = handler == "OnDeleteProfile"
-                    ? new ProfilesSection { DataContext = ui.Services.GetRequiredService<ProfilesSectionViewModel>() }
+                    ? new ProfilesSection { DataContext = profiles }
                     : new HistorySection { DataContext = history };
                 var method = section.GetType().GetMethod(handler, BindingFlags.Instance | BindingFlags.NonPublic)!;
                 foreach (var code in s_languages)
@@ -55,7 +57,7 @@ public sealed class DialogLocalizationTests(UiSession ui)
                     var dialog = Assert.Single(opened);
                     Assert.NotEqual(title, dialog.Title);
                     Assert.Equal(Loc.Instance[title], dialog.Title);
-                    Assert.Equal(Loc.Instance[message], dialog.FindControl<TextBlock>("MessageTextBlock")!.Text);
+                    Assert.Equal(Loc.Instance.GetString(message, "sample"), dialog.FindControl<TextBlock>("MessageTextBlock")!.Text);
                     Assert.Equal(Loc.Instance[confirm], dialog.FindControl<Button>("OkButton")!.Content);
                     Assert.Equal(Loc.Instance["Common.Cancel"], dialog.FindControl<Button>("CancelButton")!.Content);
                     dialog.Close();
@@ -67,6 +69,7 @@ public sealed class DialogLocalizationTests(UiSession ui)
                 foreach (var dialog in opened)
                     dialog.Close();
                 services.SetValue(null, previous);
+                profiles.SelectedProfile = null;
                 Loc.Instance.CurrentLanguage = language;
             }
         }, CancellationToken.None);

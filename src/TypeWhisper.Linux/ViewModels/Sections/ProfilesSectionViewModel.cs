@@ -885,6 +885,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
         if (_isAskingToDiscard || SelectedProfile is not { } edited)
             return;
 
+        var draft = ApplyEdits(edited);
         _isAskingToDiscard = true;
         try
         {
@@ -900,7 +901,11 @@ public partial class ProfilesSectionViewModel : ObservableObject
                         Loc.Instance["Profiles.DiscardConfirm"],
                         Loc.Instance["Profiles.DiscardKeepEditing"]
                     );
-                    if (confirmed)
+                    // The question may have waited while the main window was hidden.
+                    if (confirmed
+                        && SelectedProfile?.Id == edited.Id
+                        && HasUnsavedEdits
+                        && HasSameSettings(ApplyEdits(edited), draft))
                         proceed();
                 }
             );
@@ -1157,23 +1162,21 @@ public partial class ProfilesSectionViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void DeleteSelectedProfile()
+    private void DeleteProfile(Profile? profile)
     {
-        if (SelectedProfile is null)
+        if (profile is null || _profiles.Profiles.All(existing => existing.Id != profile.Id))
         {
             return;
         }
 
-        var selectedId = SelectedProfile.Id;
         _uiOperations.Run(
             "delete profile",
             Loc.Instance["Common.Delete"],
             UiFailureKind.FileSystem,
             () =>
             {
-                _profiles.DeleteProfile(selectedId);
+                _profiles.DeleteProfile(profile.Id);
                 RefreshProfiles();
-                SelectedProfile = null;
             },
             ResyncProfilesAfterFailure
         );
@@ -1922,6 +1925,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
             return;
         }
 
+        if (!_browserSetup.DescribePendingActions().SequenceEqual(actions))
+        {
+            RefreshBrowserAccessibilityStatus();
+            return;
+        }
+
         var result = await _browserSetup.SetUpAsync(CancellationToken.None).ConfigureAwait(true);
         // Re-evaluate panel state: Enable should disappear and Revert should appear together.
         RefreshBrowserAccessibilityStatus();
@@ -2039,6 +2048,12 @@ public partial class ProfilesSectionViewModel : ObservableObject
 
         if (!confirmed)
         {
+            return;
+        }
+
+        if (!BrowserAccessibilitySetupHelper.DescribeRevertActions().SequenceEqual(actions))
+        {
+            RefreshBrowserAccessibilityStatus();
             return;
         }
 

@@ -3,17 +3,20 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Platform;
 using Avalonia.Interactivity;
+using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 
 namespace TypeWhisper.Linux.Views;
 
 public partial class MessageDialogWindow : Window
 {
+    private readonly TaskCompletionSource<bool> _closed = new();
     private bool _result;
 
     public MessageDialogWindow()
     {
         InitializeComponent();
+        Closed += (_, _) => _closed.TrySetResult(_result);
     }
 
     /// <summary>
@@ -33,6 +36,15 @@ public partial class MessageDialogWindow : Window
 
     public Task ShowMessageAsync(string title, string message)
     {
+        // Repeated failures while the main window is away must not pile up.
+        if (AvailableOwner is null && X11OpenWindows.Visible.OfType<MessageDialogWindow>().FirstOrDefault(open =>
+                open is { Owner: null, CancelButton.IsVisible: false }
+                && open.Title == title && open.MessageTextBlock.Text == message) is { } same)
+        {
+            Close();
+            return same._closed.Task;
+        }
+
         ConfigureButtons(false);
         Title = title;
         TitleTextBlock.Text = title;
@@ -85,7 +97,7 @@ public partial class MessageDialogWindow : Window
     /// </summary>
     public override void Hide()
     {
-        if (Owner is null)
+        if (Owner is not Window owner)
         {
             base.Hide();
             return;
@@ -93,6 +105,19 @@ public partial class MessageDialogWindow : Window
 
         Owner = null;
         StandAlone();
+        owner.Opened += OnOwnerReturned;
+        Closed += (_, _) => owner.Opened -= OnOwnerReturned;
+    }
+
+    // Blocks the window again, so that what was asked about cannot change before the answer.
+    private void OnOwnerReturned(object? sender, EventArgs e)
+    {
+        var owner = (Window)sender!;
+        owner.Opened -= OnOwnerReturned;
+        if (IsVisible)
+        {
+            Owner = owner;
+        }
     }
 
     private Task<bool> OpenAsync()
@@ -104,10 +129,8 @@ public partial class MessageDialogWindow : Window
 
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         StandAlone();
-        var closed = new TaskCompletionSource<bool>();
-        Closed += (_, _) => closed.TrySetResult(_result);
         Show();
-        return closed.Task;
+        return _closed.Task;
     }
 
     private void StandAlone()
