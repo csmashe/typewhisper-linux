@@ -172,16 +172,17 @@ public sealed class DictationCancellationOriginTests
         Assert.Equal(1, batchCalls);
     }
 
-    [Fact]
-    public async Task SpokenCommand_SilentStreamBeforeTyping_DoesNotRetryBatch()
+    [Theory]
+    [InlineData(PluginRequestFailureKind.Timeout, null)]
+    [InlineData(PluginRequestFailureKind.RateLimit, 429)]
+    public async Task SpokenCommand_FinalFailureBeforeTyping_DoesNotRetryBatch(PluginRequestFailureKind kind, int? status)
     {
         var batchCalls = 0;
-        var timeout = new PluginRequestException(
-            "API response body timed out.", PluginRequestFailureKind.Timeout, isTransient: false);
+        var failure = new PluginRequestException("final", kind, status, isTransient: false);
 
         var error = await Assert.ThrowsAsync<PluginRequestException>(() =>
             DictationOrchestrator.RecoverSpokenCommandStreamFaultAsync(
-                timeout,
+                failure,
                 typedAnything: false,
                 () =>
                 {
@@ -191,7 +192,7 @@ public sealed class DictationCancellationOriginTests
                 CancellationToken.None
             ));
 
-        Assert.Same(timeout, error);
+        Assert.Same(failure, error);
         Assert.Equal(0, batchCalls);
     }
 

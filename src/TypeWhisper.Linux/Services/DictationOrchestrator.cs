@@ -4176,11 +4176,14 @@ public sealed partial class DictationOrchestrator : IDisposable
         Trace.WriteLine($"[Command] Streaming insertion faulted: {exception.Message}");
 
         // A configuration fault (signed-out or uninstalled provider) resolves the same selection
-        // again in the batch path and fails identically, and a silent service could bill twice;
-        // surface both instead of retrying. Other kinds keep the fallback, which exists for
-        // stream-specific failures.
+        // again in the batch path and fails identically, as does a non-transient rate limit such as a
+        // monthly cap, and a silent service could bill twice; surface them instead of retrying. Other
+        // kinds keep the fallback, which exists for stream-specific failures.
         if (exception is PluginRequestException { FailureKind: PluginRequestFailureKind.Configuration }
-            or PluginRequestException { FailureKind: PluginRequestFailureKind.Timeout, IsTransient: false })
+            or PluginRequestException
+            {
+                FailureKind: PluginRequestFailureKind.Timeout or PluginRequestFailureKind.RateLimit, IsTransient: false,
+            })
         {
             ExceptionDispatchInfo.Capture(exception).Throw();
         }

@@ -12,6 +12,16 @@
   "Settings.ModelRefreshStale": "モデルの読み込み中にAPIキーが変更されました。もう一度検証してください。",
   "Errors.ModelNotFound": "Claudeでモデル{0}が見つかりませんでした。拡張機能でAPIキーを検証してモデル一覧を更新し、利用可能なモデルを選択してください。",
   "Errors.UnscopedApiKey": "このAPIキーはワークスペースに割り当てられていません。Claude Consoleで、Defaultなどのワークスペース内にキーを作成してください。",
+  "Errors.NoCredit": "Anthropicアカウントのクレジット残高がありません。Claude Consoleでクレジットを追加してください。",
+  "Errors.SpendLimit": "Anthropicアカウントまたはワークスペースに設定された利用上限額に達しました。Claude Consoleで上限を引き上げるか、リセットされるまでお待ちください。",
+  "Errors.MonthlyCap": "Anthropicアカウントが月間の利用上限額に達しました。Claude Consoleで上限の引き上げを申請するか、来月までお待ちください。",
+  "Errors.Billing": "Anthropicから請求に関する問題が報告されました。Claude Consoleで支払い情報を確認してください。",
+  "Errors.Permission": "お使いのAnthropic APIキーには、この操作の権限がありません。Claude Consoleで権限を確認してください。",
+  "Errors.TooLong": "テキストが長すぎるため、Claudeで処理できません。",
+  "Errors.RateLimit": "Claudeへのリクエストが多すぎます。しばらく待ってから、もう一度お試しください。",
+  "Errors.Server": "Claudeで一時的な問題が発生しています。後でもう一度お試しください。",
+  "Errors.Overloaded": "Claudeは現在混み合っています。数分後にもう一度お試しください。",
+  "Errors.Refused": "Claudeはこのリクエストへの回答を拒否しました。",
   "Manifest.Name": "Claude",
   "Manifest.Description": "プロンプト処理用のAnthropic Claude LLM"
 }
