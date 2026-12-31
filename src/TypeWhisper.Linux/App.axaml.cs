@@ -96,6 +96,7 @@ public class App : Application
         AvaloniaXamlLoader.Load(this);
         ScrollBarAccessibleNames.Register();
         DropDownWheel.Register();
+        X11OpenWindows.Register();
         BootTrace.Stage("App.Initialize end");
     }
 
@@ -1235,17 +1236,22 @@ public class App : Application
     {
         try
         {
+            X11OpenWindows.WarmUp();
             s_sigtermShutdown ??= SigtermShutdown.Register(
-                () => Dispatcher.UIThread.Post(() =>
+                () =>
                 {
-                    if (ShuttingDown)
+                    X11OpenWindows.UnmapAll();
+                    Dispatcher.UIThread.Post(() =>
                     {
-                        return;
-                    }
+                        if (ShuttingDown)
+                        {
+                            return;
+                        }
 
-                    ShuttingDown = true;
-                    _ = ShutdownAndExitAsync(services, desktop);
-                }),
+                        ShuttingDown = true;
+                        _ = ShutdownAndExitAsync(services, desktop);
+                    });
+                },
                 () => ForceExitAfterSigterm(services));
         }
         catch (Exception ex)
