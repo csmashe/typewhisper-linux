@@ -45,7 +45,7 @@ internal sealed class LlmStreamPump
     ///     Rethrows a client-side timeout, which is never followed by another request, and a fault
     ///     the batch request would hit identically: a configuration fault (a signed-out or
     ///     uninstalled selected provider), or a non-transient account decision — a rejected key,
-    ///     a denied permission, or HTTP 402 for exhausted credits. Every other
+    ///     a denied permission, a monthly cap, or HTTP 402 for exhausted credits. Every other
     ///     fault keeps the caller's streaming&#8594;batch fallback, including non-transient ones that
     ///     can be specific to the streaming request (a gateway rejecting <c>stream=true</c>, a
     ///     stream-parse error reported as <see cref="PluginRequestFailureKind.Unknown" />).
@@ -57,7 +57,8 @@ internal sealed class LlmStreamPump
             or PluginRequestException
             {
                 IsTransient: false,
-                FailureKind: PluginRequestFailureKind.Authentication or PluginRequestFailureKind.Permission,
+                FailureKind: PluginRequestFailureKind.Authentication or PluginRequestFailureKind.Permission
+                    or PluginRequestFailureKind.RateLimit,
             }
             or PluginRequestException { IsTransient: false, HttpStatusCode: 402 })
         {

@@ -207,7 +207,7 @@ public sealed class ClaudePluginTests
         });
 
         Assert.Equal(["Hel"], chunks);
-        Assert.Equal("Anthropic API returned 529:", ex.Message);
+        Assert.Equal("Errors.Overloaded", ex.Message);
     }
 
     [Fact]
@@ -401,20 +401,67 @@ public sealed class ClaudePluginTests
         Assert.Equal("whole answer", await sut.ProcessAsync("system", "user", "", CancellationToken.None));
     }
 
+    // The words after each sentence stand for whatever else Anthropic adds.
     [Theory]
-    [InlineData("invalid_request_error", 400)]
-    [InlineData("authentication_error", 401)]
-    [InlineData("billing_error", 402)]
-    [InlineData("permission_error", 403)]
-    [InlineData("not_found_error", 404)]
-    [InlineData("conflict_error", 409)]
-    [InlineData("request_too_large", 413)]
-    [InlineData("rate_limit_error", 429)]
-    [InlineData("api_error", 500)]
-    [InlineData("timeout_error", 504)]
-    [InlineData("overloaded_error", 529)]
-    public Task ErrorEvent_IsReportedLikeTheHttpError(string type, int status) =>
-        AssertEventLikeHttpAsync($$$"""{"type":"error","error":{"type":"{{{type}}}","message":"dictated words"}}""", status);
+    [InlineData(400, "invalid_request_error", "Your credit balance is too low to access the Anthropic API. dictated", "Errors.NoCredit")]
+    [InlineData(400, "invalid_request_error", "You have reached your specified API usage limits. dictated", "Errors.SpendLimit")]
+    [InlineData(400, "invalid_request_error", "You have reached your specified workspace API usage limits. dictated", "Errors.SpendLimit")]
+    [InlineData(400, "invalid_request_error", "dictated: You have reached your specified API usage limits", "Anthropic API returned 400: Bad Request")]
+    [InlineData(400, "invalid_request_error", "max_tokens: dictated", "Anthropic API returned 400: Bad Request")]
+    [InlineData(401, "authentication_error", "dictated", "Settings.ApiKeyRejected")]
+    [InlineData(402, "billing_error", "dictated", "Errors.Billing")]
+    [InlineData(403, "permission_error", "dictated", "Errors.Permission")]
+    [InlineData(404, "not_found_error", "dictated", "Errors.ModelNotFound")]
+    [InlineData(409, "conflict_error", "dictated", "Anthropic API returned 409: Conflict")]
+    [InlineData(413, "request_too_large", "dictated", "Errors.TooLong")]
+    [InlineData(429, "rate_limit_error", "dictated", "Errors.RateLimit")]
+    [InlineData(500, "api_error", "dictated", "Errors.Server")]
+    [InlineData(504, "timeout_error", "dictated", "Errors.Server")]
+    [InlineData(529, "overloaded_error", "dictated", "Errors.Overloaded")]
+    public async Task Error_SaysWhatIsWrong(int status, string type, string text, string expected)
+    {
+        var body = $$$"""{"type":"error","error":{"type":"{{{type}}}","message":"{{{text}}}"}}""";
+        var (error, _) = await FailAsync(Json(body, (HttpStatusCode)status), streaming: false);
+
+        Assert.Equal(expected, error.Message);
+        await AssertEventLikeHttpAsync(body, status);
+    }
+
+    // The code decides, whatever the type.
+    [Theory]
+    [InlineData("rate_limit_error")]
+    [InlineData("api_error")]
+    [InlineData("invalid_request_error")]
+    [InlineData("new_error")]
+    public async Task MonthlyCap_IsNotTransient(string type)
+    {
+        var body =
+            $$$$"""{"type":"error","error":{"type":"{{{{type}}}}","message":"dictated anthropic-workspace-id","details":{"error_code":"enforced_spend_limit_reached"}}}""";
+        var (error, _) = await FailAsync(Json(body, HttpStatusCode.TooManyRequests), streaming: false);
+
+        Assert.Equal("Errors.MonthlyCap", error.Message);
+        Assert.Equal(PluginRequestFailureKind.RateLimit, error.FailureKind);
+        Assert.Equal(429, error.HttpStatusCode);
+        Assert.False(error.IsTransient);
+        await AssertEventLikeHttpAsync(body, 429);
+    }
+
+    // A proxy answers without Anthropic's JSON, and Anthropic can use a type with another status.
+    [Theory]
+    [InlineData(529, "<html>dictated</html>", "Errors.Overloaded")]
+    [InlineData(502, "", "Errors.Server")]
+    [InlineData(413, "[]", "Errors.TooLong")]
+    [InlineData(400, "Your credit balance is too low", "Anthropic API returned 400: Bad Request")]
+    [InlineData(500, """{"error":{"type":"overloaded_error"}}""", "Errors.Overloaded")]
+    [InlineData(403, """{"error":{"type":"invalid_request_error"}}""", "Errors.Permission")]
+    [InlineData(418, """{"error":{"type":"new_error","message":"\ud800"}}""", "Anthropic API returned 418:")]
+    public async Task HttpErrorWithAnUnusualBody_FallsBackToTheStatus(int status, string body, string expected)
+    {
+        var (error, _) = await FailAsync(Json(body, (HttpStatusCode)status), streaming: false);
+
+        Assert.StartsWith(expected, error.Message);
+        Assert.Equal(status, error.HttpStatusCode);
+    }
 
     [Fact]
     public Task UnscopedKeyEvent_IsReportedLikeTheHttpError() => AssertEventLikeHttpAsync(UnscopedKeyBody, 400);
@@ -542,6 +589,26 @@ public sealed class ClaudePluginTests
             await foreach (var _ in sut.ProcessStreamingAsync("system", "user", "", CancellationToken.None)) { }
         });
         Assert.Equal(kind, error.FailureKind);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Refusal_SaysSoWithoutTheCategoryOrExplanation(bool streaming, bool afterText)
+    {
+        var sse = (afterText
+                ? "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+                : "")
+            + "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"dictated words\"}}}\n\n"
+            + "data: {\"type\":\"message_stop\"}\n\n";
+
+        var (error, _) = await FailAsync(Json(sse), streaming);
+
+        Assert.Equal("Errors.Refused", error.Message);
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, error.FailureKind);
+        Assert.False(error.IsTransient);
     }
 
     [Fact]
@@ -703,6 +770,18 @@ public sealed class ClaudePluginTests
         Assert.Equal("Settings.ApiKeyRejected", result.Message);
     }
 
+    [Fact]
+    public async Task ValidateAsync_KeyWithoutPermissionSaysSo()
+    {
+        using var sut = await ActivatedAsync(new CapturingHandler((_, _) =>
+            Json("""{"type":"error","error":{"type":"permission_error"}}""", HttpStatusCode.Forbidden)));
+
+        var result = await sut.ValidateAsync();
+
+        Assert.False(result!.IsSuccess);
+        Assert.Equal("Errors.Permission", result.Message);
+    }
+
     // Anthropic's answer to a key created for the whole organization instead of a workspace (upstream #841).
     private const string UnscopedKeyBody =
         """{"type":"error","error":{"type":"invalid_request_error","message":"This API key is not scoped to a workspace, so this request must include the anthropic-workspace-id header with the ID of the workspace to use. Add the header, or use an API key that is scoped to a workspace…"}}""";
@@ -722,8 +801,8 @@ public sealed class ClaudePluginTests
     [InlineData("""{"type":"error","error":{"type":"invalid_request_error","message":"not scoped to a workspace \ud800"}}""", false)]
     [InlineData("This API key is not scoped to a workspace.", false)]
     [InlineData("", false)]
-    public void IsUnscopedKeyError_MatchesTypeAndMessage(string body, bool expected) =>
-        Assert.Equal(expected, ClaudePlugin.IsUnscopedKeyError(body));
+    public void IsUnscopedKey_MatchesTypeAndMessage(string body, bool expected) =>
+        Assert.Equal(expected, ClaudeError.Parse(body).IsUnscopedKey);
 
     [Theory]
     [InlineData(false)]
