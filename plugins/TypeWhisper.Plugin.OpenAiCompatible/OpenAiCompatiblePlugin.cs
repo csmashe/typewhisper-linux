@@ -573,7 +573,7 @@ public sealed class OpenAiCompatiblePlugin
             foreach (var (name, value) in AuthenticationHeaders(endpoint, ApiKey))
                 request.Headers.TryAddWithoutValidation(name, value);
 
-            using var response = await ClientFor(BaseUrl).SendAsync(request, timeout.Token);
+            using var response = await ClientFor(BaseUrl).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             return response.IsSuccessStatusCode;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -2214,7 +2214,7 @@ public sealed class OpenAiCompatiblePlugin
             foreach (var (name, value) in AuthenticationHeaders(endpoint, apiKey))
                 request.Headers.TryAddWithoutValidation(name, value);
 
-            using var response = await ClientFor(baseUrl).SendAsync(request, timeout.Token);
+            using var response = await ClientFor(baseUrl).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
                 onFailureStatus?.Invoke(response.StatusCode);

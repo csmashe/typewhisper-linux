@@ -68,6 +68,18 @@ public sealed class ApiKeyValidationTests
 
     [Theory]
     [MemberData(nameof(Providers))]
+    public async Task UnfinishedRejectionIsJudgedByItsStatus(string provider)
+    {
+        // The client waits 100 seconds, so only an unread body lets this finish in time.
+        var result = await Probe(provider, _ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StreamContent(new System.IO.Pipelines.Pipe().Reader.AsStream()),
+        }).WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.Equal("Settings.ApiKeyInvalid", result.Message);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
     public async Task ConflictRejectsTheKeyOnlyForAssemblyAi(string provider)
     {
         var result = await Probe(provider, _ => Response(409));

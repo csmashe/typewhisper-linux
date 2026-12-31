@@ -396,10 +396,12 @@ public sealed class ElevenLabsPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             if (response.IsSuccessStatusCode)
                 return ApiKeyCheck.Valid;
 
+            if (response.StatusCode == HttpStatusCode.Unauthorized)
+                await ProviderResponse.BufferErrorBodyAsync(response, ct, _httpClient);
             // Rate limits and server errors say nothing about the key itself.
             return response.StatusCode switch
             {
