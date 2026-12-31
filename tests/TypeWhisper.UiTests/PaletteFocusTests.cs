@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
@@ -100,6 +101,51 @@ public sealed class PaletteFocusTests(UiSession ui)
             Assert.Equal(0, desktop.Activations);
         });
 
+    [Fact]
+    public Task PromptPalette_EscapeAfterTheFirstText_EndsWithoutAMessage() => RunPromptAsync(
+        run => run.Palette.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None),
+        (_, platform, warnings) =>
+        {
+            AssertNothingInserted(platform);
+            Assert.Empty(warnings);
+        },
+        setUp: (_, provider) => provider.Partial = "corrected");
+
+    [Fact]
+    public Task PromptPalette_ServiceNeverAnswers_ShowsTheErrorOnce() => RunPromptAsync(
+        _ => { },
+        (_, platform, warnings) =>
+        {
+            AssertNothingInserted(platform);
+            Assert.Equal("Prompt processing failed: The AI service took too long to answer.", Assert.Single(warnings));
+        },
+        setUp: (service, provider) =>
+        {
+            service.RequestDeadline = TimeSpan.FromMilliseconds(200);
+            provider.Answers = false;
+        });
+
+    [Fact]
+    public Task PromptPalette_ConnectionBreaksAfterTheFirstText_ShowsTheErrorOnce() => RunPromptAsync(
+        _ => { },
+        (_, platform, warnings) =>
+        {
+            AssertNothingInserted(platform);
+            Assert.Equal("Prompt processing failed: Connection lost", Assert.Single(warnings));
+        },
+        setUp: (_, provider) =>
+        {
+            provider.Partial = "corrected";
+            provider.StreamFailure = new PluginRequestException("Connection lost", PluginRequestFailureKind.Network);
+        });
+
+    private static void AssertNothingInserted(RecordingTextInsertionPlatform platform)
+    {
+        Assert.Empty(platform.Typed);
+        Assert.Equal(0, platform.PasteAttemptCount);
+        Assert.Equal("selected text", platform.Clipboard);
+    }
+
     // ReSharper disable once ParameterOnlyUsedForPreconditionCheck.Local -- an assertion helper only checks its arguments.
     private static void AssertCopiedOnly(RecordingTextInsertionPlatform platform, IReadOnlyList<string> warnings)
     {
@@ -157,7 +203,8 @@ public sealed class PaletteFocusTests(UiSession ui)
     private Task<bool> RunPromptAsync(
         Action<PromptRun> whileRunning,
         Action<Desktop, RecordingTextInsertionPlatform, IReadOnlyList<string>> verify,
-        bool unreadableAtStart = false
+        bool unreadableAtStart = false,
+        Action<PromptPaletteService, GatedProvider>? setUp = null
     ) => ui.Session.Dispatch(async () =>
     {
         using var desktop = new Desktop();
@@ -185,15 +232,24 @@ public sealed class PaletteFocusTests(UiSession ui)
             ui.Services.GetRequiredService<ActionPluginExecutionHost>(),
             ui.Services.GetRequiredService<DictationOrchestrator>()
         );
+        setUp?.Invoke(service, provider);
         try
         {
             var run = service.TogglePaletteAsync();
             var palette = await WaitForAsync(() => desktop.Opened.OfType<PromptPaletteWindow>().SingleOrDefault(window => window.IsActive));
             palette.KeyPressQwerty(PhysicalKey.Enter, RawInputModifiers.None);
             await WaitForAsync(() => provider.Started ? provider : null);
+            if (provider is { Partial: not null, StreamFailure: null })
+            {
+                await WaitForAsync(() => palette.FindControl<TextBlock>("ResultText")!.Text == provider.Partial ? palette : null);
+            }
+
             desktop.Unreadable = false;
             whileRunning(new PromptRun(desktop, palette));
-            provider.Response.TrySetResult(Answer);
+            if (provider.Answers)
+            {
+                provider.Response.TrySetResult(Answer);
+            }
 
             var warnings = new List<string>();
             await WaitForAsync(() =>
@@ -314,6 +370,10 @@ public sealed class PaletteFocusTests(UiSession ui)
     {
         public TaskCompletionSource<string> Response { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool Started { get; private set; }
+        public bool Answers { get; set; } = true;
+        /// <summary>Streamed before the answer, or before <see cref="StreamFailure" />.</summary>
+        public string? Partial { get; set; }
+        public Exception? StreamFailure { get; set; }
         public string PluginId => "gated";
         public string ProviderName => "Gated";
         public bool IsAvailable => true;
@@ -323,6 +383,23 @@ public sealed class PaletteFocusTests(UiSession ui)
         {
             Started = true;
             return Response.Task.WaitAsync(ct);
+        }
+
+        public async IAsyncEnumerable<string> ProcessStreamingAsync(
+            string systemPrompt, string userText, string model, [EnumeratorCancellation] CancellationToken ct)
+        {
+            Started = true;
+            if (Partial is not null)
+            {
+                yield return Partial;
+            }
+
+            if (StreamFailure is not null)
+            {
+                throw StreamFailure;
+            }
+
+            yield return await ProcessAsync(systemPrompt, userText, model, ct);
         }
     }
 }
