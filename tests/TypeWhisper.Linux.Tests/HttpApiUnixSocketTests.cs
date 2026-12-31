@@ -1188,6 +1188,39 @@ public sealed class HttpApiUnixSocketTests
         AssertSegments(json.RootElement, "Hello", "World");
     }
 
+    [Theory]
+    [InlineData("srt", "en")]
+    [InlineData("vtt", "en-GB")]
+    [InlineData("verbose_json", "en")]
+    [InlineData("srt", null)]
+    public async Task SegmentsFromATranslatingEngineGetTheChosenSpelling(string format, string? target)
+    {
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.PreviewSegmentCorrections(It.IsAny<IReadOnlyList<string>>()))
+            .Returns((IReadOnlyList<string> texts) =>
+                texts.Select(text => text.Replace("Acme", "Acme Color")).ToList());
+        using var plugins = TestPluginManagerFactory.Create();
+        using var translation = new TranslationService(plugins);
+        using var fixture = CreateSegmentFixture(
+            translation,
+            [new PluginTranscriptionSegment("The color", 0, 1), new PluginTranscriptionSegment("of Acme", 1, 2)],
+            dictionary: dictionary,
+            detectedLanguage: "de",
+            translates: true);
+        fixture.Settings.Object.Update(current =>
+            current with { EnglishOutputVariant = EnglishOutputVariant.UnitedKingdom });
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, format, target, applyCorrections: true, task: "translate");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("The colour", body);
+        Assert.Contains("of Acme Color", body);
+    }
+
     [Fact]
     public async Task RegionalSourceWithoutATranslationModelIsStillAnError()
     {
