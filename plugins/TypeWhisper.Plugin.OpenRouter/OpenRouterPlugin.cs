@@ -7,6 +7,7 @@ using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -14,7 +15,7 @@ using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.OpenRouter;
 
-public sealed class OpenRouterPlugin
+public sealed partial class OpenRouterPlugin
     : ITranscriptionEnginePlugin,
         ITranscriptionLanguageSelectionCapabilities,
         ILlmProviderPlugin,
@@ -802,16 +803,21 @@ public sealed class OpenRouterPlugin
 
         var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_httpClient, request, ct);
         var json = await response.Content.ReadAsStringAsync(ct);
-        return ParseTranscriptionResponse(json);
+        return ParseTranscriptionResponse(json, request.Headers.Authorization.Parameter);
     }
 
-    private static PluginTranscriptionResult ParseTranscriptionResponse(string json)
+    private static PluginTranscriptionResult ParseTranscriptionResponse(string json, string? apiKey)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
-        var text = root.TryGetProperty("text", out var textElement)
-            ? textElement.GetString()?.Trim() ?? ""
-            : "";
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("text", out var textElement)
+            || textElement.ValueKind != JsonValueKind.String)
+        {
+            throw InvalidTranscriptionResponse(root, apiKey);
+        }
+
+        var text = textElement.GetString()!.Trim();
 
         var duration = 0.0;
         if (root.TryGetProperty("duration", out var durationElement)
@@ -828,7 +834,42 @@ public sealed class OpenRouterPlugin
 
         var segments = ParseSegments(root);
 
-        return new PluginTranscriptionResult(text, null, duration, null) { Segments = segments };
+        var reportedLanguage = root.TryGetProperty("language", out var languageElement)
+            && languageElement.ValueKind == JsonValueKind.String ? languageElement.GetString()!.Trim() : null;
+        var result = new PluginTranscriptionResult(text, reportedLanguage, duration, null) { Segments = segments };
+        // The result turns known language names into codes; any other word, such as "unknown", is no language.
+        return result.DetectedLanguage is { } language && !LanguageCode().IsMatch(language)
+            ? result with { DetectedLanguage = null }
+            : result;
+    }
+
+    [GeneratedRegex("^[A-Za-z]{2,3}([-_][A-Za-z0-9]{2,8})*$", RegexOptions.CultureInvariant)]
+    private static partial Regex LanguageCode();
+
+    private static PluginRequestException InvalidTranscriptionResponse(JsonElement root, string? apiKey)
+    {
+        var message = "Invalid OpenRouter transcription response: required field 'text' must be a string.";
+        if (root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty("error", out var error)
+            && error.ValueKind == JsonValueKind.Object
+            && error.TryGetProperty("message", out var errorMessage)
+            && errorMessage.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(errorMessage.GetString()))
+        {
+            message += $" Provider error: {CleanErrorText(errorMessage.GetString()!, apiKey)}";
+        }
+
+        return new PluginRequestException(message, PluginRequestFailureKind.OutputIncomplete);
+    }
+
+    // Matches the SDK's cleaning of HTTP error texts, which plugins cannot call.
+    private static string CleanErrorText(string text, string? apiKey)
+    {
+        // Redacted before the cut, which could leave part of the key behind.
+        if (!string.IsNullOrEmpty(apiKey))
+            text = text.Replace(apiKey, "[redacted]", StringComparison.Ordinal);
+        text = string.Join(' ', text.Split(default(char[]), StringSplitOptions.RemoveEmptyEntries));
+        return text.Length > 300 ? text[..299] + "…" : text;
     }
 
     private static List<PluginTranscriptionSegment> ParseSegments(JsonElement root)

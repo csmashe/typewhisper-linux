@@ -651,6 +651,88 @@ public class OpenRouterPluginTests
         Assert.Equal(2, result.DurationSeconds);
     }
 
+    [Theory]
+    [InlineData("\"de\"", "de")]
+    [InlineData("\"German\"", "de")]
+    [InlineData("\" german \"", "de")]
+    [InlineData("\" de \"", "de")]
+    [InlineData("\"haitian creole\"", "ht")]
+    [InlineData("\"haw\"", "haw")]
+    [InlineData("\"en-US\"", "en-US")]
+    [InlineData("\"zh_TW\"", "zh_TW")]
+    [InlineData("\"zh-Hant-TW\"", "zh-Hant-TW")]
+    [InlineData("\"unknown\"", null)]
+    [InlineData("\"Klingon\"", null)]
+    [InlineData("\"auto\"", null)]
+    [InlineData("\"\"", null)]
+    [InlineData("\" \"", null)]
+    [InlineData("\"d\"", null)]
+    [InlineData("\"de-\"", null)]
+    [InlineData("42", null)]
+    [InlineData("null", null)]
+    [InlineData("{}", null)]
+    public async Task TranscribeAsync_PassesOnOnlyAReportedLanguage(string reportedJson, string? expected)
+    {
+        var json = $$"""{"text":"Guten Morgen","language":{{reportedJson}},"duration":1}""";
+
+        foreach (var chosenLanguage in (string?[])[null, "de"])
+        {
+            var result = await TranscribeAnswerAsync(json, chosenLanguage);
+
+            Assert.Equal(expected, result.DetectedLanguage);
+            Assert.Equal("Guten Morgen", result.Text);
+        }
+    }
+
+    [Theory]
+    [InlineData("{}", "")]
+    [InlineData("null", "")]
+    [InlineData("[]", "")]
+    [InlineData("""{"text":null}""", "")]
+    [InlineData("""{"text":42}""", "")]
+    [InlineData("""{"error":"overloaded"}""", "")]
+    [InlineData("""{"error":{"message":42}}""", "")]
+    [InlineData("""{"error":{"message":" "}}""", "")]
+    [InlineData("""{"error":{"message":"Provider\n  overloaded"}}""", " Provider error: Provider overloaded")]
+    [InlineData("""{"text":null,"error":{"message":"Bad key openrouter-key"}}""", " Provider error: Bad key [redacted]")]
+    public async Task TranscribeAsync_AnswerWithoutText_IsAnIncompleteAnswer(string json, string providerError)
+    {
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() => TranscribeAnswerAsync(json));
+
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, error.FailureKind);
+        Assert.Equal(
+            "Invalid OpenRouter transcription response: required field 'text' must be a string." + providerError,
+            error.Message);
+    }
+
+    [Fact]
+    public async Task TranscribeAsync_RedactsTheKeyBeforeShorteningALongProviderError()
+    {
+        // The key crosses the 300 character limit.
+        var json = JsonSerializer.Serialize(new
+        {
+            error = new { message = new string('x', 290) + "openrouter-key" + new string('y', 50) },
+        });
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() => TranscribeAnswerAsync(json));
+
+        Assert.DoesNotContain("openr", error.Message);
+        Assert.EndsWith("x[redacted…", error.Message);
+    }
+
+    [Theory]
+    [InlineData("""{"text":""}""")]
+    [InlineData("""{"text":" ","error":{"message":"ignored"}}""")]
+    public async Task TranscribeAsync_EmptyText_StaysSilence(string json) =>
+        Assert.Equal("", (await TranscribeAnswerAsync(json)).Text);
+
+    private static async Task<PluginTranscriptionResult> TranscribeAnswerAsync(string json, string? language = null)
+    {
+        using var sut = new OpenRouterPlugin(new HttpClient(new CapturingHandler((_, _) => JsonResponse(json))));
+        await sut.ActivateAsync(new TestPluginHostServices { Secrets = { ["api-key"] = "openrouter-key" } });
+        return await sut.TranscribeAsync([1], language, false, null, CancellationToken.None);
+    }
+
     [Fact]
     public async Task TranscribeAsync_PostsBase64WavToOpenRouterTranscriptionsEndpoint()
     {
