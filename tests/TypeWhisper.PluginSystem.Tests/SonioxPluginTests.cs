@@ -1282,7 +1282,7 @@ public partial class SonioxPluginTests
         var sut = new SonioxPlugin(httpClient, pollDelay: TimeSpan.Zero, maxPollAttempts: 2);
         await sut.ActivateAsync(host);
 
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var ex = await Assert.ThrowsAsync<PluginRequestException>(() =>
             sut.TranscribeAsync([1, 2, 3], "en", translate: false, prompt: null, CancellationToken.None));
         await sut.LastCleanupTask;
 
@@ -1407,7 +1407,7 @@ public partial class SonioxPluginTests
             CancellationToken.None);
 
         await deleteStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+        var ex = await Assert.ThrowsAsync<PluginRequestException>(
             () => transcriptionTask.WaitAsync(TimeSpan.FromSeconds(5)));
         await deleteCanceled.Task.WaitAsync(TimeSpan.FromSeconds(2));
         await sut.LastCleanupTask.WaitAsync(TimeSpan.FromSeconds(5));

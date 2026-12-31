@@ -20,6 +20,7 @@
   "Settings.ApiKeyValid": "APIキーは有効です。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
   "Settings.NotConfiguredApiKeyRequired": "プラグインが設定されていません。APIキーが必要です。",
+  "Errors.ApiKeyRejected": "AssemblyAIがAPIキーを拒否しました。",
   "Manifest.Name": "AssemblyAI",
   "Manifest.Description": "AssemblyAI-STT-3.7およびUniversal-2の文字起こしエンジン"
 }

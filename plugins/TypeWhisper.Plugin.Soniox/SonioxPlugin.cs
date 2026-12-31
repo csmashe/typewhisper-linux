@@ -38,6 +38,7 @@ public sealed class SonioxPlugin
     private const int DefaultMaxPollAttempts = 3600;
     private const int MaxSubtitleSegmentCharacters = 84;
     private const int MinSentenceSegmentCharacters = 20;
+    private const int MaximumErrorCharacters = 300;
     private const double MaxSubtitleSegmentDurationSeconds = 6.0;
     private const double SubtitleSegmentPauseSplitSeconds = 0.75;
 
@@ -415,10 +416,15 @@ public sealed class SonioxPlugin
         if (string.IsNullOrEmpty(probed.ApiKey))
             return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyRequired"));
 
-        if (await DetectRegionAsync(probed.ApiKey, probed.Region, ct) is not { } detection)
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
-
-        var (detected, modelsJson) = detection;
+        var (failure, detected, modelsJson) = await DetectRegionAsync(probed.ApiKey, probed.Region, ct);
+        if (detected is null || modelsJson is null)
+            return new PluginSettingsValidationResult(false, Loc.L(failure switch
+            {
+                KeyCheckFailure.Rejected => "Settings.ApiKeyRejected",
+                KeyCheckFailure.Unavailable => "Settings.ApiKeyUnavailable",
+                KeyCheckFailure.MissingPermission => "Settings.ApiKeyMissingModelListing",
+                _ => "Settings.ApiKeyInvalid",
+            }));
 
         var detectedLabel = Loc.L(ResolveRegion(detected).LabelKey);
         // The probe already fetched the model list. One that doesn't parse leaves the cache alone;
@@ -666,16 +672,26 @@ public sealed class SonioxPlugin
             await SonioxStreamingSession.ConnectAsync(apiKey, realtimeUri, model, languageHints, context, ct);
 
     internal async Task<string?> DetectRegionAsync(string apiKey, CancellationToken ct = default) =>
-        (await DetectRegionAsync(apiKey, Region, ct))?.RegionId;
+        (await DetectRegionAsync(apiKey, Region, ct)).RegionId;
 
-    /// <summary>The region whose model list accepted the key, with that list's JSON.</summary>
-    private async Task<(string RegionId, string ModelsJson)?> DetectRegionAsync(
+    // Ordered: when no region accepts the key, the highest value of all regions is reported.
+    private enum KeyCheckFailure
+    {
+        Rejected,
+        Other,
+        Unavailable,
+        MissingPermission,
+    }
+
+    /// <summary>The region whose model list accepted the key, with that list's JSON, or why none did.</summary>
+    private async Task<(KeyCheckFailure Failure, string? RegionId, string? ModelsJson)> DetectRegionAsync(
         string apiKey, SonioxRegion selected, CancellationToken ct)
     {
         var normalized = NormalizeApiKey(apiKey);
         if (normalized is null)
-            return null;
+            return (KeyCheckFailure.Other, null, null);
 
+        var failure = KeyCheckFailure.Rejected;
         // The selected region answers in one request normally; a key only works in its own
         // region, so the fallback sweep is a correction, not a guess.
         foreach (var region in AvailableRegions.Where(r => r.Id != selected.Id).Prepend(selected))
@@ -684,16 +700,21 @@ public sealed class SonioxPlugin
             probeCts.CancelAfter(_regionProbeTimeout);
             try
             {
-                if (await ProbeModelsAsync(region.BaseUrl, normalized, probeCts.Token) is { } modelsJson)
-                    return (region.Id, modelsJson);
+                var (regionFailure, modelsJson) = await ProbeModelsAsync(region.BaseUrl, normalized, probeCts.Token);
+                if (modelsJson is not null)
+                    return (default, region.Id, modelsJson);
+                failure = Worse(failure, regionFailure);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 // This region's probe timed out; the next one may still answer.
+                failure = Worse(failure, KeyCheckFailure.Unavailable);
             }
         }
 
-        return null;
+        return (failure, null, null);
+
+        static KeyCheckFailure Worse(KeyCheckFailure a, KeyCheckFailure b) => a > b ? a : b;
     }
 
     internal async Task SetApiKeyAsync(string apiKey)
@@ -751,18 +772,27 @@ public sealed class SonioxPlugin
         if (normalized is null)
             return false;
 
-        return await ProbeModelsAsync(Region.BaseUrl, normalized, ct) is not null;
+        return (await ProbeModelsAsync(Region.BaseUrl, normalized, ct)).ModelsJson is not null;
     }
 
-    /// <summary>Returns the region's model list JSON when the key authenticates there, otherwise null.</summary>
-    private async Task<string?> ProbeModelsAsync(string baseUrl, string apiKey, CancellationToken ct)
+    /// <summary>Returns the region's model list JSON when the key authenticates there, otherwise why not.</summary>
+    private async Task<(KeyCheckFailure Failure, string? ModelsJson)> ProbeModelsAsync(string baseUrl, string apiKey, CancellationToken ct)
     {
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/v1/models");
             AddAuthorization(request, apiKey);
             using var response = await _httpClient.SendAsync(request, ct);
-            return response.IsSuccessStatusCode ? await response.Content.ReadAsStringAsync(ct) : null;
+            if (response.IsSuccessStatusCode)
+                return (default, await response.Content.ReadAsStringAsync(ct));
+
+            return ((int)response.StatusCode switch
+            {
+                401 => KeyCheckFailure.Rejected,
+                403 when IsPermissionDenied(await response.Content.ReadAsByteArrayAsync(ct)) => KeyCheckFailure.MissingPermission,
+                408 or 429 or >= 500 and <= 599 => KeyCheckFailure.Unavailable,
+                _ => KeyCheckFailure.Other,
+            }, null);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -770,15 +800,31 @@ public sealed class SonioxPlugin
         }
         catch (HttpRequestException)
         {
-            return null;
+            return (KeyCheckFailure.Unavailable, null);
         }
         catch (TaskCanceledException)
         {
-            return null;
+            return (KeyCheckFailure.Unavailable, null);
         }
         catch (FormatException)
         {
-            return null;
+            return (KeyCheckFailure.Other, null);
+        }
+    }
+
+    private static bool IsPermissionDenied(byte[] body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("error_type", out var type)
+                && type.ValueKind == JsonValueKind.String
+                && type.ValueEquals("permission_denied");
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 
@@ -1017,8 +1063,10 @@ public sealed class SonioxPlugin
             if (string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase))
                 return root.Clone();
 
-            if (string.Equals(status, "error", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException($"Soniox transcription failed: {ExtractApiError(root)}");
+            // Soniox's documentation names both.
+            if (string.Equals(status, "error", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase))
+                throw JobFailed(root, apiKey);
 
             if (attempt >= _maxPollAttempts - 1 || delay <= TimeSpan.Zero)
                 continue;
@@ -1434,6 +1482,17 @@ public sealed class SonioxPlugin
             JsonValueKind.Object => GetString(error, "message") ?? GetString(error, "detail"),
             _ => null,
         };
+    }
+
+    // The answer itself is a 200, so the shared helper does not clean this text.
+    private static PluginRequestException JobFailed(JsonElement job, string apiKey)
+    {
+        var message = $"Soniox transcription failed: {ExtractApiError(job)}"
+            .Replace(apiKey, "[redacted]", StringComparison.Ordinal);
+        message = string.Join(' ', message.Split(default(char[]), StringSplitOptions.RemoveEmptyEntries));
+        return new PluginRequestException(
+            message.Length > MaximumErrorCharacters ? message[..(MaximumErrorCharacters - 1)] + "…" : message,
+            PluginRequestFailureKind.InvalidRequest);
     }
 
     private static string? NormalizeApiKey(string? apiKey) =>

@@ -20,6 +20,7 @@
   "Settings.ApiKeyValid": "API密钥有效。",
   "Settings.ApiKeyInvalid": "API密钥无效。",
   "Settings.NotConfiguredApiKeyRequired": "插件未配置。需要API密钥。",
+  "Errors.ApiKeyRejected": "AssemblyAI拒绝了此API密钥。",
   "Manifest.Name": "AssemblyAI",
   "Manifest.Description": "AssemblyAI-STT-3.7和Universal-2转录引擎"
 }
