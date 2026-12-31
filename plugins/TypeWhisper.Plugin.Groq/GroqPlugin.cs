@@ -33,6 +33,7 @@ public sealed class GroqPlugin
     internal static readonly TimeSpan s_llmModelRefreshRetryDelay = TimeSpan.FromMinutes(15);
 
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _textClient;
     private readonly TimeProvider _clock;
     private readonly bool _refreshLlmModelsAutomatically;
     private readonly Lock _llmModelsLock = new();
@@ -70,15 +71,17 @@ public sealed class GroqPlugin
     ];
 
     public GroqPlugin()
-        : this(CreateHttpClient(), refreshLlmModelsAutomatically: true) { }
+        : this(CreateHttpClient(), refreshLlmModelsAutomatically: true, textClient: NoRedirectHttp.CreateTextClient()) { }
 
     internal GroqPlugin(
         HttpClient httpClient,
         bool refreshLlmModelsAutomatically = false,
-        TimeProvider? clock = null
+        TimeProvider? clock = null,
+        HttpClient? textClient = null
     )
     {
         _httpClient = httpClient;
+        _textClient = textClient ?? httpClient;
         _refreshLlmModelsAutomatically = refreshLlmModelsAutomatically;
         _clock = clock ?? TimeProvider.System;
     }
@@ -215,7 +218,7 @@ public sealed class GroqPlugin
         StartLlmModelRefreshIfStale();
         var modelId = ResolveLlmModelId(string.IsNullOrWhiteSpace(model) ? null : model);
         return await OpenAiChatHelper.SendChatCompletionAsync(
-            _httpClient,
+            _textClient,
             BaseUrl,
             ApiKey!,
             modelId,
@@ -247,7 +250,7 @@ public sealed class GroqPlugin
         StartLlmModelRefreshIfStale();
         var modelId = ResolveLlmModelId(string.IsNullOrWhiteSpace(model) ? null : model);
         var source = OpenAiChatHelper.SendChatCompletionStreamingAsync(
-            _httpClient,
+            _textClient,
             BaseUrl,
             ApiKey!,
             modelId,
@@ -550,6 +553,7 @@ public sealed class GroqPlugin
     {
         CancelLlmModelRefresh();
         _httpClient.Dispose();
+        _textClient.Dispose();
     }
 
     public IReadOnlyList<PluginSettingDefinition> GetSettingDefinitions() =>

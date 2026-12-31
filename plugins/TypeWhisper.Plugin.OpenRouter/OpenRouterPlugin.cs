@@ -56,6 +56,7 @@ public sealed partial class OpenRouterPlugin
     };
 
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _textClient;
     private readonly TimeSpan _catalogDeadline;
     private readonly Lock _catalogLock = new();
     private readonly ModelCatalogAutoRefresh _catalogRefresh;
@@ -118,7 +119,8 @@ public sealed partial class OpenRouterPlugin
     public OpenRouterPlugin()
         : this(
             NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120)),
-            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
+            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess,
+            textClient: NoRedirectHttp.CreateTextClient())
     {
     }
 
@@ -127,9 +129,11 @@ public sealed partial class OpenRouterPlugin
         HttpClient httpClient,
         TimeSpan? catalogDeadline = null,
         bool refreshModelsAutomatically = false,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        HttpClient? textClient = null)
     {
         _httpClient = httpClient;
+        _textClient = textClient ?? httpClient;
         _catalogRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
         _catalogDeadline = catalogDeadline ?? TimeSpan.FromSeconds(20);
     }
@@ -316,7 +320,7 @@ public sealed partial class OpenRouterPlugin
 
         IAsyncEnumerable<string> Stream(int maxTokens) =>
             OpenAiChatHelper.SendChatCompletionStreamingAsync(
-                _httpClient, BaseUrl, apiKey, modelId, systemPrompt, userText,
+                _textClient, BaseUrl, apiKey, modelId, systemPrompt, userText,
                 options with { MaxOutputTokens = maxTokens }, ct);
     }
 
@@ -817,6 +821,7 @@ public sealed partial class OpenRouterPlugin
     {
         _catalogRefresh.Dispose();
         _httpClient.Dispose();
+        _textClient.Dispose();
     }
 
     // Network paths
@@ -849,7 +854,7 @@ public sealed partial class OpenRouterPlugin
 
         Task<string> Send(int maxTokens) =>
             OpenAiChatHelper.SendChatCompletionAsync(
-                _httpClient, BaseUrl, apiKey, model, systemPrompt, userText,
+                _textClient, BaseUrl, apiKey, model, systemPrompt, userText,
                 options with { MaxOutputTokens = maxTokens }, ct);
     }
 
