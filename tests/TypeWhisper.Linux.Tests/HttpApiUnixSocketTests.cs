@@ -1118,6 +1118,55 @@ public sealed class HttpApiUnixSocketTests
         AssertSegments(json.RootElement, "Hello", "World");
     }
 
+    [Theory]
+    [InlineData("json", "plugin:chosen:second", HttpStatusCode.OK)]
+    [InlineData("verbose_json", "plugin:chosen:second", HttpStatusCode.OK)]
+    [InlineData("srt", "plugin:chosen:second", HttpStatusCode.OK)]
+    [InlineData("vtt", "plugin:chosen:second", HttpStatusCode.OK)]
+    [InlineData("json", "plugin:chosen:retired", HttpStatusCode.NotImplemented)]
+    [InlineData("srt", "plugin:chosen:retired", HttpStatusCode.NotImplemented)]
+    public async Task FileTranslationUsesOnlyTheDefaultLlm(string format, string defaultLlm, HttpStatusCode expected)
+    {
+        var models = new List<string>();
+        var first = new Mock<ILlmProviderRole>(MockBehavior.Strict);
+        first.SetupGet(provider => provider.PluginId).Returns("first");
+        first.SetupGet(provider => provider.IsAvailable).Returns(true);
+        var chosen = new Mock<ILlmProviderRole> { CallBase = true };
+        chosen.SetupGet(provider => provider.PluginId).Returns("chosen");
+        chosen.SetupGet(provider => provider.ProviderName).Returns("Chosen");
+        chosen.SetupGet(provider => provider.IsAvailable).Returns(true);
+        chosen.SetupGet(provider => provider.SupportedModels)
+            .Returns([new PluginModelInfo("default", "Default"), new PluginModelInfo("second", "Second")]);
+        chosen.Setup(provider => provider.ProcessAsync(
+                It.IsAny<string>(), It.IsAny<string>(), Moq.Capture.In(models), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string _, string text, string _, CancellationToken _) =>
+                text.StartsWith('[') ? text.Replace("Hello", "Hallo") : "Hallo Welt");
+        using var plugins = TestPluginManagerFactory.Create(llmProviders: [first.Object, chosen.Object]);
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { DefaultLlmProvider = defaultLlm }).Object;
+        using var translation = new TranslationService(plugins, settings,
+            new PromptProcessingService(plugins, settings, new MemoryService(plugins)));
+        using var fixture = CreateSegmentFixture(translation);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, format, "de");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Equal(expected, response.StatusCode);
+        if (expected == HttpStatusCode.OK)
+        {
+            Assert.Contains("Hallo", body);
+            Assert.All(models, model => Assert.Equal("second", model));
+            Assert.NotEmpty(models);
+        }
+        else
+        {
+            Assert.Contains("retired", body);
+            Assert.Empty(models);
+        }
+    }
+
     [Fact]
     public async Task RegionalSourceWithoutATranslationModelIsStillAnError()
     {
