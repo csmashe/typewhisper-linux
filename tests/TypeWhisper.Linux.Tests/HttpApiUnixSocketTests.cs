@@ -2840,9 +2840,10 @@ public sealed class HttpApiUnixSocketTests
                 Assert.Equal(HttpStatusCode.ServiceUnavailable, rejected.StatusCode);
                 Assert.Null(rejected.Headers.RetryAfter);
             }
-            catch (HttpRequestException)
+            catch (Exception ex) when (ex is HttpRequestException or SocketException)
             {
-                // Kestrel may close the listener before the post-close request connects.
+                // Kestrel may close the listener before the post-close request connects. If it drops
+                // the connection just after that, HttpClient lets the SocketException through.
             }
             finally
             {

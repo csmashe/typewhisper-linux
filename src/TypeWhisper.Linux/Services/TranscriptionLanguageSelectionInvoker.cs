@@ -132,6 +132,27 @@ internal static class TranscriptionLanguageSelectionInvoker
             : role.StartStreamingWithLanguageHintsAsync(hints, ct);
     }
 
+    /// <summary>
+    ///     Whether the hints overloads give the engine several languages to choose from. False when
+    ///     it takes only one, or when unsupported hints and variants such as en-US leave just one.
+    /// </summary>
+    // ReSharper disable once ConvertToExtensionBlock -- see the note on the first method above.
+    public static bool SendsSeveralLanguages(
+        this ITranscriptionEngineRole role,
+        LanguageSelection languageSelection,
+        IReadOnlyList<string> languageHints
+    )
+    {
+        if (!role.SupportsLanguageHints)
+        {
+            return false;
+        }
+
+        (_, languageHints) = role.ResolveEngineLanguage(languageSelection, languageHints);
+        return languageHints.Select(role.ResolveHint).OfType<string>()
+            .Select(TranslationLanguageCode.ToBase).Distinct().Count() > 1;
+    }
+
     // An advisory hint under automatic detection must reach the engine as a hint, never as the
     // single-language argument, which would force it.
     private static bool UseSingleLanguageCall(LanguageSelection languageSelection, List<string> hints) =>
@@ -156,12 +177,7 @@ internal static class TranscriptionLanguageSelectionInvoker
         // unparsable, duplicate or unsupported extra is dropped rather than failing the run.
         foreach (var hint in languageHints)
         {
-            if (!LanguageSelection.TryParse(hint, out var selection) || selection.IsAutomatic)
-            {
-                continue;
-            }
-
-            var resolved = ResolveSupportedTag(role.SupportedLanguages, selection.LanguageTag!);
+            var resolved = role.ResolveHint(hint);
             if (resolved is not null && !hints.Contains(resolved, StringComparer.OrdinalIgnoreCase))
             {
                 hints.Add(resolved);
@@ -170,6 +186,12 @@ internal static class TranscriptionLanguageSelectionInvoker
 
         return hints;
     }
+
+    // ReSharper disable once ConvertToExtensionBlock -- see the note on the first method above.
+    private static string? ResolveHint(this ITranscriptionEngineRole role, string hint) =>
+        LanguageSelection.TryParse(hint, out var selection) && !selection.IsAutomatic
+            ? ResolveSupportedTag(role.SupportedLanguages, selection.LanguageTag!)
+            : null;
 
     /// <summary>
     ///     The selection the engine actually runs with: a model that can only auto-detect

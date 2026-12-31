@@ -1747,6 +1747,7 @@ internal interface ITextInsertionPlatform
 internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 {
     private static readonly TimeSpan s_clipboardOperationTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan s_clipboardFirstTryTimeout = TimeSpan.FromSeconds(1);
     private const int MaxRichClipboardBytes = 16 * 1024 * 1024;
     private static readonly TimeSpan s_injectorProcessTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_focusedWindowProbeTimeout = TimeSpan.FromSeconds(1);
@@ -1990,11 +1991,10 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                     : text;
             }
 
-            var result = await _ioRunner.RunAsync(
+            var result = await RunClipboardToolAsync(
                 fileName,
-                args,
-                timeout: s_clipboardOperationTimeout,
-                ct: ct
+                timeout => _ioRunner.RunAsync(fileName, args, timeout: timeout, ct: ct),
+                static run => run.TimedOut
             ).ConfigureAwait(false);
             if (result.TimedOut)
             {
@@ -2051,8 +2051,8 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
     // Returns the decoded COMPOUND_TEXT when the clipboard offers no text type, otherwise the default read.
     private async Task<string?> ReadWaylandCompoundTextOrAsync(string defaultRead, CancellationToken ct)
     {
-        var listing = await RunClipboardToolReadAsync("wl-paste", ["--list-types"], MaxRichClipboardBytes, ct)
-            .ConfigureAwait(false);
+        var listing = await RunClipboardToolReadAsync(
+            "wl-paste", ["--list-types"], MaxRichClipboardBytes, ct, retryHang: true).ConfigureAwait(false);
         if (listing is null || !ListingOffersOnlyCompoundText(Encoding.UTF8.GetString(listing)))
         {
             return defaultRead;
@@ -2062,7 +2062,8 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
             "wl-paste",
             ["--no-newline", "-t", "COMPOUND_TEXT"],
             MaxRichClipboardBytes,
-            ct
+            ct,
+            retryHang: true
         ).ConfigureAwait(false);
         return data is null ? null : CompoundTextDecoder.TryDecode(data);
     }
@@ -2110,10 +2111,10 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
         try
         {
-            var result = await _ioRunner.RunAsync(
+            var result = await RunClipboardToolAsync(
                 fileName,
-                args,
-                timeout: s_clipboardOperationTimeout
+                timeout => _ioRunner.RunAsync(fileName, args, timeout: timeout),
+                static run => run.TimedOut
             ).ConfigureAwait(false);
             if (result.TimedOut)
             {
@@ -2263,13 +2264,19 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         string fileName,
         IReadOnlyList<string> args,
         int maxBytes,
-        CancellationToken ct
+        CancellationToken ct,
+        bool retryHang = false
     )
     {
-        var result = await _ioRunner.RunOneShotAsync(
+        var result = await (retryHang
+            ? RunClipboardToolAsync(fileName, Run, static run => run.Status == ProcessRunStatus.TimedOut)
+            : Run(s_clipboardOperationTimeout)).ConfigureAwait(false);
+        return result.Succeeded ? result.StandardOutput : null;
+
+        Task<ProcessRunOutcome> Run(TimeSpan timeout) => _ioRunner.RunOneShotAsync(
             new ProcessCommand(fileName, args),
             new ProcessOneShotOptions(
-                Timeout: s_clipboardOperationTimeout,
+                Timeout: timeout,
                 StandardOutput: ProcessCaptureMode.Binary,
                 StandardError: ProcessCaptureMode.Discard
             )
@@ -2277,8 +2284,30 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                 MaximumStandardOutputBytes = maxBytes,
             },
             ct
-        ).ConfigureAwait(false);
-        return result.Succeeded ? result.StandardOutput : null;
+        );
+    }
+
+    // Without data-control (GNOME) wl-copy and wl-paste wait for keyboard focus, and hang if another
+    // window takes it at that moment. A second try works, and gets the full timeout for slow systems.
+    private static async Task<T> RunClipboardToolAsync<T>(
+        string fileName,
+        Func<TimeSpan, Task<T>> run,
+        Func<T, bool> timedOut
+    )
+    {
+        if (fileName == "xclip")
+        {
+            return await run(s_clipboardOperationTimeout).ConfigureAwait(false);
+        }
+
+        var first = await run(s_clipboardFirstTryTimeout).ConfigureAwait(false);
+        if (!timedOut(first))
+        {
+            return first;
+        }
+
+        Trace.WriteLine($"[TextInsertionService] {fileName} hung and was killed; trying once more.");
+        return await run(s_clipboardOperationTimeout).ConfigureAwait(false);
     }
 
     internal static IEnumerable<string> RichTargets(string listing) =>
@@ -2317,14 +2346,13 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
 
         try
         {
-            var result = await _ioRunner.RunAsync(
+            var result = await RunClipboardToolAsync(
                 fileName,
-                args,
-                standardInput: text,
-                timeout: s_clipboardOperationTimeout,
                 // wl-copy/xclip leave a selection-serving daemon holding our stdout pipe; without
-                // this every clipboard write would block the full timeout (~5 s) draining it.
-                detachAfterExit: true
+                // detachAfterExit every clipboard write would block the full timeout (~5 s) draining it.
+                timeout => _ioRunner.RunAsync(
+                    fileName, args, standardInput: text, timeout: timeout, detachAfterExit: true),
+                static run => run.TimedOut
             ).ConfigureAwait(false);
             if (result.TimedOut)
             {

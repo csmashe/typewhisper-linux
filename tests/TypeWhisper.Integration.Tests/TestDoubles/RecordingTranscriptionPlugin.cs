@@ -49,6 +49,9 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
 
     internal IReadOnlyList<string?> ReceivedLanguages => [.. _receivedLanguages];
 
+    /// <summary>The languages of the last recording sent with several of them.</summary>
+    internal IReadOnlyList<string>? ReceivedLanguageHints { get; private set; }
+
     public string PluginId { get; init; } = Id;
     public string PluginName => "Integration scripted transcription";
     public string PluginVersion => "1.0.0";
@@ -60,6 +63,8 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
     public string? SelectedModelId { get; private set; } = ModelId;
     public bool SupportsTranslation { get; set; }
     public bool SupportsStreaming { get; set; }
+    public bool SupportsLanguageHints { get; set; }
+    public IReadOnlyList<string> SupportedLanguages { get; set; } = [];
     public bool SupportsStructuredDictionaryTerms { get; set; }
     public DictionaryTermsBudget? DictionaryTermsBudget { get; set; }
     internal bool? ReceivedTranslate { get; private set; }
@@ -142,6 +147,18 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
         }
 
         return result(ct);
+    }
+
+    public Task<PluginTranscriptionResult> TranscribeWithLanguageHintsAsync(
+        byte[] wavAudio,
+        IReadOnlyList<string> languageHints,
+        bool translate,
+        string? prompt,
+        CancellationToken ct
+    )
+    {
+        ReceivedLanguageHints = languageHints;
+        return TranscribeAsync(wavAudio, languageHints.Count == 0 ? null : languageHints[0], translate, prompt, ct);
     }
 
     public bool SupportsStreamingForPrompt(string? prompt) => StreamsPrompt?.Invoke(prompt) ?? SupportsStreaming;

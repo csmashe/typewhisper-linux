@@ -58,6 +58,21 @@
             <Setter Property="MinWidth" Value="0" />
         </Style>
 
+        <!-- Settings row: text beside its control, or above it on a narrow page. -->
+        <Style Selector="Grid.setting-row > :is(Control):nth-child(2)">
+            <Setter Property="Grid.Column" Value="1" />
+        </Style>
+        <ContainerQuery Name="SettingsPage" Query="max-width:600">
+            <Style Selector="Grid.setting-row > :is(Control)">
+                <Setter Property="Grid.ColumnSpan" Value="2" />
+            </Style>
+            <Style Selector="Grid.setting-row > :is(Control):nth-child(2)">
+                <Setter Property="Grid.Column" Value="0" />
+                <Setter Property="Grid.Row" Value="1" />
+                <Setter Property="Margin" Value="0,10,0,0" />
+            </Style>
+        </ContainerQuery>
+
         <!-- Standard typography and layout styles for compact list tiles and cards -->
         <Style Selector="TextBlock.card-title">
             <Setter Property="FontSize" Value="13" />

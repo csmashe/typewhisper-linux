@@ -59,7 +59,7 @@ public class App : Application
     /// <summary>
     ///     While teardown runs, the Closing handler cancels closes (see the race
     ///     note there); ShutdownAndExitAsync sets this just before its final
-    ///     desktop.Shutdown(). Access is UI-thread-only.
+    ///     desktop.Shutdown(). Only the UI thread sets it.
     /// </summary>
     private static bool ClosePermitted { get; set; }
 
@@ -96,6 +96,7 @@ public class App : Application
         AvaloniaXamlLoader.Load(this);
         ScrollBarAccessibleNames.Register();
         DropDownWheel.Register();
+        X11OpenWindows.Register();
         BootTrace.Stage("App.Initialize end");
     }
 
@@ -1235,17 +1236,23 @@ public class App : Application
     {
         try
         {
+            X11OpenWindows.WarmUp();
             s_sigtermShutdown ??= SigtermShutdown.Register(
-                () => Dispatcher.UIThread.Post(() =>
+                () =>
                 {
-                    if (ShuttingDown)
+                    X11OpenWindows.UnmapAll();
+                    X11OpenWindows.KeepUnmapping(() => ClosePermitted);
+                    Dispatcher.UIThread.Post(() =>
                     {
-                        return;
-                    }
+                        if (ShuttingDown)
+                        {
+                            return;
+                        }
 
-                    ShuttingDown = true;
-                    _ = ShutdownAndExitAsync(services, desktop);
-                }),
+                        ShuttingDown = true;
+                        _ = ShutdownAndExitAsync(services, desktop);
+                    });
+                },
                 () => ForceExitAfterSigterm(services));
         }
         catch (Exception ex)

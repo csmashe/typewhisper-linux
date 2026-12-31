@@ -68,6 +68,9 @@ internal sealed record RecordingContext(
     public string? TranscriptionTaskUsed { get; init; }
     public string? StreamingDetectedLanguage { get; init; }
 
+    /// <summary>The engine chose between several languages and did not report which one it heard.</summary>
+    public bool SpokenLanguageUnknown { get; init; }
+
     /// <summary>
     ///     Per-run sink for the LLM calls, which History summarizes into the provider, model and
     ///     LLM time. Null when history saving is off, so the pipeline records nothing.
@@ -2262,6 +2265,20 @@ public sealed partial class DictationOrchestrator : IDisposable
             || string.IsNullOrWhiteSpace(translationTarget)
         );
 
+    // Some plugins report an unrecognized language as an empty string.
+    private static PluginTranscriptionResult WithoutBlankLanguage(PluginTranscriptionResult result) =>
+        result.DetectedLanguage is not null && string.IsNullOrWhiteSpace(result.DetectedLanguage)
+            ? result with { DetectedLanguage = null }
+            : result;
+
+    // The chosen language, for a result that names none; null under Auto and when it is unknown.
+    private string? ChosenSpokenLanguage(RecordingContext context) =>
+        context.SpokenLanguageUnknown
+            ? null
+            : LanguageSelectionResolver
+                .ResolveOrAutomatic(context.Profile?.InputLanguage, _settings.Current.Language)
+                .LanguageTag;
+
     // Whether a second transcription, made only to learn the language, may replace the live text.
     private static bool SuppliesMissingLanguage(
         PluginTranscriptionResult? result,
@@ -2516,6 +2533,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             );
 
             PluginTranscriptionResult? result;
+            bool severalLanguagesSent;
             var transcribeOperation = _telemetry.Child(context.SessionId, "transcribe");
             try
             {
@@ -2535,6 +2553,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                         plugin.SelectedModelId,
                         StringComparison.Ordinal
                     );
+                severalLanguagesSent = plugin.SendsSeveralLanguages(languageSelection, languageHints);
                 var streamedSeveralLanguages = StreamedSeveralLanguages(
                     plugin.SupportsLanguageHints,
                     languageHints.Count
@@ -2690,16 +2709,32 @@ public sealed partial class DictationOrchestrator : IDisposable
                 await leaseScope.DisposeAsync();
             }
 
+            // Formatting still trusts the first chosen language; only translation and History need a known one.
+            var formattingLanguage = ResolvePostProcessingSourceLanguage(
+                result?.DetectedLanguage,
+                configuredLanguage,
+                translate,
+                engineSupportsTranslation
+            );
+            result = result is null ? null : WithoutBlankLanguage(result);
+            var spokenLanguageUnknown = severalLanguagesSent && result?.DetectedLanguage is null;
+            var translationSourceLanguage = ResolvePostProcessingSourceLanguage(
+                result?.DetectedLanguage,
+                spokenLanguageUnknown ? null : configuredLanguage,
+                translate,
+                engineSupportsTranslation
+            );
+
             // From the recording's end, so every wait before the transcript counts.
             context = context with
             {
+                SpokenLanguageUnknown = spokenLanguageUnknown,
                 TranscriptionSeconds = Stopwatch.GetElapsedTime(context.RecordingEndedTimestamp).TotalSeconds,
             };
 
             // ReSharper disable once ConditionalAccessQualifierIsNonNullableAccordingToAPIContract -- result comes from a plugin transcription call whose non-null annotation may not hold.
             _telemetry.Tag(context.SessionId, "language", result?.DetectedLanguage
-                ?? LanguageSelectionResolver.ResolveOrAutomatic(
-                    context.Profile?.InputLanguage, _settings.Current.Language).LanguageTag
+                ?? ChosenSpokenLanguage(context)
                 ?? "auto");
 
             // ReSharper disable once ConditionalAccessQualifierIsNonNullableAccordingToAPIContract -- result comes from a plugin transcription call whose non-null annotation may not hold.
@@ -2815,13 +2850,6 @@ public sealed partial class DictationOrchestrator : IDisposable
                 return;
             }
 
-            var postProcessingLanguage = ResolvePostProcessingSourceLanguage(
-                result?.DetectedLanguage,
-                configuredLanguage,
-                translate,
-                engineSupportsTranslation
-            );
-
             var promptAction = ResolvePromptAction(context);
             var promptActionId = context.Profile?.PromptActionId;
             var promptActionUnavailable = IsPromptActionUnavailable(promptActionId, promptAction is not null);
@@ -2890,7 +2918,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 ct => _pipeline.ProcessAsync(
                     pipelineText,
                     BuildPipelineOptions(
-                        context, duration, postProcessingLanguage, configuredLanguage,
+                        context, duration, formattingLanguage, translationSourceLanguage, configuredLanguage,
                         languageHints, translate, engineSupportsTranslation, usedPreviewFallback,
                         rescoreEligible, engineProviderId, engineModelId, stepTimings,
                         usageOnDelivery: usageOnDelivery
@@ -2944,7 +2972,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 () => _speechFeedback.BeginAnnounceTranscriptionComplete(
                     finalText,
                     LinuxDictationReadbackLanguagePolicy.Resolve(
-                        postProcessingLanguage,
+                        formattingLanguage,
                         configuredLanguage,
                         translate && engineSupportsTranslation,
                         translationTarget,
@@ -2954,7 +2982,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 )
             );
             var pasteLanguage = LinuxDictationReadbackLanguagePolicy.Resolve(
-                postProcessingLanguage,
+                formattingLanguage,
                 configuredLanguage,
                 translate && engineSupportsTranslation,
                 translationTarget,
@@ -5029,11 +5057,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     )
     {
         var engine = string.IsNullOrEmpty(engineUsed) ? "unknown" : engineUsed;
-        var language =
-            result?.DetectedLanguage
-            ?? LanguageSelectionResolver
-                .ResolveOrAutomatic(context.Profile?.InputLanguage, _settings.Current.Language)
-                .LanguageTag;
+        var language = result?.DetectedLanguage ?? ChosenSpokenLanguage(context);
         var llm = LlmUsageSummary.From(context.Capture?.Calls ?? []);
 
         return new TranscriptionRecord
