@@ -4000,19 +4000,16 @@ public sealed class TextInsertionServiceTests
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
-    public async Task InsertTextAsync_Wayland_copies_the_text_when_one_wl_copy_hangs(int hungCalls)
+    public async Task LinuxTextInsertionPlatform_Wayland_copies_the_text_when_one_wl_copy_hangs(int hungCalls)
     {
         var writes = 0;
         var runner = new FakeProcessRunner();
         runner.TimeOutWhen((file, _) => file == "wl-copy" && ++writes <= hungCalls);
-        runner.RespondWith((file, _) => file == "wl-paste", "previous");
-        var sut = new TextInsertionService(new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner));
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
 
-        Assert.Equal(InsertionResult.CopiedToClipboard, await sut.InsertTextAsync("dictated", autoPaste: false));
-        Assert.All(
-            runner.Invocations.Where(call => call.FileName == "wl-copy"),
-            call => Assert.Equal("dictated", call.StandardInput)
-        );
+        Assert.True(await platform.SetClipboardTextAsync("dictated"));
+        Assert.Equal(hungCalls + 1, runner.Invocations.Count);
+        Assert.All(runner.Invocations, call => Assert.Equal(("wl-copy", "dictated"), (call.FileName, call.StandardInput)));
     }
 
     [Theory]
