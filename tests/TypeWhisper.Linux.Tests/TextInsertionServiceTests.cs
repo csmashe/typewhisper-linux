@@ -3865,6 +3865,129 @@ public sealed class TextInsertionServiceTests
         }
     }
 
+    // GNOME: wl-copy and wl-paste wait for keyboard focus, so a window switch makes one call hang. The next one works.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task InsertTextAsync_Wayland_copies_the_text_when_one_wl_copy_hangs(int hungCalls)
+    {
+        var writes = 0;
+        var runner = new FakeProcessRunner();
+        runner.TimeOutWhen((file, _) => file == "wl-copy" && ++writes <= hungCalls);
+        runner.RespondWith((file, _) => file == "wl-paste", "previous");
+        var sut = new TextInsertionService(new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner));
+
+        Assert.Equal(InsertionResult.CopiedToClipboard, await sut.InsertTextAsync("dictated", autoPaste: false));
+        Assert.All(
+            runner.Invocations.Where(call => call.FileName == "wl-copy"),
+            call => Assert.Equal("dictated", call.StandardInput)
+        );
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task LinuxTextInsertionPlatform_Wayland_reads_the_clipboard_when_one_wl_paste_hangs(int hungCalls)
+    {
+        var reads = 0;
+        var runner = new FakeProcessRunner();
+        runner.TimeOutWhen((file, _) => file == "wl-paste" && ++reads <= hungCalls);
+        runner.RespondWith((file, _) => file == "wl-paste", "previous");
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.Equal("previous", await platform.TryGetClipboardTextAsync());
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_Wayland_lists_the_formats_when_one_wl_paste_hangs()
+    {
+        var reads = 0;
+        var runner = new FakeProcessRunner();
+        runner.TimeOutWhen((file, _) => file == "wl-paste" && ++reads == 1);
+        runner.RespondWith((file, _) => file == "wl-paste", "text/plain\n");
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.True(await platform.ClipboardOffersOnlyTextAsync());
+    }
+
+    [Theory]
+    [InlineData("--list-types")]
+    [InlineData("COMPOUND_TEXT")]
+    public async Task LinuxTextInsertionPlatform_Wayland_decodes_COMPOUND_TEXT_when_one_wl_paste_hangs(string hungCall)
+    {
+        var hung = false;
+        var runner = new FakeProcessRunner();
+        runner.TimeOutWhen((_, args) => args.Contains(hungCall) && !hung && (hung = true));
+        runner.RespondWith((_, args) => args.Contains("--list-types"), "COMPOUND_TEXT\n");
+        runner.RespondWith((_, args) => args.Contains("COMPOUND_TEXT"), "previous");
+        runner.RespondWith((file, _) => file == "wl-paste", "");
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.Equal("previous", await platform.TryGetClipboardTextAsync());
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_Wayland_gives_the_second_try_the_full_timeout()
+    {
+        var runner = CreateTimedOutProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.False(await platform.SetClipboardTextAsync("dictated"));
+
+        Assert.Equal(
+            [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5)],
+            runner.Invocations.Select(call => call.Timeout!.Value)
+        );
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_Wayland_does_not_repeat_a_wl_copy_that_fails()
+    {
+        var runner = new FakeProcessRunner();
+        runner.FailWhen((file, _) => file == "wl-copy", "no compositor");
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.False(await platform.SetClipboardTextAsync("dictated"));
+
+        Assert.Single(runner.Invocations);
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_Xclip_is_not_tried_again()
+    {
+        var runner = CreateTimedOutProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("X11", true, false), runner);
+
+        Assert.False(await platform.SetClipboardTextAsync("dictated"));
+
+        var call = Assert.Single(runner.Invocations);
+        Assert.Equal(("xclip", TimeSpan.FromSeconds(5)), (call.FileName, call.Timeout!.Value));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task LinuxTextInsertionPlatform_Wayland_cancelled_read_stops_without_another_try(int cancelledTry)
+    {
+        using var cts = new CancellationTokenSource();
+        var runner = new FakeProcessRunner();
+        var first = runner.Hold(["--no-newline"]);
+        var second = runner.Hold(["--no-newline"]);
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        var read = platform.TryGetClipboardTextAsync(int.MaxValue, cts.Token);
+        if (cancelledTry == 2)
+        {
+            first.Exit.SetResult(new ProcessRunResult(true, true, -1, "", ""));
+            Assert.True(second.Launched.Wait(TimeSpan.FromSeconds(10), cts.Token));
+        }
+
+        await cts.CancelAsync();
+
+        Assert.Null(await read.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None));
+        Assert.Equal(cancelledTry, runner.InvocationsSnapshot().Length);
+    }
+
     [Fact]
     public async Task LinuxTextInsertionPlatform_WaylandRichCapture_gives_up_on_a_probe_that_never_answers()
     {
@@ -4315,7 +4438,7 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
-    public async Task LinuxTextInsertionPlatform_ClipboardRead_UsesFiveSecondTimeout()
+    public async Task LinuxTextInsertionPlatform_ClipboardRead_UsesOneSecondForTheFirstTry()
     {
         var runner = new FakeProcessRunner();
         var platform = new LinuxTextInsertionPlatform(
@@ -4327,7 +4450,7 @@ public sealed class TextInsertionServiceTests
 
         Assert.Equal("wl-paste", runner.Invocations[0].FileName);
         Assert.Equal(["--no-newline"], runner.Invocations[0].Args);
-        Assert.All(runner.Invocations, call => Assert.Equal(TimeSpan.FromSeconds(5), call.Timeout));
+        Assert.All(runner.Invocations, call => Assert.Equal(TimeSpan.FromSeconds(1), call.Timeout));
     }
 
     [Fact]
@@ -4342,7 +4465,7 @@ public sealed class TextInsertionServiceTests
         var result = await platform.TryGetClipboardTextAsync();
 
         Assert.Null(result);
-        Assert.Single(runner.Invocations);
+        Assert.Equal(2, runner.Invocations.Count);
     }
 
     [Fact]
@@ -4376,7 +4499,7 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
-    public async Task LinuxTextInsertionPlatform_ClipboardWrite_UsesFiveSecondTimeout()
+    public async Task LinuxTextInsertionPlatform_ClipboardWrite_UsesOneSecondForTheFirstTry()
     {
         var runner = new FakeProcessRunner();
         var platform = new LinuxTextInsertionPlatform(
@@ -4391,7 +4514,7 @@ public sealed class TextInsertionServiceTests
         Assert.Equal("wl-copy", call.FileName);
         Assert.Equal(["--type", "text/plain;charset=utf-8"], call.Args);
         Assert.Equal("hello", call.StandardInput);
-        Assert.Equal(TimeSpan.FromSeconds(5), call.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(1), call.Timeout);
     }
 
     [Fact]
@@ -4406,7 +4529,7 @@ public sealed class TextInsertionServiceTests
         var result = await platform.SetClipboardTextAsync("hello");
 
         Assert.False(result);
-        Assert.Single(runner.Invocations);
+        Assert.Equal(2, runner.Invocations.Count);
     }
 
     [Fact]
@@ -4440,7 +4563,7 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
-    public async Task LinuxTextInsertionPlatform_ClipboardFormatListing_UsesFiveSecondTimeout()
+    public async Task LinuxTextInsertionPlatform_ClipboardFormatListing_UsesOneSecondForTheFirstTry()
     {
         var runner = new FakeProcessRunner();
         var platform = new LinuxTextInsertionPlatform(
@@ -4453,7 +4576,7 @@ public sealed class TextInsertionServiceTests
         var call = Assert.Single(runner.Invocations);
         Assert.Equal("wl-paste", call.FileName);
         Assert.Equal(["--list-types"], call.Args);
-        Assert.Equal(TimeSpan.FromSeconds(5), call.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(1), call.Timeout);
     }
 
     [Fact]
@@ -4504,7 +4627,7 @@ public sealed class TextInsertionServiceTests
         var result = await platform.ClipboardHasNonTextFormatsAsync();
 
         Assert.False(result);
-        Assert.Single(runner.Invocations);
+        Assert.Equal(2, runner.Invocations.Count);
     }
 
     [Fact]
