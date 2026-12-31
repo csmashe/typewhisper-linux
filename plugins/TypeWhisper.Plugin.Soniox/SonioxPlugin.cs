@@ -90,7 +90,6 @@ public sealed class SonioxPlugin
     private readonly TimeSpan _maxPollDelay;
     // Only tests set this; the app is bound by s_pollLimit.
     private readonly int _maxPollAttempts;
-    private readonly TimeProvider _pollClock;
     private readonly TimeSpan _cleanupBudget;
     private readonly TimeSpan _regionProbeTimeout;
     private readonly SemaphoreSlim _apiKeyWriteLock = new(1, 1);
@@ -141,7 +140,6 @@ public sealed class SonioxPlugin
 
         _regionProbeTimeout = resolvedRegionProbeTimeout;
         _httpClient = httpClient;
-        _pollClock = timeProvider ?? TimeProvider.System;
         _initialPollDelay = pollDelay ?? s_defaultInitialPollDelay;
         _maxPollDelay = pollDelay ?? s_defaultMaxPollDelay;
         _maxPollAttempts = maxPollAttempts;
@@ -330,7 +328,7 @@ public sealed class SonioxPlugin
                 fileId, asyncModelId, normalizedLanguageHints, CreateRequestContext(prompt, contextText),
                 region.BaseUrl, apiKey, ct);
             using var polling = new ProviderJobPolling(
-                "Soniox", s_pollLimit, PollTimeoutMessage(transcriptionId), _pollClock, ct);
+                "Soniox", s_pollLimit, PollTimeoutMessage(transcriptionId), _clock, ct);
             var completedDetails = await WaitUntilCompletedAsync(polling, transcriptionId, region.BaseUrl, apiKey);
             var transcriptJson = await FetchTranscriptAsync(polling, transcriptionId, region.BaseUrl, apiKey);
             return ParseTranscript(transcriptJson, completedDetails, fallbackLanguage);
