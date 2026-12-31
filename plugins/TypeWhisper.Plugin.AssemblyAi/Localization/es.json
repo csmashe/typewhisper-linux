@@ -20,6 +20,7 @@
   "Settings.ApiKeyValid": "La clave de API es válida.",
   "Settings.ApiKeyInvalid": "La clave de API no es válida.",
   "Settings.NotConfiguredApiKeyRequired": "Plugin sin configurar. Se requiere una clave de API.",
+  "Errors.ApiKeyRejected": "AssemblyAI rechazó la clave de API.",
   "Manifest.Name": "AssemblyAI",
   "Manifest.Description": "Motor de transcripción AssemblyAI-STT-3.7 y Universal-2 de AssemblyAI"
 }

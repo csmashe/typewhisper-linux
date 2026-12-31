@@ -707,6 +707,7 @@ public sealed class AssemblyAiPluginTests
             "Settings.SpeakerLabelsDescription", "Settings.TranscriptionMode", "Settings.TranscriptionModeDescription",
             "Settings.TranscriptionMode.Live", "Settings.TranscriptionMode.Sync", "Settings.TranscriptionMode.Async",
             "Settings.LiveModel", "Settings.LiveModelDescription", "Settings.LiveModel.RealtimeAgent", "Settings.LiveModel.Realtime",
+            "Errors.ApiKeyRejected",
         ];
         foreach (var language in new[] { "en", "de", "es", "ru", "ja", "zh" })
         {
@@ -782,7 +783,10 @@ public sealed class AssemblyAiPluginTests
     [InlineData(HttpStatusCode.BadRequest)]
     [InlineData(HttpStatusCode.RequestEntityTooLarge)]
     [InlineData(HttpStatusCode.TooManyRequests)]
-    public async Task TranscribeAsync_FallsBackToTheAsyncApiWhenTheSyncRequestFails(HttpStatusCode status)
+    [InlineData(HttpStatusCode.BadGateway, "<html>Bad gateway</html>")]
+    [InlineData(HttpStatusCode.BadGateway, "")]
+    public async Task TranscribeAsync_FallsBackToTheAsyncApiWhenTheSyncRequestFails(
+        HttpStatusCode status, string body = """{"error":"no"}""")
     {
         var paths = new List<string>();
         using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
@@ -790,7 +794,7 @@ public sealed class AssemblyAiPluginTests
             paths.Add(request.RequestUri!.Host + request.RequestUri.AbsolutePath);
             return request.RequestUri.AbsolutePath switch
             {
-                "/v1/transcribe" => new HttpResponseMessage(status) { Content = new StringContent("""{"error":"no"}""") },
+                "/v1/transcribe" => new HttpResponseMessage(status) { Content = new StringContent(body) },
                 "/v2/upload" => Json("""{"upload_url":"https://cdn.example/audio"}"""),
                 "/v2/transcript" => Json("""{"id":"t1"}"""),
                 _ => Json("""{"status":"completed","text":"from async","language_code":"en"}"""),
@@ -805,6 +809,106 @@ public sealed class AssemblyAiPluginTests
         Assert.Equal(
             ["sync.assemblyai.com/v1/transcribe", "api.assemblyai.com/v2/upload", "api.assemblyai.com/v2/transcript", "api.assemblyai.com/v2/transcript/t1"],
             paths);
+    }
+
+    [Theory]
+    [InlineData("sync")]
+    [InlineData("upload")]
+    [InlineData("submit")]
+    [InlineData("poll")]
+    public async Task TranscribeAsync_ReportsARejectedKeyWithAFixedText(string step)
+    {
+        const string body = """{"status":401,"title":"Unauthorized","detail":"Authentication error, API token missing/invalid"}""";
+
+        var ex = await FailAtAsync(step, HttpStatusCode.Unauthorized, body);
+
+        Assert.Equal("Errors.ApiKeyRejected", ex.Message);
+        Assert.Equal(PluginRequestFailureKind.Authentication, ex.FailureKind);
+        Assert.Equal(401, ex.HttpStatusCode);
+    }
+
+    public static TheoryData<string, string, string> ErrorBodies()
+    {
+        (string Body, string Expected)[] bodies =
+        [
+            ("""{"error":"Bad audio","detail":"Other","message":"Third"}""", ": Bad audio"),
+            ("""{"status":422,"title":"Unprocessable","detail":"Bad audio"}""", ": Bad audio"),
+            ("""{"message":"Bad audio","request_id":"r1"}""", ": Bad audio"),
+            ("""{"error":{"message":"Nested"},"detail":["List"],"message":"Bad audio"}""", ": Bad audio"),
+            ("""{"error":" ","detail":null,"message":"Bad audio"}""", ": Bad audio"),
+            ("""{"error":{"message":"Nested"},"detail":17,"message":null}""", ""),
+            ("""{"title":"Unprocessable"}""", ""),
+            ("""["Bad audio"]""", ""),
+            ("\"Bad audio\"", ""),
+            ("", ""),
+            ("<html><body>Bad gateway</body></html>", ""),
+            ("""{"error":"Bad au""", ""),
+            ("""{"error":"\ud800"}""", ""),
+            ("""{"error":"The key aai-key is blocked"}""", ": The key [redacted] is blocked"),
+        ];
+        var data = new TheoryData<string, string, string>();
+        foreach (var step in new[] { "upload", "submit", "poll" })
+        foreach (var (body, expected) in bodies)
+            data.Add(step, body, expected);
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(ErrorBodies))]
+    public async Task TranscribeAsync_ReportsOnlyTheServicesOwnSentence(string step, string body, string expected)
+    {
+        var ex = await FailAtAsync(step, HttpStatusCode.UnprocessableEntity, body);
+
+        Assert.Equal($"AssemblyAI {step} error 422{expected}", ex.Message);
+        Assert.Equal(PluginRequestFailureKind.InvalidRequest, ex.FailureKind);
+        Assert.Equal(422, ex.HttpStatusCode);
+    }
+
+    [Theory]
+    [InlineData("upload")]
+    [InlineData("submit")]
+    [InlineData("poll")]
+    public async Task TranscribeAsync_ShortensAVeryLongErrorSentence(string step)
+    {
+        var ex = await FailAtAsync(
+            step, HttpStatusCode.ServiceUnavailable, JsonSerializer.Serialize(new { error = new string('x', 5000) }));
+
+        Assert.StartsWith($"AssemblyAI {step} error 503: xxx", ex.Message);
+        Assert.Equal(300, ex.Message.Length);
+        Assert.Equal(PluginRequestFailureKind.ServerError, ex.FailureKind);
+    }
+
+    // Fails the request of one step; only "sync" goes through the Sync API.
+    private static async Task<PluginRequestException> FailAtAsync(string step, HttpStatusCode status, string body)
+    {
+        using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            var (current, answer) = request.RequestUri!.AbsolutePath switch
+            {
+                "/v1/transcribe" => ("sync", "{}"),
+                "/v2/upload" => ("upload", """{"upload_url":"https://cdn.example/audio"}"""),
+                "/v2/transcript" => ("submit", """{"id":"t1"}"""),
+                _ => ("poll", "{}"),
+            };
+            return current == step ? new HttpResponseMessage(status) { Content = new StringContent(body) } : Json(answer);
+        }));
+        using var sut = new AssemblyAiPlugin(httpClient);
+        await sut.ActivateAsync(CreateHost([]).Object);
+        await sut.SetSettingValueAsync("transcriptionMode", step == "sync" ? "sync" : "async");
+
+        return await Assert.ThrowsAsync<PluginRequestException>(() =>
+            sut.TranscribeAsync(CreateWav(TimeSpan.FromSeconds(1)), "en", false, null, CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("""{"detail":"The prompt is too long"}""")]
+    [InlineData("""{"error":"Bad Request","message":"The Prompt is too long"}""")]
+    public async Task TranscribeAsync_RetriesATooLongPromptWhicheverFieldNamesIt(string body)
+    {
+        var api = new AsyncApi("", """{"status":"completed","text":"ok"}""") { RejectedSubmits = 1, RejectionBody = body };
+
+        Assert.Equal("ok", (await api.TranscribeAsync("assemblyai-stt-3-7", ["Acme"])).Text);
+        Assert.Equal(2, api.Submits.Count);
     }
 
     [Fact]
@@ -1032,6 +1136,7 @@ public sealed class AssemblyAiPluginTests
         public Action? OnSecondSubmit { get; init; }
         // How many submissions fail with an HTTP 400 instead of creating a job.
         public int RejectedSubmits { get; init; }
+        public string RejectionBody { get; init; } = PromptTooLongJob;
         public Mock<IPluginHostServices> Host { get; } = CreateHost([]);
 
         public async Task<PluginTranscriptionResult> TranscribeAsync(
@@ -1061,7 +1166,7 @@ public sealed class AssemblyAiPluginTests
                     if (Submits.Count == 2)
                         OnSecondSubmit?.Invoke();
                     return Submits.Count <= RejectedSubmits
-                        ? new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent(PromptTooLongJob) }
+                        ? new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent(RejectionBody) }
                         : Json($$"""{"id":"{{Submits.Count}}"}""");
                 default:
                     Polls++;

@@ -6,6 +6,7 @@
 
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -29,6 +30,7 @@ public sealed class AssemblyAiPlugin
     internal const string SpeakerLabelsSettingName = "speakerLabels";
     internal const string TranscriptionModeSettingName = "transcriptionMode";
     internal const string LiveModelSettingName = "liveModel";
+    private const string PromptTooLong = "prompt is too long";
 
     // Streaming counts terms, not words; it ignores longer keyterms and rejects more than 100.
     private static readonly DictionaryTermsBudget s_streamingBudget =
@@ -206,7 +208,7 @@ public sealed class AssemblyAiPlugin
             result = await RunAsyncJobAsync(asyncKeyterms);
         }
         catch (PluginRequestException ex) when (asyncKeyterms.Count > 0
-            && ex.Message.Contains("prompt is too long", StringComparison.OrdinalIgnoreCase))
+            && ex.Message.Contains(PromptTooLong, StringComparison.OrdinalIgnoreCase))
         {
             _host?.Log(
                 PluginLogLevel.Warning,
@@ -274,7 +276,7 @@ public sealed class AssemblyAiPlugin
 
         using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
             _httpClient, request, HttpCompletionOption.ResponseContentRead, deadline.Token,
-            (errorResponse, errorBody) => $"AssemblyAI Sync error {(int)errorResponse.StatusCode}: {errorBody}");
+            (errorResponse, errorBody) => ErrorMessage("Sync", errorResponse.StatusCode, errorBody));
         using var doc = await ReadObjectAsync(response, deadline.Token);
         var root = doc.RootElement;
         // A recording without speech has a null text.
@@ -347,7 +349,7 @@ public sealed class AssemblyAiPlugin
 
         using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
             _httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
-            (errorResponse, errorBody) => $"AssemblyAI upload error {(int)errorResponse.StatusCode}: {errorBody}");
+            (errorResponse, errorBody) => ErrorMessage("upload", errorResponse.StatusCode, errorBody));
         using var doc = await ReadObjectAsync(response, ct);
         var uploadUrl = RequiredString(doc.RootElement, "upload_url");
         return Uri.TryCreate(uploadUrl, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps
@@ -369,7 +371,7 @@ public sealed class AssemblyAiPlugin
 
         using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
             _httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
-            (errorResponse, errorBody) => $"AssemblyAI submit error {(int)errorResponse.StatusCode}: {errorBody}");
+            (errorResponse, errorBody) => ErrorMessage("submit", errorResponse.StatusCode, errorBody));
         using var doc = await ReadObjectAsync(response, ct);
         return RequiredString(doc.RootElement, "id");
     }
@@ -481,7 +483,7 @@ public sealed class AssemblyAiPlugin
 
             using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
                 _httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
-                (errorResponse, errorBody) => $"AssemblyAI poll error {(int)errorResponse.StatusCode}: {errorBody}");
+                (errorResponse, errorBody) => ErrorMessage("poll", errorResponse.StatusCode, errorBody));
             using var doc = await ReadObjectAsync(response, ct);
             var root = doc.RootElement;
 
@@ -577,6 +579,34 @@ public sealed class AssemblyAiPlugin
             return doc;
         doc.Dispose();
         throw InvalidResponse();
+    }
+
+    // Passes on AssemblyAI's own sentence, never the raw body.
+    private string ErrorMessage(string step, HttpStatusCode status, string body)
+    {
+        if (status == HttpStatusCode.Unauthorized)
+            return Loc.L("Errors.ApiKeyRejected");
+
+        var prefix = $"AssemblyAI {step} error {(int)status}";
+        return ErrorSentence(body) is { } sentence ? $"{prefix}: {sentence}" : prefix;
+    }
+
+    private static string? ErrorSentence(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            string?[] fields = [OptionalString(root, "error"), OptionalString(root, "detail"), OptionalString(root, "message")];
+            // The retry without dictionary terms looks for this sentence, whichever field carries it.
+            return Array.Find(fields, static text => text?.Contains(PromptTooLong, StringComparison.OrdinalIgnoreCase) == true)
+                ?? Array.Find(fields, static text => !string.IsNullOrWhiteSpace(text));
+        }
+        // GetString throws InvalidOperationException for text that is not valid Unicode.
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     private static PluginRequestException InvalidResponse() =>
