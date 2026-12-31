@@ -1261,6 +1261,7 @@
   "PromptPalette.FocusChangedCopied": "プロンプトの実行中にフォーカスが別のウィンドウに移ったため、結果は貼り付けられませんでした。結果はクリップボードにコピーされたので、目的の場所に貼り付けてください。",
   "PromptPalette.FocusChangedNotCopied": "プロンプトの実行中にフォーカスが別のウィンドウに移ったため、結果は貼り付けられず、クリップボードにもコピーできませんでした。",
   "PromptPalette.NoActions": "アクションが見つかりません",
+  "PromptPalette.ResultKept": "結果を取り出すには、トレイメニューの「最後の文字起こしをコピー」またはそのショートカットを使ってください。",
   "PromptPalette.Running": "「{0}」を実行中…（Escでキャンセル）",
   "PromptPalette.SearchPlaceholder": "プロンプトアクションを検索",
   "PromptPalette.Title": "プロンプトパレット",

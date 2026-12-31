@@ -1,6 +1,9 @@
 // ReSharper disable UnusedMember.Global
+// ReSharper disable MemberCanBePrivate.Global
+// ReSharper disable AutoPropertyCanBeMadeGetOnly.Global
+// ReSharper disable PropertyCanBeMadeInitOnly.Global
 // ReSharper disable UnusedAutoPropertyAccessor.Global
-// Linked into TypeWhisper.UiTests, which wires the platform but only the integration tests read its recordings.
+// Linked into TypeWhisper.UiTests, which wires the platform but only the integration tests set its options and read its recordings.
 using TypeWhisper.Linux.Services;
 
 namespace TypeWhisper.Integration.Tests.TestDoubles;
@@ -127,9 +130,16 @@ internal sealed class RecordingTextInsertionPlatform : ITextInsertionPlatform
 
     internal Action? OnPasting { get; set; }
 
+    internal bool ClipboardWritesFail { get; set; }
+
     public Task<bool> SetClipboardTextAsync(string text)
     {
         OnClipboardWrite?.Invoke(text);
+        if (ClipboardWritesFail)
+        {
+            return Task.FromResult(false);
+        }
+
         lock (_gate)
         {
             _clipboardWrites.Add(text);

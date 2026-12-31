@@ -1261,6 +1261,7 @@
   "PromptPalette.FocusChangedCopied": "Focus moved to another window while the prompt ran, so the result was not pasted. It was copied to the clipboard; paste it where you want it.",
   "PromptPalette.FocusChangedNotCopied": "Focus moved to another window while the prompt ran, so the result was not pasted, and it could not be copied to the clipboard.",
   "PromptPalette.NoActions": "No actions found",
+  "PromptPalette.ResultKept": "To get the result, use “Copy last transcription” in the tray menu or its shortcut.",
   "PromptPalette.Running": "Running “{0}”… (Esc to cancel)",
   "PromptPalette.SearchPlaceholder": "Search prompt actions",
   "PromptPalette.Title": "Prompt Palette",
