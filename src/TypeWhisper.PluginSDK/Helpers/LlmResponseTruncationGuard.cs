@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace TypeWhisper.PluginSDK.Helpers;
 
 /// <summary>
-/// Rejects provider responses that explicitly report an incomplete token-limited result.
+/// Rejects provider responses that explicitly report an incomplete result.
 /// </summary>
 public static class LlmResponseTruncationGuard
 {
@@ -17,7 +17,7 @@ public static class LlmResponseTruncationGuard
         "model_length",
     ];
 
-    /// <summary>Rejects a token-limited OpenAI-compatible chat completion.</summary>
+    /// <summary>Rejects an OpenAI-compatible chat completion that reports a cut-off answer.</summary>
     public static void ThrowIfOpenAiChatCompletionTruncated(
         JsonElement root,
         string providerName)
@@ -30,12 +30,35 @@ public static class LlmResponseTruncationGuard
         }
 
         var firstChoice = choices[0];
-        if (IsTokenLimitReason(GetString(firstChoice, "finish_reason"))
-            || IsTokenLimitReason(GetString(firstChoice, "native_finish_reason")))
-        {
+        if (IsTokenLimitReason(GetString(firstChoice, "native_finish_reason")))
             Throw(providerName);
-        }
+        if (TryCreateChatIncompleteException(GetString(firstChoice, "finish_reason"), providerName) is { } exception)
+            throw exception;
     }
+
+    /// <summary>Returns the failure for a chat <c>finish_reason</c> that reports a cut-off answer, otherwise null.</summary>
+    /// <remarks>Unknown reasons count as complete, because self-hosted servers send their own.</remarks>
+    internal static PluginRequestException? TryCreateChatIncompleteException(string? reason, string providerName)
+    {
+        if (IsTokenLimitReason(reason))
+            return Truncated(providerName);
+
+        // Gemini appends the cause, as in "content_filter: OTHER".
+        if (reason?.StartsWith("content_filter", StringComparison.OrdinalIgnoreCase) == true)
+            return Incomplete($"{providerName}'s content filter stopped the response.");
+
+        return reason?.ToLowerInvariant() switch
+        {
+            "error" => Incomplete($"{providerName} stopped the response because of an error."),
+            // vLLM: request aborted, or the model kept repeating itself.
+            "abort" or "repetition" => Incomplete($"{providerName} stopped before the response was complete."),
+            _ => null,
+        };
+    }
+
+    /// <summary>The failure for an answer that contains a refusal instead of text.</summary>
+    internal static PluginRequestException Refused(string providerName) =>
+        Incomplete($"{providerName} refused to answer.");
 
     /// <summary>Rejects a token-limited Anthropic message response.</summary>
     public static void ThrowIfAnthropicResponseTruncated(
@@ -79,7 +102,7 @@ public static class LlmResponseTruncationGuard
 
         var status = GetString(root, "status");
         return string.Equals(status, "incomplete", StringComparison.OrdinalIgnoreCase)
-            ? Incomplete(providerName)
+            ? Incomplete($"{providerName} returned an incomplete response.")
             : null;
     }
 
@@ -104,9 +127,9 @@ public static class LlmResponseTruncationGuard
             PluginRequestFailureKind.OutputTruncated,
             isTransient: false);
 
-    private static PluginRequestException Incomplete(string providerName) =>
+    private static PluginRequestException Incomplete(string message) =>
         new(
-            $"{providerName} returned an incomplete response.",
+            message,
             PluginRequestFailureKind.OutputIncomplete,
             isTransient: false);
 }

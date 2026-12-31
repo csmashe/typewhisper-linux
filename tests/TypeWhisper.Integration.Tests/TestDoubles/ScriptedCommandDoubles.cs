@@ -34,6 +34,8 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
     internal int StreamCalls => Volatile.Read(ref _streamCalls);
     internal int BatchCalls => Volatile.Read(ref _batchCalls);
     internal Exception? Failure { get; set; }
+    /// <summary>When set, answers every streamed request instead of the scripted deltas.</summary>
+    internal Func<CancellationToken, IAsyncEnumerable<string>>? StreamSource { get; set; }
     internal Exception? FailureAfterDeltas { get; set; }
     internal ConcurrentQueue<(string System, string User)> Prompts { get; } = new();
 
@@ -72,6 +74,13 @@ internal sealed class ScriptedLlmProvider : ILlmProviderRole
         Interlocked.Increment(ref _streamCalls);
         if (Failure is { } failure)
             throw failure;
+        if (StreamSource is { } streamSource)
+        {
+            await foreach (var delta in streamSource(ct))
+                yield return delta;
+            yield break;
+        }
+
         if (!_streams.TryDequeue(out var deltas))
         {
             throw new InvalidOperationException("No scripted LLM stream remains.");

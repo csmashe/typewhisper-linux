@@ -198,13 +198,34 @@ public sealed class AssemblyAiPlugin
         }
 
         var started = Stopwatch.StartNew();
-        var uploadUrl = await UploadAudioAsync(wavAudio, ct);
-        var transcriptId = await SubmitTranscriptionAsync(
-            new SubmitOptions(uploadUrl, AssemblyAiModels.Resolve(modelId).AsyncModels, normalizedLanguage, keyterms, speakerLabels),
-            ct);
-        var result = await PollForResultAsync(transcriptId, speakerLabels, ct);
+        var model = AssemblyAiModels.Resolve(modelId);
+        var asyncKeyterms = LimitCharacters(keyterms, model.AsyncMaxTermCharacters);
+        PluginTranscriptionResult result;
+        try
+        {
+            result = await RunAsyncJobAsync(asyncKeyterms);
+        }
+        catch (PluginRequestException ex) when (asyncKeyterms.Count > 0
+            && ex.Message.Contains("prompt is too long", StringComparison.OrdinalIgnoreCase))
+        {
+            _host?.Log(
+                PluginLogLevel.Warning,
+                $"AssemblyAI rejected {asyncKeyterms.Count} dictionary terms as too long; transcribing without them.");
+            result = await RunAsyncJobAsync([]);
+        }
+
         _host?.Log(PluginLogLevel.Info, $"AssemblyAI async API returned the transcript after {started.ElapsedMilliseconds} ms.");
         return result;
+
+        // Uploads for every job: AssemblyAI does not guarantee that an upload URL works for a second one.
+        async Task<PluginTranscriptionResult> RunAsyncJobAsync(IReadOnlyList<string> jobKeyterms)
+        {
+            var uploadUrl = await UploadAudioAsync(wavAudio, ct);
+            var transcriptId = await SubmitTranscriptionAsync(
+                new SubmitOptions(uploadUrl, model.AsyncModels, normalizedLanguage, jobKeyterms, speakerLabels),
+                ct);
+            return await PollForResultAsync(transcriptId, speakerLabels, ct);
+        }
     }
 
     internal sealed record SyncRequest(string ModelId, string Language, IReadOnlyList<string> Keyterms);
@@ -261,7 +282,7 @@ public sealed class AssemblyAiPlugin
             || textElement.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
             throw InvalidResponse();
 
-        var segments = SyncSegments(root);
+        var (segments, timings) = AssemblyAiSubtitles.Build(root);
         var seconds = Number(root, "audio_duration_ms") is { } ms ? ms / 1000 : duration?.TotalSeconds ?? 0;
         if (segments.Count > 0)
             seconds = Math.Max(seconds, segments.Max(static segment => segment.End));
@@ -269,6 +290,7 @@ public sealed class AssemblyAiPlugin
         return new PluginTranscriptionResult(textElement.GetString() ?? "", sync.Language, seconds, NoSpeechProbability: null)
         {
             Segments = segments,
+            TokenTimings = timings,
         };
     }
 
@@ -290,43 +312,6 @@ public sealed class AssemblyAiPlugin
         json.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         content.Add(json, "config");
         return content;
-    }
-
-    // One segment per word. A word the Sync API could not align, or timed with no length, joins the word
-    // before it (or the first timed word), so subtitles keep all text and every segment has a duration.
-    internal static List<PluginTranscriptionSegment> SyncSegments(JsonElement root)
-    {
-        var segments = new List<PluginTranscriptionSegment>();
-        if (!root.TryGetProperty("words", out var words) || words.ValueKind != JsonValueKind.Array)
-            return segments;
-
-        var leading = new List<string>();
-        foreach (var word in words.EnumerateArray())
-        {
-            if (OptionalString(word, "text")?.Trim() is not { Length: > 0 } text)
-                continue;
-
-            if (Number(word, "start") is { } start
-                && Number(word, "end") is { } end
-                && end > start
-                && (segments.Count == 0 || start / 1000 >= segments[^1].Start))
-            {
-                if (leading.Count > 0)
-                {
-                    text = string.Join(" ", leading) + " " + text;
-                    leading.Clear();
-                }
-
-                // AssemblyAI times words in milliseconds.
-                segments.Add(new PluginTranscriptionSegment(text, start / 1000, end / 1000));
-            }
-            else if (segments.Count == 0)
-                leading.Add(text);
-            else
-                segments[^1] = segments[^1] with { Text = segments[^1].Text + " " + text };
-        }
-
-        return segments;
     }
 
     // The length of a RIFF/WAVE recording, or null when its header cannot be read.
@@ -448,6 +433,15 @@ public sealed class AssemblyAiPlugin
         return limited;
     }
 
+    private static IReadOnlyList<string> LimitCharacters(IReadOnlyList<string> terms, int? maxCharacters)
+    {
+        if (maxCharacters is not { } max)
+            return terms;
+
+        var total = 0;
+        return [.. terms.TakeWhile(term => (total += term.Length) <= max)];
+    }
+
     internal static IReadOnlyList<string> StreamingKeytermsFor(string? prompt, bool useDictionaryTerms)
     {
         if (!useDictionaryTerms)
@@ -518,14 +512,15 @@ public sealed class AssemblyAiPlugin
 
         var text = textElement.GetString() ?? "";
         var duration = Number(root, "audio_duration") ?? 0;
-        // Without usable utterances, labelled transcripts keep the plain text.
         var segments = speakerLabels ? ReadUtterances(root) : [];
-        // ReSharper disable once InvertIf -- inverting would duplicate the result construction below.
+        List<VocabularyTokenTiming> timings = [];
+        // Without usable utterances, labelled transcripts keep the plain text.
         if (segments.Count > 0)
-        {
             text = string.Join("\n", segments.Select(static segment => segment.Text));
+        else
+            (segments, timings) = AssemblyAiSubtitles.Build(root);
+        if (segments.Count > 0)
             duration = Math.Max(duration, segments.Max(static segment => segment.End));
-        }
 
         return new PluginTranscriptionResult(
             text,
@@ -535,6 +530,7 @@ public sealed class AssemblyAiPlugin
         )
         {
             Segments = segments,
+            TokenTimings = timings,
         };
     }
 
@@ -586,7 +582,7 @@ public sealed class AssemblyAiPlugin
     private static PluginRequestException InvalidResponse() =>
         new("AssemblyAI returned an invalid or incomplete response.", PluginRequestFailureKind.OutputIncomplete);
 
-    private static string? OptionalString(JsonElement element, string name) =>
+    internal static string? OptionalString(JsonElement element, string name) =>
         element.ValueKind == JsonValueKind.Object
         && element.TryGetProperty(name, out var property)
         && property.ValueKind == JsonValueKind.String
@@ -596,7 +592,7 @@ public sealed class AssemblyAiPlugin
     private static string RequiredString(JsonElement element, string name) =>
         OptionalString(element, name) is { } value && !string.IsNullOrWhiteSpace(value) ? value : throw InvalidResponse();
 
-    private static double? Number(JsonElement element, string name) =>
+    internal static double? Number(JsonElement element, string name) =>
         element.ValueKind == JsonValueKind.Object
         && element.TryGetProperty(name, out var property)
         && property.ValueKind == JsonValueKind.Number

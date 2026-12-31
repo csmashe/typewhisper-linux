@@ -44,6 +44,8 @@ Local transcription and text processing run on the user's device.
 
 Audio, transcripts, prompts, or API keys leave the device only when the user explicitly configures and uses a cloud provider or integration.
 
+When Soniox transcribes a recording, the audio is uploaded to your Soniox account. TypeWhisper deletes the uploaded file and the transcription there afterwards. This is best effort: if you quit TypeWhisper or the connection fails before the deletion is done, they can stay in your account. Soniox itself deletes stored files and transcriptions after 30 days.
+
 Local history and settings are stored on the user's machine under `~/.local/share/TypeWhisper` and can be deleted by the user. Deleting a settings file is not enough on its own: the app keeps a last-known-good copy alongside it (`settings.json.bak`) and quarantines unparsable copies as `settings.json.broken-*`, retired undecryptable provider secrets are preserved as ciphertext in `retired-provider-secrets.quarantine.json`, and settings backup archives created from the app retain their own copies. Remove those sidecars too, along with any backup archives, to leave nothing recoverable.
 
 History search keeps a full-text index of the history in `HistorySearch/index.sqlite` under the same folder, in a folder only the user can open. It is built from History and follows it: deleted entries are removed from the index and their text overwritten in the file, clearing History deletes the index, and "Delete all data" removes it. Exports and settings backups leave it out, because TypeWhisper builds it again from History.

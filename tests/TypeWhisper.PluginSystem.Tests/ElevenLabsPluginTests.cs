@@ -686,10 +686,10 @@ public class ElevenLabsPluginTests
     [InlineData("committed_transcript", "committed_transcript_with_timestamps", "deu", "de")]
     [InlineData("committed_transcript_with_timestamps", "committed_transcript", "deu", "de")]
     [InlineData("committed_transcript", "committed_transcript_with_timestamps", null, null)]
-    public void CommittedVariants_SurfaceFirstMessagesLanguage(
+    public void CommittedVariants_WithChosenLanguage_SurfaceFirstMessageAtOnce(
         string firstType, string secondType, string? firstLanguage, string? expectedLanguage)
     {
-        var adapter = new ElevenLabsWebSocketAdapter("key", "scribe_v2_realtime", null, noVerbatim: true);
+        var adapter = new ElevenLabsWebSocketAdapter("key", "scribe_v2_realtime", "de", noVerbatim: true);
         var first = adapter.HandleMessage(System.Net.WebSockets.WebSocketMessageType.Text,
             JsonSerializer.SerializeToUtf8Bytes(new
             {
@@ -705,7 +705,9 @@ public class ElevenLabsPluginTests
                 language_code = "eng",
             }));
 
-        Assert.Equal(expectedLanguage, Assert.Single(first.Transcripts).DetectedLanguage);
+        var final = Assert.Single(first.Transcripts);
+        Assert.True(final.IsFinal);
+        Assert.Equal(expectedLanguage, final.DetectedLanguage);
         Assert.Empty(second.Transcripts);
     }
 

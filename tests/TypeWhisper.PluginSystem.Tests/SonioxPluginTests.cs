@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -15,7 +16,7 @@ using SonioxSession = TypeWhisper.Plugin.Soniox.SonioxStreamingSession;
 
 namespace TypeWhisper.PluginSystem.Tests;
 
-public class SonioxPluginTests
+public partial class SonioxPluginTests
 {
     [Fact]
     public Task RequestFailures_AreClassified() =>
@@ -31,8 +32,8 @@ public class SonioxPluginTests
     [Fact]
     public void BuildConfigMessage_PreservesHintOrder()
     {
-        using var doc = JsonDocument.Parse(SonioxSession.BuildConfigMessage(SonioxModels.FallbackRealtimeModelId, ["de-DE", "en"]));
-        Assert.Equal(["de-DE", "en"], doc.RootElement.GetProperty("language_hints").EnumerateArray().Select(e => e.GetString()));
+        using var doc = JsonDocument.Parse(SonioxSession.BuildConfigMessage(SonioxModels.FallbackRealtimeModelId, ["de", "en"]));
+        Assert.Equal(["de", "en"], doc.RootElement.GetProperty("language_hints").EnumerateArray().Select(e => e.GetString()));
     }
 
     [Fact]
@@ -784,7 +785,7 @@ public class SonioxPluginTests
         await sut.LastCleanupTask;
 
         Assert.Equal("Hello", result.Text);
-        Assert.Equal(["api.eu.soniox.com"], handler.DeletedHosts);
+        Assert.Equal(["api.eu.soniox.com", "api.eu.soniox.com"], handler.DeletedHosts);
     }
 
     [Fact]
@@ -1056,11 +1057,11 @@ public class SonioxPluginTests
         Assert.Equal(660.0, result.DurationSeconds);
         Assert.Equal(["Hallo Welt"], result.Segments.Select(s => s.Text).ToArray());
         Assert.Contains("DELETE https://api.soniox.com/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721", seen);
-        Assert.DoesNotContain("DELETE https://api.soniox.com/v1/files/84c32fc6-4fb5-4e7a-b656-b5ec70493753", seen);
+        Assert.Contains("DELETE https://api.soniox.com/v1/files/84c32fc6-4fb5-4e7a-b656-b5ec70493753", seen);
     }
 
     [Fact]
-    public async Task TranscribeAsync_UsesAsyncTranscriptionFlowAndDeletesOnlyTranscription()
+    public async Task TranscribeAsync_UsesAsyncTranscriptionFlowAndDeletesTranscriptionAndFile()
     {
         var seen = new List<string>();
         var handler = new CapturingHandler((request, body) =>
@@ -1130,7 +1131,7 @@ public class SonioxPluginTests
         // Tokens are now grouped into subtitle-sized segments rather than one cue per token.
         Assert.Equal(["Hallo Welt"], result.Segments.Select(s => s.Text).ToArray());
         Assert.Contains("DELETE https://api.soniox.com/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721", seen);
-        Assert.DoesNotContain("DELETE https://api.soniox.com/v1/files/84c32fc6-4fb5-4e7a-b656-b5ec70493753", seen);
+        Assert.Contains("DELETE https://api.soniox.com/v1/files/84c32fc6-4fb5-4e7a-b656-b5ec70493753", seen);
     }
 
     [Fact]
@@ -1206,7 +1207,7 @@ public class SonioxPluginTests
         {
             using var doc = JsonDocument.Parse(createBody);
             Assert.Equal(
-                "de-DE",
+                "de",
                 doc.RootElement.GetProperty("language_hints")[0].GetString()
             );
         });
@@ -1216,11 +1217,11 @@ public class SonioxPluginTests
         var sut = new SonioxPlugin(httpClient, pollDelay: TimeSpan.Zero, maxPollAttempts: 2);
         await sut.ActivateAsync(host);
 
-        var result = await sut.TranscribeAsync([1, 2, 3], "de-DE", translate: false, prompt: null, CancellationToken.None);
+        var result = await sut.TranscribeAsync([1, 2, 3], "de", translate: false, prompt: null, CancellationToken.None);
         await sut.LastCleanupTask;
 
         Assert.Equal("Hello", result.Text);
-        Assert.Equal("de-DE", result.DetectedLanguage);
+        Assert.Equal("de", result.DetectedLanguage);
     }
 
     [Fact]
@@ -1283,6 +1284,7 @@ public class SonioxPluginTests
 
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             sut.TranscribeAsync([1, 2, 3], "en", translate: false, prompt: null, CancellationToken.None));
+        await sut.LastCleanupTask;
 
         Assert.Contains("invalid_audio", ex.Message);
         Assert.Contains("Cannot decode audio", ex.Message);
@@ -1408,9 +1410,10 @@ public class SonioxPluginTests
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(
             () => transcriptionTask.WaitAsync(TimeSpan.FromSeconds(5)));
         await deleteCanceled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await sut.LastCleanupTask.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Contains("Primary failure", ex.Message);
-        Assert.Equal(["/v1/transcriptions/transcription-1"], deletedPaths);
+        Assert.Equal(["/v1/transcriptions/transcription-1", "/v1/files/file-1"], deletedPaths);
     }
 
     [Fact]
@@ -1435,6 +1438,9 @@ public class SonioxPluginTests
                 await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
                 return JsonResponse("""{ "status": "completed" }""");
             }
+
+            if (request.Method == HttpMethod.Delete && request.RequestUri?.AbsolutePath == "/v1/files/file-1")
+                return NoContentResponse();
 
             if (request.Method == HttpMethod.Delete
                 && request.RequestUri?.AbsolutePath == "/v1/transcriptions/transcription-1")
@@ -1521,30 +1527,10 @@ public class SonioxPluginTests
 
         var ex = await Assert.ThrowsAsync<PluginRequestException>(() =>
             sut.TranscribeAsync([1, 2, 3], "en", translate: false, prompt: null, CancellationToken.None));
+        await sut.LastCleanupTask;
 
         Assert.Contains("Creation failed", ex.Message);
         Assert.Equal(["/v1/files/file-1"], deletedPaths);
-    }
-
-    [Fact]
-    public async Task TranscribeAsync_SuccessfulTranscriptionDeleteDoesNotDeleteFile()
-    {
-        var handler = new SonioxFlowHandler(_ => { });
-        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "soniox-key" } };
-        using var httpClient = new HttpClient(handler);
-        var sut = new SonioxPlugin(httpClient, pollDelay: TimeSpan.Zero, maxPollAttempts: 2);
-        await sut.ActivateAsync(host);
-
-        var result = await sut.TranscribeAsync(
-            [1, 2, 3],
-            "en",
-            translate: false,
-            prompt: null,
-            CancellationToken.None);
-        await sut.LastCleanupTask;
-
-        Assert.Equal("Hello", result.Text);
-        Assert.Equal(["/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721"], handler.DeletedPaths);
     }
 
     [Theory]
@@ -1566,7 +1552,7 @@ public class SonioxPluginTests
         var releaseDelete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = new SonioxFlowHandler(_ => { }, async cancellationToken =>
         {
-            deleteStarted.SetResult();
+            deleteStarted.TrySetResult();
             await releaseDelete.Task.WaitAsync(cancellationToken);
             return NoContentResponse();
         });
@@ -1592,7 +1578,10 @@ public class SonioxPluginTests
             await sut.LastCleanupTask;
         }
 
-        Assert.Equal(["/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721"], handler.DeletedPaths);
+        Assert.Equal([
+            "/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721",
+            "/v1/files/84c32fc6-4fb5-4e7a-b656-b5ec70493753",
+        ], handler.DeletedPaths);
     }
 
     [Fact]
@@ -1602,7 +1591,7 @@ public class SonioxPluginTests
         var releaseDelete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handler = new SonioxFlowHandler(_ => { }, async cancellationToken =>
         {
-            deleteStarted.SetResult();
+            deleteStarted.TrySetResult();
             await releaseDelete.Task.WaitAsync(cancellationToken);
             return NoContentResponse();
         });
@@ -1618,7 +1607,10 @@ public class SonioxPluginTests
         Assert.False(deactivation.IsCompleted);
         releaseDelete.SetResult();
         await deactivation.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.Equal(["/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721"], handler.DeletedPaths);
+        Assert.Equal([
+            "/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721",
+            "/v1/files/84c32fc6-4fb5-4e7a-b656-b5ec70493753",
+        ], handler.DeletedPaths);
     }
 
     [Fact]
@@ -1655,14 +1647,17 @@ public class SonioxPluginTests
         var deleteCalls = 0;
         var handler = new SonioxFlowHandler(_ => { }, async cancellationToken =>
         {
-            if (Interlocked.Increment(ref deleteCalls) == 1)
+            // Each transcription deletes two items.
+            var call = Interlocked.Increment(ref deleteCalls);
+            if (call <= 2)
             {
-                firstDeleteStarted.SetResult();
+                if (call == 2)
+                    firstDeleteStarted.SetResult();
                 await releaseFirstDelete.Task.WaitAsync(cancellationToken);
             }
             else
             {
-                secondDeleteStarted.SetResult();
+                secondDeleteStarted.TrySetResult();
                 await releaseSecondDelete.Task.WaitAsync(cancellationToken);
             }
 
@@ -1705,21 +1700,6 @@ public class SonioxPluginTests
         Assert.Equal("Hello", result.Text);
         Assert.Contains(host.Logs, log => log.Level == PluginLogLevel.Warning
             && log.Message.Contains("500", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public async Task TranscribeAsync_FailurePathCleanupStaysSynchronous()
-    {
-        var handler = new SonioxFlowHandler(_ => { }, status: "error");
-        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "soniox-key" } };
-        using var httpClient = new HttpClient(handler);
-        var sut = new SonioxPlugin(httpClient, pollDelay: TimeSpan.Zero);
-        await sut.ActivateAsync(host);
-
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            sut.TranscribeAsync([1, 2, 3], "en", translate: false, prompt: null, CancellationToken.None));
-
-        Assert.Equal(["/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721"], handler.DeletedPaths);
     }
 
     private const string CatalogJson = """
@@ -2465,8 +2445,12 @@ public class SonioxPluginTests
 
             if (request.Method == HttpMethod.Delete)
             {
-                DeletedPaths.Add(request.RequestUri!.AbsolutePath);
-                DeletedHosts.Add(request.RequestUri.Host);
+                lock (DeletedPaths)
+                {
+                    DeletedPaths.Add(request.RequestUri!.AbsolutePath);
+                    DeletedHosts.Add(request.RequestUri.Host);
+                }
+
                 return deleteResponder is null
                     ? NoContentResponse()
                     : await deleteResponder(cancellationToken);
@@ -2513,7 +2497,7 @@ public class SonioxPluginTests
 
         private readonly Dictionary<string, JsonElement> _settings = [];
         public Dictionary<string, string?> Secrets { get; } = [];
-        public List<(PluginLogLevel Level, string Message)> Logs { get; } = [];
+        public ConcurrentQueue<(PluginLogLevel Level, string Message)> Logs { get; } = [];
         public int SetSettingCount { get; private set; }
         public int NotifyCapabilitiesChangedCount { get; private set; }
         public Exception? StoreSecretException { get; init; }
@@ -2560,7 +2544,7 @@ public class SonioxPluginTests
         public string? ActiveAppName => null;
         public IPluginEventBus EventBus { get; } = new TestPluginEventBus();
         public IReadOnlyList<string> AvailableProfileNames => [];
-        public void Log(PluginLogLevel level, string message) => Logs.Add((level, message));
+        public void Log(PluginLogLevel level, string message) => Logs.Enqueue((level, message));
         public void NotifyCapabilitiesChanged() => NotifyCapabilitiesChangedCount++;
         public IPluginLocalization Localization { get; } = new TestPluginLocalization();
     }

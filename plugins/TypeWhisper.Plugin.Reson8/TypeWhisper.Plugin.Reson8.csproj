@@ -13,6 +13,9 @@
         <!-- Shared daily list refresh, compiled into the plugin assembly. -->
         <Compile Include="..\Shared\Catalog\ModelCatalogAutoRefresh.cs"
                  Link="Shared\Catalog\ModelCatalogAutoRefresh.cs" />
+        <!-- Shared proxy that never applies to servers on this computer, compiled into the plugin assembly. -->
+        <Compile Include="..\Shared\Net\LoopbackBypassProxy.cs"
+                 Link="Shared\Net\LoopbackBypassProxy.cs" />
     </ItemGroup>
     <ItemGroup>
         <ProjectReference Include="..\..\src\TypeWhisper.PluginSDK\TypeWhisper.PluginSDK.csproj" />

@@ -6,6 +6,8 @@ namespace TypeWhisper.PluginSDK.Helpers;
 /// <summary>Shared HTTP failure classification for provider requests.</summary>
 public static class OpenAiApiHelper
 {
+    internal const string BodyTimeoutMessage = "API response body timed out.";
+
     /// <summary>Sends a request and buffers its response body, classifying HTTP and transport failures.</summary>
     /// <param name="httpClient">The caller-owned HTTP client.</param>
     /// <param name="request">The caller-owned request.</param>
@@ -64,22 +66,7 @@ public static class OpenAiApiHelper
                 if (retryAfter < TimeSpan.Zero)
                     retryAfter = TimeSpan.Zero;
 
-                throw new PluginRequestException(
-                    Summarize(RedactMessage(message, httpClient, request)),
-                    status switch
-                    {
-                        401 => PluginRequestFailureKind.Authentication,
-                        403 => PluginRequestFailureKind.Permission,
-                        408 => PluginRequestFailureKind.Timeout,
-                        413 => PluginRequestFailureKind.RequestTooLarge,
-                        429 => PluginRequestFailureKind.RateLimit,
-                        >= 500 and <= 599 => PluginRequestFailureKind.ServerError,
-                        >= 400 and <= 499 => PluginRequestFailureKind.InvalidRequest,
-                        _ => PluginRequestFailureKind.Unknown,
-                    },
-                    status,
-                    retryAfter
-                );
+                throw CreateFailure(message, status, httpClient, request, retryAfter);
             }
         }
         catch (HttpRequestException ex)
@@ -98,6 +85,26 @@ public static class OpenAiApiHelper
             );
         }
     }
+
+    /// <summary>Classifies a provider error by its HTTP status and cleans its message.</summary>
+    /// <remarks>For an error inside a successful response, the status is its equivalent code, or null if it has none.</remarks>
+    internal static PluginRequestException CreateFailure(
+        string message, int? status, HttpClient httpClient, HttpRequestMessage request, TimeSpan? retryAfter = null) =>
+        new(
+            Summarize(RedactMessage(message, httpClient, request)),
+            status switch
+            {
+                401 => PluginRequestFailureKind.Authentication,
+                403 => PluginRequestFailureKind.Permission,
+                408 => PluginRequestFailureKind.Timeout,
+                413 => PluginRequestFailureKind.RequestTooLarge,
+                429 => PluginRequestFailureKind.RateLimit,
+                >= 500 and <= 599 => PluginRequestFailureKind.ServerError,
+                >= 400 and <= 499 => PluginRequestFailureKind.InvalidRequest,
+                _ => PluginRequestFailureKind.Unknown,
+            },
+            status,
+            retryAfter);
 
     /// <summary>Classifies transport failures while opening or reading a response body.</summary>
     /// <typeparam name="T">The result of the body operation.</typeparam>
@@ -136,7 +143,7 @@ public static class OpenAiApiHelper
         if (ex is OperationCanceledException)
         {
             return new PluginRequestException(
-                "API response body timed out.", PluginRequestFailureKind.Timeout, innerException: ex);
+                BodyTimeoutMessage, PluginRequestFailureKind.Timeout, innerException: ex);
         }
 
         return new PluginRequestException(
