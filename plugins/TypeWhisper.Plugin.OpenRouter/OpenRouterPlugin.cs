@@ -957,6 +957,8 @@ public sealed partial class OpenRouterPlugin
 
         // Read once, so a retry keeps the same key.
         var apiKey = ApiKey;
+        // Whisper's segments are always kept as they are, and a dictation has no use for times.
+        var checkTimes = !SupportsVerboseTimestamps(model) && TranscriptionRequestContext.Purpose != TranscriptionPurpose.Dictation;
         var preferWords = false;
         if (!RefusedTimesLately(model) && TimestampGranularitiesFor(model) is { } granularities)
         {
@@ -1001,14 +1003,14 @@ public sealed partial class OpenRouterPlugin
 
             using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_httpClient, request, ct);
             var json = await response.Content.ReadAsStringAsync(ct);
-            return ParseTranscriptionResponse(json, apiKey, model, preferWords);
+            return ParseTranscriptionResponse(
+                json, apiKey, FishAudioSpeakerMarkers.AppliesTo(model), checkTimes, preferWords);
         }
     }
 
     private static PluginTranscriptionResult ParseTranscriptionResponse(
-        string json, string? apiKey, string model, bool preferWords)
+        string json, string? apiKey, bool removeSpeakerMarkers, bool checkTimes, bool preferWords)
     {
-        var removeSpeakerMarkers = FishAudioSpeakerMarkers.AppliesTo(model);
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
         if (root.ValueKind != JsonValueKind.Object
@@ -1028,8 +1030,7 @@ public sealed partial class OpenRouterPlugin
 
         var segments = ParseSegments(root, removeSpeakerMarkers);
         List<VocabularyTokenTiming> timings = [];
-        // Whisper's segments are always kept as they are.
-        if (!SupportsVerboseTimestamps(model))
+        if (checkTimes)
         {
             // A segment without any length can't be shown.
             segments.RemoveAll(segment => segment.End <= segment.Start);

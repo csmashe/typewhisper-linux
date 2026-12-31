@@ -21,7 +21,8 @@ internal static class TranscriptCoverage
     /// <summary>How many tokens a difference may span on either side.</summary>
     private const int MaxDifference = 60;
 
-    private enum Kind { Word, Number, Symbol }
+    // A unit is the sign after a number, as in "50%" or "5 €", which every language says as a word.
+    private enum Kind { Word, Number, Unit, Symbol }
 
     // InWords holds the ways to say a number or a symbol.
     private readonly record struct Token(string Text, Kind Kind, int Cost, IReadOnlyList<string[]>? InWords = null);
@@ -152,11 +153,11 @@ internal static class TranscriptCoverage
         return StandsFor(instead, missing, ref reworded);
     }
 
-    // A word or number stands for one word, and so does a symbol, such as ":" for "past".
+    // A word, number or unit stands for one word. Any other symbol stands only for its own names, which are matched before.
     private static bool StandsFor(List<Token> instead, List<Token> missing, ref int reworded)
     {
         var cost = missing.Sum(token => token.Cost);
-        var stoodFor = instead.Sum(token => token.Kind == Kind.Symbol ? WordCost : token.Cost);
+        var stoodFor = instead.Where(token => token.Kind != Kind.Symbol).Sum(token => token.Cost);
         reworded += cost;
         return cost <= Math.Min(MaxRewordedInARow, stoodFor);
     }
@@ -167,7 +168,7 @@ internal static class TranscriptCoverage
         var word = new StringBuilder();
         var isNumber = false;
         // One form for accents, ligatures and full-width letters.
-        var runes = transcript.Normalize(NormalizationForm.FormKC).EnumerateRunes().ToArray();
+        var runes = WithoutInvalidCharacters(transcript).Normalize(NormalizationForm.FormKC).EnumerateRunes().ToArray();
         for (var i = 0; i < runes.Length; i++)
         {
             var rune = runes[i];
@@ -186,20 +187,24 @@ internal static class TranscriptCoverage
                 if (isDigit != isNumber && !IsMark(rune))
                     EndWord();
                 if (word.Length == 0)
+                {
+                    // An accent without a letter, as "´" becomes, is no word.
+                    if (IsMark(rune))
+                        continue;
                     isNumber = isDigit;
+                }
+
                 word.Append(Rune.ToUpperInvariant(rune));
             }
             // "don't" and "dont" are one word, "1,250" and "1250" one number.
             else if (!(betweenLetters && (rune.Value is '\'' or '’' or 'ʼ' || (rune.Value == ',' && nextToDigits))))
             {
                 EndWord();
-                // These can be spoken: "percent", "at", "dot", "per", "to".
-                if (Rune.IsSymbol(rune) || rune.Value is '%' or '&' or '@' or '#' or '§'
-                    || (betweenLetters && rune.Value is '.' or '/')
-                    || (nextToDigits && rune.Value is ':' or '-'))
+                // Only these are always spoken. Others, such as "♪" or ">>", are left out.
+                var isSpoken = rune.Value is '%' or '&' or '+' or '°' || Rune.GetUnicodeCategory(rune) == UnicodeCategory.CurrencySymbol;
+                // "example.com" can be "example dot com", "km/h" "kilometers per hour" and "3-4" "three to four".
+                if (isSpoken || rune.Value is '@' or '#' || (betweenLetters && rune.Value is '.' or '/') || (nextToDigits && rune.Value == '-'))
                 {
-                    // Only these are always spoken; "3-4" can also be "three four".
-                    var isSpoken = rune.Value is '%' or '&' or '+' or '°' || Rune.GetUnicodeCategory(rune) == UnicodeCategory.CurrencySymbol;
                     tokens.Add(new Token(
                         rune.ToString(), Kind.Symbol, isSpoken ? WordCost : 0, SameWriting.ForSymbol(rune.ToString())));
                 }
@@ -208,6 +213,7 @@ internal static class TranscriptCoverage
 
         EndWord();
         MoveCurrencyBehindNumbers(tokens);
+        MarkUnits(tokens);
         return tokens;
 
         void EndWord()
@@ -221,6 +227,15 @@ internal static class TranscriptCoverage
                 : new Token(text, Kind.Word, WordCost));
             word.Clear();
         }
+    }
+
+    // Normalize throws for unpaired surrogates and for code points that are no characters, such as U+FFFE.
+    private static string WithoutInvalidCharacters(string text)
+    {
+        var result = new StringBuilder(text.Length);
+        foreach (var rune in text.EnumerateRunes())
+            result.Append((rune.Value & 0xFFFE) == 0xFFFE || rune.Value is >= 0xFDD0 and <= 0xFDEF ? Rune.ReplacementChar : rune);
+        return result.ToString();
     }
 
     // "$5" is spoken "five dollars".
@@ -242,6 +257,18 @@ internal static class TranscriptCoverage
             for (; i < end; i++)
                 tokens[i] = tokens[i + 1];
             tokens[end] = currency;
+        }
+    }
+
+    private static void MarkUnits(List<Token> tokens)
+    {
+        for (var i = 1; i < tokens.Count; i++)
+        {
+            if (tokens[i - 1].Kind == Kind.Number && tokens[i].Kind == Kind.Symbol
+                && (tokens[i].Text is "%" or "°" || char.GetUnicodeCategory(tokens[i].Text, 0) == UnicodeCategory.CurrencySymbol))
+            {
+                tokens[i] = tokens[i] with { Kind = Kind.Unit };
+            }
         }
     }
 
@@ -287,7 +314,7 @@ internal static class TranscriptCoverage
         {
             ["%"] = [["PERCENT"], ["PER", "CENT"]], ["&"] = [["AND"]], ["+"] = [["PLUS"]], ["°"] = [["DEGREES"], ["DEGREE"]],
             ["$"] = [["DOLLARS"], ["DOLLAR"]], ["€"] = [["EUROS"], ["EURO"]], ["£"] = [["POUNDS"], ["POUND"]],
-            ["."] = [["POINT"], ["DOT"]], ["/"] = [["PER"], ["SLASH"]], ["-"] = [["TO"]],
+            ["@"] = [["AT"]], ["#"] = [["NUMBER"]], ["."] = [["POINT"], ["DOT"]], ["/"] = [["PER"], ["SLASH"]], ["-"] = [["TO"]],
         };
 
         public static string[][]? ForSymbol(string symbol) => s_symbols.GetValueOrDefault(symbol);
@@ -306,7 +333,7 @@ internal static class TranscriptCoverage
                     if (found)
                     {
                         result.Add(token with { Text = other[start].Text });
-                        result.AddRange(other.GetRange(start + 1, length - 1).Select(rest => rest with { Kind = Kind.Word, Cost = restCost }));
+                        result.AddRange(other.GetRange(start + 1, length - 1).Select(rest => rest with { Cost = Math.Min(rest.Cost, restCost) }));
                     }
                 }
 
@@ -321,9 +348,31 @@ internal static class TranscriptCoverage
         public static int LengthAt(Token token, List<Token> other, int start)
         {
             if (token.Kind == Kind.Word)
-                return start + 1 < other.Count && IsShortFor(token.Text, other[start].Text, other[start + 1].Text) ? 2 : 0;
+            {
+                return start + 1 < other.Count && IsShortFor(token.Text, other[start].Text, other[start + 1].Text)
+                    ? 2
+                    : DottedLengthAt(token.Text, other, start);
+            }
 
             return token.InWords?.FirstOrDefault(words => IsAt(other, start, words))?.Length ?? 0;
+        }
+
+        // "PM" as "p.m.": the same letters with dots between them.
+        private static int DottedLengthAt(string word, List<Token> other, int start)
+        {
+            var matched = 0;
+            for (var i = start; i < other.Count && other[i].Kind == Kind.Word; i += 2)
+            {
+                if (string.CompareOrdinal(word, matched, other[i].Text, 0, other[i].Text.Length) != 0)
+                    return 0;
+                matched += other[i].Text.Length;
+                if (matched == word.Length)
+                    return i - start + 1;
+                if (i + 1 == other.Count || other[i + 1].Text != ".")
+                    return 0;
+            }
+
+            return 0;
         }
 
         private static bool IsAt(List<Token> tokens, int start, string[] words) =>
@@ -348,6 +397,9 @@ internal static class TranscriptCoverage
                     result.AddRange(result.ConvertAll(spelling => $"A{spelling[3..]}"));
                 if (digits.Length == 4 && number % 100 > 0)
                     result.Add($"{English(number / 100, " ")} {(number % 100 < 10 ? "OH " : "")}{English(number % 100, " ")}");
+                // The minutes of "7:05"
+                if (digits.Length == 2 && digits[0] == '0')
+                    result.Add($"OH {English(number, " ")}");
                 if (number is > 0 and < 10_000)
                     result.Add(Chinese((int)number));
             }

@@ -68,6 +68,20 @@ public sealed class OpenRouterSubtitleTests
     }
 
     [Fact]
+    public async Task Dictation_DoesNotCheckTimes()
+    {
+        var server = new StandInServer("some/model", Abilities("""["verbose_json"]""", """["segment"]"""))
+        {
+            Answer = _ => Json("""{"text":"Hello there.","segments":[{"text":"Hello","start":0,"end":1}]}"""),
+        };
+        using var sut = await RefreshedAsync(server);
+
+        // A file's incomplete segments are dropped; a dictation's are passed on unread.
+        Assert.Empty((await TranscribeAsync(sut)).Segments);
+        Assert.Single((await TranscribeAsync(sut, TranscriptionPurpose.Dictation)).Segments);
+    }
+
+    [Fact]
     public async Task RefusedTimes_AreAskedForOnceAndTheTextStillArrives()
     {
         var server = new StandInServer("some/model", Abilities("""["verbose_json"]""", """["word"]"""))

@@ -40,6 +40,18 @@ public sealed class OpenRouterCoverageTests
     [InlineData("We paid five dollars for lunch, got ten percent off, and saved twenty dollars for later.",
         "We paid $5 for lunch, got 10% off, and saved $20 for later.")]
     [InlineData("Rates rose ten per cent, then five per cent in June.", "Rates rose 10%, then 5% in June.")]
+    [InlineData("The train leaves at seven oh five.", "The train leaves at 7:05.")]
+    [InlineData("Write to page number four at example dot com.", "Write to page #4 @ example.com.")]
+    // A unit after a number is a word in every language
+    [InlineData("Etwa fünfzig Prozent der Leute.", "Etwa 50 % der Leute.")]
+    [InlineData("Etwa 50 Prozent der Leute.", "Etwa 50 % der Leute.")]
+    [InlineData("Es kostet 5 Franken und 7 Yen.", "Es kostet 5 ₣ und ¥7.")]
+    // Letters joined by dots
+    [InlineData("At 3 p.m. in the U.S. or the U.K., e.g. with a Ph.D.", "At 3 PM in the US or the UK, eg with a PhD")]
+    [InlineData("At 3 PM in the US or the UK, eg with a PhD.", "At 3 p.m. in the U.S. or the U.K., e.g. with a Ph.D.")]
+    // Symbols that nobody says
+    [InlineData("♪ La la la ♪ — Hello. • One >> Two", "La la la.|Hello.|One|Two")]
+    [InlineData("La la la. Hello. One. Two.", "♪ La la la ♪|— Hello.|• One|>> Two")]
     // One changed word, and sounds only the segments write
     [InlineData("This is not the end of it.", "This is now the end of it.")]
     [InlineData("This is the end of it.", "Um, this is, uh, the end of it.")]
@@ -82,11 +94,48 @@ public sealed class OpenRouterCoverageTests
     [InlineData("I definitely left early today.", "I left, uh, early today.")]
     [InlineData("They did not want that yesterday.", "They now want that yesterday.")]
     [InlineData("一共五百二十三元，谢谢大家。", "一共523，谢谢大家")]
+    // Symbols and sentence ends don't stand in for words
+    [InlineData("I am here. Not really, she said no.", "I am here.|>> she said no.")]
+    [InlineData("Thank you so much. La la la.", "Thank you ♪|♪ La la la.")]
+    [InlineData("Hello friend there.", "Hello ´ there.")]
+    [InlineData("This is the end really. Then we go.", "This is the end.Then we go.")]
+    [InlineData("This is the end. Then we go.", "This is the end.|We go.")]
+    [InlineData("We were there and then left.", "We were there & @ # left.")]
+    [InlineData("It was 50% or so.", "It was 50%.")]
+    [InlineData("At 3 p.m. sharp we go.", "At 3 PM we go.")]
     // A leftover for silence
     [InlineData("", "Thank you.")]
     [InlineData("...", "Thank you.")]
     public void MissingSpeech_IsNotComplete(string transcript, string segments) =>
         Assert.False(TranscriptCoverage.IsComplete(transcript, segments.Split('|')));
+
+    [Fact]
+    public void EndOfASentenceWithoutASpace_IsStillTwoWords()
+    {
+        Assert.True(TranscriptCoverage.IsComplete("This is the end. Then we go.", ["This is the end.Then we go."]));
+        Assert.True(TranscriptCoverage.IsComplete("This is the end.Then we go.", ["This is the end.", "Then we go."]));
+    }
+
+    [Theory]
+    [InlineData("\uFFFE")]
+    [InlineData("\uFFFF")]
+    [InlineData("\uFDD0")]
+    [InlineData("\uD83F\uDFFE")]
+    [InlineData("\uD800")]
+    [InlineData("\uDC00")]
+    [InlineData("\uDC00\uD800")]
+    [InlineData("\0")]
+    public void InvalidCharacters_AreIgnored(string invalid)
+    {
+        foreach (var text in (string[])[$"{invalid}Hello {invalid} there{invalid}", $"Hello there {invalid}"])
+        {
+            Assert.True(TranscriptCoverage.IsComplete(text, ["Hello there"]));
+            Assert.True(TranscriptCoverage.IsComplete("Hello there", [text]));
+            Assert.False(TranscriptCoverage.IsComplete(text, ["Hello"]));
+        }
+
+        Assert.True(TranscriptCoverage.IsComplete(invalid, [invalid]));
+    }
 
     [Theory]
     [InlineData(100, "words")]
