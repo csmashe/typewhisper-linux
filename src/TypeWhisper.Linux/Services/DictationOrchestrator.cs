@@ -1881,7 +1881,7 @@ public sealed partial class DictationOrchestrator : IDisposable
 
                     if (shortSpeechDecision != LinuxShortSpeechDecision.Transcribe)
                     {
-                        // Nothing to insert, whatever the teardown below does.
+                        // Nothing to insert, and nothing below waits for the provider to close its stream.
                         _insertionOrder.Release(recordingContext.SessionId);
                     }
 
@@ -1896,7 +1896,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                                 ReportStatus,
                                 ShowFeedback
                             );
-                            _ = await TeardownStreamingSessionAsync(
+                            _ = TeardownStreamingSessionAsync(
                                 stoppedStreamingCoordinator,
                                 stoppedStreamingStartupCts,
                                 false,
@@ -1911,7 +1911,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                                 ReportStatus,
                                 ShowFeedback
                             );
-                            _ = await TeardownStreamingSessionAsync(
+                            _ = TeardownStreamingSessionAsync(
                                 stoppedStreamingCoordinator,
                                 stoppedStreamingStartupCts,
                                 false,
@@ -3018,8 +3018,6 @@ public sealed partial class DictationOrchestrator : IDisposable
                 throw;
             }
 
-            RecordUsage(usageOnDelivery);
-
             TranscriptionCompleted?.Invoke(this, finalText);
             // The orchestrator has the effective language entering post-processing,
             // the capability-gated translate task, and the actual step outcomes,
@@ -3271,6 +3269,8 @@ public sealed partial class DictationOrchestrator : IDisposable
             finally
             {
                 _insertionOrder.Release(context.SessionId);
+                // Writes to disk, so only now.
+                RecordUsage(usageOnDelivery);
             }
 
             insertionOperation?.SetTag("insertion.result", insertion.ToString());

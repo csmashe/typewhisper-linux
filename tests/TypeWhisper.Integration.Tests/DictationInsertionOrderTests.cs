@@ -118,7 +118,8 @@ public sealed class DictationInsertionOrderTests
 
             await BoundedTest.WaitAsync(newer.Stop);
             Assert.Equal(["newer "], fixture.InsertionPlatform.Typed);
-            Assert.False(older.IsCompleted);
+            // Only a cancelled recording still waits for its stream.
+            Assert.Equal(!cancel, older.IsCompleted);
             stream.Dispose();
             await BoundedTest.WaitAsync(older);
         });

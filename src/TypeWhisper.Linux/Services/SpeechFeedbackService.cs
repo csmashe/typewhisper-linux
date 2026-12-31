@@ -812,8 +812,14 @@ public sealed class SpeechFeedbackService : IDisposable
             return;
         }
 
-        // A new recording cancelled it before the launch got its thread: say nothing into its microphone.
-        if (cancellationToken.IsCancellationRequested)
+        // Replaced or stopped before the launch got its thread: say nothing into a microphone opened since.
+        bool isCurrent;
+        lock (_lock)
+        {
+            isCurrent = ReferenceEquals(_playbackRequest, playbackRequest);
+        }
+
+        if (!isCurrent || cancellationToken.IsCancellationRequested)
         {
             ClearPending(playbackRequest);
             return;

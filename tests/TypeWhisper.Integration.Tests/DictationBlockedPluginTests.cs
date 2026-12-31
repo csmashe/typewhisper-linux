@@ -76,7 +76,6 @@ public sealed class DictationBlockedPluginTests
         await using var run = new DictationRun();
         using var blocker = new Blocker();
         using var completed = run.Fixture.EventBus.Subscribe<TranscriptionCompletedEvent>(_ => blocker.BlockAsync());
-        using var inserted = run.Fixture.EventBus.Subscribe<TextInsertedEvent>(_ => blocker.BlockAsync());
 
         var first = await run.DictateAsync("first");
         await BoundedTest.WaitAsync(blocker.Entered.Task);
@@ -118,7 +117,11 @@ public sealed class DictationBlockedPluginTests
         var older = await run.StartSlowAsync("older");
         var newer = await run.DictateAsync("newer");
         await run.WaitForStatusAsync(Loc.Instance["Overlay.WaitingForPreviousDictation"]);
-        run.Fixture.Statistics.StatisticsChanged += blocker.Block;
+        run.Fixture.Statistics.StatisticsChanged += () =>
+        {
+            if (run.Fixture.Statistics.Records.Any(record => record.FinalText == "older"))
+                blocker.Block();
+        };
 
         run.Fixture.SessionActivity.SetInputAllowed(false);
         older.Release.SetResult();
@@ -138,6 +141,28 @@ public sealed class DictationBlockedPluginTests
             .SetValue(run.Fixture.Orchestrator, speech);
         return speech;
     }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task UsageCountsThatBlock_LetTheNextDictationThrough() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        using var blocker = new Blocker();
+        var dictionary = run.Fixture.Provider.GetRequiredService<IDictionaryService>();
+        dictionary.AddEntry(new DictionaryEntry
+        {
+            Id = "rule", EntryType = DictionaryEntryType.Correction, Original = "first", Replacement = "fixed",
+        });
+        dictionary.UsageChanged += blocker.Block;
+
+        var first = await run.DictateAsync("first");
+        await BoundedTest.WaitAsync(blocker.Entered.Task);
+        var next = await run.DictateAsync("next");
+
+        await BoundedTest.WaitAsync(next.Stop);
+        Assert.False(first.Stop.IsCompleted);
+        Assert.Equal(["fixed ", "next "], run.Fixture.InsertionPlatform.Typed);
+    });
 
     private static void AddPlugin(PluginManager manager, ITypeWhisperPlugin plugin)
     {
