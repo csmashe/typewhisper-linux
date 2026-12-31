@@ -360,9 +360,11 @@ internal sealed class RecordingUsageStatistics : IUsageStatisticsService
     public IReadOnlyList<UsageStatisticsDaySnapshot> Days => [];
     public bool HasAnyStatistics => Records.Count > 0;
     public event Action? StatisticsChanged;
+    internal Action<TranscriptionRecord>? OnRecorded { get; set; }
     public void RecordTranscription(TranscriptionRecord record)
     {
         Records.Add(record);
+        OnRecorded?.Invoke(record);
         StatisticsChanged?.Invoke();
     }
     public void BackfillFromHistoryIfNeeded(IEnumerable<TranscriptionRecord> records) { }

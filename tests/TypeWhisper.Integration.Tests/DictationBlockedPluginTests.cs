@@ -117,9 +117,9 @@ public sealed class DictationBlockedPluginTests
         var older = await run.StartSlowAsync("older");
         var newer = await run.DictateAsync("newer");
         await run.WaitForStatusAsync(Loc.Instance["Overlay.WaitingForPreviousDictation"]);
-        run.Fixture.Statistics.StatisticsChanged += () =>
+        run.Fixture.Statistics.OnRecorded = record =>
         {
-            if (run.Fixture.Statistics.Records.Any(record => record.FinalText == "older"))
+            if (record.FinalText == "older")
                 blocker.Block();
         };
 

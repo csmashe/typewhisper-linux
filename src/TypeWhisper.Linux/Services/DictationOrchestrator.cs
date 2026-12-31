@@ -1896,12 +1896,12 @@ public sealed partial class DictationOrchestrator : IDisposable
                                 ReportStatus,
                                 ShowFeedback
                             );
-                            _ = TeardownStreamingSessionAsync(
+                            _ = Task.Run(() => TeardownStreamingSessionAsync(
                                 stoppedStreamingCoordinator,
                                 stoppedStreamingStartupCts,
                                 false,
                                 CancellationToken.None
-                            );
+                            ));
                             FinalizeSession(recordingContext.SessionId, "discarded", "Too short");
                             return;
                         case LinuxShortSpeechDecision.DiscardNoSpeech:
@@ -1911,12 +1911,12 @@ public sealed partial class DictationOrchestrator : IDisposable
                                 ReportStatus,
                                 ShowFeedback
                             );
-                            _ = TeardownStreamingSessionAsync(
+                            _ = Task.Run(() => TeardownStreamingSessionAsync(
                                 stoppedStreamingCoordinator,
                                 stoppedStreamingStartupCts,
                                 false,
                                 CancellationToken.None
-                            );
+                            ));
                             FinalizeSession(
                                 recordingContext.SessionId,
                                 "discarded",
