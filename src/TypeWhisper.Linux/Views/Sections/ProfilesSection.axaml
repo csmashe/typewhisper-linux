@@ -102,9 +102,10 @@
             </StackPanel>
 
             <ListBox Grid.Row="1"
+                     x:Name="ProfileList"
                      Classes="profile-list"
                      ItemsSource="{Binding Profiles}"
-                     SelectedItem="{Binding SelectedProfile}"
+                     SelectedItem="{Binding ListSelection}"
                      Margin="0,6,0,0">
                 <ListBox.Styles>
                     <Style Selector="ListBoxItem" x:DataType="models:Profile">
@@ -120,7 +121,7 @@
                                         Background="{DynamicResource TwAccentBrush}"
                                         CornerRadius="2"
                                         Margin="0,2,0,2" />
-                                <TextBlock Grid.Column="1" Text="{Binding Name}"
+                                <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding Name}"
                                            VerticalAlignment="Center"
                                            Classes="card-title"
                                            ToolTip.Tip="{Binding Name}" />
@@ -137,7 +138,7 @@
                                     <Run Text="{Binding UrlPatterns.Count, Converter={x:Static loc:LocFormatConverter.Instance}, ConverterParameter=Profiles.UrlRulesCount}" />
                                 </TextBlock>
                                 <!-- ReSharper disable once Xaml.PossibleNullReferenceException — compiled-binding path is null-safe at runtime; analyzer cannot prove non-null -->
-                                <ToggleSwitch Grid.Column="2"
+                                <ToggleSwitch Grid.Row="0" Grid.Column="2"
                                               AutomationProperties.Name="{loc:Str Profiles.Enabled}"
                                               Classes="compact"
                                               IsChecked="{Binding IsEnabled, Mode=OneWay}"

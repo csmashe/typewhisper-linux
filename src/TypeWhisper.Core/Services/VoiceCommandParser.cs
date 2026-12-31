@@ -11,6 +11,9 @@ namespace TypeWhisper.Core.Services;
 /// </summary>
 public static partial class VoiceCommandParser
 {
+    // Room for a misheard command and a few fillers.
+    private const int MaxSpokenCommandWords = 8;
+
     private static readonly Regex s_pressEnterSuffix = BuildSuffixRegex("press enter");
     private static readonly Regex s_newParagraphSuffix = BuildSuffixRegex("new paragraph");
     private static readonly Regex s_newLineSuffix = BuildSuffixRegex("new line");
@@ -26,8 +29,8 @@ public static partial class VoiceCommandParser
             return new VoiceCommandParseResult(text);
         }
 
-        var current = text.Trim();
         var trailingOutput = new StringBuilder();
+        var current = TrimEdges(text, trailingOutput);
         var autoEnter = false;
         var sawCancel = false;
 
@@ -39,28 +42,28 @@ public static partial class VoiceCommandParser
             if (TryRemoveSuffix(current, s_cancelSuffix, out var withoutCancel))
             {
                 sawCancel = true;
-                current = TrimTrailingNoise(withoutCancel);
+                current = TrimBeforeCommand(withoutCancel, trailingOutput);
                 continue;
             }
 
             if (recognizePressEnter && TryRemoveSuffix(current, s_pressEnterSuffix, out var withoutEnter))
             {
                 autoEnter = true;
-                current = TrimTrailingNoise(withoutEnter);
+                current = TrimBeforeCommand(withoutEnter, trailingOutput);
                 continue;
             }
 
             if (TryRemoveSuffix(current, s_newParagraphSuffix, out var withoutParagraph))
             {
-                current = TrimTrailingNoise(withoutParagraph);
                 trailingOutput.Insert(0, "\n\n");
+                current = TrimBeforeCommand(withoutParagraph, trailingOutput);
                 continue;
             }
 
             if (TryRemoveSuffix(current, s_newLineSuffix, out var withoutLine))
             {
-                current = TrimTrailingNoise(withoutLine);
                 trailingOutput.Insert(0, "\n");
+                current = TrimBeforeCommand(withoutLine, trailingOutput);
                 continue;
             }
 
@@ -75,11 +78,99 @@ public static partial class VoiceCommandParser
         return new VoiceCommandParseResult(current + trailingOutput, autoEnter);
     }
 
+    /// <summary>
+    ///     Like <see cref="Parse" />, for text that later steps will still correct and expand: finds the commands
+    ///     as those steps would read them, and leaves words alone that belong to a snippet or a longer correction.
+    /// </summary>
+    /// <param name="text">The spoken text, before anything generated is added to it.</param>
+    /// <param name="recognizePressEnter">False keeps a trailing "press enter" as words.</param>
+    /// <param name="correct">Repairs misheard words, such as "presenter" for "press enter".</param>
+    /// <param name="clean">Removes fillers, such as the "uh" in "press enter uh".</param>
+    /// <param name="isSnippet">Whether a snippet trigger covers any of the text from the given index on.</param>
+    public static VoiceCommandParseResult ParseSpoken(
+        string text,
+        bool recognizePressEnter,
+        Func<string, string> correct,
+        Func<string, string> clean,
+        Func<string, int, bool> isSnippet
+    )
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return new VoiceCommandParseResult(text);
+        }
+
+        var trailingOutput = new StringBuilder();
+        var current = TrimEdges(text, trailingOutput);
+        var autoEnter = false;
+        var sawCancel = false;
+        var sawCommand = false;
+
+        while (TryFindSpokenCommand(out var start, out var command))
+        {
+            sawCommand = true;
+            autoEnter |= command.AutoEnter;
+            sawCancel |= command.CancelInsertion;
+            trailingOutput.Insert(0, command.Text);
+            current = TrimBeforeCommand(current[..start], trailingOutput);
+        }
+
+        // A filler before the command, as in "uh, press enter", is nothing to insert or answer.
+        if (sawCommand && string.IsNullOrWhiteSpace(correct(clean(current))))
+        {
+            current = "";
+        }
+
+        return sawCancel && current.Length == 0
+            ? new VoiceCommandParseResult("", CancelInsertion: true)
+            : new VoiceCommandParseResult(current + trailingOutput, autoEnter);
+
+        bool TryFindSpokenCommand(out int start, out VoiceCommandParseResult command)
+        {
+            foreach (var word in WordStartFromEndRegex().Matches(current).Take(MaxSpokenCommandWords))
+            {
+                start = word.Index;
+                var ending = current[start..];
+                var corrected = correct(ending);
+                if ((IsOnlyCommands(corrected, out command) || IsOnlyCommands(correct(clean(ending)), out command))
+                    && correct(current) == correct(current[..start]) + corrected)
+                {
+                    return !isSnippet(current, start);
+                }
+            }
+
+            start = 0;
+            command = new VoiceCommandParseResult("");
+            return false;
+        }
+
+        bool IsOnlyCommands(string words, out VoiceCommandParseResult command)
+        {
+            command = Parse(words, recognizePressEnter);
+            return !string.IsNullOrWhiteSpace(words) && string.IsNullOrWhiteSpace(command.Text);
+        }
+    }
+
+    /// <summary>Trims the text but keeps line breaks at either end, without the spaces around them.</summary>
+    public static string TrimEdges(string text) =>
+        string.IsNullOrWhiteSpace(text)
+            ? text
+            : EdgeLineBreaks.Leading(text) + text.Trim() + EdgeLineBreaks.Trailing(text);
+
+    private static string TrimEdges(string text, StringBuilder trailingOutput)
+    {
+        // Earlier steps may already have turned "new line" into a break.
+        var current = EdgeLineBreaks.Leading(text) + text.TrimStart();
+        return EdgeLineBreaks.Trailing(current).Length > 0
+            ? TakeTrailingBreaks(current, trailingOutput)
+            : current.TrimEnd();
+    }
+
     private static Regex BuildSuffixRegex(string phrase)
     {
         var escaped = Regex.Escape(phrase).Replace(@"\ ", @"\s+");
         return new Regex(
-            $@"(?:^|\s){escaped}[\s,.;:!?]*$",
+            $@"(?<=^|\s){escaped}[\s,.;:!?]*$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled
         );
     }
@@ -96,11 +187,30 @@ public static partial class VoiceCommandParser
         return true;
     }
 
-    private static string TrimTrailingNoise(string text)
+    private static string TrimBeforeCommand(string text, StringBuilder trailingOutput)
     {
-        return TrailingNoiseRegex().Replace(text, "");
+        // Breaks after orphaned punctuation would hide it from the regex.
+        var trimmed = TakeTrailingBreaks(text, trailingOutput);
+        return TakeTrailingBreaks(OrphanedPunctuationRegex().Replace(trimmed, ""), trailingOutput);
     }
 
-    [GeneratedRegex(@"[\s,.;:!?]+$")]
-    private static partial Regex TrailingNoiseRegex();
+    /// <summary>Moves line breaks at the end of the text to the output and drops the spaces and clause marks around them.</summary>
+    private static string TakeTrailingBreaks(string text, StringBuilder trailingOutput)
+    {
+        var end = text.Length;
+        while (end > 0 && (char.IsWhiteSpace(text[end - 1]) || text[end - 1] is ',' or ';' or ':'))
+        {
+            end--;
+        }
+
+        trailingOutput.Insert(0, string.Concat(text[end..].Where(character => character is '\n' or '\r')));
+        return text[..end];
+    }
+
+    // Punctuation alone on the last line belongs to a removed command, not to a sentence.
+    [GeneratedRegex(@"(?<=^|\n)[ \t]*[,.;:!?][ \t,.;:!?]*$")]
+    private static partial Regex OrphanedPunctuationRegex();
+
+    [GeneratedRegex(@"(?<!\S)\S", RegexOptions.RightToLeft)]
+    private static partial Regex WordStartFromEndRegex();
 }

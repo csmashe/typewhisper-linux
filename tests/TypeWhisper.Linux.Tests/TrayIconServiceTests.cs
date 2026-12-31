@@ -22,7 +22,7 @@ public sealed class TrayIconServiceTests
             Loc.Instance.CurrentLanguage = "en";
             var runner = new FakeProcessRunner();
             runner.RespondWith((file, _) => file == "gdbus", "(<true>,)\n");
-            using var sut = new TrayIconService(runner);
+            using var sut = new TrayIconService(runner, _ => Task.FromResult(true));
             sut.Initialize();
             var englishLabels = sut.MenuLabels.ToArray();
 
@@ -54,7 +54,7 @@ public sealed class TrayIconServiceTests
             Loc.Instance.CurrentLanguage = "en";
             var runner = new FakeProcessRunner();
             runner.RespondWith((file, _) => file == "gdbus", "(<true>,)\n");
-            using var sut = new TrayIconService(runner);
+            using var sut = new TrayIconService(runner, _ => Task.FromResult(true));
 
             var exception = Record.Exception(() => Loc.Instance.CurrentLanguage = "de");
 
@@ -79,7 +79,7 @@ public sealed class TrayIconServiceTests
     {
         var runner = new FakeProcessRunner();
         runner.RespondWith((file, _) => file == "gdbus", "(<true>,)\n");
-        using var sut = new TrayIconService(runner);
+        using var sut = new TrayIconService(runner, _ => Task.FromResult(true));
         sut.Initialize();
 
         sut.SetRecorderRecording(true);
@@ -94,7 +94,7 @@ public sealed class TrayIconServiceTests
     {
         var runner = new FakeProcessRunner();
         runner.RespondWith((file, _) => file == "gdbus", "(<true>,)\n");
-        using var sut = new TrayIconService(runner);
+        using var sut = new TrayIconService(runner, _ => Task.FromResult(true));
 
         sut.SetRecorderRecording(true);
         sut.Initialize();
@@ -107,7 +107,7 @@ public sealed class TrayIconServiceTests
     {
         var runner = new FakeProcessRunner();
         runner.RespondWith((file, _) => file == "gdbus", "(<true>,)\n");
-        using var sut = new TrayIconService(runner);
+        using var sut = new TrayIconService(runner, _ => Task.FromResult(true));
 
         Assert.True(sut.ProbeTrayAvailable());
     }
@@ -119,7 +119,7 @@ public sealed class TrayIconServiceTests
         // icons. Name-ownership alone would mis-report this as available.
         var runner = new FakeProcessRunner();
         runner.RespondWith((file, _) => file == "gdbus", "(<false>,)\n");
-        using var sut = new TrayIconService(runner);
+        using var sut = new TrayIconService(runner, _ => Task.FromResult(true));
 
         Assert.False(sut.ProbeTrayAvailable());
     }

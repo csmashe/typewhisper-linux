@@ -66,6 +66,22 @@ public sealed class ProfileUnavailableSelectionTests(UiSession ui)
     });
 
     [Fact]
+    public Task ModelChangedElsewhereToAnUnavailableOne_IsShownAndKeepsTheDraft() => RunAsync(page =>
+    {
+        page.Add(new Profile { Id = "p1", Name = "One", TranscriptionModelOverride = ModelId });
+        page.Select("p1");
+        page.Profiles.EditPriority = 7;
+
+        page.Update(page.Saved("p1") with { TranscriptionModelOverride = "plugin:gone:model" });
+
+        AssertUnavailable("plugin:gone:model", page.Picker("Profiles.Model"));
+        Assert.Equal(7, page.Profiles.EditPriority);
+        page.Profiles.SaveProfileCommand.Execute(null);
+        MainWindowRenderTests.Settle();
+        Assert.Equal("plugin:gone:model", page.Saved("p1").TranscriptionModelOverride);
+    });
+
+    [Fact]
     public Task UnavailableChoices_AreOfferedOnlyToTheirOwnProfile() => RunAsync(page =>
     {
         page.Add(new Profile
@@ -178,6 +194,12 @@ public sealed class ProfileUnavailableSelectionTests(UiSession ui)
         public void Add(Profile profile)
         {
             _service.AddProfile(profile);
+            MainWindowRenderTests.Settle();
+        }
+
+        public void Update(Profile profile)
+        {
+            _service.UpdateProfile(profile);
             MainWindowRenderTests.Settle();
         }
 

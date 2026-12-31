@@ -1,6 +1,8 @@
 // Public plugin-SDK surface. The per-item `disable once` directives below mark members
 // ReSharper/Qodana cannot see used from this project (they are consumed by external plugins/
 // the host). Per-item, not file-level, so a genuinely-unused member added later still surfaces.
+using TypeWhisper.PluginSDK.Helpers;
+
 namespace TypeWhisper.PluginSDK;
 
 /// <summary>
@@ -37,9 +39,13 @@ public interface IStreamingSession : IAsyncDisposable
 // ReSharper disable once UnusedType.Global
 public sealed record StreamingTranscriptEvent(string Text, bool IsFinal)
 {
-    /// <summary>Provider-reported language of this segment, when unambiguous.</summary>
+    /// <summary>Provider-reported language of this segment, when unambiguous. Known English language names become their code.</summary>
     // ReSharper disable once UnusedMember.Global
     // ReSharper disable once UnusedAutoPropertyAccessor.Global
     // ReSharper disable once AutoPropertyCanBeMadeGetOnly.Global
-    public string? DetectedLanguage { get; init; }
+    public string? DetectedLanguage
+    {
+        get;
+        init => field = LanguageNames.ToCode(value);
+    }
 }

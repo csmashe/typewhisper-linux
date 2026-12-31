@@ -63,6 +63,28 @@ public class TranslationModelInfoTests
         Assert.NotNull(TranslationModelInfo.FindModel("ja", "en"));
     }
 
+    [Theory]
+    [InlineData("de", "en", "opus-mt-de-en")]
+    [InlineData("de_DE", "en-US", "opus-mt-de-en")]
+    [InlineData("EN-gb", "DE", "opus-mt-en-de")]
+    [InlineData("cmn-Hans-CN", "en", "opus-mt-zh-en")]
+    public void FindModel_ignores_region_and_case(string source, string target, string expectedId) =>
+        Assert.Equal(expectedId, TranslationModelInfo.FindModel(source, target)?.Id);
+
+    [Theory]
+    [InlineData("auto", "en")]
+    [InlineData("yue-Hant-HK", "en")]
+    public void FindModel_returns_null_without_a_model_for_the_base_language(string source, string target) =>
+        Assert.Null(TranslationModelInfo.FindModel(source, target));
+
+    [Theory]
+    [InlineData("ja-JP", true)]
+    [InlineData("JA", true)]
+    [InlineData("de-DE", false)]
+    [InlineData(null, false)]
+    public void NeedsLlmProvider_ignores_region_and_case(string? target, bool expected) =>
+        Assert.Equal(expected, TranslationModelInfo.NeedsLlmProvider(target));
+
     [Fact]
     public void Sentinel_rows_are_present_and_carry_no_target_code()
     {

@@ -435,6 +435,94 @@ public sealed class DictationLiveStreamTargetTests
             Assert.Empty(fixture.Plugin.StreamingSession!.ReceivedAudio);
         });
 
+    // The cancel only queues the work that cuts the stream off, so the connect can finish first.
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task CanceledWhileConnecting_SendsNothing_WhenTheCutOffRunsLate() =>
+        BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync(loaded: s_defaultModel);
+            var connecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Plugin.BeforeStreamConnects = _ =>
+            {
+                connecting.SetResult();
+                return connected.Task;
+            };
+            using var goOn = new ManualResetEventSlim();
+            // Keeps the start running, so the stop can't cut the stream off either.
+            fixture.SessionActivity.OnInputAllowedRead = () =>
+            {
+                if (fixture.Orchestrator.IsRecording)
+                {
+                    goOn.Wait(TimeSpan.FromSeconds(5));
+                }
+            };
+            var start = Task.Run(() => fixture.Orchestrator.StartAsync());
+            await BoundedTest.WaitAsync(connecting.Task);
+            fixture.FeedNonSilentAudio();
+            // Registered last, so it runs before the callback that cuts the stream off.
+            await using var late = fixture.Orchestrator.RecordingDictation!.Token.Register(
+                () => goOn.Wait(TimeSpan.FromSeconds(5)));
+
+            var session = fixture.Plugin.StreamingSession!;
+            var cancel = fixture.Orchestrator.CancelAsync();
+            connected.SetResult();
+            try
+            {
+                await BoundedTest.WaitAsync(Task.WhenAny(session.FirstAudio.Task, session.Closed.Task));
+            }
+            finally
+            {
+                goOn.Set();
+            }
+
+            await BoundedTest.WaitAsync(cancel);
+            await BoundedTest.WaitAsync(start);
+
+            Assert.Empty(session.ReceivedAudio);
+            Assert.Equal(0, session.FinalizeCount);
+        });
+
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task StoppedWhileConnecting_SendsAllAudio(bool connects) =>
+        BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = await CreateAsync(loaded: s_defaultModel);
+            var window = HoldWindow(fixture);
+            var connecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            fixture.Plugin.BeforeStreamConnects = ct =>
+            {
+                connecting.SetResult();
+                return connected.Task.WaitAsync(ct);
+            };
+            fixture.Plugin.EnqueueText("Default text.");
+            var sessionId = await BoundedTest.WaitAsync(fixture.Orchestrator.StartAsync());
+            fixture.FeedNonSilentAudio();
+            fixture.FeedNonSilentAudio();
+            await BoundedTest.WaitAsync(connecting.Task);
+
+            // The stop waits for the window, so a connect can still complete during it.
+            var stop = StopAsync(fixture, sessionId);
+            if (connects)
+            {
+                connected.SetResult();
+                await BoundedTest.WaitAsync(fixture.Plugin.StreamingSession!.FirstAudio.Task);
+            }
+
+            window.SetResult();
+            var result = await stop;
+
+            // Without a connection the whole recording, plus 0.3 s of silence, is transcribed after the stop.
+            Assert.Equal(connects ? "Default stream." : "Default text.", result.Text);
+            Assert.Equal(connects ? 64_000 : 0, fixture.Plugin.StreamingSession!.ReceivedAudio.Length);
+            Assert.Equal(connects ? 0 : 73_600, fixture.Plugin.ReceivedPcmBytes);
+        });
+
     [Fact]
     [Trait("Category", "Integration")]
     public Task PollingPreview_WaitsForTheProfileMatch() =>

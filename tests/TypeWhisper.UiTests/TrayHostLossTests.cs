@@ -49,7 +49,7 @@ public sealed class TrayHostLossTests(UiSession ui)
         await ui.Session.Dispatch(() =>
         {
             var runner = new TrayHostRunner { HostRegistered = true };
-            using var tray = new TrayIconService(runner);
+            using var tray = new TrayIconService(runner, _ => Task.FromResult(true));
             tray.Initialize();
             var session = new HeadlessSessionActivityMonitor();
             var window = new Window();
@@ -133,7 +133,7 @@ public sealed class TrayHostLossTests(UiSession ui)
     {
         await ui.Session.Dispatch(() =>
         {
-            using var tray = new TrayIconService(new TrayHostRunner());
+            using var tray = new TrayIconService(new TrayHostRunner(), _ => Task.FromResult(true));
             tray.Initialize();
             var window = new Window();
             window.Show();
@@ -170,7 +170,7 @@ public sealed class TrayHostLossTests(UiSession ui)
         await ui.Session.Dispatch(async () =>
         {
             var runner = new TrayHostRunner();
-            using var tray = new TrayIconService(runner);
+            using var tray = new TrayIconService(runner, _ => Task.FromResult(true));
             tray.Initialize();
             using var stop = new CancellationTokenSource();
             var delayed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -190,7 +190,7 @@ public sealed class TrayHostLossTests(UiSession ui)
     {
         await ui.Session.Dispatch(() =>
         {
-            using var tray = new TrayIconService(new TrayHostRunner());
+            using var tray = new TrayIconService(new TrayHostRunner(), _ => Task.FromResult(true));
             tray.Initialize();
             var vm = ActivatorUtilities.CreateInstance<GeneralSectionViewModel>(ui.Services, tray);
             var preference = vm.CloseToTray;
@@ -228,7 +228,7 @@ public sealed class TrayHostLossTests(UiSession ui)
         await ui.Session.Dispatch(() =>
         {
             var runner = new TrayHostRunner { HostRegistered = true };
-            using var tray = new TrayIconService(runner);
+            using var tray = new TrayIconService(runner, _ => Task.FromResult(true));
             var changes = 0;
             tray.AvailabilityChanged += (_, _) => changes++;
 

@@ -70,7 +70,7 @@ public class PluginRequestException : InvalidOperationException
 
     /// <summary>Gets the classified failure kind.</summary>
     public PluginRequestFailureKind FailureKind { get; }
-    /// <summary>Gets the HTTP status code when an HTTP response was received.</summary>
+    /// <summary>Gets the HTTP status code of the response, or the equivalent code of an error inside a successful one.</summary>
     public int? HttpStatusCode { get; }
     /// <summary>Gets the provider-supplied retry delay when available.</summary>
     public TimeSpan? RetryAfter { get; }

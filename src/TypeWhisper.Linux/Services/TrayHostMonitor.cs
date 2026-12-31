@@ -11,6 +11,10 @@ internal static class TrayHostMonitor
     private static readonly TimeSpan s_timeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_recheck = TimeSpan.FromSeconds(4);
 
+    internal static bool IsKdeSession =>
+        Environment.GetEnvironmentVariable("XDG_CURRENT_DESKTOP")?.Split(':')
+            .Contains("KDE", StringComparer.OrdinalIgnoreCase) == true;
+
     internal static async Task RunAsync(TrayIconService tray, CancellationToken stop)
     {
         while (!stop.IsCancellationRequested)
@@ -35,10 +39,13 @@ internal static class TrayHostMonitor
         }
     }
 
+    internal static Task<bool> ProbeOnceAsync(CancellationToken stop) =>
+        ProbeOnceAsync(DBusAddress.Session ?? throw new InvalidOperationException(), stop);
+
     // Startup can be blocking on the UI thread, so don't capture its context.
-    internal static async Task<bool> ProbeOnceAsync(CancellationToken stop)
+    internal static async Task<bool> ProbeOnceAsync(string address, CancellationToken stop)
     {
-        using var connection = new DBusConnection(DBusAddress.Session ?? throw new InvalidOperationException());
+        using var connection = new DBusConnection(address);
         await connection.ConnectAsync().AsTask().WaitOrAbandonAsync(stop).ConfigureAwait(false);
         return await ReadHostAsync(connection, stop).ConfigureAwait(false);
     }
@@ -92,13 +99,60 @@ internal static class TrayHostMonitor
 
         try
         {
-            return await connection.CallMethodAsync(message, static (reply, _) =>
-                reply.GetBodyReader().ReadVariantValue().GetBool()).WaitOrAbandonAsync(s_timeout, stop).ConfigureAwait(false);
+            if (!await connection.CallMethodAsync(message, static (reply, _) =>
+                    reply.GetBodyReader().ReadVariantValue().GetBool()).WaitOrAbandonAsync(s_timeout, stop).ConfigureAwait(false))
+                return false;
         }
         catch (DBusErrorReplyException)
         {
             // No watcher currently owns the name.
             return false;
+        }
+
+        return !IsKdeSession || !await IsKdedWithoutHostAsync(connection, stop).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Since Plasma 5.27 kded reports a host even when no panel has a System Tray widget.
+    ///     Plasma's widget owns a host name, but XFCE, Cinnamon and GNOME trays don't, so only
+    ///     kded in a KDE session is held to it. When in doubt, trust the watcher.
+    /// </summary>
+    private static async Task<bool> IsKdedWithoutHostAsync(DBusConnection connection, CancellationToken stop)
+    {
+        try
+        {
+            var names = await connection.ListServicesAsync().WaitOrAbandonAsync(s_timeout, stop).ConfigureAwait(false);
+            if (names.Any(name => name.StartsWith("org.kde.StatusNotifierHost-", StringComparison.Ordinal)
+                                  || name.StartsWith("org.freedesktop.StatusNotifierHost-", StringComparison.Ordinal)))
+                return false;
+
+            var owner = await GetOwnerAsync(Watcher).ConfigureAwait(false);
+            foreach (var kded in names.Where(name => name is "org.kde.kded6" or "org.kde.kded5"))
+            {
+                if (await GetOwnerAsync(kded).ConfigureAwait(false) == owner)
+                    return true;
+            }
+
+            return false;
+        }
+        catch (Exception) when (!stop.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        Task<string> GetOwnerAsync(string name)
+        {
+            MessageBuffer message;
+            using (var writer = connection.GetMessageWriter())
+            {
+                writer.WriteMethodCallHeader(destination: "org.freedesktop.DBus", path: "/org/freedesktop/DBus",
+                    @interface: "org.freedesktop.DBus", member: "GetNameOwner", signature: "s");
+                writer.WriteString(name);
+                message = writer.CreateMessage();
+            }
+
+            return connection.CallMethodAsync(message, static (reply, _) => reply.GetBodyReader().ReadString())
+                .WaitOrAbandonAsync(s_timeout, stop);
         }
     }
 }

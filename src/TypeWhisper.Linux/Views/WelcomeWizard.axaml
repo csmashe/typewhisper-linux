@@ -79,7 +79,8 @@
                                Foreground="{DynamicResource TwTextMutedBrush}"
                                Text="{loc:Str Wizard.ChooseModelDescription}" />
                     <TextBlock Text="{loc:Str Wizard.AllModels}" FontWeight="SemiBold" />
-                    <controls:SearchableComboBox ItemsSource="{Binding AvailableModels}"
+                    <controls:SearchableComboBox AutomationProperties.Name="{loc:Str Wizard.AllModels}"
+                                                 ItemsSource="{Binding AvailableModels}"
                                                  SelectedItem="{Binding SelectedModel}"
                                                  IsEnabled="{Binding !NextCommand.IsRunning}"
                                                  HorizontalAlignment="Stretch">
@@ -120,7 +121,8 @@
                         <TextBlock TextWrapping="Wrap" FontSize="11"
                                    Foreground="{DynamicResource TwTextMutedBrush}"
                                    Text="{loc:Str Wizard.WritingFocusHint}" />
-                        <ComboBox ItemsSource="{Binding IndustryPresets}"
+                        <ComboBox AutomationProperties.Name="{loc:Str Wizard.WritingFocus}"
+                                  ItemsSource="{Binding IndustryPresets}"
                                   SelectedValueBinding="{Binding Id}"
                                   SelectedValue="{Binding SelectedIndustryPresetId}"
                                   HorizontalAlignment="Stretch">
@@ -163,6 +165,7 @@
                                                 </StackPanel>
                                                 <!-- ReSharper disable once Xaml.PossibleNullReferenceException — compiled-binding path is null-safe at runtime; analyzer cannot prove non-null -->
                                                 <ToggleSwitch Grid.Column="1"
+                                                              AutomationProperties.Name="{Binding Name, Converter={x:Static loc:LocFormatConverter.Instance}, ConverterParameter=Plugins.EnabledToggleName}"
                                                               IsChecked="{Binding IsEnabled, Mode=OneWay}"
                                                               Command="{Binding $parent[ItemsControl].((vm:WelcomeWizardViewModel)DataContext).TogglePluginEnabledCommand}"
                                                               CommandParameter="{Binding}" />
@@ -183,7 +186,8 @@
                                FontSize="18" FontWeight="SemiBold" />
                     <StackPanel Spacing="6">
                         <TextBlock Text="{loc:Str Wizard.InputDevice}" FontWeight="SemiBold" />
-                        <ComboBox ItemsSource="{Binding Mics}" SelectedItem="{Binding SelectedMic}"
+                        <ComboBox AutomationProperties.Name="{loc:Str Wizard.InputDevice}"
+                                  ItemsSource="{Binding Mics}" SelectedItem="{Binding SelectedMic}"
                                   HorizontalAlignment="Stretch">
                             <ComboBox.ItemTemplate>
                                 <DataTemplate x:DataType="svc:AudioInputDevice">
@@ -198,7 +202,8 @@
                     </StackPanel>
                     <StackPanel Spacing="6">
                         <TextBlock Text="{loc:Str Wizard.ToggleHotkey}" FontWeight="SemiBold" />
-                        <TextBox Text="{Binding HotkeyText}" PlaceholderText="Ctrl+Shift+Space" />
+                        <TextBox AutomationProperties.Name="{loc:Str Wizard.ToggleHotkey}"
+                                 Text="{Binding HotkeyText}" PlaceholderText="Ctrl+Shift+Space" />
                         <TextBlock FontSize="11"
                                    Foreground="{DynamicResource TwTextMutedBrush}"
                                    Text="{loc:Str Wizard.HotkeyHint}" />
@@ -275,7 +280,8 @@
                                                                 CommandParameter="{Binding}" />
                                                     </StackPanel>
                                                 </Grid>
-                                                <TextBox Text="{Binding CopyCommand}"
+                                                <TextBox AutomationProperties.Name="{Binding Title}"
+                                                         Text="{Binding CopyCommand}"
                                                          IsReadOnly="True"
                                                          FontFamily="monospace"
                                                          FontSize="11"
@@ -359,6 +365,7 @@
                                             Click="RunPasteSmokeButton_OnClick" />
                                 </Grid>
                                 <TextBox x:Name="PasteSmokeBox"
+                                         AutomationProperties.Name="{loc:Str Wizard.PasteTestOutputPlaceholder}"
                                          Text="{Binding PasteSmokeText}"
                                          PlaceholderText="{loc:Str Wizard.PasteTestOutputPlaceholder}" />
                                 <TextBlock Text="{Binding PasteTestStatus}"
@@ -384,7 +391,8 @@
                                            TextWrapping="Wrap"
                                            FontSize="12"
                                            Foreground="{DynamicResource TwTextMutedBrush}" />
-                                <TextBox Text="{Binding FirstDictationText}"
+                                <TextBox AutomationProperties.Name="{loc:Str Wizard.RecognizedTextPlaceholder}"
+                                         Text="{Binding FirstDictationText}"
                                          IsReadOnly="True"
                                          MinHeight="54"
                                          TextWrapping="Wrap"

@@ -35,7 +35,7 @@ public sealed class DashboardRecentActivityTests(UiSession ui)
             FindRecentRow(window).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             MainWindowRenderTests.Settle();
 
-            window.CaptureRenderedFrame()?.Save(Path.Join(UiEnvironment.SnapshotDir, "DashboardRecent-OpenedInHistory.png"), PngBitmapEncoderOptions.Default);
+            window.SaveSnapshot(Path.Join(UiEnvironment.SnapshotDir, "DashboardRecent-OpenedInHistory.png"), PngBitmapEncoderOptions.Default);
             Assert.IsType<HistorySectionViewModel>(viewModel.CurrentSection);
             Assert.Equal("", history.SearchQuery);
             var card = window.GetVisualDescendants().OfType<Border>().Single(border =>
@@ -61,7 +61,7 @@ public sealed class DashboardRecentActivityTests(UiSession ui)
             var menu = row.ContextMenu!;
             menu.Open(row);
             MainWindowRenderTests.Settle();
-            window.CaptureRenderedFrame()?.Save(Path.Join(UiEnvironment.SnapshotDir, "DashboardRecent-ContextMenu.png"), PngBitmapEncoderOptions.Default);
+            window.SaveSnapshot(Path.Join(UiEnvironment.SnapshotDir, "DashboardRecent-ContextMenu.png"), PngBitmapEncoderOptions.Default);
             try
             {
                 menu.Items.OfType<MenuItem>()

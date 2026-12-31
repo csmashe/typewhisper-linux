@@ -9,6 +9,12 @@ namespace TypeWhisper.Core.Interfaces;
 public interface ITranslationService
 {
     /// <summary>
+    ///     True when translating to <paramref name="targetLang" /> works only from a known language:
+    ///     no LLM provider is available, and the target does not require one.
+    /// </summary>
+    bool NeedsSourceLanguage(string targetLang);
+
+    /// <summary>
     ///     Translates <paramref name="text" /> from <paramref name="sourceLang" /> to
     ///     <paramref name="targetLang" />. Returns the input unchanged when the languages
     ///     match or the text is blank. When the configured provider is an LLM (cloud or

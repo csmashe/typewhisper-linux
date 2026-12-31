@@ -154,7 +154,7 @@ public sealed class ProfilesSmallWindowTests(UiSession ui)
 
                 buttons[^1].BringIntoView();
                 MainWindowRenderTests.Settle();
-                window.CaptureRenderedFrame()?.Save(
+                window.SaveSnapshot(
                     Path.Join(UiEnvironment.SnapshotDir, $"Profiles-setup-{language}-800x600.png"), PngBitmapEncoderOptions.Default);
 
                 // A button can be cut off by the scroll viewport, or its text inside the button.
@@ -214,7 +214,7 @@ public sealed class ProfilesSmallWindowTests(UiSession ui)
                     box => AutomationProperties.GetName(box) == name);
                 combo.BringIntoView();
                 MainWindowRenderTests.Settle();
-                window.CaptureRenderedFrame()?.Save(
+                window.SaveSnapshot(
                     Path.Join(UiEnvironment.SnapshotDir, $"Profiles-auto-enter-{language}-800x600.png"), PngBitmapEncoderOptions.Default);
 
                 Assert.True(combo.IsEffectivelyVisible);

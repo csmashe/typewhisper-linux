@@ -10,6 +10,28 @@ namespace TypeWhisper.Linux.Services.ActiveWindow;
 public readonly record struct AtSpiElementRef(string BusName, string ObjectPath)
 {
     public bool IsValid => !string.IsNullOrEmpty(BusName) && !string.IsNullOrEmpty(ObjectPath);
+
+    /// <summary>
+    ///     The <see cref="IAtSpiEventClient.ConnectionId" /> this element was seen on. A restarted bus hands out
+    ///     the same names again, so without it an old reference could match another app's element.
+    /// </summary>
+    public long ConnectionId { get; init; }
+}
+
+/// <summary>Whether <see cref="IAtSpiEventClient" /> can tell which element holds focus.</summary>
+public enum AtSpiFocusTracking
+{
+    /// <summary>No accessibility service has answered.</summary>
+    Unavailable,
+
+    /// <summary>Still connecting for the first time, or the first focus scan on this connection is still running.</summary>
+    Pending,
+
+    /// <summary>A service was there, but there is no connection to it now.</summary>
+    Lost,
+
+    /// <summary>Connected, and the element focused before the connection was looked up.</summary>
+    Ready,
 }
 
 /// <summary>
@@ -67,6 +89,12 @@ public interface IAtSpiEventClient
 
     /// <summary>Raised when <see cref="IsRunning" /> flips between true and false.</summary>
     event Action? RunningChanged;
+
+    /// <summary>Whether focus is known, and if not, why. Never connects.</summary>
+    AtSpiFocusTracking FocusTracking => IsRunning ? AtSpiFocusTracking.Ready : AtSpiFocusTracking.Unavailable;
+
+    /// <summary>Changes with every new connection to the accessibility bus.</summary>
+    long ConnectionId => 0;
 
     /// <summary>
     ///     Connects to the a11y bus and registers event listeners on first call.

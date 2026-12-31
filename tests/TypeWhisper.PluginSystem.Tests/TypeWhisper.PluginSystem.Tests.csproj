@@ -56,7 +56,8 @@
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.OpenRouter\TypeWhisper.Plugin.OpenRouter.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Obsidian\TypeWhisper.Plugin.Obsidian.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.ParakeetCtc\TypeWhisper.Plugin.ParakeetCtc.csproj"/>
-        <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Qwen3Stt\TypeWhisper.Plugin.Qwen3Stt.csproj"/>
+        <!-- Also aliased: LoopbackHttpProxyTests picks this copy of the file-linked LoopbackBypassProxy. -->
+        <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Qwen3Stt\TypeWhisper.Plugin.Qwen3Stt.csproj" Aliases="global,Qwen3Stt"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Reson8\TypeWhisper.Plugin.Reson8.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Script\TypeWhisper.Plugin.Script.csproj"/>
         <!--

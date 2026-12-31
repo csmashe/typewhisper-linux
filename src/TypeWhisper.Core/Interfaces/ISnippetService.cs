@@ -38,6 +38,9 @@ public interface ISnippetService
         bool recordUsage = true
     );
 
+    /// <summary>Whether a snippet trigger in <paramref name="text" /> covers any of it from <paramref name="start" /> on.</summary>
+    bool IsTriggerAt(string text, int start, string? profileId = null);
+
     /// <summary>Expands the placeholders in a single replacement string, for live preview in the editor.</summary>
     string PreviewReplacement(string replacement, Func<string>? clipboardProvider = null);
 

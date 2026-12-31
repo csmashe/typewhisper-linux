@@ -2,6 +2,12 @@
 
 TypeWhisper does not collect telemetry or analytics by default.
 
+## Update check
+
+TypeWhisper asks GitHub once a day for the list of its releases, to tell you when a new version is out. If a check fails, it tries again after an hour. The request names the app ("TypeWhisper-Linux") and contains no ID, app version, language or other data about you. Like any HTTPS service, GitHub sees the connection's IP address.
+
+The daily check is on by default. Turn it off with About → "Check for new versions daily"; it stops immediately. After that, TypeWhisper contacts GitHub for updates only when you choose "Check for Updates".
+
 ## Optional crash and performance reports
 
 Crash and performance reporting is off by default. It is enabled only via Advanced → Data → "Send anonymous crash and performance reports". Reports are sent to a Sentry project owned by Excel on the Web. Sentry is a hosted service of Functional Software, Inc. d/b/a Sentry (sentry.io, US region), which receives and stores the reports on Excel on the Web's behalf.
@@ -43,6 +49,8 @@ It never contains audio, transcripts, prompt or snippet text, dictionary entries
 Local transcription and text processing run on the user's device.
 
 Audio, transcripts, prompts, or API keys leave the device only when the user explicitly configures and uses a cloud provider or integration.
+
+When Soniox transcribes a recording, the audio is uploaded to your Soniox account. TypeWhisper deletes the uploaded file and the transcription there afterwards. This is best effort: if you quit TypeWhisper or the connection fails before the deletion is done, they can stay in your account. Soniox itself deletes stored files and transcriptions after 30 days.
 
 Local history and settings are stored on the user's machine under `~/.local/share/TypeWhisper` and can be deleted by the user. Deleting a settings file is not enough on its own: the app keeps a last-known-good copy alongside it (`settings.json.bak`) and quarantines unparsable copies as `settings.json.broken-*`, retired undecryptable provider secrets are preserved as ciphertext in `retired-provider-secrets.quarantine.json`, and settings backup archives created from the app retain their own copies. Remove those sidecars too, along with any backup archives, to leave nothing recoverable.
 

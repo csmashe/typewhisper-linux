@@ -12,6 +12,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Net;
 
 namespace TypeWhisper.Plugin.Webhook;
 
@@ -298,7 +299,12 @@ public sealed class WebhookService : IDisposable
         : this(
             host,
             dataDirectory,
-            new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false },
+            new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false,
+                UseCookies = false,
+                Proxy = new LoopbackBypassProxy(),
+            },
             s_defaultDeliveryBudget
         ) { }
 

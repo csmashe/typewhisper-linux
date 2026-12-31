@@ -78,7 +78,7 @@ public sealed class HistoryProcessingDetailsTests(UiSession ui)
                                                             && text.Contains(detail.Value, StringComparison.Ordinal)))
                         .Select(detail => $"{sizeName}: missing row {detail.Label} {detail.Value}"));
 
-                    window.CaptureRenderedFrame()?.Save(
+                    window.SaveSnapshot(
                         Path.Join(UiEnvironment.SnapshotDir, $"HistoryDetails-{language}-{sizeName}.png"),
                         PngBitmapEncoderOptions.Default);
                     // Only the detail rows this test is about.

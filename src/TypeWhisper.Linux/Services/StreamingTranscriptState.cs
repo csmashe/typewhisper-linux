@@ -101,74 +101,13 @@ internal sealed class StreamingTranscriptState
     }
 
     /// <summary>
-    ///     Merges a new partial transcript into the confirmed accumulator, preventing
-    ///     regressions where the model re-emits a shorter hypothesis erasing confirmed text.
-    ///     Strategy: (1) if newText extends confirmed, accept it; (2) if common prefix
-    ///     covers &gt;half of confirmed, splice the tail; (3) sliding-window backward search
-    ///     for a confirmed suffix that newText starts with; (4) fallback: trust newText.
+    ///     Picks the live text to show. Every source sends its complete current hypothesis, so
+    ///     newText replaces the shown text, except when it is empty or only a shorter version of
+    ///     the shown text: keeping that one avoids flicker.
     /// </summary>
     internal static string StabilizeText(string confirmed, string newText)
     {
         newText = newText.Trim();
-        if (string.IsNullOrEmpty(confirmed))
-        {
-            return newText;
-        }
-
-        if (string.IsNullOrEmpty(newText))
-        {
-            return confirmed;
-        }
-
-        if (newText.StartsWith(confirmed, StringComparison.Ordinal))
-        {
-            return newText;
-        }
-
-        var matchEnd = 0;
-        var minLen = Math.Min(confirmed.Length, newText.Length);
-        for (var i = 0; i < minLen; i++)
-        {
-            if (confirmed[i] == newText[i])
-            {
-                matchEnd = i + 1;
-            }
-            else
-            {
-                break;
-            }
-        }
-
-        if (matchEnd > confirmed.Length / 2)
-        {
-            var tail = newText[matchEnd..];
-            if (tail.Length > 0 && !confirmed.EndsWith(' ') && !tail.StartsWith(' '))
-            {
-                return confirmed + " " + tail;
-            }
-
-            return confirmed + tail;
-        }
-
-        var minOverlap = Math.Max(1, Math.Min(20, confirmed.Length / 4));
-        var maxShift = Math.Min(confirmed.Length - minOverlap, 150);
-        if (maxShift <= 0)
-        {
-            return newText;
-        }
-
-        for (var dropCount = 1; dropCount <= maxShift; dropCount++)
-        {
-            var suffix = confirmed[dropCount..];
-            if (!newText.StartsWith(suffix, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            var newTail = newText[(confirmed.Length - dropCount)..];
-            return string.IsNullOrEmpty(newTail) ? confirmed : confirmed + newTail;
-        }
-
-        return newText;
+        return confirmed.StartsWith(newText, StringComparison.Ordinal) ? confirmed : newText;
     }
 }

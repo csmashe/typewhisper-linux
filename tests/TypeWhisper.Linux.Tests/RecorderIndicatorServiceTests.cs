@@ -17,7 +17,7 @@ public sealed class RecorderIndicatorServiceTests : IDisposable
     {
         var runner = new FakeProcessRunner();
         runner.RespondWith((file, _) => file == "gdbus", "(<true>,)\n");
-        var tray = new TrayIconService(runner);
+        var tray = new TrayIconService(runner, _ => Task.FromResult(true));
         tray.Initialize();
         return tray;
     }

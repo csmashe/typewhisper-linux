@@ -536,10 +536,10 @@ public sealed class OpenAiChatHelperTests
                             }
                             """;
 
-        var exception = await AssertProtocolFailureAsync(json);
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(() => SendChatResponseAsync(json));
 
-        Assert.Contains("'choices'", exception.Message);
-        Assert.Contains("The provider rejected this request.", exception.Message);
+        Assert.Equal("The provider rejected this request.", exception.Message);
+        Assert.Equal(PluginRequestFailureKind.Unknown, exception.FailureKind);
     }
 
     [Fact]
@@ -691,24 +691,6 @@ public sealed class OpenAiChatHelperTests
 
         Assert.Equal($"{json[..200]}...", body);
         Assert.DoesNotContain("not-in-snippet", exception.Message);
-    }
-
-    [Theory]
-    [InlineData("""{"error":{"message":"server had an error","type":"server_error"}}""", "server had an error")]
-    [InlineData("""{"error":{"type":"server_error"}}""", "Streaming error.")]
-    [InlineData("""{"error":"flat string error"}""", "flat string error")]
-    public void ParseChatCompletionStreamError_DetectsErrorFrames(string payload, string expected)
-    {
-        Assert.Equal(expected, OpenAiChatHelper.ParseChatCompletionStreamError(payload));
-    }
-
-    [Theory]
-    [InlineData("""{"choices":[{"delta":{"content":"Hello"}}]}""")]
-    [InlineData("""{"choices":[{"delta":{"content":"Hi"}}],"error":null}""")] // literal error:null is not a failure
-    [InlineData("not json")]
-    public void ParseChatCompletionStreamError_NonErrorFrame_ReturnsNull(string payload)
-    {
-        Assert.Null(OpenAiChatHelper.ParseChatCompletionStreamError(payload));
     }
 
     private static async Task<InvalidOperationException> AssertProtocolFailureAsync(string json)

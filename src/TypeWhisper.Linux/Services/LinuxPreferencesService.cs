@@ -20,8 +20,8 @@ public sealed record LinuxPreferences
 
     /// <summary>
     ///     When true (default), checks GitHub for a newer release at startup and
-    ///     then once per day while the app keeps running. The manual "Check for
-    ///     Updates" button works regardless.
+    ///     then once per day while the app keeps running. Set by the switch in
+    ///     About; the manual "Check for Updates" button works regardless.
     /// </summary>
     public bool CheckForUpdatesOnStartup { get; init; } = true;
 
@@ -165,6 +165,5 @@ public sealed class LinuxPreferencesService
         return committed;
     }
 
-    // ReSharper disable once EventNeverSubscribedTo.Global -- public API; raised on preference changes for external/future subscribers.
     public event Action<LinuxPreferences>? Changed;
 }
