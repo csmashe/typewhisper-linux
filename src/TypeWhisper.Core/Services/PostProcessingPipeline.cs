@@ -358,8 +358,10 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
             && !string.IsNullOrWhiteSpace(options.TranslationTarget)
         )
         {
-            var detectedLang = options.DetectedLanguage;
-            var effectiveLang = options.EffectiveSourceLanguage;
+            var sourceLang = options.TranslationSourceLanguage
+                ?? options.DetectedLanguage
+                ?? options.EffectiveSourceLanguage
+                ?? "auto";
             var targetLang = options.TranslationTarget;
             var translated = false;
 
@@ -369,7 +371,6 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                     PostProcessingStepNames.Translation,
                     async (text, ct) =>
                     {
-                        var sourceLang = detectedLang ?? effectiveLang ?? "auto";
                         if (TranslationLanguageCode.IsSame(sourceLang, targetLang))
                         {
                             return text;

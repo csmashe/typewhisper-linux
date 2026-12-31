@@ -12,6 +12,16 @@
   "Settings.ModelRefreshStale": "Der API-Schlüssel wurde geändert, während die Modelle geladen wurden. Validieren Sie erneut.",
   "Errors.ModelNotFound": "Claude konnte das Modell {0} nicht finden. Validieren Sie den API-Schlüssel unter Erweiterungen, um die Modellliste zu aktualisieren, und wählen Sie dann ein verfügbares Modell.",
   "Errors.UnscopedApiKey": "Dieser API-Schlüssel gehört zu keinem Arbeitsbereich. Erstellen Sie in der Claude Console einen Schlüssel in einem Arbeitsbereich wie Default.",
+  "Errors.NoCredit": "Ihr Anthropic-Konto hat kein Guthaben mehr. Laden Sie es in der Claude Console auf.",
+  "Errors.SpendLimit": "Das für Ihr Anthropic-Konto oder Ihren Arbeitsbereich festgelegte Ausgabenlimit ist erreicht. Erhöhen Sie es in der Claude Console oder warten Sie, bis es zurückgesetzt wird.",
+  "Errors.MonthlyCap": "Ihr Anthropic-Konto hat seine monatliche Ausgabenobergrenze erreicht. Beantragen Sie in der Claude Console ein höheres Limit oder warten Sie bis zum nächsten Monat.",
+  "Errors.Billing": "Anthropic meldet ein Abrechnungsproblem. Prüfen Sie Ihre Zahlungsdaten in der Claude Console.",
+  "Errors.Permission": "Ihr Anthropic-API-Schlüssel ist dafür nicht berechtigt. Prüfen Sie seine Berechtigungen in der Claude Console.",
+  "Errors.TooLong": "Der Text ist zu lang für Claude.",
+  "Errors.RateLimit": "Zu viele Anfragen an Claude. Warten Sie einen Moment und versuchen Sie es erneut.",
+  "Errors.Server": "Claude hat ein vorübergehendes Problem. Versuchen Sie es später erneut.",
+  "Errors.Overloaded": "Claude ist gerade überlastet. Versuchen Sie es in einigen Minuten erneut.",
+  "Errors.Refused": "Claude hat es abgelehnt, diese Anfrage zu beantworten.",
   "Manifest.Name": "Claude",
   "Manifest.Description": "Anthropic Claude LLM für die Prompt-Verarbeitung"
 }

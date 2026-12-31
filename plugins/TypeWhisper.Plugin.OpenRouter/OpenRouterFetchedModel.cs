@@ -6,7 +6,11 @@ internal sealed record OpenRouterFetchedModel(
     string Id,
     string Name,
     string PromptPrice,
-    string CompletionPrice)
+    string CompletionPrice,
+    // Missing from lists saved by older versions, which the next refresh replaces.
+    bool ThinksByDefault = false,
+    int? MaxCompletionTokens = null,
+    int? ContextLength = null)
 {
     public string FormattedPricing(string freeLabel)
     {

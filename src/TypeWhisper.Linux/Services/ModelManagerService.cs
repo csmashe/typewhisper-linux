@@ -226,6 +226,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         return FindTranscriptionModel(plugin.TranscriptionModels, pluginModelId);
     }
 
+    public bool IsListed(string modelId) => GetTranscriptionModelInfo(modelId) is not null;
+
     /// <summary>
     ///     The model named <paramref name="modelId" /> now, else the one that lists it among its
     ///     <see cref="PluginModelInfo.FormerIds" />, or null.
@@ -525,7 +527,14 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         RunDownloadAsync(
             modelId,
             () => Task.FromResult(plugin.IsModelDownloaded(pluginModelId)),
-            (progress, ct) => plugin.DownloadModelAsync(pluginModelId, progress, ct),
+            async (progress, ct) =>
+            {
+                await plugin.DownloadModelAsync(pluginModelId, progress, ct);
+                // A cancellation-ignoring plugin may have finished writing its artifact;
+                // that work is uninterruptible here, so checkpoint before the service
+                // transitions to loading and leave the artifact in place for GetStatus.
+                ct.ThrowIfCancellationRequested();
+            },
             clearStatusWhenDone,
             cancellationToken);
 
@@ -533,22 +542,27 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     ///     Downloads files of <paramref name="modelId" /> unless they are on disk. The download that owns
     ///     the model's slot records its own end state before releasing it; a caller that only waited
     ///     for another download never writes status, so it cannot overwrite a newer download's.
+    ///     A download of GPU files passes <paramref name="accelerationCanceled" />, which replaces the
+    ///     exception for <see cref="CancelDownload" />.
     /// </summary>
     private async Task RunDownloadAsync(
         string modelId,
         Func<Task<bool>> isDownloaded,
         Func<IProgress<double>, CancellationToken, Task> downloadFiles,
         bool clearStatusWhenDone,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<Task>? accelerationCanceled = null)
     {
         while (true)
         {
-            using var download = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            // Canceled only by CancelDownload.
+            using var download = new CancellationTokenSource();
+            using var running = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, download.Token);
             var completion = new TaskCompletionSource<ModelFileOperationOutcome>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!TryBeginFileOperation(modelId, new ModelFileOperation(download, completion.Task), out var running))
+            if (!TryBeginFileOperation(modelId, new ModelFileOperation(download, completion.Task), out var other))
             {
-                (await running.WaitAsync(cancellationToken)).ThrowIfStopped();
+                (await other.WaitAsync(cancellationToken)).ThrowIfStopped();
                 continue;
             }
 
@@ -565,22 +579,30 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 // (see _statusGate): every authoritative transition after this point — the
                 // load's LoadingModel/Ready, Failed, or the cancel path's ClearStatus —
                 // retires stragglers that would otherwise re-stick DownloadingModel.
-                var generation = SetStatus(modelId, ModelStatus.DownloadingModel(0));
-                var progress = new Progress<double>(p =>
-                    SetStatusFromProgress(modelId, generation, ModelStatus.DownloadingModel(p))
-                );
-                await downloadFiles(progress, download.Token);
+                var generation = SetStatus(modelId, Downloading(0));
+                var progress = new Progress<double>(p => SetStatusFromProgress(modelId, generation, Downloading(p)));
+                await downloadFiles(progress, running.Token);
 
-                // A cancellation-ignoring plugin may have finished writing its artifact;
-                // that work is uninterruptible here, so checkpoint before the service
-                // transitions to loading and leave the artifact in place for GetStatus.
-                download.Token.ThrowIfCancellationRequested();
                 // Before the operation ends, so a load waiting on it keeps its own status.
                 if (clearStatusWhenDone)
                 {
                     ClearStatus(modelId);
                 }
 
+                return;
+            }
+            catch (Exception) when (accelerationCanceled is not null && download.IsCancellationRequested)
+            {
+                try
+                {
+                    await accelerationCanceled();
+                }
+                finally
+                {
+                    ClearStatus(modelId);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
                 return;
             }
             catch (OperationCanceledException ex)
@@ -611,6 +633,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 EndFileOperation(modelId, completion, outcome);
             }
         }
+
+        ModelStatus Downloading(double progress) =>
+            ModelStatus.DownloadingModel(progress) with { IsAccelerationDownload = accelerationCanceled is not null };
     }
 
     /// <summary>
@@ -640,7 +665,8 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
 
     /// <summary>
     ///     Downloads the GPU files a load of <paramref name="modelId" /> needs, before the caller takes
-    ///     <c>_modelLock</c>. A failure doesn't throw: the load then uses the CPU and shows the reason.
+    ///     <c>_modelLock</c>. A failure or <see cref="CancelDownload" /> doesn't throw: the load then
+    ///     uses the CPU and shows the reason.
     /// </summary>
     private async Task PrepareAccelerationFilesAsync(string? modelId, CancellationToken cancellationToken)
     {
@@ -654,9 +680,11 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         var earlierFailure = _accelerationDownloadFailures.GetValueOrDefault(modelId);
         await RunDownloadAsync(
             modelId,
-            // A failure recorded while this waited for another caller's download counts for both.
+            // A failure or cancel recorded while this waited for another caller's download counts for both.
             () => Task.Run(
-                () => HasNewFailure() || !plugin.NeedsAccelerationDownload(pluginModelId, preference),
+                () => HasNewFailure()
+                      || IsAccelerationDownloadCanceled(modelId, preference)
+                      || !plugin.NeedsAccelerationDownload(pluginModelId, preference),
                 cancellationToken),
             async (progress, ct) =>
             {
@@ -676,7 +704,15 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 }
             },
             clearStatusWhenDone: true,
-            cancellationToken);
+            cancellationToken,
+            async () =>
+            {
+                // The cancel may have come just after the last file was complete.
+                if (await Task.Run(() => plugin.NeedsAccelerationDownload(pluginModelId, preference), CancellationToken.None))
+                {
+                    RememberCanceledAccelerationDownload(modelId, preference, canceled: true);
+                }
+            });
         return;
 
         bool HasNewFailure() =>
@@ -703,10 +739,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
         return await Task.Run<TranscriptionAccelerationPreference?>(() =>
         {
             var (_, pluginModelId) = ParsePluginModelId(modelId);
-            var preference = requested == TranscriptionAccelerationPreference.Auto
-                ? TranscriptionAccelerationPreference.NvidiaCuda
-                : requested;
-            if (!plugin.NeedsAccelerationDownload(pluginModelId, preference)
+            var preference = AccelerationToDownload(requested);
+            if (IsAccelerationDownloadCanceled(modelId, preference)
+                || !plugin.NeedsAccelerationDownload(pluginModelId, preference)
                 || !plugin.IsModelDownloaded(pluginModelId)
                 || (preference == TranscriptionAccelerationPreference.NvidiaCuda && _commands is { HasCudaGpu: false }))
             {
@@ -716,6 +751,44 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             return requested != TranscriptionAccelerationPreference.Auto || CudaRuntimePreflight().Success
                 ? preference
                 : null;
+        });
+    }
+
+    private static TranscriptionAccelerationPreference AccelerationToDownload(TranscriptionAccelerationPreference requested) =>
+        requested == TranscriptionAccelerationPreference.Auto
+            ? TranscriptionAccelerationPreference.NvidiaCuda
+            : requested;
+
+    /// <summary>
+    ///     Whether the user canceled the GPU files of <paramref name="modelId" /> for the current
+    ///     setting. It then uses the CPU until <see cref="AllowAccelerationDownload" />.
+    /// </summary>
+    public bool IsAccelerationDownloadCanceled(string modelId) =>
+        IsAccelerationDownloadCanceled(modelId, CurrentAccelerationToDownload());
+
+    /// <summary>Lets the next load of <paramref name="modelId" /> download the GPU files again after a cancel.</summary>
+    public void AllowAccelerationDownload(string modelId) =>
+        RememberCanceledAccelerationDownload(modelId, CurrentAccelerationToDownload(), canceled: false);
+
+    private TranscriptionAccelerationPreference CurrentAccelerationToDownload() =>
+        AccelerationToDownload(GetAccelerationPreference(_settings.Current.LocalModelAcceleration));
+
+    private bool IsAccelerationDownloadCanceled(string modelId, TranscriptionAccelerationPreference preference) =>
+        _settings.Current.CanceledAccelerationDownloads.Contains($"{modelId}|{preference}", StringComparer.Ordinal);
+
+    private void RememberCanceledAccelerationDownload(
+        string modelId, TranscriptionAccelerationPreference preference, bool canceled)
+    {
+        if (IsAccelerationDownloadCanceled(modelId, preference) == canceled)
+        {
+            return;
+        }
+
+        var key = $"{modelId}|{preference}";
+        _settings.Update(current =>
+        {
+            var others = current.CanceledAccelerationDownloads.Where(entry => entry != key);
+            return current with { CanceledAccelerationDownloads = canceled ? [.. others, key] : [.. others] };
         });
     }
 
@@ -1458,8 +1531,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     }
 
     /// <summary>
-    ///     Migrates bare model IDs (pre-plugin-scheme builds) to "plugin:pluginId:modelId" format.
-    ///     Idempotent — no-ops when the stored ID is already in the new format.
+    ///     Migrates legacy bare model IDs and retired selections in the default and file settings.
     /// </summary>
     public void MigrateSettings()
     {
@@ -1467,11 +1539,11 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             current with
             {
                 SelectedModelId = MigrateModelId(current.SelectedModelId),
-                FileTranscriptionModelOverride = MigrateOverrideModelId(
+                FileTranscriptionModelOverride = MigrateRetiredModelId(
                     current.FileTranscriptionModelOverride,
                     current.FileTranscriptionEngineOverride
                 ),
-                WatchFolderModelOverride = MigrateOverrideModelId(
+                WatchFolderModelOverride = MigrateRetiredModelId(
                     current.WatchFolderModelOverride,
                     current.WatchFolderEngineOverride
                 ),
@@ -1487,7 +1559,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     {
         foreach (var profile in profiles.Profiles)
         {
-            var migrated = MigrateOverrideModelId(profile.TranscriptionModelOverride);
+            var migrated = MigrateRetiredModelId(profile.TranscriptionModelOverride);
             if (!string.Equals(migrated, profile.TranscriptionModelOverride, StringComparison.Ordinal))
                 profiles.UpdateProfile(profile with { TranscriptionModelOverride = migrated });
         }
@@ -1505,28 +1577,24 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                 "com.typewhisper.sherpa-onnx",
                 "canary-180m-flash"
             ),
-            "plugin:com.typewhisper.voxtral:mistral-whisper"
-                or "plugin:com.typewhisper.voxtral:voxtral-mini-latest" =>
-                GetPluginModelId("com.typewhisper.voxtral", "voxtral-mini-transcribe-3-0"),
-            "plugin:com.typewhisper.assemblyai:universal-3-pro"
-                or "plugin:com.typewhisper.assemblyai:universal-3-5-pro" =>
-                GetPluginModelId("com.typewhisper.assemblyai", "assemblyai-stt-3-7"),
-            _ => modelId,
+            _ => MigrateRetiredModelId(modelId),
         };
     }
 
     /// <summary>
-    ///     Unlike the global selection, overrides are (engine, model) pairs, so only
-    ///     fully-qualified legacy IDs are rewritten: a bare "mistral-whisper" may belong
-    ///     to a different engine (e.g. an OpenAI-compatible custom model), unless
-    ///     <paramref name="engineId" /> names the engine it belongs to.
+    ///     A bare override can name a custom model on another provider. Migrate it only when
+    ///     the saved engine identifies its owner. Qualified IDs already include the plugin.
     /// </summary>
-    private static string? MigrateOverrideModelId(string? modelId, string? engineId = null)
+    private static string? MigrateRetiredModelId(string? modelId, string? engineId = null)
     {
         var assemblyAi = string.Equals(engineId, "assemblyai", StringComparison.OrdinalIgnoreCase)
                          || string.Equals(engineId, "com.typewhisper.assemblyai", StringComparison.OrdinalIgnoreCase);
+        var elevenLabs = string.Equals(engineId, "elevenlabs", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(engineId, "com.typewhisper.elevenlabs", StringComparison.OrdinalIgnoreCase);
         return modelId switch
         {
+            "scribe_v1" when elevenLabs => "scribe_v3",
+            "plugin:com.typewhisper.elevenlabs:scribe_v1" => GetPluginModelId("com.typewhisper.elevenlabs", "scribe_v3"),
             "universal-3-pro" or "universal-3-5-pro" when assemblyAi => "assemblyai-stt-3-7",
             "plugin:com.typewhisper.voxtral:mistral-whisper"
                 or "plugin:com.typewhisper.voxtral:voxtral-mini-latest" =>
@@ -1817,12 +1885,18 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             if (plugin.SupportsModelDownload)
             {
                 var failure = _accelerationDownloadFailures.GetValueOrDefault(modelId);
-                plugin.SetAccelerationDownloadFailure(
-                    failure?.Preference == resolvedPreference
-                    && plugin.NeedsAccelerationDownload(pluginModelId, resolvedPreference)
-                        ? failure.Reason
-                        : null
-                );
+                var canceled = IsAccelerationDownloadCanceled(modelId, resolvedPreference);
+                var reason = canceled ? Localization.Loc.Instance["Dictation.ModelCardStateGpuCanceled"]
+                    : failure?.Preference == resolvedPreference ? failure.Reason
+                    : null;
+                if (reason is not null && !plugin.NeedsAccelerationDownload(pluginModelId, resolvedPreference))
+                {
+                    // The files arrived another way, such as with another model.
+                    reason = null;
+                    RememberCanceledAccelerationDownload(modelId, resolvedPreference, canceled: false);
+                }
+
+                plugin.SetAccelerationDownloadFailure(reason);
 
                 // An engine that doesn't implement NeedsAccelerationDownload may still download a
                 // multi-hundred-MB GPU runtime during the load. Surface that as DownloadingModel so the
@@ -1833,7 +1907,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
                     SetStatusFromProgress(
                         modelId,
                         generation,
-                        p >= 1.0 ? ModelStatus.LoadingModel : ModelStatus.DownloadingModel(p)
+                        p >= 1.0
+                            ? ModelStatus.LoadingModel
+                            : ModelStatus.DownloadingModel(p) with { IsAccelerationDownload = true }
                     )
                 );
                 // A cold load can start a worker even if it fails or cancellation wins

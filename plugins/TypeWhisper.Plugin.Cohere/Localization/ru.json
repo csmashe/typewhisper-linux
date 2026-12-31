@@ -5,6 +5,7 @@
   "Settings.StreamResponsesDescription": "Отображать вывод действия промпта по токенам по мере генерации, не дожидаясь полного ответа.",
   "Settings.EnterApiKey": "Сначала введите API-ключ.",
   "Settings.ApiKeyValid": "API-ключ действителен.",
+  "Settings.ApiKeyUnavailable": "Не удалось проверить ключ API в Cohere. Проверьте подключение к интернету и повторите попытку позже.",
   "Settings.ApiKeyInvalid": "API-ключ недействителен.",
   "Settings.ApiKeyNotConfigured": "API-ключ не настроен",
   "Errors.RecordingTooLarge": "Запись слишком велика для Cohere Transcribe (ограничение 25 МБ). Используйте запись покороче.",

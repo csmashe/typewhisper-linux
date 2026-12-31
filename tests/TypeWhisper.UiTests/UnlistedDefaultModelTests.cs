@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using Avalonia.Automation;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -45,6 +46,99 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
             Assert.Equal(Loc.Instance["Dictation.StatusReady"], page.ViewModel.ModelStatusText);
             Assert.Equal(2, page.ViewModel.ModelOptions.Count(option => option.EngineName == "Test server"));
         });
+
+    [Fact]
+    public async Task ModelReplacedByAnother_NamesTheReplacementOnceDictationUsesIt() =>
+        await WithDictationPage((page, engine) =>
+        {
+            engine.Substitute = "new-model";
+            Assert.Equal("old-model", page.ModelUsedByDictation());
+
+            // As on a shutdown date: the list changes without a plugin notification.
+            engine.ReplaceModels("new-model");
+            Assert.Equal("new-model", page.ModelUsedByDictation());
+            MainWindowRenderTests.Settle();
+
+            AssertNamesTheReplacement(page);
+        });
+
+    [Fact]
+    public async Task ModelReplacedByAnother_NamesTheReplacementWhenThePageIsReopened() =>
+        await WithDictationPage((page, engine) =>
+        {
+            engine.Substitute = "new-model";
+            engine.ReplaceModels("new-model");
+            page.Reopen();
+
+            AssertNamesTheReplacement(page);
+        });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReplacementItselfReplaced_NamesTheNewOneWithoutAPluginNotification(bool reopen) =>
+        await WithDictationPage((page, engine) =>
+        {
+            engine.Substitute = "new-model";
+            engine.ReplaceModels("new-model");
+            page.NotifyPluginsChanged();
+            AssertNamesTheReplacement(page);
+
+            engine.Substitute = "newest-model";
+            engine.ReplacementName = "Newest Model";
+            engine.ReplaceModels("newest-model");
+            if (reopen)
+            {
+                page.Reopen();
+            }
+            else
+            {
+                Assert.Equal("newest-model", page.ModelUsedByDictation());
+                MainWindowRenderTests.Settle();
+            }
+
+            AssertNamesTheReplacement(page, "Newest Model");
+        });
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("new-model")]
+    public async Task UnlistedModelWithTheSameReplacement_DoesNotRebuildTheList(string? substitute) =>
+        await WithDictationPage((page, engine) =>
+        {
+            engine.Substitute = substitute;
+            engine.ReplaceModels("new-model");
+            page.NotifyPluginsChanged();
+            Assert.True(page.ViewModel.SelectedModel?.IsUnlisted);
+            var changes = 0;
+            page.ViewModel.ModelOptions.CollectionChanged += CountChange;
+            try
+            {
+                Assert.Equal(substitute ?? "old-model", page.ModelUsedByDictation());
+                MainWindowRenderTests.Settle();
+                page.Reopen();
+
+                Assert.Equal(0, changes);
+            }
+            finally
+            {
+                page.ViewModel.ModelOptions.CollectionChanged -= CountChange;
+            }
+
+            return;
+
+            void CountChange(object? sender, NotifyCollectionChangedEventArgs e) => changes++;
+        });
+
+    private static void AssertNamesTheReplacement(DictationPage page, string name = "New Model")
+    {
+        Assert.Equal(
+            "Test server / " + Loc.Instance.GetString("Dictation.ModelReplacedFormat", "old-model", name),
+            page.ViewModel.SelectedModel?.DisplayLabel);
+        Assert.Equal(
+            Loc.Instance.GetString("Dictation.StatusReplacedFormat", name), page.ViewModel.ModelStatusText);
+        Assert.Equal(FakeServerEngine.OldModel, page.SavedDefault);
+    }
 
     [Fact]
     public async Task ProviderRejectsTheUnlistedModel_ShowsItsError() =>
@@ -196,7 +290,7 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
                 var picker = window.GetVisualDescendants().OfType<SearchableComboBox>()
                     .Single(combo => AutomationProperties.GetName(combo) == Loc.Instance["Dictation.DefaultModel"]);
                 var page = new DictationPage(
-                    dictation, picker, settings, pluginManager, ui.Services.GetRequiredService<ModelManagerService>());
+                    viewModel, dictation, picker, settings, pluginManager, ui.Services.GetRequiredService<ModelManagerService>());
                 page.SetEngines(engine);
                 page.SaveDefault(FakeServerEngine.OldModel);
                 page.NotifyPluginsChanged();
@@ -227,6 +321,7 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
     }
 
     private sealed class DictationPage(
+        MainWindowViewModel window,
         DictationSectionViewModel viewModel,
         SearchableComboBox picker,
         ISettingsService settings,
@@ -249,6 +344,15 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
         public void NotifyPluginsChanged()
         {
             RaisePluginsChanged();
+            MainWindowRenderTests.Settle();
+        }
+
+        public void Reopen()
+        {
+            var dictationItem = window.SelectedItem;
+            window.SelectedItem = window.NavItems.First(item => item.Content is AppearanceSectionViewModel);
+            MainWindowRenderTests.Settle();
+            window.SelectedItem = dictationItem;
             MainWindowRenderTests.Settle();
         }
 
@@ -287,6 +391,8 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
         public bool IsConfigured { get; set; } = true;
         public bool SupportsTranslation => false;
         public bool RejectsUnlistedModels { get; set; }
+        public string? Substitute { get; set; }
+        public string ReplacementName { get; set; } = "New Model";
         public string? SelectedModelId { get; private set; }
         public IReadOnlyList<string> SupportedLanguages => ["en", "de"];
 
@@ -295,7 +401,7 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
 
         public void ReplaceModels(params string[] ids)
         {
-            TranscriptionModels = [.. ids.Select(id => new PluginModelInfo(id, id))];
+            TranscriptionModels = [.. ids.Select(id => new PluginModelInfo(id, id == Substitute ? ReplacementName : id))];
             if (!ids.Contains(SelectedModelId))
                 SelectedModelId = null;
         }
@@ -304,8 +410,12 @@ public sealed class UnlistedDefaultModelTests(UiSession ui)
         {
             if (RejectsUnlistedModels && TranscriptionModels.All(model => model.Id != modelId))
                 throw new ArgumentException($"Unknown model: {modelId}");
-            SelectedModelId = modelId;
+            SelectedModelId = Substitute is not null && TranscriptionModels.All(model => model.Id != modelId)
+                ? Substitute
+                : modelId;
         }
+
+        public string? TranscriptionModelForUnlistedSelection(string modelId) => Substitute;
 
         public Task<PluginTranscriptionResult> TranscribeAsync(
             byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct) =>

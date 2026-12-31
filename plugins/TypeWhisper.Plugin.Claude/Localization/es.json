@@ -12,6 +12,16 @@
   "Settings.ModelRefreshStale": "La clave de API cambió mientras se cargaban los modelos. Vuelve a validar.",
   "Errors.ModelNotFound": "Claude no encontró el modelo {0}. Valida la clave de API en Extensiones para actualizar la lista de modelos y luego elige un modelo disponible.",
   "Errors.UnscopedApiKey": "Esta clave de API no está asignada a ningún espacio de trabajo. En la Claude Console, crea una clave en un espacio de trabajo como Default.",
+  "Errors.NoCredit": "Tu cuenta de Anthropic no tiene crédito. Añade crédito en la Claude Console.",
+  "Errors.SpendLimit": "Se ha alcanzado el límite de gasto establecido para tu cuenta o espacio de trabajo de Anthropic. Auméntalo en la Claude Console o espera a que se restablezca.",
+  "Errors.MonthlyCap": "Tu cuenta de Anthropic ha alcanzado su tope de gasto mensual. Solicita un límite más alto en la Claude Console o espera al próximo mes.",
+  "Errors.Billing": "Anthropic informa de un problema de facturación. Comprueba tus datos de pago en la Claude Console.",
+  "Errors.Permission": "Tu clave de API de Anthropic no tiene permiso para hacer esto. Comprueba sus permisos en la Claude Console.",
+  "Errors.TooLong": "El texto es demasiado largo para Claude.",
+  "Errors.RateLimit": "Demasiadas solicitudes a Claude. Espera un momento e inténtalo de nuevo.",
+  "Errors.Server": "Claude tiene un problema temporal. Inténtalo de nuevo más tarde.",
+  "Errors.Overloaded": "Claude está sobrecargado en este momento. Inténtalo de nuevo en unos minutos.",
+  "Errors.Refused": "Claude se negó a responder a esta solicitud.",
   "Manifest.Name": "Claude",
   "Manifest.Description": "LLM Claude de Anthropic para el procesamiento de prompts"
 }

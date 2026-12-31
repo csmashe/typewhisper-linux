@@ -644,7 +644,7 @@ public sealed class MetaPluginTests
         await sut.ActivateAsync(new FakePluginHostServices());
         await sut.SetApiKeyAsync("key");
         await sut.RefreshModelCatalogAsync();
-        await sut.RefreshModelCatalogAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.RefreshModelCatalogAsync());
         Assert.Equal("muse-spark-new", sut.SelectedLlmModelId);
         Assert.Equal("muse-voice-transcribe-new", sut.SelectedModelId);
         Assert.Equal(1, sut.FetchedLlmModelCount);

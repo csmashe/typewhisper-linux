@@ -9,6 +9,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -16,7 +17,7 @@ using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.Xai;
 
-internal enum ApiKeyCheck { Valid, Invalid, NoTeamAccess, Forbidden }
+internal enum ApiKeyCheck { Valid, Invalid, NoTeamAccess, Forbidden, Unavailable }
 
 public sealed class XaiPlugin
     : ITranscriptionEnginePlugin,
@@ -612,39 +613,32 @@ public sealed class XaiPlugin
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/models");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        using var response = await ApiKeyValidation.TrySendAsync(_httpClient, request, ct);
+        if (response is null)
+            return ApiKeyCheck.Unavailable;
+        if (response.IsSuccessStatusCode)
+            return ApiKeyCheck.Valid;
+
+        // xAI also uses 400 for a wrong or deleted key. A 403 accepted the key;
+        // its response distinguishes an unfunded team from restricted permissions.
+        if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized)
+            return ApiKeyCheck.Invalid;
+        if (response.StatusCode != HttpStatusCode.Forbidden)
+            return ApiKeyCheck.Unavailable;
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
-            if (response.IsSuccessStatusCode)
-                return ApiKeyCheck.Valid;
-
-            // xAI rejects a wrong or deleted key with 400. A 403 accepted the key; only the body
-            // says whether the team lacks credits or the key lacks permission or is blocked.
-            if (response.StatusCode != HttpStatusCode.Forbidden)
-                return ApiKeyCheck.Invalid;
-
             var body = await response.Content.ReadAsStringAsync(ct);
             return body.Contains("credit", StringComparison.OrdinalIgnoreCase)
                    || body.Contains("licens", StringComparison.OrdinalIgnoreCase)
                 ? ApiKeyCheck.NoTeamAccess
                 : ApiKeyCheck.Forbidden;
         }
-        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
-        {
-            return ApiKeyCheck.Invalid;
-        }
-        catch (HttpRequestException)
-        {
-            return ApiKeyCheck.Invalid;
-        }
-        catch (JsonException)
-        {
-            return ApiKeyCheck.Invalid;
-        }
         catch (InvalidOperationException)
         {
-            return ApiKeyCheck.Invalid;
+            // The response encoding was unreadable, but the server did return 403.
+            ct.ThrowIfCancellationRequested();
+            return ApiKeyCheck.Forbidden;
         }
     }
 
@@ -983,6 +977,7 @@ public sealed class XaiPlugin
             {
                 ApiKeyCheck.NoTeamAccess => "Settings.ApiKeyNoTeamAccess",
                 ApiKeyCheck.Forbidden => "Settings.ApiKeyForbidden",
+                ApiKeyCheck.Unavailable => "Settings.ApiKeyUnavailable",
                 _ => "Settings.ApiKeyInvalid",
             }));
 

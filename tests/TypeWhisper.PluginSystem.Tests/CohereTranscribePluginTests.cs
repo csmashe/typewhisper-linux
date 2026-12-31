@@ -586,6 +586,49 @@ public sealed class CohereTranscribePluginTests : IDisposable
     }
 
     [Fact]
+    public async Task CudaDownloadProgress_LeavesOutLibrariesThatAreAlreadyThere()
+    {
+        // Serves only the first of the runtime's hundreds of megabytes.
+        using var http = new HttpClient(new MegabyteHandler());
+        // ReSharper disable once AccessToDisposedClosure -- the plugin is disposed before http.
+        using var plugin = new CohereTranscribePlugin(http, _ => new FakeServer(), _ => new CudaRuntimeProvisioner(
+            Path.Join(_root, "cuda"), http, null, Path.Join(_root, "legacy-cuda"), Directory.Move)
+        {
+            SystemLibraryProbeForTests = _ => true,
+        });
+        await plugin.ActivateAsync(Host(Path.Join(_root, "data")).Object);
+        InstallModel(CohereModelCatalog.Transcribe2NanoQ8ModelId);
+        plugin.SetAccelerationPreference(TranscriptionAccelerationPreference.NvidiaCuda);
+        using var cts = new CancellationTokenSource();
+        var firstBytes = new FirstPositiveReport(cts);
+
+        var load = plugin.LoadModelAsync(CohereModelCatalog.Transcribe2NanoQ8ModelId, firstBytes, cts.Token);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => load);
+
+        Assert.InRange(firstBytes.Value, 0.0001, 0.1);
+    }
+
+    /// <summary>Keeps the first value above zero and stops the work there.</summary>
+    private sealed class FirstPositiveReport(CancellationTokenSource stop) : IProgress<double>
+    {
+        public double Value { get; private set; }
+
+        public void Report(double value)
+        {
+            if (value <= 0 || Value > 0)
+                return;
+            Value = value;
+            stop.Cancel();
+        }
+    }
+
+    private sealed class MegabyteHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[1 << 20]) });
+    }
+
+    [Fact]
     public async Task SaysSoWhenCrispAsrFoundNoDeviceForTheRequestedGpu()
     {
         var server = new FakeServer { Reported = CrispAsrBackend.Cpu };

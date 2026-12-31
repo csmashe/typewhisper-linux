@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -90,6 +91,8 @@ public sealed class GladiaPlugin
                 "The deferred cleanup window cannot be negative."
             );
     }
+
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     public string PluginId => "com.typewhisper.gladia";
     public string PluginName => "Gladia";
@@ -330,58 +333,44 @@ public sealed class GladiaPlugin
         CancellationToken ct
     )
     {
-        if (_pollWindow == TimeSpan.Zero)
-            throw PollTimeout(job.Id);
-
-        using var timeoutCts = new CancellationTokenSource(_pollWindow);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-            ct,
-            timeoutCts.Token
+        using var polling = new ProviderJobPolling(
+            "Gladia",
+            _pollWindow,
+            $"Gladia transcription {job.Id} did not complete within {_pollWindow.TotalSeconds:0.###} seconds.",
+            Clock,
+            ct
         );
 
-        try
+        while (true)
         {
-            while (true)
+            var json = await polling.GetJsonAsync(async token =>
             {
-                ct.ThrowIfCancellationRequested();
-
                 using var request = new HttpRequestMessage(HttpMethod.Get, job.ResultUrl);
                 AddApiKey(request, apiKey);
+                return await SendJsonAsync(request, "Gladia transcription polling", token);
+            });
+            using var document = JsonDocument.Parse(json);
+            var status = RequireString(
+                document.RootElement,
+                "status",
+                "transcription polling"
+            );
 
-                var json = await SendJsonAsync(
-                    request,
-                    "Gladia transcription polling",
-                    linkedCts.Token
-                );
-                using var document = ParseProtocolJson(json, "transcription polling");
-                var status = RequireString(
-                    document.RootElement,
-                    "status",
-                    "transcription polling"
-                );
-
-                switch (status.ToLowerInvariant())
-                {
-                    case "done":
-                    case "error":
-                        return json;
-                    case "queued":
-                    case "processing":
-                        break;
-                    default:
-                        throw new InvalidOperationException(
-                            $"Gladia transcription polling response contained unknown status '{status}'."
-                        );
-                }
-
-                if (_pollDelay > TimeSpan.Zero)
-                    await Task.Delay(_pollDelay, linkedCts.Token);
+            switch (status.ToLowerInvariant())
+            {
+                case "done":
+                case "error":
+                    return json;
+                case "queued":
+                case "processing":
+                    break;
+                default:
+                    throw new InvalidOperationException(
+                        $"Gladia transcription polling response contained unknown status '{status}'."
+                    );
             }
-        }
-        catch (OperationCanceledException)
-            when (!ct.IsCancellationRequested && timeoutCts.IsCancellationRequested)
-        {
-            throw PollTimeout(job.Id);
+
+            await polling.DelayAsync(_pollDelay);
         }
     }
 
@@ -798,12 +787,6 @@ public sealed class GladiaPlugin
 
     private static void AddApiKey(HttpRequestMessage request, string apiKey) =>
         request.Headers.Add("x-gladia-key", apiKey);
-
-    private TimeoutException PollTimeout(string jobId) =>
-        new(
-            $"Gladia transcription {jobId} did not complete within "
-                + $"{_pollWindow.TotalSeconds:0.###} seconds."
-        );
 
     private static HttpClient CreateHttpClient() =>
         new()

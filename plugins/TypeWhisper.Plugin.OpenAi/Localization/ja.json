@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "モデル一覧を読み込めませんでした。接続を確認して再試行してください。",
   "Settings.ChatGptPlanNotAuthorized": "ChatGPTプランの使用が承認されていません。ChatGPTに再接続して、プランの使用を有効にしてください。",
   "Settings.ChatGptUsageLimit": "ChatGPTプランの使用上限に達しました。プランへのリクエストを一時停止し、https://chatgpt.com/settings/usage のChatGPT設定 > 使用状況を確認してください。",
   "Settings.ChatGptNotEligible": "このユーザー、ワークスペース、またはポリシーではChatGPTプランを使用できません。アカウントとワークスペースの設定を確認してください。",
@@ -41,6 +42,7 @@
   "Settings.ForgetChatGptLogin": "ChatGPTログインを削除",
   "Settings.ForgetChatGptLoginDescription": "オンにすると、次回の検証時に保存されたChatGPTログインが削除されます。",
   "Settings.EnterApiKey": "先にAPIキーを入力してください。",
+  "Settings.ApiKeyUnavailable": "OpenAI で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
   "Settings.ApiKeyValidFetched": "APIキーは有効です。言語モデル{0}件と利用可能な音声モデルを読み込みました。",
   "Settings.ApiKeyValidLanguageModelsOnly": "APIキーは有効です。言語モデルを{0}件読み込みました。音声モデルの一覧は変更されていません。",

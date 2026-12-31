@@ -18,8 +18,10 @@
   "Settings.SpeakerLabelsDescription": "Добавляет к каждой реплике её говорящего («Speaker A: …») и сохраняет метки времени реплик. AssemblyAI берёт доплату. Отключает диктовку в реальном времени: текст появляется после записи.",
   "Settings.EnterApiKey": "Сначала введите API-ключ.",
   "Settings.ApiKeyValid": "API-ключ действителен.",
+  "Settings.ApiKeyUnavailable": "Не удалось проверить ключ API в AssemblyAI. Проверьте подключение к интернету и повторите попытку позже.",
   "Settings.ApiKeyInvalid": "API-ключ недействителен.",
   "Settings.NotConfiguredApiKeyRequired": "Плагин не настроен. Требуется API-ключ.",
+  "Errors.ApiKeyRejected": "AssemblyAI отклонил API-ключ.",
   "Manifest.Name": "AssemblyAI",
   "Manifest.Description": "Движок транскрипции AssemblyAI-STT-3.7 и Universal-2"
 }

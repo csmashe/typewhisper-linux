@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using TypeWhisper.Linux.Services.ActiveWindow;
 
@@ -32,6 +33,11 @@ public sealed class AtSpiPasteConfirmation : IPasteConfirmationSource
 {
     private readonly IAtSpiEventClient _client;
 
+    // Apps that confirmed a paste. A restarted app gets a new bus name, and a restarted bus a new
+    // connection id, so neither inherits an old entry. The program is part of the key because browsers
+    // don't report losing focus: the bus name can still be theirs when the paste goes to another app.
+    private readonly ConcurrentDictionary<ConfirmedApp, bool> _confirmedApps = new();
+
     public AtSpiPasteConfirmation(IAtSpiEventClient client)
     {
         _client = client;
@@ -40,14 +46,19 @@ public sealed class AtSpiPasteConfirmation : IPasteConfirmationSource
     public bool? HasFocusedElement =>
         _client.IsRunning ? _client.CurrentFocusedElement is not null : null;
 
-    public IPasteWatch? BeginWatch(string expectedText)
+    public IPasteWatch? BeginWatch(string expectedText, string? targetProcessName)
     {
-        return _client.IsRunning ? new AtSpiPasteWatch(_client, expectedText) : null;
+        return _client.IsRunning
+            ? new AtSpiPasteWatch(_client, expectedText, targetProcessName, _confirmedApps)
+            : null;
     }
+
+    private readonly record struct ConfirmedApp(string BusName, long ConnectionId, string? ProcessName);
 
     private sealed class AtSpiPasteWatch : IPasteWatch
     {
         private readonly IAtSpiEventClient _client;
+        private readonly ConcurrentDictionary<ConfirmedApp, bool> _confirmedApps;
         private readonly string _expectedText;
         private readonly int _readLength;
 
@@ -55,7 +66,8 @@ public sealed class AtSpiPasteConfirmation : IPasteConfirmationSource
         // where the paste is about to land. This is a cheap first-pass filter; the changed
         // element's text must still contain the expected paste. When focus is unknown, the
         // content check prevents an arbitrary app's event alone from confirming delivery.
-        private readonly string? _targetBusName;
+        private readonly AtSpiElementRef? _target;
+        private readonly string? _targetProcessName;
 
         private readonly TaskCompletionSource<bool> _textChanged = new(
             TaskCreationOptions.RunContinuationsAsynchronously
@@ -66,14 +78,21 @@ public sealed class AtSpiPasteConfirmation : IPasteConfirmationSource
         // own lease a paste with no armed field would observe no text-changed at all.
         private readonly IDisposable _textEventsLease;
 
-        internal AtSpiPasteWatch(IAtSpiEventClient client, string expectedText)
+        internal AtSpiPasteWatch(
+            IAtSpiEventClient client,
+            string expectedText,
+            string? targetProcessName,
+            ConcurrentDictionary<ConfirmedApp, bool> confirmedApps
+        )
         {
             _client = client;
+            _confirmedApps = confirmedApps;
             _expectedText = expectedText;
+            _targetProcessName = targetProcessName;
             // Bound document reads while leaving room for the paste and nearby context.
             // 8192 mirrors the correction-learning service's maximum tracked text length.
             _readLength = Math.Clamp(expectedText.Length + 256, 512, 8192);
-            _targetBusName = client.CurrentFocusedElement?.BusName;
+            _target = client.CurrentFocusedElement;
             // Acquire the text-changed lease and subscribe here — before the caller sends Ctrl+V —
             // so the paste's text-changed can never fire unobserved; one that arrives before
             // WaitAsync can verify and latch in the TCS so the later await completes instantly.
@@ -83,6 +102,12 @@ public sealed class AtSpiPasteConfirmation : IPasteConfirmationSource
             _textEventsLease = client.AcquireTextChangedEvents();
             _client.TextChanged += OnTextChanged;
         }
+
+        public bool TargetHasConfirmed =>
+            _target is { } target && _confirmedApps.ContainsKey(AppOf(target));
+
+        private ConfirmedApp AppOf(AtSpiElementRef element) =>
+            new(element.BusName, element.ConnectionId, _targetProcessName);
 
         public async Task<bool?> WaitAsync(TimeSpan timeout, CancellationToken ct)
         {
@@ -123,10 +148,10 @@ public sealed class AtSpiPasteConfirmation : IPasteConfirmationSource
             try
             {
                 if (
-                    _targetBusName is not null
+                    _target is { } target
                     && !string.Equals(
                         element.BusName,
-                        _targetBusName,
+                        target.BusName,
                         StringComparison.Ordinal
                     )
                 )
@@ -145,10 +170,13 @@ public sealed class AtSpiPasteConfirmation : IPasteConfirmationSource
                 var currentText = await _client
                     .TryReadTextAsync(element, _readLength)
                     .ConfigureAwait(false);
-                if (currentText?.Contains(_expectedText, StringComparison.Ordinal) == true)
+                if (currentText?.Contains(_expectedText, StringComparison.Ordinal) != true)
                 {
-                    _textChanged.TrySetResult(true);
+                    return;
                 }
+
+                _confirmedApps[AppOf(element)] = true;
+                _textChanged.TrySetResult(true);
             }
             catch (Exception ex)
             {

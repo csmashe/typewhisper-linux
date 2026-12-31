@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "Could not load the model list. Check the connection and try again.",
   "Settings.ApiKey": "API Key",
   "Settings.ApiKeyHint": "Stored securely and used for Muse Voice Transcribe and Muse Spark requests.",
   "Settings.EnterApiKey": "Please enter an API key first.",

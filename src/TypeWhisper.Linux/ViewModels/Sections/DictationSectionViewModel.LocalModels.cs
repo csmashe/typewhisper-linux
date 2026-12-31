@@ -128,14 +128,17 @@ public partial class DictationSectionViewModel
         var downloading = status?.Type == ModelStatusType.Downloading;
         var failed = status?.Type == ModelStatusType.Error;
         var downloaded = card.Downloaded;
+        var gpuCanceled = selected && downloaded && !busy && !failed
+            && _models.IsAccelerationDownloadCanceled(card.ModelId);
 
         card.IsFailed = failed;
-        card.IsActive = selected && downloaded && !busy && !failed;
+        card.IsActive = selected && downloaded && !busy && !failed && !gpuCanceled;
         card.BadgeText = status?.Type switch
         {
             ModelStatusType.Downloading => Loc.Instance["Dictation.ModelCardDownloading"],
             ModelStatusType.Loading => Loc.Instance["Dictation.ModelCardLoading"],
             ModelStatusType.Error => Loc.Instance["Dictation.ModelCardFailed"],
+            _ when gpuCanceled => Loc.Instance["Dictation.ModelCardGpuCanceled"],
             _ when selected && downloaded => Loc.Instance["Dictation.ModelCardActive"],
             _ when downloaded => Loc.Instance["Dictation.ModelCardDownloaded"],
             _ when card.IsRecommended => Loc.Instance["Dictation.ModelCardRecommended"],
@@ -143,9 +146,12 @@ public partial class DictationSectionViewModel
         };
         card.StateText = status?.Type switch
         {
+            ModelStatusType.Downloading when status.IsAccelerationDownload =>
+                Loc.Instance["Dictation.ModelCardStateDownloadingGpu"],
             ModelStatusType.Downloading => Loc.Instance["Dictation.ModelCardStateDownloading"],
             ModelStatusType.Loading => Loc.Instance["Dictation.ModelCardStateLoading"],
             ModelStatusType.Error => FormatModelStatusError(status.ErrorMessage),
+            _ when gpuCanceled => Loc.Instance["Dictation.ModelCardStateGpuCanceled"],
             _ when selected && downloaded => Loc.Instance["Dictation.ModelCardStateSelected"],
             _ when downloaded => Loc.Instance["Dictation.ModelCardStateDownloaded"],
             _ => Loc.Instance["Dictation.ModelCardStateNotDownloaded"],
@@ -161,10 +167,11 @@ public partial class DictationSectionViewModel
         card.ShowDownload = !downloaded && !busy;
         card.CanDownload = !anyDownloading && !IsMigratingModelStorage;
         card.ShowUse = downloaded && !busy;
-        // A selected model that failed to load can be tried again.
-        card.CanUse = (!selected || failed) && !IsMigratingModelStorage;
+        // A selected model that failed to load, or whose GPU files were canceled, can be tried again.
+        var canRetry = failed || gpuCanceled;
+        card.CanUse = (!selected || canRetry) && !IsMigratingModelStorage;
         card.UseText = selected
-            ? failed ? Loc.Instance["Dictation.ModelCardRetry"] : Loc.Instance["Dictation.ModelCardInUse"]
+            ? canRetry ? Loc.Instance["Dictation.ModelCardRetry"] : Loc.Instance["Dictation.ModelCardInUse"]
             : Loc.Instance["Dictation.ModelCardUse"];
         card.ShowRemove = downloaded && !busy;
         card.CanRemove = !anyBusy && !IsMigratingModelStorage;
@@ -208,9 +215,17 @@ public partial class DictationSectionViewModel
     [RelayCommand]
     private void CancelLocalModelDownload(LocalModelCard? card)
     {
-        if (card is not null && _models.CancelDownload(card.ModelId))
+        if (card is null)
         {
-            StatusText = Loc.Instance.GetString("Dictation.ModelDownloadCanceled", card.DisplayName);
+            return;
+        }
+
+        var isGpuDownload = _models.GetTrackedStatus(card.ModelId)?.IsAccelerationDownload == true;
+        if (_models.CancelDownload(card.ModelId))
+        {
+            StatusText = isGpuDownload
+                ? Loc.Instance["Dictation.ModelCardStateGpuCanceled"]
+                : Loc.Instance.GetString("Dictation.ModelDownloadCanceled", card.DisplayName);
         }
     }
 
@@ -225,6 +240,7 @@ public partial class DictationSectionViewModel
 
         if (ReferenceEquals(SelectedModel, option))
         {
+            _models.AllowAccelerationDownload(option.ModelId);
             _ = DownloadAndLoadSelectedModelAsync(option);
             return;
         }

@@ -1557,6 +1557,137 @@ public sealed class TextInsertionServiceTests
         );
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task InsertTextAsync_auto_enter_does_not_wait_long_for_an_app_that_never_reports(
+        bool reports, bool focusKnown)
+    {
+        var field = new AtSpiElementRef(":1.7", "/org/a11y/atspi/accessible/42");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = reports || focusKnown ? field : null,
+            TextByElement = { [field] = "new text" },
+        };
+        var watch = new Stopwatch();
+        var untilEnter = TimeSpan.Zero;
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            PasteSucceeds = true,
+            OnPasteSent = () =>
+            {
+                watch.Start();
+                if (reports)
+                {
+                    client.RaiseTextChanged(field);
+                }
+            },
+            OnEnterSent = () => untilEnter = watch.Elapsed,
+        };
+        var sut = new TextInsertionService(platform, pasteConfirmation: new AtSpiPasteConfirmation(client));
+
+        await sut.InsertTextAsync("new text", autoEnter: true);
+
+        Assert.True(platform.EnterSent);
+        Assert.True(untilEnter < TimeSpan.FromSeconds(1), $"Enter came {untilEnter.TotalSeconds:0.00} s after the paste.");
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
+    [Theory]
+    [InlineData(false, 500)]
+    [InlineData(true, 600)]
+    public async Task InsertTextAsync_auto_enter_unconfirmed_app_gets_the_short_wait_but_the_restore_the_full_one(
+        bool isKde, int shortWaitMs)
+    {
+        var order = new List<string>();
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            IsKdePlasma = isKde,
+            PasteSucceeds = true,
+            OnPasteSent = () => order.Add("paste"),
+            OnEnterSent = () => order.Add("enter"),
+        };
+        platform.OnDelay = delay =>
+        {
+            if (delay >= TimeSpan.FromMilliseconds(500))
+            {
+                order.Add($"delay {delay.TotalMilliseconds} on {platform.Clipboard}");
+            }
+        };
+        var confirmation = new FakePasteConfirmationSource
+        {
+            TargetHasConfirmed = false,
+            OnWait = () => order.Add("wait"),
+        };
+        var sut = new TextInsertionService(platform, pasteConfirmation: confirmation);
+
+        var result = await sut.InsertTextAsync("new text", autoEnter: true);
+
+        Assert.Equal(InsertionResult.Pasted, result);
+        Assert.Equal(["paste", "wait", "enter", "delay 2000 on new text"], order);
+        Assert.Equal(TimeSpan.FromMilliseconds(shortWaitMs), confirmation.LastWatch!.LastTimeout);
+        Assert.True(confirmation.LastWatch.Disposed);
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
+    [Fact]
+    public async Task InsertTextAsync_text_change_from_an_early_enter_does_not_shorten_the_restore_wait()
+    {
+        // The field already held the words, so the change Enter makes looks like a landed paste.
+        var field = new AtSpiElementRef(":1.7", "/org/a11y/atspi/accessible/42");
+        var client = new FakeAtSpiEventClient
+        {
+            CurrentFocusedElement = field,
+            TextByElement = { [field] = "new text\n" },
+        };
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous",
+            PasteSucceeds = true,
+            OnEnterSent = () => client.RaiseTextChanged(field),
+        };
+        var sut = new TextInsertionService(platform, pasteConfirmation: new AtSpiPasteConfirmation(client));
+
+        await sut.InsertTextAsync("new text", autoEnter: true);
+
+        Assert.True(platform.EnterSent);
+        Assert.Contains(TimeSpan.FromSeconds(2), platform.Delays);
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
+    [Fact]
+    public void AtSpiPasteConfirmation_remembers_only_the_app_that_confirmed()
+    {
+        var field = new AtSpiElementRef(":1.7", "/org/a11y/atspi/accessible/42") { ConnectionId = 1 };
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = field, TextByElement = { [field] = "new text" } };
+        var sut = new AtSpiPasteConfirmation(client);
+
+        Assert.False(HasConfirmed(field));
+        using (sut.BeginWatch("new text", "firefox"))
+        {
+            client.RaiseTextChanged(field);
+        }
+
+        Assert.True(HasConfirmed(field));
+        Assert.True(HasConfirmed(field with { ObjectPath = "/org/a11y/atspi/accessible/43" }));
+        Assert.False(HasConfirmed(field with { BusName = ":1.8" }));
+        Assert.False(HasConfirmed(field with { ConnectionId = 2 }));
+        Assert.False(HasConfirmed(null));
+        // Firefox doesn't report losing focus, so its field still counts as focused in the next app.
+        Assert.False(HasConfirmed(field, "slack"));
+        return;
+
+        bool HasConfirmed(AtSpiElementRef? focused, string processName = "firefox")
+        {
+            client.CurrentFocusedElement = focused;
+            using var watch = sut.BeginWatch("new text", processName);
+            return watch!.TargetHasConfirmed;
+        }
+    }
+
     [Fact]
     public async Task InsertTextAsync_auto_enter_waits_for_confirmed_paste_without_floor_delay()
     {
@@ -3865,6 +3996,126 @@ public sealed class TextInsertionServiceTests
         }
     }
 
+    // GNOME: wl-copy and wl-paste wait for keyboard focus, so a window switch makes one call hang. The next one works.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task LinuxTextInsertionPlatform_Wayland_copies_the_text_when_one_wl_copy_hangs(int hungCalls)
+    {
+        var writes = 0;
+        var runner = new FakeProcessRunner();
+        runner.TimeOutWhen((file, _) => file == "wl-copy" && ++writes <= hungCalls);
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.True(await platform.SetClipboardTextAsync("dictated"));
+        Assert.Equal(hungCalls + 1, runner.Invocations.Count);
+        Assert.All(runner.Invocations, call => Assert.Equal(("wl-copy", "dictated"), (call.FileName, call.StandardInput)));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task LinuxTextInsertionPlatform_Wayland_reads_the_clipboard_when_one_wl_paste_hangs(int hungCalls)
+    {
+        var reads = 0;
+        var runner = new FakeProcessRunner();
+        runner.TimeOutWhen((file, _) => file == "wl-paste" && ++reads <= hungCalls);
+        runner.RespondWith((file, _) => file == "wl-paste", "previous");
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.Equal("previous", await platform.TryGetClipboardTextAsync());
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_Wayland_lists_the_formats_when_one_wl_paste_hangs()
+    {
+        var reads = 0;
+        var runner = new FakeProcessRunner();
+        runner.TimeOutWhen((file, _) => file == "wl-paste" && ++reads == 1);
+        runner.RespondWith((file, _) => file == "wl-paste", "text/plain\n");
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.True(await platform.ClipboardOffersOnlyTextAsync());
+    }
+
+    [Theory]
+    [InlineData("--list-types")]
+    [InlineData("COMPOUND_TEXT")]
+    public async Task LinuxTextInsertionPlatform_Wayland_decodes_COMPOUND_TEXT_when_one_wl_paste_hangs(string hungCall)
+    {
+        var hung = false;
+        var runner = new FakeProcessRunner();
+        runner.TimeOutWhen((_, args) => args.Contains(hungCall) && !hung && (hung = true));
+        runner.RespondWith((_, args) => args.Contains("--list-types"), "COMPOUND_TEXT\n");
+        runner.RespondWith((_, args) => args.Contains("COMPOUND_TEXT"), "previous");
+        runner.RespondWith((file, _) => file == "wl-paste", "");
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.Equal("previous", await platform.TryGetClipboardTextAsync());
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_Wayland_gives_the_second_try_the_full_timeout()
+    {
+        var runner = CreateTimedOutProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.False(await platform.SetClipboardTextAsync("dictated"));
+
+        Assert.Equal(
+            [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5)],
+            runner.Invocations.Select(call => call.Timeout!.Value)
+        );
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_Wayland_does_not_repeat_a_wl_copy_that_fails()
+    {
+        var runner = new FakeProcessRunner();
+        runner.FailWhen((file, _) => file == "wl-copy", "no compositor");
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        Assert.False(await platform.SetClipboardTextAsync("dictated"));
+
+        Assert.Single(runner.Invocations);
+    }
+
+    [Fact]
+    public async Task LinuxTextInsertionPlatform_Xclip_is_not_tried_again()
+    {
+        var runner = CreateTimedOutProcessRunner();
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("X11", true, false), runner);
+
+        Assert.False(await platform.SetClipboardTextAsync("dictated"));
+
+        var call = Assert.Single(runner.Invocations);
+        Assert.Equal(("xclip", TimeSpan.FromSeconds(5)), (call.FileName, call.Timeout!.Value));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task LinuxTextInsertionPlatform_Wayland_cancelled_read_stops_without_another_try(int cancelledTry)
+    {
+        using var cts = new CancellationTokenSource();
+        var runner = new FakeProcessRunner();
+        var first = runner.Hold(["--no-newline"]);
+        var second = runner.Hold(["--no-newline"]);
+        var platform = new LinuxTextInsertionPlatform(SnapshotFor("Wayland", false, true), runner);
+
+        var read = platform.TryGetClipboardTextAsync(int.MaxValue, cts.Token);
+        if (cancelledTry == 2)
+        {
+            first.Exit.SetResult(new ProcessRunResult(true, true, -1, "", ""));
+            Assert.True(second.Launched.Wait(TimeSpan.FromSeconds(10), cts.Token));
+        }
+
+        await cts.CancelAsync();
+
+        Assert.Null(await read.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None));
+        Assert.Equal(cancelledTry, runner.InvocationsSnapshot().Length);
+    }
+
     [Fact]
     public async Task LinuxTextInsertionPlatform_WaylandRichCapture_gives_up_on_a_probe_that_never_answers()
     {
@@ -4315,7 +4566,7 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
-    public async Task LinuxTextInsertionPlatform_ClipboardRead_UsesFiveSecondTimeout()
+    public async Task LinuxTextInsertionPlatform_ClipboardRead_UsesOneSecondForTheFirstTry()
     {
         var runner = new FakeProcessRunner();
         var platform = new LinuxTextInsertionPlatform(
@@ -4327,7 +4578,7 @@ public sealed class TextInsertionServiceTests
 
         Assert.Equal("wl-paste", runner.Invocations[0].FileName);
         Assert.Equal(["--no-newline"], runner.Invocations[0].Args);
-        Assert.All(runner.Invocations, call => Assert.Equal(TimeSpan.FromSeconds(5), call.Timeout));
+        Assert.All(runner.Invocations, call => Assert.Equal(TimeSpan.FromSeconds(1), call.Timeout));
     }
 
     [Fact]
@@ -4342,7 +4593,7 @@ public sealed class TextInsertionServiceTests
         var result = await platform.TryGetClipboardTextAsync();
 
         Assert.Null(result);
-        Assert.Single(runner.Invocations);
+        Assert.Equal(2, runner.Invocations.Count);
     }
 
     [Fact]
@@ -4376,7 +4627,7 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
-    public async Task LinuxTextInsertionPlatform_ClipboardWrite_UsesFiveSecondTimeout()
+    public async Task LinuxTextInsertionPlatform_ClipboardWrite_UsesOneSecondForTheFirstTry()
     {
         var runner = new FakeProcessRunner();
         var platform = new LinuxTextInsertionPlatform(
@@ -4391,7 +4642,7 @@ public sealed class TextInsertionServiceTests
         Assert.Equal("wl-copy", call.FileName);
         Assert.Equal(["--type", "text/plain;charset=utf-8"], call.Args);
         Assert.Equal("hello", call.StandardInput);
-        Assert.Equal(TimeSpan.FromSeconds(5), call.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(1), call.Timeout);
     }
 
     [Fact]
@@ -4406,7 +4657,7 @@ public sealed class TextInsertionServiceTests
         var result = await platform.SetClipboardTextAsync("hello");
 
         Assert.False(result);
-        Assert.Single(runner.Invocations);
+        Assert.Equal(2, runner.Invocations.Count);
     }
 
     [Fact]
@@ -4440,7 +4691,7 @@ public sealed class TextInsertionServiceTests
     }
 
     [Fact]
-    public async Task LinuxTextInsertionPlatform_ClipboardFormatListing_UsesFiveSecondTimeout()
+    public async Task LinuxTextInsertionPlatform_ClipboardFormatListing_UsesOneSecondForTheFirstTry()
     {
         var runner = new FakeProcessRunner();
         var platform = new LinuxTextInsertionPlatform(
@@ -4453,7 +4704,7 @@ public sealed class TextInsertionServiceTests
         var call = Assert.Single(runner.Invocations);
         Assert.Equal("wl-paste", call.FileName);
         Assert.Equal(["--list-types"], call.Args);
-        Assert.Equal(TimeSpan.FromSeconds(5), call.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(1), call.Timeout);
     }
 
     [Fact]
@@ -4504,7 +4755,7 @@ public sealed class TextInsertionServiceTests
         var result = await platform.ClipboardHasNonTextFormatsAsync();
 
         Assert.False(result);
-        Assert.Single(runner.Invocations);
+        Assert.Equal(2, runner.Invocations.Count);
     }
 
     [Fact]
@@ -6663,7 +6914,7 @@ public sealed class TextInsertionServiceTests
 
         public bool IsPasteAvailable => PasteAvailable;
 
-        public bool IsKdePlasma => false;
+        public bool IsKdePlasma { get; init; }
         public int MaxDirectTypingLength { get; init; } = int.MaxValue;
 
         public bool IsModifierHeld { get; set; }
@@ -6900,6 +7151,8 @@ public sealed class TextInsertionServiceTests
         // When true, BeginWatch returns null — models the AT-SPI client not running.
         public bool SourceNotRunning { get; init; }
 
+        public bool TargetHasConfirmed { get; init; } = true;
+
         // Invoked from BeginWatch so ordering tests can record when arming happened
         // relative to the platform's paste call.
         public Action? OnBeginWatch { get; init; }
@@ -6915,7 +7168,7 @@ public sealed class TextInsertionServiceTests
         // the fake's other init properties and IPasteConfirmationSource; no test sets it yet.
         public bool? HasFocusedElement { get; init; }
 
-        public IPasteWatch? BeginWatch(string expectedText)
+        public IPasteWatch? BeginWatch(string expectedText, string? targetProcessName)
         {
             BeginWatchCalled = true;
             LastExpectedText = expectedText;
@@ -6925,7 +7178,7 @@ public sealed class TextInsertionServiceTests
                 return null;
             }
 
-            LastWatch = new FakePasteWatch { Result = Result, OnWait = OnWait };
+            LastWatch = new FakePasteWatch { Result = Result, OnWait = OnWait, TargetHasConfirmed = TargetHasConfirmed };
             return LastWatch;
         }
     }
@@ -6934,6 +7187,7 @@ public sealed class TextInsertionServiceTests
     {
         public bool? Result { get; init; }
         public Action? OnWait { get; init; }
+        public bool TargetHasConfirmed { get; init; }
 
         public bool WaitCalled { get; private set; }
         public int WaitCallCount { get; private set; }

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using TypeWhisper.PluginSDK;
 
@@ -27,6 +28,10 @@ internal static class LlmRequestRetryPolicy
             catch (PluginRequestException) when (ct.IsCancellationRequested)
             {
                 throw new OperationCanceledException(ct);
+            }
+            catch (PluginRequestException ex) when (ex.IsTransient && IsClientTimeout(ex))
+            {
+                throw NotTransient(ex);
             }
             catch (PluginRequestException ex) when (retry < maxAttempts && ex.IsTransient && IsTransient(ex)
                 && !ct.IsCancellationRequested && GetDelay(ex, retry) is { } delay)
@@ -86,7 +91,22 @@ internal static class LlmRequestRetryPolicy
         {
             throw new OperationCanceledException(ct);
         }
+        catch (PluginRequestException ex) when (ex.IsTransient && IsClientTimeout(ex))
+        {
+            throw NotTransient(ex);
+        }
     }
+
+    /// <summary>
+    ///     Whether the app gave up waiting. The service may still finish the answer and bill it, so
+    ///     the request is never repeated. A 408 comes from the server and doesn't count.
+    /// </summary>
+    internal static bool IsClientTimeout([NotNullWhen(true)] Exception? failure) => failure is PluginRequestException
+        { FailureKind: PluginRequestFailureKind.Timeout, HttpStatusCode: null };
+
+    private static PluginRequestException NotTransient(PluginRequestException failure) =>
+        new(failure.Message, failure.FailureKind, failure.HttpStatusCode, failure.RetryAfter,
+            isTransient: false, innerException: failure);
 
     /// <summary>The wait before the next attempt, or null when the provider asked for too long a wait.</summary>
     internal static TimeSpan? GetDelay(PluginRequestException failure, int retry) =>

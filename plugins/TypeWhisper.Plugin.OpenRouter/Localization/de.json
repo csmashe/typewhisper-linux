@@ -16,6 +16,7 @@
   "Settings.StreamResponses": "Antworten streamen",
   "Settings.StreamResponsesDescription": "Prompt-Aktions-Ausgabe Token für Token während der Generierung anzeigen, anstatt auf die vollständige Antwort zu warten.",
   "Settings.EnterApiKey": "Geben Sie zuerst einen API-Schlüssel ein.",
+  "Settings.ApiKeyUnavailable": "Der API-Schlüssel konnte bei OpenRouter nicht überprüft werden. Prüfen Sie Ihre Internetverbindung und versuchen Sie es später erneut.",
   "Settings.ApiKeyInvalid": "API-Schlüssel ist ungültig.",
   "Settings.ApiKeyValid": "API-Schlüssel ist gültig.",
   "Settings.FetchedLlmModels": "{0} LLM-Modell(e) geladen.",

@@ -44,8 +44,8 @@ public sealed partial class Reson8Plugin
 
     private static readonly DictionaryTermsBudget s_phrasesBudget = new(MaxTerms: 250, MaxCharsPerTerm: 255);
 
-    // Phrases go in the request URL; this keeps it inside common request-line limits.
-    internal const int MaxPhrasesQueryLength = 6000;
+    // Reson8 answers 414 when the path and query pass about 4080 characters, and takes phrases only there.
+    private const int MaxAddressLength = 4000;
 
     private static readonly JsonSerializerOptions s_jsonOptions = new()
     {
@@ -233,7 +233,7 @@ public sealed partial class Reson8Plugin
             throw new InvalidOperationException("Reson8 does not support translation.");
 
         var connection = EnsureReadyForRequest();
-        var phrases = PhrasesFor(prompt, connection);
+        var phrases = PhrasesFor(prompt, connection, language);
 
         var pcm16 = WavPcm16Extractor.ExtractPcm16(wavAudio);
         using var request = new HttpRequestMessage(
@@ -286,7 +286,7 @@ public sealed partial class Reson8Plugin
 
         var streamingRequest = new Reson8StreamingRequest(
             language,
-            PhrasesFor(prompt, connection),
+            PhrasesFor(prompt, connection, language),
             connection.ModelId,
             QueryOptionsFor(connection));
 
@@ -428,10 +428,11 @@ public sealed partial class Reson8Plugin
     {
         var connection = EnsureReadyForRequest();
         EnsureStreams(connection);
+        var language = LanguageList(languageHints);
         return ConnectStreamingSessionAsync(
             new Reson8StreamingRequest(
-                LanguageList(languageHints),
-                PhrasesFor(prompt, connection),
+                language,
+                PhrasesFor(prompt, connection, language),
                 connection.ModelId,
                 QueryOptionsFor(connection)),
             ct);
@@ -444,15 +445,23 @@ public sealed partial class Reson8Plugin
         if (request.ModelId is null)
             EnsureStreams(connection);
 
-        return await Reson8StreamingSession.ConnectAsync(
-            connection.ApiKey,
-            connection.BaseUrl,
-            connection.AuthHeader,
-            request.ModelId ?? connection.ModelId,
-            request.Language,
-            request.Phrases,
-            request.Options ?? QueryOptionsFor(connection),
-            ct);
+        try
+        {
+            return await Reson8StreamingSession.ConnectAsync(
+                connection.ApiKey,
+                connection.BaseUrl,
+                connection.AuthHeader,
+                request.ModelId ?? connection.ModelId,
+                request.Language,
+                request.Phrases,
+                request.Options ?? QueryOptionsFor(connection),
+                ct);
+        }
+        catch (PluginRequestException ex) when (ex.HttpStatusCode == (int)HttpStatusCode.RequestUriTooLong)
+        {
+            throw new PluginRequestException(
+                Loc.L("Settings.RequestAddressTooLong"), ex.FailureKind, ex.HttpStatusCode, innerException: ex);
+        }
     }
 
     private void EnsureStreams(Reson8Connection connection)
@@ -783,34 +792,46 @@ public sealed partial class Reson8Plugin
         }
     }
 
-    internal static string EncodePhrases(IReadOnlyList<string> phrases) =>
+    private static string EncodePhrases(IReadOnlyList<string> phrases) =>
         Uri.EscapeDataString(string.Join(",", phrases));
 
     // Dictionary terms aren't sent with a custom model: Reson8 does not document combining phrases
     // with one, and it already carries its own. Rumble-2-Flash rejects phrases.
-    private static IReadOnlyList<string> PhrasesFor(string? prompt, Reson8Connection connection) =>
-        connection.IsCustomModel || !Reson8Models.TakesParameter(connection.Model, "phrases") ? [] : PhrasesFor(prompt);
-
-    internal static IReadOnlyList<string> PhrasesFor(string? prompt)
+    private List<string> PhrasesFor(string? prompt, Reson8Connection connection, string? language)
     {
-        var terms = PluginTranscriptionPrompt.Parse(prompt).DictionaryTerms;
+        if (connection.IsCustomModel || !Reson8Models.TakesParameter(connection.Model, "phrases"))
+            return [];
+
+        // Measured with a one-letter phrase, because bias_strength is sent only with phrases. The live
+        // address is shorter, so these phrases also fit there.
+        var address = BuildPrerecordedUri(connection.BaseUrl, connection.ModelId, language, ["x"], QueryOptionsFor(connection));
+        var phrases = PhrasesFor(prompt, MaxAddressLength - (address.PathAndQuery.Length - 1), out var leftOut);
+        if (leftOut > 0)
+            _host?.Log(
+                PluginLogLevel.Warning,
+                $"Left out {leftOut} dictionary term(s) to keep the Reson8 request address within {MaxAddressLength} characters; sending {phrases.Count}.");
+        return phrases;
+    }
+
+    private static List<string> PhrasesFor(string? prompt, int maxEncodedLength, out int leftOut)
+    {
+        // Reson8 splits phrases on commas, so a term with one would arrive as several.
+        var terms = PluginDictionaryTerms.Clip(PluginTranscriptionPrompt.Parse(prompt).DictionaryTerms, s_phrasesBudget)
+            .Where(term => !term.Contains(','))
+            .ToList();
 
         var phrases = new List<string>();
-        var queryLength = 0;
-        foreach (var term in PluginDictionaryTerms.Clip(terms, s_phrasesBudget))
+        var length = 0;
+        foreach (var term in terms)
         {
-            // Reson8 splits phrases on commas, so such a term would arrive as several.
-            if (term.Contains(','))
-                continue;
-
-            var nextLength = queryLength + (phrases.Count == 0 ? 0 : 3) + Uri.EscapeDataString(term).Length;
-            if (nextLength > MaxPhrasesQueryLength)
+            length += (phrases.Count == 0 ? 0 : 3) + Uri.EscapeDataString(term).Length;
+            if (length > maxEncodedLength)
                 break;
 
             phrases.Add(term);
-            queryLength = nextLength;
         }
 
+        leftOut = terms.Count - phrases.Count;
         return phrases;
     }
 
@@ -902,6 +923,9 @@ public sealed partial class Reson8Plugin
 
     private string FormatApiError(HttpStatusCode statusCode, string json, bool customModel)
     {
+        if (statusCode == HttpStatusCode.RequestUriTooLong)
+            return Loc.L("Settings.RequestAddressTooLong");
+
         var message = ExtractApiError(json);
         return statusCode switch
         {

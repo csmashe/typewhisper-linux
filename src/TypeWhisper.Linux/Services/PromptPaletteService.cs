@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using System.Diagnostics;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.Views;
@@ -20,6 +21,7 @@ public sealed class PromptPaletteService
     private readonly PluginManager _pluginManager;
     private readonly PromptProcessingService _processing;
     private readonly IPromptActionService _promptActions;
+    private readonly RecentTranscriptionStore _recentTranscriptions;
     private readonly IServiceProvider _services;
     private readonly TextInsertionService _textInsertion;
 
@@ -37,6 +39,7 @@ public sealed class PromptPaletteService
         IPromptActionService promptActions,
         PromptProcessingService processing,
         TextInsertionService textInsertion,
+        RecentTranscriptionStore recentTranscriptions,
         PluginManager pluginManager,
         ActiveWindowService activeWindow,
         ActionPluginExecutionHost actionPluginExecutionHost,
@@ -47,6 +50,7 @@ public sealed class PromptPaletteService
         _promptActions = promptActions;
         _processing = processing;
         _textInsertion = textInsertion;
+        _recentTranscriptions = recentTranscriptions;
         _pluginManager = pluginManager;
         _activeWindow = activeWindow;
         _actionPluginExecutionHost = actionPluginExecutionHost;
@@ -344,19 +348,31 @@ public sealed class PromptPaletteService
             insertion = await _textInsertion.InsertTextAsync(result, autoPaste: false);
         }
 
-        if (!left)
+        if (left)
         {
-            return;
+            Trace.WriteLine("[PromptPalette] Auto paste fell back to clipboard: focus moved off the prompt's window.");
         }
 
-        Trace.WriteLine("[PromptPalette] Auto paste fell back to clipboard: focus moved off the prompt's window.");
-        await ShowWarningAsync(
+        if (insertion is InsertionResult.Failed or InsertionResult.MissingClipboardTool or InsertionResult.MissingPasteTool)
+        {
+            await ReportLostResultAsync(
+                result,
+                left ? "PromptPalette.FocusChangedNotCopied" : "RecentTranscriptions.InsertionFailed"
+            );
+        }
+        else if (left && insertion is InsertionResult.CopiedToClipboard)
+        {
+            await ShowWarningAsync("TypeWhisper", Loc.Instance["PromptPalette.FocusChangedCopied"]);
+        }
+    }
+
+    // Kept in memory like a dictation, so "Copy last transcription" still finds the answer.
+    private Task ReportLostResultAsync(string result, string messageKey)
+    {
+        _recentTranscriptions.RecordTranscription(Guid.NewGuid().ToString(), result, DateTime.UtcNow, null, null);
+        return ShowWarningAsync(
             "TypeWhisper",
-            Loc.Instance[
-                insertion == InsertionResult.CopiedToClipboard
-                    ? "PromptPalette.FocusChangedCopied"
-                    : "PromptPalette.FocusChangedNotCopied"
-            ]
+            $"{Loc.Instance[messageKey]}\n\n{Loc.Instance["PromptPalette.ResultKept"]}"
         );
     }
 

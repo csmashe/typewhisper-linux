@@ -96,7 +96,8 @@ public sealed class TranslationService : ITranslationService, IDisposable
         var userText = $"Translate from {sourceLang} to {targetLang}:\n\n{text}";
         var provenance = RecordProvenance(capture, llmProvider, model, userText, TranslationSystemPrompt);
         var started = Stopwatch.GetTimestamp();
-        var translated = await llmProvider.ProcessAsync(TranslationSystemPrompt, userText, model, ct);
+        var translated = await LlmRequestRetryPolicy.ExecuteAsync(
+            token => llmProvider.ProcessAsync(TranslationSystemPrompt, userText, model, token), ct);
         provenance?.Complete(translated, Stopwatch.GetElapsedTime(started));
 
         return translated;
@@ -125,7 +126,8 @@ public sealed class TranslationService : ITranslationService, IDisposable
                 async (json, token) =>
                 {
                     var provenance = RecordProvenance(capture, provider, model, json, prompt);
-                    var reply = await provider.ProcessAsync(prompt, json, model, token);
+                    var reply = await LlmRequestRetryPolicy.ExecuteAsync(
+                        attemptToken => provider.ProcessAsync(prompt, json, model, attemptToken), token);
                     provenance?.ResponseReceived = reply;
                     return reply;
                 },

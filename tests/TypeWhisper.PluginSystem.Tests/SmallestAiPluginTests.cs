@@ -1,6 +1,8 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Web;
+using TypeWhisper.Linux.Services;
 using TypeWhisper.Plugin.SmallestAi;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
@@ -77,8 +79,6 @@ public partial class SmallestAiPluginTests
         Assert.False(sut.SupportsTranslation);
         Assert.Equal("pulse", sut.SelectedModelId);
         Assert.Equal(["pulse"], sut.TranscriptionModels.Select(m => m.Id).ToArray());
-        Assert.Contains("de", sut.SupportedLanguages);
-        Assert.Contains("multi", sut.SupportedLanguages);
         var voice = Assert.Single(sut.AvailableVoices);
         Assert.Equal("lightning_v3.1:magnus", voice.Id);
         Assert.Null(sut.SelectedVoiceId);
@@ -191,7 +191,7 @@ public partial class SmallestAiPluginTests
 
         Assert.True(await sut.ValidateApiKeyAsync("probe-key"));
         Assert.False(await sut.ValidateApiKeyAsync("probe-key"));
-        Assert.False(await sut.ValidateApiKeyAsync("probe-key"));
+        Assert.Null(await sut.ValidateApiKeyAsync("probe-key"));
     }
 
     [Fact]
@@ -353,6 +353,145 @@ public partial class SmallestAiPluginTests
             collector.ApplyEvent("""{ "type": "error", "status": "error", "message": "Invalid API key" }"""));
 
         Assert.Contains("Invalid API key", ex.Message);
+    }
+
+    // Both sets as documented at https://docs.smallest.ai/models/supported-languages
+    private static readonly string[] s_documentedRecordingLanguages =
+    [
+        "en", "hi", "de", "es", "ru", "it", "fr", "nl", "pt", "bg", "cs", "da", "et", "fi", "hu", "lv", "lt",
+        "mt", "pl", "ro", "sk", "sv", "uk", "zh", "ja", "ko", "bn", "gu", "kn", "ml", "mr", "or", "ta", "te",
+    ];
+
+    private static readonly string[] s_documentedLiveLanguages =
+    [
+        "en", "hi", "bn", "gu", "mr", "or", "nl", "fr", "de", "it", "pt", "ru", "es", "kn", "ml", "ta", "te",
+        "zh", "yue", "ja", "ko",
+    ];
+
+    [Fact]
+    public void SupportedLanguages_AreTheDocumentedRecordingLanguagesPlusLiveOnlyCantonese()
+    {
+        using var sut = new SmallestAiPlugin();
+
+        Assert.Equal(
+            s_documentedRecordingLanguages.Append("yue").Order(StringComparer.Ordinal),
+            sut.SupportedLanguages.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task LiveText_ConnectsForExactlyTheDocumentedLiveLanguages()
+    {
+        var connected = new List<string>();
+        foreach (var language in s_documentedRecordingLanguages.Union(s_documentedLiveLanguages))
+        {
+            var transport = new ScriptedWebSocketTransport();
+            using var sut = await CreateOfflineAsync([], transport);
+            try
+            {
+                await using var session = await sut.StartStreamingAsync(language, CancellationToken.None);
+            }
+            catch (NotSupportedException)
+            {
+                // Refused; ConnectionOptions shows whether it connected first.
+            }
+
+            if (transport.ConnectionOptions is not null)
+                connected.Add(language);
+        }
+
+        Assert.Equal(
+            s_documentedLiveLanguages.Order(StringComparer.Ordinal),
+            connected.Order(StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("pl", "pl")]
+    [InlineData("kn", "kn")]
+    [InlineData("de-DE", "de")]
+    [InlineData(null, "auto")]
+    public async Task Recording_ChosenInTheApp_SendsTheLanguage(string? chosen, string sent)
+    {
+        var queries = new List<string>();
+        using var sut = await CreateOfflineAsync(queries, new ScriptedWebSocketTransport());
+
+        await sut.TranscribeAsync([1, 2, 3], Select(chosen), [], false, null, CancellationToken.None);
+
+        Assert.Equal([$"?language={sent}&word_timestamps=true"], queries);
+    }
+
+    [Theory]
+    [InlineData("de-DE", "de")]
+    [InlineData("yue", "yue")]
+    [InlineData(null, null)]
+    public async Task LiveText_ChosenInTheApp_SendsTheLanguage(string? chosen, string? sent)
+    {
+        var transport = new ScriptedWebSocketTransport();
+        using var sut = await CreateOfflineAsync([], transport);
+
+        await using var session = await sut.StartStreamingAsync(Select(chosen), [], null, CancellationToken.None);
+
+        Assert.Equal(sent, HttpUtility.ParseQueryString(transport.ConnectionOptions!.Uri.Query)["language"]);
+    }
+
+    [Theory]
+    [InlineData("ar")]
+    [InlineData("ka")]
+    [InlineData("pa")]
+    public async Task UnsupportedLanguage_IsRefusedByNameWithNothingSent(string language)
+    {
+        var queries = new List<string>();
+        var transport = new ScriptedWebSocketTransport();
+        using var sut = await CreateOfflineAsync(queries, transport);
+
+        var recording = await Assert.ThrowsAsync<TranscriptionLanguageNotSupportedException>(() =>
+            sut.TranscribeAsync([1, 2, 3], Select(language), [], false, null, CancellationToken.None));
+        await Assert.ThrowsAsync<TranscriptionLanguageNotSupportedException>(() =>
+            sut.StartStreamingAsync(Select(language), [], null, CancellationToken.None));
+
+        Assert.Contains($"'{language}'", recording.Message);
+        Assert.Empty(queries);
+        Assert.Null(transport.ConnectionOptions);
+    }
+
+    [Fact]
+    public async Task LiveText_ForARecordingOnlyLanguage_FaultsWithoutConnectingAndTheRecordingStillWorks()
+    {
+        var queries = new List<string>();
+        var transport = new ScriptedWebSocketTransport();
+        using var sut = await CreateOfflineAsync(queries, transport);
+        Exception? fault = null;
+        await using var coordinator = new StreamingTranscriptionCoordinator(
+            sut, Select("pl"), [], 1, (_, _) => { }, ex => fault = ex);
+
+        await coordinator.StartAsync(CancellationToken.None);
+
+        // A faulted live session is what makes the app transcribe the recording.
+        Assert.True(coordinator.Faulted);
+        Assert.IsType<NotSupportedException>(fault);
+        Assert.Null(transport.ConnectionOptions);
+
+        var result = await sut.TranscribeAsync([1, 2, 3], Select("pl"), [], false, null, CancellationToken.None);
+
+        Assert.Equal("text", result.Text);
+        Assert.Equal(["?language=pl&word_timestamps=true"], queries);
+    }
+
+    private static LanguageSelection Select(string? language) =>
+        language is null ? LanguageSelection.Automatic : LanguageSelection.Explicit(language);
+
+    private static async Task<SmallestAiPlugin> CreateOfflineAsync(
+        List<string> queries, ScriptedWebSocketTransport transport)
+    {
+        var handler = new CapturingHandler((request, _) =>
+        {
+            queries.Add(request.RequestUri!.Query);
+            return JsonResponse("""{ "status": "success", "transcription": "text" }""");
+        });
+        var sut = new SmallestAiPlugin(
+            new HttpClient(handler),
+            transportFactory: new ScriptedWebSocketTransportFactory(transport));
+        await sut.ActivateAsync(new TestPluginHostServices { Secrets = { ["api-key"] = "smallest-key" } });
+        return sut;
     }
 
     private static JsonElement LoadManifest()

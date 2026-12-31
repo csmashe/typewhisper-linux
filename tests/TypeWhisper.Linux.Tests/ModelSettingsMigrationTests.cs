@@ -16,6 +16,53 @@ public sealed class ModelSettingsMigrationTests : IDisposable
         if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, true);
     }
 
+    private const string ScribeV1 = "plugin:com.typewhisper.elevenlabs:scribe_v1";
+    private const string ScribeV3 = "plugin:com.typewhisper.elevenlabs:scribe_v3";
+
+    [Fact]
+    public void MigrateSettings_PersistsScribeV3ForRetiredScribeV1Selections()
+    {
+        Directory.CreateDirectory(_tempDir);
+        var path = Path.Join(_tempDir, "settings.json");
+        var settings = new SettingsService(path);
+        settings.Update(current => current with
+        {
+            SelectedModelId = ScribeV1,
+            FileTranscriptionModelOverride = ScribeV1,
+            WatchFolderModelOverride = "plugin:com.typewhisper.elevenlabs:scribe_v2",
+        });
+        using var models = new ModelManagerService(TestPluginManagerFactory.Create(), settings);
+
+        models.MigrateSettings();
+        models.MigrateSettings();
+
+        var saved = new SettingsService(path).Current;
+        Assert.Equal(ScribeV3, saved.SelectedModelId);
+        Assert.Equal(ScribeV3, saved.FileTranscriptionModelOverride);
+        Assert.Equal("plugin:com.typewhisper.elevenlabs:scribe_v2", saved.WatchFolderModelOverride);
+    }
+
+    [Theory]
+    [InlineData("elevenlabs", "scribe_v3")]
+    [InlineData("com.typewhisper.elevenlabs", "scribe_v3")]
+    [InlineData("openai-compatible", "scribe_v1")]
+    [InlineData(null, "scribe_v1")]
+    public void MigrateSettings_MovesBareScribeV1OnlyForElevenLabs(string? engine, string expected)
+    {
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings
+        {
+            SelectedModelId = "plugin:com.typewhisper.elevenlabs:scribe_v2_medical",
+            WatchFolderEngineOverride = engine,
+            WatchFolderModelOverride = "scribe_v1",
+        });
+        using var models = new ModelManagerService(TestPluginManagerFactory.Create(), settings.Object);
+
+        models.MigrateSettings();
+
+        Assert.Equal(expected, settings.Object.Current.WatchFolderModelOverride);
+        Assert.Equal("plugin:com.typewhisper.elevenlabs:scribe_v2_medical", settings.Object.Current.SelectedModelId);
+    }
+
     [Theory]
     [InlineData("plugin:com.typewhisper.assemblyai:universal-3-pro")]
     [InlineData("plugin:com.typewhisper.assemblyai:universal-3-5-pro")]
@@ -85,6 +132,7 @@ public sealed class ModelSettingsMigrationTests : IDisposable
         {
             new() { Id = "voxtral", Name = "Voxtral", TranscriptionModelOverride = "plugin:com.typewhisper.voxtral:voxtral-mini-latest" },
             new() { Id = "assemblyai", Name = "AssemblyAI", TranscriptionModelOverride = "plugin:com.typewhisper.assemblyai:universal-3-5-pro" },
+            new() { Id = "elevenlabs", Name = "ElevenLabs", TranscriptionModelOverride = ScribeV1 },
             new() { Id = "kept", Name = "Kept", TranscriptionModelOverride = "plugin:com.typewhisper.voxtral:voxtral-small-transcribe-3-0" },
             new() { Id = "global", Name = "Global" },
         };
@@ -95,9 +143,10 @@ public sealed class ModelSettingsMigrationTests : IDisposable
 
         ModelManagerService.MigrateProfiles(service.Object);
 
-        Assert.Equal(["voxtral", "assemblyai"], updated.Select(static profile => profile.Id));
+        Assert.Equal(["voxtral", "assemblyai", "elevenlabs"], updated.Select(static profile => profile.Id));
         Assert.Equal("plugin:com.typewhisper.voxtral:voxtral-mini-transcribe-3-0", updated[0].TranscriptionModelOverride);
         Assert.Equal("plugin:com.typewhisper.assemblyai:assemblyai-stt-3-7", updated[1].TranscriptionModelOverride);
+        Assert.Equal(ScribeV3, updated[2].TranscriptionModelOverride);
     }
 
     private const string Cohere032026 = "plugin:com.typewhisper.cohere:cohere-transcribe-03-2026";

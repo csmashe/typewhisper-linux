@@ -16,6 +16,7 @@
   "Settings.StreamResponses": "応答をストリーミング",
   "Settings.StreamResponsesDescription": "プロンプトアクションの出力を、応答全体を待たずに生成に合わせてトークンごとに表示します。",
   "Settings.EnterApiKey": "先にAPIキーを入力してください。",
+  "Settings.ApiKeyUnavailable": "OpenRouter で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
   "Settings.ApiKeyValid": "APIキーは有効です。",
   "Settings.FetchedLlmModels": "LLMモデルを{0}件取得しました。",

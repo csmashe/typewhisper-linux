@@ -142,6 +142,61 @@ public sealed class GeminiTranscriptionTests
         Assert.Equal("gemini-3.5-transcribe-live", Assert.Single(models!).LiveModelId);
     }
 
+    [Theory]
+    [InlineData("gemini-transcribe-1", "gemini-transcribe-live-1", "gemini-3.5-transcribe-live", "gemini-3.5-transcribe", "gemini-transcribe-live-1", "gemini-transcribe-1")]
+    [InlineData("gemini-3.5-transcribe", "gemini-3.5-transcribe-live", "gemini-transcribe-live-1", "gemini-transcribe-1", "gemini-3.5-transcribe-live", "gemini-3.5-transcribe")]
+    [InlineData("gemini-transcribe-1", null, "gemini-transcribe-1", "gemini-3.5-transcribe-live")]
+    [InlineData("gemini-3.5-transcribe", null, "gemini-3.5-transcribe", "gemini-transcribe-live-1")]
+    [InlineData("gemini-transcribe-2", null, "gemini-transcribe-2", "gemini-transcribe-live-1")]
+    public async Task FetchTranscriptionModelsAsync_PairsLiveModelOfTheSameVersion(
+        string modelId, string? expectedLiveModelId, params string[] listedModelIds)
+    {
+        using var client = new HttpClient(new GeminiCapturingHandler((_, _) => ModelListResponse(listedModelIds)));
+        using var sut = new GeminiPlugin(client);
+        await sut.ActivateAsync(new GeminiTestHost { Secrets = { ["api-key"] = "gemini-key" } });
+
+        var models = await sut.FetchTranscriptionModelsAsync();
+
+        Assert.Equal(expectedLiveModelId, Assert.Single(models!, model => model.Id == modelId).LiveModelId);
+    }
+
+    [Fact]
+    public async Task StartStreaming_OpensTheLiveSessionOfGeminiTranscribe1()
+    {
+        var transport = new ScriptedWebSocketTransport();
+        using var client = new HttpClient(new GeminiCapturingHandler((_, _) => ModelListResponse(
+            "gemini-3.5-transcribe",
+            "gemini-3.5-transcribe-live",
+            "gemini-transcribe-1",
+            "gemini-transcribe-live-1")));
+        using var sut = new GeminiPlugin(
+            client,
+            async (options, ct) => await WebSocketSessionPump.StartConnectedAsync(
+                new GeminiWebSocketAdapter(
+                    options.ApiKey,
+                    options.LiveModelId,
+                    options.LanguageHints,
+                    options.CustomVocabulary,
+                    options.Mode),
+                transport,
+                ct));
+        await sut.ActivateAsync(new GeminiTestHost { Secrets = { ["api-key"] = "gemini-key" } });
+        await sut.SetFetchedTranscriptionModelsAsync((await sut.FetchTranscriptionModelsAsync())!);
+        Assert.Equal(GeminiPlugin.DefaultTranscriptionModel, sut.SelectedModelId);
+
+        sut.SelectModel("gemini-transcribe-1");
+        Assert.True(sut.SupportsStreaming);
+        var starting = sut.StartStreamingAsync("en", CancellationToken.None);
+        var setupFrame = await transport.NextSentAsync();
+        transport.EnqueueText("""{"setupComplete":{}}""");
+        await using var session = await starting.WaitAsync(s_timeout);
+
+        using var setup = JsonDocument.Parse(setupFrame.Payload);
+        Assert.Equal(
+            "models/gemini-transcribe-live-1",
+            setup.RootElement.GetProperty("setup").GetProperty("model").GetString());
+    }
+
     [Fact]
     public async Task FetchTranscriptionModelsAsync_StopsWhenPageTokenRepeats()
     {
@@ -583,6 +638,157 @@ public sealed class GeminiTranscriptionTests
 
         Assert.Equal(PluginRequestFailureKind.RateLimit, failure.FailureKind);
         Assert.Equal(TimeSpan.FromSeconds(42), failure.RetryAfter);
+    }
+
+    private const string CreditsDepleted = "Your prepayment credits are depleted.";
+
+    public static TheoryData<string, string, string> RefusalBodies()
+    {
+        (string Body, string Message)[] cases =
+        [
+            ($$$"""{"error":{"code":402,"message":"{{{CreditsDepleted}}}"}}""", $"Gemini API error 402: {CreditsDepleted}"),
+            ($$$"""[{"error":{"code":402,"message":"{{{CreditsDepleted}}}"}}]""", $"Gemini API error 402: {CreditsDepleted}"),
+            ($$"""{"error":[{"code":402,"message":"{{CreditsDepleted}}"}]}""", $"Gemini API error 402: {CreditsDepleted}"),
+            ("""{"error":{"message":"first\n\tsecond"}}""", "Gemini API error 402: first second"),
+            ("", "Gemini API error 402"),
+            ("<html><body>Payment required</body></html>", "Gemini API error 402"),
+            ("[]", "Gemini API error 402"),
+            ("""["text"]""", "Gemini API error 402"),
+            ("""{"error":{"message":" "}}""", "Gemini API error 402"),
+            ("""{"error":{"message":42}}""", "Gemini API error 402"),
+            ("""{"error":{"message":"\ud800"}}""", "Gemini API error 402"),
+        ];
+        var data = new TheoryData<string, string, string>();
+        foreach (var step in new[] { "start", "upload", "job" })
+            foreach (var (body, message) in cases)
+                data.Add(step, body, message);
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(RefusalBodies))]
+    public async Task Transcribe_ShowsTheReasonForARefusalAtEveryStep(string step, string body, string expected)
+    {
+        var (failure, requests) = await RefuseAsync(step, HttpStatusCode.PaymentRequired, body);
+
+        Assert.Equal(expected, failure.Message);
+        Assert.Equal(PluginRequestFailureKind.InvalidRequest, failure.FailureKind);
+        Assert.Equal(402, failure.HttpStatusCode);
+        Assert.Equal(TimeSpan.FromSeconds(42), failure.RetryAfter);
+        // Only a refused job leaves an upload behind, and that one is still deleted.
+        Assert.Equal(
+            step switch
+            {
+                "start" => ["POST /upload/v1beta/files"],
+                "upload" => ["POST /upload/v1beta/files", "POST /session-1"],
+                _ => (string[])
+                [
+                    "POST /upload/v1beta/files",
+                    "POST /session-1",
+                    "POST /v1beta/interactions",
+                    "DELETE /v1beta/files/audio-123",
+                ],
+            },
+            requests);
+    }
+
+    [Theory]
+    [InlineData("start")]
+    [InlineData("upload")]
+    [InlineData("job")]
+    public async Task Transcribe_RemovesTheKeyFromALongReasonAndCutsIt(string step)
+    {
+        const string start = "Gemini API error 403: Consumer 'api_key:[redacted]' ";
+        // The second key straddles the cut, and the first is JSON-escaped.
+        var filler = new string('x', 290 - start.Length);
+        var (failure, _) = await RefuseAsync(
+            step,
+            HttpStatusCode.Forbidden,
+            $$$"""[{"error":{"message":"Consumer 'api_key:gemini\u002dkey' {{{filler}}} gemini-key {{{new string('y', 500)}}}"}}]""");
+
+        Assert.Equal($"{start}{filler} [redacte…", failure.Message);
+        Assert.Equal(300, failure.Message.Length);
+        Assert.Equal(PluginRequestFailureKind.Permission, failure.FailureKind);
+    }
+
+    [Fact]
+    public async Task Transcribe_DoesNotCutALongReasonInsideAnEmoji()
+    {
+        const string start = "Gemini API error 400: ";
+        var filler = new string('x', 298 - start.Length);
+        var (failure, _) = await RefuseAsync(
+            "job", HttpStatusCode.BadRequest, $$$"""{"error":{"message":"{{{filler}}}😀xx"}}""");
+
+        Assert.Equal($"{start}{filler}…", failure.Message);
+    }
+
+    [Theory]
+    [InlineData("start", 401, "Invalid Gemini API key")]
+    [InlineData("upload", 401, "Invalid Gemini API key")]
+    [InlineData("job", 401, "Invalid Gemini API key")]
+    [InlineData("start", 429, "Gemini rate limit reached, please wait")]
+    [InlineData("upload", 429, "Gemini rate limit reached, please wait")]
+    [InlineData("job", 429, "Gemini rate limit reached, please wait")]
+    public async Task Transcribe_KeepsItsOwnMessageForKeyAndRateLimitErrors(string step, int status, string expected)
+    {
+        var (failure, _) = await RefuseAsync(
+            step, (HttpStatusCode)status, """{"error":{"message":"Google's own text"}}""");
+
+        Assert.Equal(expected, failure.Message);
+    }
+
+    [Fact]
+    public async Task Transcribe_ShowsTheBareNumberForAnErrorPageWithAnUnknownCharset()
+    {
+        var content = new StringContent("<html>Bad gateway</html>");
+        content.Headers.Remove("Content-Type");
+        content.Headers.TryAddWithoutValidation("Content-Type", "text/html; charset=bogus");
+
+        var (failure, _) = await RefuseAsync("start", HttpStatusCode.BadGateway, content);
+
+        Assert.Equal("Gemini API error 502", failure.Message);
+        Assert.Equal(PluginRequestFailureKind.ServerError, failure.FailureKind);
+    }
+
+    private static Task<(PluginRequestException Failure, List<string> Requests)> RefuseAsync(
+        string step, HttpStatusCode status, string body) =>
+        RefuseAsync(step, status, new StringContent(body));
+
+    // Answers every request up to the named one, then refuses that one.
+    private static async Task<(PluginRequestException Failure, List<string> Requests)> RefuseAsync(
+        string step, HttpStatusCode status, HttpContent content)
+    {
+        List<string> requests = [];
+        using var client = new HttpClient(new GeminiCapturingHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add($"{request.Method} {path}");
+            var current = path switch
+            {
+                "/upload/v1beta/files" => "start",
+                "/session-1" => "upload",
+                "/v1beta/interactions" => "job",
+                _ => "delete",
+            };
+            if (current == step)
+            {
+                var refusal = new HttpResponseMessage(status) { Content = content };
+                refusal.Headers.TryAddWithoutValidation("Retry-After", "42");
+                return refusal;
+            }
+
+            var response = JsonResponse(
+                """{"file":{"name":"files/audio-123","uri":"https://files.example/audio-123"}}""");
+            response.Headers.TryAddWithoutValidation("X-Goog-Upload-URL", "https://upload.example/session-1");
+            return response;
+        }));
+        var host = new GeminiTestHost { Secrets = { ["api-key"] = "gemini-key" } };
+        using var sut = new GeminiPlugin(client);
+        await sut.ActivateAsync(host);
+
+        var failure = await Assert.ThrowsAsync<PluginRequestException>(
+            () => sut.TranscribeAsync(CreatePcm16Wav(), null, translate: false, prompt: null, CancellationToken.None));
+        return (failure, requests);
     }
 
     [Fact]
@@ -1108,6 +1314,9 @@ public sealed class GeminiTranscriptionTests
         public Task FinalizeAsync(CancellationToken ct) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
+
+    private static HttpResponseMessage ModelListResponse(params string[] modelIds) =>
+        JsonResponse(JsonSerializer.Serialize(new { models = modelIds.Select(id => new { name = "models/" + id }) }));
 
     private static HttpResponseMessage JsonResponse(string json) =>
         new(HttpStatusCode.OK)

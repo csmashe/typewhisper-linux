@@ -1,4 +1,5 @@
 {
+  "Settings.CatalogRefreshFailed": "Die Modellliste konnte nicht geladen werden. Prüfen Sie die Verbindung und versuchen Sie es erneut.",
   "Settings.ChatGptPlanNotAuthorized": "Die Nutzung des ChatGPT-Abos wurde nicht autorisiert. Verbinden Sie ChatGPT erneut und erlauben Sie die Abo-Nutzung.",
   "Settings.ChatGptUsageLimit": "Das Nutzungslimit für das ChatGPT-Abo ist erreicht. Pausieren Sie Abo-Anfragen und prüfen Sie ChatGPT Einstellungen > Nutzung unter https://chatgpt.com/settings/usage.",
   "Settings.ChatGptNotEligible": "Die ChatGPT-Abo-Nutzung ist für diesen Benutzer, Arbeitsbereich oder diese Richtlinie nicht verfügbar. Prüfen Sie Ihre Konto- und Arbeitsbereichseinstellungen.",
@@ -41,6 +42,7 @@
   "Settings.ForgetChatGptLogin": "ChatGPT-Anmeldung vergessen",
   "Settings.ForgetChatGptLoginDescription": "Wenn aktiviert, entfernt die nächste Validierung die gespeicherte ChatGPT-Anmeldung.",
   "Settings.EnterApiKey": "Geben Sie zuerst einen API-Schlüssel ein.",
+  "Settings.ApiKeyUnavailable": "Der API-Schlüssel konnte bei OpenAI nicht überprüft werden. Prüfen Sie Ihre Internetverbindung und versuchen Sie es später erneut.",
   "Settings.ApiKeyInvalid": "API-Schlüssel ist ungültig.",
   "Settings.ApiKeyValidFetched": "API-Key gültig! {0} Sprachmodelle und die verfügbaren Audiomodelle wurden geladen.",
   "Settings.ApiKeyValidLanguageModelsOnly": "API-Schlüssel gültig! {0} Sprachmodelle geladen; die Liste der Audiomodelle bleibt unverändert.",

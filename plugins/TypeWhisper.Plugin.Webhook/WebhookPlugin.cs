@@ -56,6 +56,7 @@ public enum DeliveryOutcome
     QueueFull,
     /// <summary>Waiting or being sent when the plugin stopped.</summary>
     NotDelivered,
+    InvalidHeader,
 }
 
 /// <summary>
@@ -864,8 +865,8 @@ public sealed class WebhookService : IDisposable
 
             using var request = new HttpRequestMessage(method, webhook.Url);
             request.Content = new StringContent(json, Encoding.UTF8, "application/json");
-            foreach (var header in resolvedHeaders)
-                request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+            if (resolvedHeaders.Any(header => !TryAddRequestHeader(request, header.Key, header.Value)))
+                return (DeliveryOutcome.InvalidHeader, null, false);
 
             using var response = await _httpClient.SendAsync(
                 request,
@@ -902,6 +903,11 @@ public sealed class WebhookService : IDisposable
         }
     }
 
+    // Use the same request-header rules on Save and on delivery of older settings.
+    // Content headers belong to the JSON payload. HttpClient sends ASCII values by default.
+    internal static bool TryAddRequestHeader(HttpRequestMessage request, string name, string value) =>
+        value.All(c => c is '\t' or >= ' ' and <= '~') && request.Headers.TryAddWithoutValidation(name, value);
+
     internal static string DescribeForLog(DeliveryLogEntry entry) =>
         entry.Outcome switch
         {
@@ -909,6 +915,7 @@ public sealed class WebhookService : IDisposable
             DeliveryOutcome.TimedOut => "timed out",
             DeliveryOutcome.ConnectionFailed => "connection failed",
             DeliveryOutcome.HeaderSecretUnavailable => "header secret unavailable",
+            DeliveryOutcome.InvalidHeader => "invalid request header",
             _ => "request failed",
         };
 
@@ -1849,6 +1856,7 @@ public sealed class WebhookPlugin
             DeliveryOutcome.TimedOut => Loc.L("Outcome.TimedOut"),
             DeliveryOutcome.ConnectionFailed => Loc.L("Outcome.ConnectionFailed"),
             DeliveryOutcome.HeaderSecretUnavailable => Loc.L("Outcome.HeaderSecretUnavailable"),
+            DeliveryOutcome.InvalidHeader => Loc.L("Outcome.InvalidHeader"),
             DeliveryOutcome.QueueFull => Loc.L("Outcome.QueueFull"),
             DeliveryOutcome.NotDelivered => Loc.L("Outcome.NotDelivered", entry.TextCount),
             _ => Loc.L("Outcome.Failed"),
@@ -1945,6 +1953,7 @@ public sealed class WebhookPlugin
         if (string.IsNullOrWhiteSpace(text))
             return true;
 
+        using var request = new HttpRequestMessage();
         var lineNumber = 0;
         foreach (var rawLine in text.Split('\n'))
         {
@@ -1967,7 +1976,14 @@ public sealed class WebhookPlugin
                 return false;
             }
 
-            headers[key] = line[(colon + 1)..].Trim();
+            var value = line[(colon + 1)..].Trim();
+            if (!WebhookService.TryAddRequestHeader(request, key, value))
+            {
+                error = loc.L("Settings.HeaderInvalid", lineNumber);
+                return false;
+            }
+
+            headers[key] = value;
             headerLines[key] = lineNumber;
         }
 

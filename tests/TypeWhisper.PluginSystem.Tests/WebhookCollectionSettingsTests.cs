@@ -166,6 +166,39 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
     }
 
     [Theory]
+    [InlineData("X Api Key")]
+    [InlineData("X/Key")]
+    [InlineData("X-Key(1)")]
+    [InlineData("X-Schlüssel")]
+    [InlineData("Content-Type")]
+    [InlineData("Content-Language")]
+    [InlineData("Expires")]
+    public async Task UnsendableHeaderIsRefusedBeforeSaving(string name)
+    {
+        var plugin = await ActivatedPluginAsync();
+        var result = await plugin.SetItemsAsync(
+            CollectionKey, [Item("Hook", headers: $"X-Good: abc\n{name}: hidden-credential")]);
+
+        Assert.False(result.IsSuccess);
+        Assert.Contains("line 2", result.Message);
+        Assert.DoesNotContain("hidden-credential", result.Message);
+        Assert.Empty(await plugin.GetItemsAsync(CollectionKey));
+    }
+
+    [Theory]
+    [InlineData("X-Good")]
+    [InlineData("X_Under")]
+    [InlineData("User-Agent")]
+    [InlineData("Host")]
+    public async Task ValidRequestHeadersAreStillAccepted(string name)
+    {
+        var plugin = await ActivatedPluginAsync();
+        var result = await plugin.SetItemsAsync(CollectionKey, [Item("Hook", headers: $"{name}: example.org")]);
+
+        Assert.True(result.IsSuccess, result.Message);
+    }
+
+    [Theory]
     [InlineData(
         "Authorization Bearer my-secret-key",
         "Webhook 'HeaderHook': header line 3 is missing a ':' separator."
@@ -208,6 +241,9 @@ public sealed class WebhookCollectionSettingsTests : IDisposable
                 "Authorization Bearer my-secret-key",
                 ": my-secret-key",
                 "my-secret-key: <stored securely>",
+                "my-secret-key invalid: value",
+                "X-Note: my-secret-key Büro",
+                "X-Note: my-secret-key\rvalue",
             }
         )
         {

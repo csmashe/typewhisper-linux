@@ -5,6 +5,7 @@
   "Settings.ModelDescription": "Elige el modelo de Deepgram.",
   "Settings.EnterApiKey": "Introduce primero una clave de API.",
   "Settings.ApiKeyValid": "La clave de API es válida.",
+  "Settings.ApiKeyUnavailable": "No se pudo verificar la clave de API con Deepgram. Comprueba tu conexión e inténtalo de nuevo más tarde.",
   "Settings.ApiKeyInvalid": "La clave de API no es válida.",
   "Manifest.Name": "Deepgram",
   "Manifest.Description": "Motor de transcripción Deepgram Nova"

@@ -76,17 +76,19 @@ internal sealed class UiSettingsPlugin
         Task.FromResult(_items);
 
     internal string? SaveRefusal { get; set; }
+    internal Task SaveGate { get; init; } = Task.CompletedTask;
 
-    public Task<PluginSettingsValidationResult> SetItemsAsync(
+    public async Task<PluginSettingsValidationResult> SetItemsAsync(
         string collectionKey,
         IReadOnlyList<PluginCollectionItem> items,
         CancellationToken ct = default)
     {
+        await SaveGate;
         if (SaveRefusal is { } reason)
-            return Task.FromResult(new PluginSettingsValidationResult(false, reason));
+            return new PluginSettingsValidationResult(false, reason);
 
         _items = items;
-        return Task.FromResult(new PluginSettingsValidationResult(true, ""));
+        return new PluginSettingsValidationResult(true, "");
     }
 
     public Task<PluginCollectionItemTestResult> TestItemAsync(

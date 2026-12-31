@@ -18,8 +18,10 @@
   "Settings.SpeakerLabelsDescription": "Antepone a cada intervención su hablante («Speaker A: …») y conserva sus marcas de tiempo. AssemblyAI cobra un recargo. Desactiva el dictado en tiempo real, por lo que el texto aparece después de la grabación.",
   "Settings.EnterApiKey": "Primero introduce una clave de API.",
   "Settings.ApiKeyValid": "La clave de API es válida.",
+  "Settings.ApiKeyUnavailable": "No se pudo verificar la clave de API con AssemblyAI. Comprueba tu conexión e inténtalo de nuevo más tarde.",
   "Settings.ApiKeyInvalid": "La clave de API no es válida.",
   "Settings.NotConfiguredApiKeyRequired": "Plugin sin configurar. Se requiere una clave de API.",
+  "Errors.ApiKeyRejected": "AssemblyAI rechazó la clave de API.",
   "Manifest.Name": "AssemblyAI",
   "Manifest.Description": "Motor de transcripción AssemblyAI-STT-3.7 y Universal-2 de AssemblyAI"
 }
