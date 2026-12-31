@@ -36,6 +36,12 @@ public sealed class DictationActionPluginTests
             return plugin == "fails late" ? throw new InvalidOperationException("late") : new ActionResult(true, "late");
         });
         var messages = Messages(run);
+        var completions = 0;
+        using var subscription = run.Fixture.EventBus.Subscribe<ActionCompletedEvent>(_ =>
+        {
+            Interlocked.Increment(ref completions);
+            return Task.CompletedTask;
+        });
         var acting = await run.StartActionAsync(action, "issue");
         var next = await run.DictateAsync("next");
 
@@ -57,6 +63,8 @@ public sealed class DictationActionPluginTests
         }
         Assert.Equal(shown, Overlay(run));
         Assert.DoesNotContain("late", messages);
+        await Task.Delay(100);
+        Assert.Equal(0, Volatile.Read(ref completions));
         Assert.Equal(2, run.Fixture.History.Records.Count);
     });
 
@@ -160,6 +168,25 @@ public sealed class DictationActionPluginTests
         await BoundedTest.WaitAsync((await run.DictateAsync("next")).Stop);
         Assert.Equal(["next "], run.Fixture.InsertionPlatform.Typed);
         release.SetResult();
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task EscapeAfterANewerDictationTookTheOverlay_LogsTheMessage() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        var action = run.InstallAction(async ct =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return new ActionResult(true);
+        });
+        var acting = await run.StartActionAsync(action, "issue");
+        await BoundedTest.WaitAsync((await run.DictateAsync("")).Stop);
+
+        await BoundedTest.WaitAsync(run.Fixture.Orchestrator.CancelAsync());
+        await BoundedTest.WaitAsync(acting.Stop);
+
+        Assert.Contains(Canceled, ErrorLog(run));
     });
 
     [Theory]

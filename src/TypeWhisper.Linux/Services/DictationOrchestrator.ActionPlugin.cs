@@ -30,8 +30,7 @@ public sealed partial class DictationOrchestrator
         // plugin would otherwise hold up the wait. Never disposed, an abandoned plugin can still hold it.
         var plugin = new CancellationTokenSource();
         // Off this thread, because a plugin can also block before its first await.
-        var work = Task.Run(() => _actionPluginExecutionHost.ExecuteAsync(
-            actionPlugin,
+        var work = Task.Run(async () => _actionPluginExecutionHost.Normalize(await actionPlugin.ExecuteAsync(
             inputText,
             new ActionContext(
                 context.AppTitle,
@@ -40,9 +39,8 @@ public sealed partial class DictationOrchestrator
                 detectedLanguage,
                 rawText
             ),
-            context.AppTitle,
             plugin.Token
-        ), CancellationToken.None);
+        )), CancellationToken.None);
 
         await Task.WhenAny(work, Task.Delay(Timeout.Infinite, stop.Token)).ConfigureAwait(false);
         var answered = work.IsCompleted;
@@ -55,7 +53,10 @@ public sealed partial class DictationOrchestrator
         }
         else if (work.IsCompletedSuccessfully)
         {
-            return await work.ConfigureAwait(false);
+            var completed = await work.ConfigureAwait(false);
+            // Not for a late result, which nobody is waiting for any more.
+            _actionPluginExecutionHost.PublishCompleted(actionPlugin, completed, context.AppTitle);
+            return completed;
         }
         else if (!canceled && work.Exception?.InnerException is { } failure and not OperationCanceledException)
         {
@@ -69,9 +70,9 @@ public sealed partial class DictationOrchestrator
         // Also for a plugin that let its own request run out, which says only "A task was canceled".
         var message = Loc.Instance.GetString(
             canceled ? "ActionResult.Canceled" : "ActionResult.DidNotFinish", actionPlugin.PluginName);
-        if (!canceled)
+        if (!canceled || !IsContextStillOwningOverlay(context))
         {
-            // A newer dictation can own the overlay, so the message would otherwise go unseen.
+            // The overlay can belong to a newer dictation, so the message would otherwise go unseen.
             _errorLog.AddEntry(message, ErrorCategory.Plugin);
         }
 

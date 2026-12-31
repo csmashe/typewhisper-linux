@@ -25,9 +25,13 @@ public sealed class ActionPluginExecutionHost(
         CancellationToken cancellationToken
     )
     {
-        var result = await plugin.ExecuteAsync(input, context, cancellationToken);
-        var normalized = Normalize(result);
+        var normalized = Normalize(await plugin.ExecuteAsync(input, context, cancellationToken));
+        PublishCompleted(plugin, normalized, appName);
+        return normalized;
+    }
 
+    internal void PublishCompleted(IActionPlugin plugin, ActionPluginExecutionResult normalized, string? appName)
+    {
         eventBus.Publish(
             new ActionCompletedEvent
             {
@@ -40,8 +44,6 @@ public sealed class ActionPluginExecutionHost(
                 AppName = appName,
             }
         );
-
-        return normalized;
     }
 
     internal ActionPluginExecutionResult Normalize(ActionResult result)
