@@ -64,7 +64,8 @@ public sealed class RedirectTests(RedirectTests.Fixture fixture) : IClassFixture
     [InlineData("MicrosoftAi", "check", "transcribe")]
     [InlineData("OpenAi", "check", "transcribe", "live", "text", "speak")]
     [InlineData("OpenAiLogin", "check")]
-    [InlineData("Azure", "check", "transcribe", "live", "text")]
+    [InlineData("Azure", "check", "transcribe", "text")]
+    [InlineData("AzureLive", "live")]
     [InlineData("OpenAiVectorMemory", "memory")]
     [InlineData("OpenRouter", "check", "transcribe", "text")]
     [InlineData("SmallestAi", "check", "transcribe", "live")]
@@ -289,6 +290,7 @@ public sealed class RedirectTests(RedirectTests.Fixture fixture) : IClassFixture
         ("OpenAi", () => new OpenAiPlugin()),
         ("OpenAiLogin", () => new OpenAiPlugin()),
         ("Azure", () => new OpenAiCompatiblePlugin()),
+        ("AzureLive", () => new OpenAiCompatiblePlugin()),
         ("Custom", () => new OpenAiCompatiblePlugin()),
         ("OpenAiVectorMemory", () => new OpenAiVectorMemoryPlugin()),
         ("OpenRouter", () => new OpenRouterPlugin()),
@@ -308,7 +310,11 @@ public sealed class RedirectTests(RedirectTests.Fixture fixture) : IClassFixture
         },
         ["Azure"] = new()
         {
-            ["baseUrl"] = "https://made-up.openai.azure.com", ["selectedModel"] = "gpt-live-transcribe", ["selectedLlmModel"] = "gpt-x",
+            ["baseUrl"] = "https://made-up.openai.azure.com", ["selectedModel"] = "whisper-1", ["selectedLlmModel"] = "gpt-x",
+        },
+        ["AzureLive"] = new()
+        {
+            ["baseUrl"] = "https://made-up.openai.azure.com", ["selectedModel"] = "gpt-live-transcribe",
         },
         ["Custom"] = new()
         {
