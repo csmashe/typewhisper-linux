@@ -179,6 +179,7 @@ public sealed class PaletteFocusTests(UiSession ui)
             prompts,
             ui.Services.GetRequiredService<PromptProcessingService>(),
             new TextInsertionService(platform, ui.Services.GetRequiredService<IErrorLogService>()),
+            ui.Services.GetRequiredService<RecentTranscriptionStore>(),
             pluginManager,
             new ActiveWindowService([desktop], ui.Services.GetRequiredService<AtSpiUrlExtractor>(), new HeadlessProcessRunner()),
             ui.Services.GetRequiredService<ActionPluginExecutionHost>(),
