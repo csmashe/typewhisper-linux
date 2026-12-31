@@ -20,4 +20,9 @@
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </Content>
     </ItemGroup>
+    <ItemGroup>
+        <!-- Shared subtitle cues from timed words, compiled into the plugin assembly. -->
+        <Compile Include="..\Shared\Transcription\WordCues.cs"
+                 Link="Shared\Transcription\WordCues.cs" />
+    </ItemGroup>
 </Project>

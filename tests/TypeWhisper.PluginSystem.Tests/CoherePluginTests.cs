@@ -196,20 +196,20 @@ public sealed class CoherePluginTests
     {
         const string body = """
             {
-              "text": " Hello world ",
+              "text": " Hello dear old big world ",
               "duration": "3.779",
               "words": [
                 { "word": " Hello", "start": 0.1, "end": 0.5 },
                 { "word": "", "start": 0.5, "end": 0.6 },
-                { "word": "skipped", "start": 0.9, "end": 0.7 },
-                { "word": "skipped", "start": "x", "end": 1.0 },
-                { "word": "skipped", "start": -1, "end": 1.0 },
+                { "word": "dear", "start": 0.9, "end": 0.7 },
+                { "word": "old", "start": "x", "end": 1.0 },
+                { "word": "big", "start": -1, "end": 1.0 },
                 { "start": 1.0, "end": 1.1 },
                 42,
                 { "word": "world", "start": "0.6", "end": 1.2 }
               ],
               "segments": [
-                { "text": " Hello world", "start": 0.1, "end": 1.2 },
+                { "text": " Hello dear old big world", "start": 0.1, "end": 1.2 },
                 { "text": "skipped", "start": 2.0 }
               ]
             }
@@ -219,12 +219,12 @@ public sealed class CoherePluginTests
 
         var result = await sut.TranscribeAsync(CreateWav(TimeSpan.FromSeconds(1)), "en", false, null, CancellationToken.None);
 
-        Assert.Equal("Hello world", result.Text);
+        Assert.Equal("Hello dear old big world", result.Text);
         Assert.Equal(3.779, result.DurationSeconds, precision: 6);
         Assert.Equal(
-            [new VocabularyTokenTiming("Hello", 0.1, 0.5), new VocabularyTokenTiming("world", 0.6, 1.2)],
+            [new VocabularyTokenTiming(" Hello dear old big", 0.1, 0.5), new VocabularyTokenTiming(" world", 0.6, 1.2)],
             result.TokenTimings);
-        Assert.Equal([new PluginTranscriptionSegment("Hello world", 0.1, 1.2)], result.Segments);
+        Assert.Equal([new PluginTranscriptionSegment("Hello dear old big world", 0.1, 1.2)], result.Segments);
         Assert.Null(result.DetectedLanguage);
     }
 

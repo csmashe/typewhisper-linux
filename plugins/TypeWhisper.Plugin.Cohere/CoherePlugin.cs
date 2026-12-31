@@ -11,6 +11,7 @@ using System.Text.Json;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.Plugins.Shared.Transcription;
 
 namespace TypeWhisper.Plugin.Cohere;
 
@@ -263,35 +264,44 @@ public sealed class CoherePlugin
             )
                 throw InvalidTranscriptionResponse(null);
 
+            var transcript = text.GetString()!.Trim();
+            var segments = ParseSegments(root);
+            var (cues, timings) = WordCues.Build(ReadWords(root), transcript);
+
             // verbose_json carries the duration; the plain answer has only the text.
             return new PluginTranscriptionResult(
-                text.GetString()!.Trim(),
+                transcript,
                 DetectedLanguage: null,
                 Seconds(root, "duration") ?? CalculateWavDurationSeconds(wavAudio)
             )
             {
-                Segments = ParseSegments(root),
-                TokenTimings = ParseWords(root),
+                // Cohere documents segments but sends an empty list.
+                Segments = segments.Count > 0 ? segments : cues,
+                TokenTimings = timings,
             };
         }
     }
 
-    // A malformed word or segment is skipped: the text is complete without its times.
-    private static List<VocabularyTokenTiming> ParseWords(JsonElement root)
+    private static List<WordCues.Word> ReadWords(JsonElement root)
     {
+        var result = new List<WordCues.Word>();
         if (!root.TryGetProperty("words", out var words) || words.ValueKind != JsonValueKind.Array)
-            return [];
+            return result;
 
-        var timings = new List<VocabularyTokenTiming>();
         foreach (var word in words.EnumerateArray())
         {
-            if (TimedText(word, "word") is var (text, start, end))
-                timings.Add(new VocabularyTokenTiming(text, start, end));
+            if (TrimmedText(word, "word") is { } text)
+                result.Add(new WordCues.Word(text, Milliseconds(word, "start"), Milliseconds(word, "end")));
         }
 
-        return timings;
+        return result;
+
+        // Rounded, so that 0.07 s is 70 ms and not 70.00000000000001.
+        static double? Milliseconds(JsonElement word, string name) =>
+            Seconds(word, name) is { } seconds ? Math.Round(seconds * 1000) : null;
     }
 
+    // A malformed segment is skipped: the text is complete without its times.
     private static List<PluginTranscriptionSegment> ParseSegments(JsonElement root)
     {
         if (!root.TryGetProperty("segments", out var segments) || segments.ValueKind != JsonValueKind.Array)
@@ -300,28 +310,23 @@ public sealed class CoherePlugin
         var result = new List<PluginTranscriptionSegment>();
         foreach (var segment in segments.EnumerateArray())
         {
-            if (TimedText(segment, "text") is var (text, start, end))
+            if (TrimmedText(segment, "text") is { } text
+                && Seconds(segment, "start") is { } start
+                && Seconds(segment, "end") is { } end
+                && end >= start)
                 result.Add(new PluginTranscriptionSegment(text, start, end));
         }
 
         return result;
     }
 
-    private static (string Text, double Start, double End)? TimedText(JsonElement element, string textProperty)
-    {
-        if (
-            element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(textProperty, out var value)
-            || value.ValueKind != JsonValueKind.String
-            || string.IsNullOrWhiteSpace(value.GetString())
-            || Seconds(element, "start") is not { } start
-            || Seconds(element, "end") is not { } end
-            || end < start
-        )
-            return null;
-
-        return (value.GetString()!.Trim(), start, end);
-    }
+    private static string? TrimmedText(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object
+        && element.TryGetProperty(name, out var value)
+        && value.ValueKind == JsonValueKind.String
+        && value.GetString()!.Trim() is { Length: > 0 } text
+            ? text
+            : null;
 
     // Cohere sends the duration as a string ("3.779") and word times as numbers; accept both.
     private static double? Seconds(JsonElement element, string name)
