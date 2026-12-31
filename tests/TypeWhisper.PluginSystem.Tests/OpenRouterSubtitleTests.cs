@@ -91,6 +91,52 @@ public sealed class OpenRouterSubtitleTests
     }
 
     [Theory]
+    [InlineData(200, 1)]
+    [InlineData(503, 1)]
+    [InlineData(413, 1)]
+    [InlineData(400, 2)]
+    public async Task RefusedTimes_AreNotAskedForAgainForAFewMinutes(int plainStatus, int timedOfTwo)
+    {
+        var clock = new SteppingClock(new DateTimeOffset(2026, 12, 31, 9, 0, 0, TimeSpan.Zero));
+        var server = new StandInServer("some/model", Abilities("[\"verbose_json\"]", "[\"word\"]"))
+        {
+            Answer = body => body.TryGetProperty("response_format", out _)
+                ? Json("{}", HttpStatusCode.BadRequest)
+                : Json(PlainAnswer, (HttpStatusCode)plainStatus),
+        };
+        using var sut = await RefreshedAsync(server, clock);
+
+        await Record.ExceptionAsync(() => TranscribeAsync(sut));
+        await Record.ExceptionAsync(() => TranscribeAsync(sut));
+        Assert.Equal(timedOfTwo, Timed());
+        Assert.Equal(2 + timedOfTwo, server.Bodies.Count);
+
+        clock.Advance(TimeSpan.FromMinutes(5));
+        await Record.ExceptionAsync(() => TranscribeAsync(sut));
+        Assert.Equal(timedOfTwo + 1, Timed());
+
+        int Timed() => server.Bodies.Count(body => body.TryGetProperty("response_format", out _));
+    }
+
+    [Fact]
+    public async Task RefusedTimes_AreRememberedPerModel()
+    {
+        var server = new StandInServer("some/model", Abilities("[\"verbose_json\"]", "[\"word\"]"))
+        {
+            Answer = body => body.TryGetProperty("response_format", out _) ? Json("{}", HttpStatusCode.BadRequest) : Json(PlainAnswer),
+        };
+        server.Models = ["some/model", FishModel];
+        using var sut = await RefreshedAsync(server);
+        await TranscribeAsync(sut);
+        server.Bodies.Clear();
+
+        sut.SelectModel(FishModel);
+        await TranscribeAsync(sut);
+
+        AssertTimed(server.Bodies[0], "");
+    }
+
+    [Theory]
     [InlineData(400, 2)]
     [InlineData(401, 1)]
     [InlineData(402, 1)]
@@ -212,6 +258,138 @@ public sealed class OpenRouterSubtitleTests
         Assert.Equal("Hello.", Assert.Single((await TranscribeAsync(sut)).Segments).Text);
     }
 
+    [Theory]
+    [InlineData("""
+        "words":[{"word":"<|speaker:0|>","start":0,"end":0.1},{"word":"[laughing]","start":0.1,"end":0.5},
+         {"word":"Hello","start":0.5,"end":1},{"word":"there.","start":1,"end":2}]
+        """, "Hello there.")]
+    [InlineData("""
+        "segments":[{"text":"<|speaker:0|>","start":0,"end":0.5},{"text":" [laughing] Hello there.","start":0.5,"end":2}]
+        """, "Hello there.")]
+    [InlineData("""
+        "segments":[{"text":"<|speaker:0|> [loud","start":0,"end":0.5},{"text":" noise] Hello there.","start":0.5,"end":2}]
+        """, null)]
+    // As many letters as the text, which writes the number out.
+    [InlineData("""
+        "segments":[{"text":"<|speaker:0|> [loud","start":0,"end":0.5},{"text":" noise] 1","start":0.5,"end":2}]
+        """, null)]
+    // A description split into words can't be told from speech, so there are no subtitles.
+    [InlineData("""
+        "words":[{"word":"<|speaker:0|>","start":0,"end":0.1},{"word":"[loud","start":0.1,"end":0.2},{"word":"noise]","start":0.2,"end":0.5},
+         {"word":"Hello","start":0.5,"end":1},{"word":"there.","start":1,"end":2}]
+        """, null)]
+    public async Task FishAudio_SubtitlesShowNoSoundTheTextLeavesOut(string times, string? expected)
+    {
+        var server = new StandInServer(FishModel, Abilities("""["json"]""", null, "other/model"))
+        {
+            Answer = _ => Json($$"""{"text":"<|speaker:0|> [loud noise] Hello there.",{{times}}}"""),
+        };
+        using var sut = await RefreshedAsync(server);
+
+        var result = await TranscribeAsync(sut);
+
+        Assert.Equal("Hello there.", result.Text);
+        Assert.Equal(expected is null ? [] : [expected], result.Segments.Select(segment => segment.Text));
+    }
+
+    [Fact]
+    public async Task SoundInTheText_IsNotMistakenForTheWordAfterIt()
+    {
+        var result = await AnswerAsync("""
+            {"text":"(music) music stops","words":[{"word":"(music)","start":0,"end":1,"type":"audio_event"},
+             {"word":"music","start":1,"end":2},{"word":"stops","start":5,"end":6}]}
+            """);
+
+        Assert.Equal(["(music) music", "stops"], result.Segments.Select(segment => segment.Text));
+    }
+
+    [Fact]
+    public async Task UnreadableAnswerAfterRefusedTimes_IsRememberedToo()
+    {
+        var server = new StandInServer("some/model", Abilities("""["verbose_json"]""", """["word"]"""))
+        {
+            Answer = body => body.TryGetProperty("response_format", out _) ? Json("{}", HttpStatusCode.BadRequest) : Json("oops"),
+        };
+        using var sut = await RefreshedAsync(server);
+
+        await Assert.ThrowsAnyAsync<JsonException>(() => TranscribeAsync(sut));
+        await Assert.ThrowsAnyAsync<JsonException>(() => TranscribeAsync(sut));
+
+        Assert.Equal(3, server.Bodies.Count);
+        AssertPlain(server.Bodies[2]);
+    }
+
+    private const string TwoSentences = "I paid $5 for it. Then we went home and slept.";
+
+    // Each entry is word|start|end; "-" is a missing time.
+    [Theory]
+    [InlineData("I|0|0.5 paid|0.5|1 five|1|1.3")]
+    [InlineData("I|0|0.5 paid|0.5|1 $5|1|1.3")]
+    [InlineData("I|0|0.2 paid|0.2|0.4 five|0.4|0.5 dollars|0.5|0.6 for|0.6|0.8 it.|0.8|1 Then|3|3.2 we|3.2|3.4 went|3.4|3.6 home|3.6|3.8 and|3.8|4 slept.|4|5")]
+    [InlineData("I|0|0.5 paid|-|- $5|-|- for|-|- it.|-|- Then|-|- we|-|- went|-|- home|-|- and|-|- slept.|-|-")]
+    [InlineData("I|0|0.2 paid|30|31 $5|0.4|0.6 for|0.6|0.8 it.|0.8|1 Then|3|3.2 we|3.2|3.4 went|3.4|3.6 home|3.6|3.8 and|3.8|4 slept.|4|5")]
+    [InlineData("I|0|0.2 paid|0.2|0.4 $5|0.4|0.6 for|0.6|0.8 it.|0.8|1 Then|3|3.2 we|3.2|3.4 went|3.4|3.6 home|3.6|3.8 and|3.8|4 slept.|900|901")]
+    [InlineData("I|0|0.2 paid|0.2|0.4 $5|0.4|0.6 for|0.6|0.8 it.|0.8|1 Then|3|3.2 we|3.2|3.4 went|-|- home|-|- and|-|- slept.|-|-")]
+    public async Task WordsThatDoNotFitTheText_LeaveTheSegmentsOrNoTimes(string words)
+    {
+        var json = string.Join(',', words.Split(' ').Select(entry => entry.Split('|')).Select(word =>
+            $$"""{"word":"{{word[0]}}"{{(word[1] == "-" ? "" : $""","start":{word[1]},"end":{word[2]}""")}}}"""));
+        const string segments = """{"text":"I paid $5 for it.","start":0,"end":3},{"text":"Then we went home and slept.","start":3,"end":6}""";
+
+        var withSegments = await AnswerAsync($$"""{"text":"{{TwoSentences}}","duration":6,"words":[{{json}}],"segments":[{{segments}}]}""");
+        var without = await AnswerAsync($$"""{"text":"{{TwoSentences}}","duration":6,"words":[{{json}}]}""");
+
+        Assert.Equal(["I paid $5 for it.", "Then we went home and slept."], withSegments.Segments.Select(segment => segment.Text));
+        Assert.Empty(withSegments.TokenTimings);
+        Assert.Equal(TwoSentences, without.Text);
+        Assert.Empty(without.Segments);
+        Assert.Empty(without.TokenTimings);
+    }
+
+    [Theory]
+    // A second segment without a usable time, a missing second segment, and no length at all.
+    [InlineData("""{"text":"Hello there.","start":0,"end":1},{"text":"How are you?","start":null,"end":2}""")]
+    [InlineData("""{"text":"Hello there.","start":0,"end":1}""")]
+    [InlineData("""{"text":"Hello there. How are you?","start":0,"end":0}""")]
+    [InlineData("""{"text":"Hello there.","start":0,"end":1},{"text":"How are you?","start":1,"end":1}""")]
+    public async Task IncompleteSegments_GiveTheTextWithoutTimes(string segments)
+    {
+        var result = await AnswerAsync($$"""{"text":"Hello there. How are you?","segments":[{{segments}}]}""");
+
+        Assert.Equal("Hello there. How are you?", result.Text);
+        Assert.Empty(result.Segments);
+    }
+
+    [Theory]
+    [InlineData("大家早上好，欢迎。", "大家|0|0.5 早上|0.5|1 好|1|1.3 欢迎|1.5|2")]
+    [InlineData("おはようございます。今日は「天気」がいいですね！",
+        "おはよう|0|0.5 ございます|0.5|1 。|1|1 今日|2|2.3 は|2.3|2.4 天気|2.5|3 が|3|3.1 いい|3.1|3.4 です|3.4|3.7 ね|3.7|4")]
+    [InlineData("Yes, it's 3.5 €. (Laughter) Fine!", "Yes|0|0.2 it's|0.2|0.4 3.5|0.4|0.8 €|0.8|1 Fine|2|3", "(Laughter)")]
+    // The transcript's own spelling is shown, whatever case and signs the words have.
+    [InlineData("I paid 5€. Don't tell Mr. O'Neil!", "i|0|0.2 paid|0.2|0.4 5|0.4|0.6 dont|0.6|0.8 tell|0.8|1 mr|1|1.2 oneil|1.2|1.4")]
+    [InlineData("वह घर गया। फिर सो गया।", "वह|0|0.5 घर|0.5|1 गया|1|1.5 फिर|1.5|2 सो|2|2.5 गया|2.5|3")]
+    [InlineData("Good morning 😊", "Good|0|0.5 morning|0.5|1")]
+    [InlineData("Good morning \u2600\uFE0F", "Good|0|0.5 morning|0.5|1")]
+    [InlineData("吉𠮷さん、𠮷田です", "吉|0|0.3 𠮷さん|0.3|1 𠮷田|1|1.5 です|1.5|2")]
+    // A mark with a wrong time of its own makes no cue.
+    [InlineData("One two!", "One|0|0.5 two|0.5|1 !|900|901")]
+    // One word without a usable time joins its neighbours, and a small step back is overlapping speech.
+    [InlineData("One two three four five", "One|0|0.5 two|1|0.5 three|1|1.5 four|1.5|2 five|2|3")]
+    [InlineData("One two three four five", "One|0|0.5 two|0.5|1 three|1|1.5 four|0.9|1.4 five|2|3")]
+    public async Task WordsWithoutPunctuationOrWithASmallFlaw_StillMakeCues(string text, string words, string? soundInText = null)
+    {
+        var entries = words.Split(' ').Select(entry => entry.Split('|'))
+            .Select(word => $$"""{"word":"{{word[0]}}","start":{{word[1]}},"end":{{word[2]}}}""").ToList();
+        if (soundInText is not null)
+            entries.Insert(entries.Count - 1, $$"""{"word":"{{soundInText}}","start":1,"end":2,"type":"audio_event"}""");
+
+        var result = await AnswerAsync(
+            $$"""{"text":"{{text}}","words":[{{string.Join(',', entries)}}],"segments":[{"text":"{{text}}","start":0,"end":60}]}""");
+
+        Assert.DoesNotContain(result.Segments, segment => segment.End > 4);
+        Assert.Equal(text.Replace(" ", ""), string.Concat(result.Segments.Select(segment => segment.Text)).Replace(" ", ""));
+    }
+
     [Fact]
     public async Task ModelsSavedByAnOlderVersion_StillTranscribeAndLearnTheirTimesOnRefresh()
     {
@@ -251,6 +429,50 @@ public sealed class OpenRouterSubtitleTests
 
         Assert.Equal(["new/model", "some/model"], sut.TranscriptionModels.Select(model => model.Id));
         AssertTimed(Assert.Single(server.Bodies), "word");
+    }
+
+    [Theory]
+    [InlineData("""{"data":[null,{"id":null},{"id":""}]}""")]
+    [InlineData("""{"data":[{"id":"some/model"}]}""")]
+    [InlineData("""{"data":[{"id":"some/model","output_modalities":[{"type":"transcription"}]}]}""")]
+    [InlineData("""{"data":[{"id":"some/model","output_modalities":[{"type":"transcription","supported_parameters":{}}]}]}""")]
+    [InlineData("""{"data":[{"id":"some/model","output_modalities":[{"type":"transcription","supported_parameters":{"response_format":{"values":[null]}}}]}]}""")]
+    [InlineData("""{"data":[{"id":"some/model","output_modalities":[{"type":"transcription","supported_parameters":{"response_format":{"values":["verbose_json"]},"timestamp_granularities":{"items":{"values":[null]}}}}]}]}""")]
+    [InlineData(null)]
+    public async Task ModelWithoutAUsableEntry_KeepsItsKnownTimesAlsoAfterARestart(string? list)
+    {
+        var host = NewHost("some/model");
+        var server = new StandInServer("some/model", Abilities("[\"verbose_json\"]", "[\"word\"]"));
+        using (var sut = new OpenRouterPlugin(new HttpClient(server)))
+        {
+            await sut.ActivateAsync(host);
+            await sut.RefreshModelCatalogAsync();
+            server.Models = ["some/model", "other/model"];
+            server.Abilities = () => Json(list ?? Abilities("[\"verbose_json\"]", "[\"segment\"]", "other/model"));
+            await sut.RefreshModelCatalogAsync();
+            await TranscribeAsync(sut);
+        }
+
+        using var restarted = new OpenRouterPlugin(new HttpClient(server));
+        await restarted.ActivateAsync(host);
+        await TranscribeAsync(restarted);
+
+        Assert.Equal(2, server.Bodies.Count);
+        Assert.All(server.Bodies, body => AssertTimed(body, "word"));
+        Assert.Equal(list is null, restarted.FetchedTranscriptionModels.Single(model => model.Id == "other/model").SegmentTimes);
+    }
+
+    [Fact]
+    public async Task ModelThatStopsOfferingTimes_IsAskedForPlainJson()
+    {
+        var server = new StandInServer("some/model", Abilities("[\"verbose_json\"]", "[\"word\"]"));
+        using var sut = await RefreshedAsync(server);
+        server.Abilities = () => Json(Abilities("[\"json\"]", null));
+
+        await sut.RefreshModelCatalogAsync();
+        await TranscribeAsync(sut);
+
+        AssertPlain(Assert.Single(server.Bodies));
     }
 
     [Fact]
@@ -298,9 +520,9 @@ public sealed class OpenRouterSubtitleTests
         return host;
     }
 
-    private static async Task<OpenRouterPlugin> RefreshedAsync(StandInServer server)
+    private static async Task<OpenRouterPlugin> RefreshedAsync(StandInServer server, TimeProvider? clock = null)
     {
-        var sut = new OpenRouterPlugin(new HttpClient(server));
+        var sut = new OpenRouterPlugin(new HttpClient(server), clock: clock);
         await sut.ActivateAsync(NewHost(server.Models[0]));
         await sut.RefreshModelCatalogAsync();
         return sut;

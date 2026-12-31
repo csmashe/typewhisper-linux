@@ -28,6 +28,20 @@ internal static partial class FishAudioSpeakerMarkers
         return IsWrittenWithoutSpaces(before.Value) && IsWrittenWithoutSpaces(after.Value) ? "" : " ";
     });
 
+    /// <summary>
+    ///     <see cref="Remove(string)" /> for the next piece of a split text, where a sound description can follow
+    ///     a marker that ended the piece before.
+    /// </summary>
+    public static string Remove(string piece, ref bool afterMarker)
+    {
+        const string marker = "<|speaker:0|>";
+        const string sound = "[x]";
+        if (afterMarker && piece.AsSpan().TrimStart().StartsWith("["))
+            piece = marker + piece;
+        afterMarker = !Remove((afterMarker ? marker : "") + piece + sound).EndsWith(sound, StringComparison.Ordinal);
+        return Remove(piece);
+    }
+
     // Korean separates words with spaces, so Hangul is not included.
     private static bool IsWrittenWithoutSpaces(int codePoint) => codePoint is
         >= 0x3000 and <= 0x30FF // CJK punctuation, Hiragana, Katakana
