@@ -1157,6 +1157,34 @@ public sealed class MetaPluginTests
     }
 
     [Theory]
+    [InlineData("你好世界")]
+    [InlineData("你好 世界")]
+    [InlineData("你好\n世界")]
+    public void Collector_JoinsHeldTurnsAsTheHostDoes(string terminalText)
+    {
+        var collector = new MetaRealtimeTranscriptCollector("PUSH_TO_TALK");
+        collector.Apply("""{"type":"speechStart","turnId":1}""");
+        collector.Apply("""{"type":"speechComplete","turnId":2,"transcript":"世界"}""");
+        var both = collector.Apply("""{"type":"speechComplete","turnId":1,"transcript":"你好"}""");
+        var preview = collector.Apply("""{"type":"transcript","transcript":"再见","final":false}""");
+        var terminal = collector.Apply(JsonSerializer.Serialize(new { type = "transcript", transcript = terminalText, final = true }));
+        Assert.Equal(["你好世界"], FinalSegments(both, terminal));
+        Assert.Equal("你好世界再见", preview.Transcript?.Text);
+        Assert.True(terminal.IsTerminal);
+    }
+
+    [Fact]
+    public void Collector_EmptyTerminalJoinsHeldTurnsAsTheHostDoes()
+    {
+        var collector = new MetaRealtimeTranscriptCollector("PUSH_TO_TALK");
+        collector.Apply("""{"type":"speechStart","turnId":1}""");
+        collector.Apply("""{"type":"speechComplete","turnId":2,"transcript":"你好"}""");
+        collector.Apply("""{"type":"speechComplete","turnId":3,"transcript":"世界"}""");
+        var terminal = collector.Apply("""{"type":"transcript","transcript":"","final":true}""");
+        Assert.Equal("你好世界", terminal.Transcript?.Text);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(7)]

@@ -64,7 +64,7 @@ internal static class TranscriptSegmentJoiner
                 continue;
             }
 
-            return DictationInsertionText.IsCjk(rune.ToString())
+            return CjkText.IsCjk(rune.ToString())
                 || (rune.Value is >= 0xFF01 and <= 0xFF60 && !Rune.IsLetterOrDigit(rune)); // Fullwidth punctuation
         }
 
