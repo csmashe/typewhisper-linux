@@ -265,7 +265,7 @@ public sealed class LoopbackHttpProxyTests
         return stream.ToArray();
     }
 
-    /// <summary>Records each request head and answers it with a transcript; stands in for a server or a proxy.</summary>
+    /// <summary>Records each request head and answers it with a transcript or an empty model list; stands in for a server or a proxy.</summary>
     private sealed class RecordingServer : IAsyncDisposable
     {
         private const string Transcript = """{"text":"hello"}""";
@@ -335,9 +335,11 @@ public sealed class LoopbackHttpProxyTests
             var status = _requiresLogin && !HasProxyLogin(request)
                 ? "407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\""
                 : request.StartsWith("CONNECT ", StringComparison.Ordinal) ? "502 Bad Gateway" : "200 OK";
+            // Reson8 counts a key as valid only when the model list can be read.
+            var body = request.StartsWith("GET ", StringComparison.Ordinal) ? "[]" : Transcript;
             await stream.WriteAsync(
                 Encoding.ASCII.GetBytes(
-                    $"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {Transcript.Length}\r\nConnection: close\r\n\r\n{Transcript}"),
+                    $"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}"),
                 _stop.Token);
         }
     }

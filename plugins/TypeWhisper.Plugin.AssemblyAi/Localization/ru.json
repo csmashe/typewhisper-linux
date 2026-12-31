@@ -21,6 +21,7 @@
   "Settings.ApiKeyUnavailable": "Не удалось проверить ключ API в AssemblyAI. Проверьте подключение к интернету и повторите попытку позже.",
   "Settings.ApiKeyInvalid": "API-ключ недействителен.",
   "Settings.NotConfiguredApiKeyRequired": "Плагин не настроен. Требуется API-ключ.",
+  "Errors.ApiKeyRejected": "AssemblyAI отклонил API-ключ.",
   "Manifest.Name": "AssemblyAI",
   "Manifest.Description": "Движок транскрипции AssemblyAI-STT-3.7 и Universal-2"
 }

@@ -75,6 +75,10 @@ public sealed class GeminiPluginTests
     [InlineData("gemini-2.5-computer-use-preview", false)]
     [InlineData("gemini-2.5-flash-native-audio", false)]
     [InlineData("gemini-deep-research-preview", false)]
+    [InlineData("gemini-nano-banana-2.1", false)]
+    [InlineData("models/gemini-nano-banana-3", false)]
+    [InlineData("gemini-decision-1", false)]
+    [InlineData("models/gemini-decision-2", false)]
     [InlineData("models/GEMINI-3.7-FLASH", true)]
     [InlineData("gemma-3-27b-it", true)]
     [InlineData("", false)]
@@ -105,6 +109,32 @@ public sealed class GeminiPluginTests
         Assert.Equal("Gemma 4 31B IT", sut.SupportedModels[^1].DisplayName);
     }
 
+    [Theory]
+    [InlineData("gemini-nano-banana-2.1")]
+    [InlineData("gemini-nano-banana-3")]
+    [InlineData("gemini-decision-1")]
+    [InlineData("gemini-decision-2")]
+    public async Task ActivateAsync_WithASavedModelThatCannotWriteText_UsesTheListsDefault(string savedModel)
+    {
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "gemini-key" } };
+        host.SetSetting("selectedLLMModel", savedModel);
+        host.SetSetting<List<GeminiFetchedModel>>("fetchedLlmModels.v2",
+        [
+            new GeminiFetchedModel(savedModel, null),
+            new GeminiFetchedModel("gemini-3.7-flash", "Gemini 3.7 Flash"),
+            new GeminiFetchedModel("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
+        ]);
+        using var sut = new GeminiPlugin();
+
+        await sut.ActivateAsync(host);
+
+        Assert.Equal(
+            ["gemini-3.7-flash", "gemini-3.1-pro-preview"],
+            sut.SupportedModels.Select(model => model.Id).ToArray());
+        Assert.Equal("gemini-3.7-flash", await sut.GetSettingValueAsync("selectedLLMModel"));
+        Assert.Equal(savedModel, host.GetSetting<string>("selectedLLMModel"));
+    }
+
     [Fact]
     public async Task FetchLlmModelsAsync_UsesCompatibleEndpointAndFiltersSparseResults()
     {
@@ -123,6 +153,10 @@ public sealed class GeminiPluginTests
                     { "id": "models/gemma-4-31b-it", "display_name": "Gemma 4 31B IT" },
                     { "id": "gemini-3.7-flash", "display_name": "Duplicate" },
                     { "id": "models/gemini-3.1-flash-image", "display_name": "Nano Banana" },
+                    { "id": "models/gemini-nano-banana-2.1", "display_name": "Nano Banana 2.1" },
+                    { "id": "models/gemini-nano-banana-3", "display_name": "Nano Banana 3" },
+                    { "id": "models/gemini-decision-1", "display_name": "Gemini Decision 1" },
+                    { "id": "models/gemini-decision-2", "display_name": "Gemini Decision 2" },
                     { "id": "models/gemini-embedding-2", "display_name": "Embedding" },
                     { "id": "models/veo-3.1-generate-preview", "display_name": "Veo" }
                   ]
@@ -412,6 +446,60 @@ public sealed class GeminiPluginTests
 
         Assert.Equal(PluginRequestFailureKind.EmptyResponse, error.FailureKind);
         Assert.IsType<JsonException>(error.InnerException, exactMatch: false);
+    }
+
+    [Theory]
+    [InlineData(false, """{"error":{"code":402,"message":"Credits depleted."}}""", "Credits depleted.")]
+    [InlineData(true, """{"error":{"code":402,"message":"Credits depleted."}}""", "Credits depleted.")]
+    [InlineData(false, """[{"error":{"code":402,"message":"Credits depleted."}}]""", "Credits depleted.")]
+    [InlineData(true, """[{"error":{"code":402,"message":"Credits depleted."}}]""", "Credits depleted.")]
+    [InlineData(false, """{"error":[{"code":402,"message":"Credits depleted."}]}""", "Credits depleted.")]
+    [InlineData(true, """{"error":[{"code":402,"message":"Credits depleted."}]}""", "Credits depleted.")]
+    [InlineData(false, """[{"error":{"message":"Key gemini-key is suspended."}}]""", "Key [redacted] is suspended.")]
+    [InlineData(true, """[{"error":{"message":"Key gemini-key is suspended."}}]""", "Key [redacted] is suspended.")]
+    [InlineData(false, "[]", "[]")]
+    [InlineData(true, "[]", "[]")]
+    [InlineData(false, """["text"]""", """["text"]""")]
+    [InlineData(true, """["text"]""", """["text"]""")]
+    [InlineData(false, """[{"error":{"message":"\ud800"}}]""", """[{"error":{"message":"\ud800"}}]""")]
+    [InlineData(true, """[{"error":{"message":"\ud800"}}]""", """[{"error":{"message":"\ud800"}}]""")]
+    public async Task Prompts_ShowTheReasonForARefusal(bool streaming, string body, string expected)
+    {
+        var requestCount = 0;
+        using var client = new HttpClient(new CapturingHandler((_, _) =>
+        {
+            requestCount++;
+            var response = new HttpResponseMessage(HttpStatusCode.PaymentRequired)
+            {
+                Content = new StringContent(body),
+            };
+            response.Headers.TryAddWithoutValidation("Retry-After", "42");
+            return response;
+        }));
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "gemini-key" } };
+        using var sut = new GeminiPlugin(client);
+        await sut.ActivateAsync(host);
+
+        var failure = await Assert.ThrowsAsync<PluginRequestException>(async () =>
+        {
+            if (!streaming)
+            {
+                await sut.ProcessAsync("system", "user", "gemini-3.7-flash", CancellationToken.None);
+                return;
+            }
+
+            await foreach (var _ in sut.ProcessStreamingAsync(
+                               "system", "user", "gemini-3.7-flash", CancellationToken.None))
+            {
+                // Draining the stream is what surfaces the error.
+            }
+        });
+
+        Assert.Equal($"API error 402: {expected}", failure.Message);
+        Assert.Equal(PluginRequestFailureKind.InvalidRequest, failure.FailureKind);
+        Assert.Equal(402, failure.HttpStatusCode);
+        Assert.Equal(TimeSpan.FromSeconds(42), failure.RetryAfter);
+        Assert.Equal(1, requestCount);
     }
 
     [Fact]

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using TypeWhisper.Plugin.Soniox;
+using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 
 namespace TypeWhisper.PluginSystem.Tests;
@@ -25,10 +26,12 @@ public partial class SonioxPluginTests
         Assert.DoesNotContain(run.Host.Logs, log => log.Level == PluginLogLevel.Warning);
     }
 
-    [Fact]
-    public async Task Cleanup_DeletesTranscriptionAndFileAfterJobErrorWithoutDelayingIt()
+    [Theory]
+    [InlineData("error")]
+    [InlineData("failed")]
+    public async Task Cleanup_DeletesTranscriptionAndFileAfterJobErrorWithoutDelayingIt(string status)
     {
-        using var run = await CleanupRun.StartAsync("error");
+        using var run = await CleanupRun.StartAsync(status);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         run.Server.RespondToDelete = async (_, _, ct) =>
         {
@@ -36,7 +39,7 @@ public partial class SonioxPluginTests
             return null;
         };
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => run.TranscribeAsync());
+        await Assert.ThrowsAsync<PluginRequestException>(() => run.TranscribeAsync());
         Assert.False(run.Plugin.LastCleanupTask.IsCompleted);
         release.SetResult();
         await run.Plugin.LastCleanupTask;

@@ -459,6 +459,12 @@
           "TypeWhisper.PluginSDK": "[0.21.0, )"
         }
       },
+      "typewhisper.plugin.openrouter": {
+        "type": "Project",
+        "dependencies": {
+          "TypeWhisper.PluginSDK": "[0.21.0, )"
+        }
+      },
       "typewhisper.plugin.reson8": {
         "type": "Project",
         "dependencies": {

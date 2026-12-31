@@ -12,6 +12,16 @@
   "Settings.ModelRefreshStale": "The API key changed while models were loading. Validate again.",
   "Errors.ModelNotFound": "Claude could not find the model {0}. Validate the API key in Extensions to refresh the model list, then choose an available model.",
   "Errors.UnscopedApiKey": "This API key isn't assigned to a workspace. In the Claude Console, create a key in a workspace such as Default.",
+  "Errors.NoCredit": "Your Anthropic account has no credit left. Add credit in the Claude Console.",
+  "Errors.SpendLimit": "The spending limit set for your Anthropic account or workspace has been reached. Raise it in the Claude Console or wait until it resets.",
+  "Errors.MonthlyCap": "Your Anthropic account has reached its monthly spending cap. Request a higher limit in the Claude Console or wait until next month.",
+  "Errors.Billing": "Anthropic reports a billing problem. Check your payment details in the Claude Console.",
+  "Errors.Permission": "Your Anthropic API key isn't allowed to do this. Check its permissions in the Claude Console.",
+  "Errors.TooLong": "The text is too long for Claude.",
+  "Errors.RateLimit": "Too many requests to Claude. Wait a moment and try again.",
+  "Errors.Server": "Claude has a temporary problem. Try again later.",
+  "Errors.Overloaded": "Claude is overloaded right now. Try again in a few minutes.",
+  "Errors.Refused": "Claude declined to answer this request.",
   "Manifest.Name": "Claude",
   "Manifest.Description": "Anthropic Claude LLM for prompt processing"
 }

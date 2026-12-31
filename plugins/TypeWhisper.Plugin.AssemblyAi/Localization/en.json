@@ -21,6 +21,7 @@
   "Settings.ApiKeyUnavailable": "Could not verify the API key with AssemblyAI. Check your connection and try again later.",
   "Settings.ApiKeyInvalid": "API key is invalid.",
   "Settings.NotConfiguredApiKeyRequired": "Plugin not configured. API key required.",
+  "Errors.ApiKeyRejected": "AssemblyAI rejected the API key.",
   "Manifest.Name": "AssemblyAI",
   "Manifest.Description": "AssemblyAI-STT-3.7 and Universal-2 transcription engine"
 }

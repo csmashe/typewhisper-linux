@@ -12,6 +12,16 @@
   "Settings.ModelRefreshStale": "加载模型期间API密钥已更改。请重新验证。",
   "Errors.ModelNotFound": "Claude找不到模型{0}。请在“扩展”中验证API密钥以刷新模型列表，然后选择可用的模型。",
   "Errors.UnscopedApiKey": "此API密钥未分配给任何工作区。请在Claude Console中，在Default等工作区内创建密钥。",
+  "Errors.NoCredit": "你的Anthropic账户余额已用完。请在Claude Console中充值。",
+  "Errors.SpendLimit": "已达到为你的Anthropic账户或工作区设置的支出限额。请在Claude Console中提高限额，或等待限额重置。",
+  "Errors.MonthlyCap": "你的Anthropic账户已达到每月支出上限。请在Claude Console中申请更高的限额，或等到下个月。",
+  "Errors.Billing": "Anthropic报告了账单问题。请在Claude Console中检查你的付款信息。",
+  "Errors.Permission": "你的Anthropic API密钥无权执行此操作。请在Claude Console中检查其权限。",
+  "Errors.TooLong": "文本过长，Claude无法处理。",
+  "Errors.RateLimit": "对Claude的请求过多。请稍候再试。",
+  "Errors.Server": "Claude暂时出现问题。请稍后重试。",
+  "Errors.Overloaded": "Claude当前过载。请几分钟后重试。",
+  "Errors.Refused": "Claude拒绝回答此请求。",
   "Manifest.Name": "Claude",
   "Manifest.Description": "用于提示词处理的Anthropic Claude LLM"
 }

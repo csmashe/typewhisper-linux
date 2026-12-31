@@ -182,12 +182,16 @@ public sealed class LlmStreamPumpTests
     [InlineData(PluginRequestFailureKind.Authentication, 401)]
     [InlineData(PluginRequestFailureKind.Permission, 403)]
     [InlineData(PluginRequestFailureKind.Configuration, null)]
-    public async Task ThrowIfNonRetryableFault_AccountDecision_Rethrows(
+    [InlineData(PluginRequestFailureKind.Timeout, null)]
+    [InlineData(PluginRequestFailureKind.RateLimit, 429)]
+    public async Task ThrowIfNonRetryableFault_AccountDecisionOrClientTimeout_Rethrows(
         PluginRequestFailureKind kind,
         int? status
     )
     {
-        var denial = new PluginRequestException("denied", kind, status);
+        // A rate limit is only final when the plugin says so.
+        var denial = new PluginRequestException(
+            "denied", kind, status, isTransient: kind == PluginRequestFailureKind.RateLimit ? false : null);
         var pump = new LlmStreamPump(_ => { });
 
         await pump.RunAsync(FaultBeforeOutput(denial), CancellationToken.None);
@@ -199,6 +203,7 @@ public sealed class LlmStreamPumpTests
     [InlineData(PluginRequestFailureKind.InvalidRequest, 400, false)]
     [InlineData(PluginRequestFailureKind.Unknown, null, false)]
     [InlineData(PluginRequestFailureKind.RateLimit, 429, true)]
+    [InlineData(PluginRequestFailureKind.Timeout, 408, true)]
     [InlineData(PluginRequestFailureKind.Permission, 403, true)]
     public async Task ThrowIfNonRetryableFault_StreamSpecificOrTransientFault_KeepsBatchFallback(
         PluginRequestFailureKind kind,

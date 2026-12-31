@@ -267,8 +267,7 @@ public sealed class DictationUnknownLanguageTests
         await DictateAsync(fixture);
         await reson8.DeactivateAsync();
 
-        // The key check before it sent a recording without a language.
-        Assert.Equal([null, "de,en"], server.Languages);
+        Assert.Equal(["de,en"], server.Languages);
         Assert.Empty(fixture.InsertionPlatform.Typed);
         AssertKeptWithoutLanguage(fixture);
     });

@@ -19,6 +19,15 @@ public sealed partial class Reson8Plugin
     private const int MaxModelTextLength = 512;
     private static readonly TimeSpan s_validationRequestTimeout = TimeSpan.FromSeconds(30);
 
+    // Errors that mean the key was accepted: https://docs.reson8.dev/api/speech-to-text/prerecorded/
+    private static readonly HashSet<string> s_authenticatedErrorCodes =
+    [
+        "invalid_audio",
+        "invalid_query_parameter",
+        "session_rejected",
+        "audio_too_long",
+        "internal_server_error",
+    ];
 
     // The settings pane saves the key, URL and header one after another. Waiting for the last one keeps
     // a new key from being sent to the previous server. The host gives up on a write after 5 seconds.
@@ -258,16 +267,15 @@ public sealed partial class Reson8Plugin
         if (delay > TimeSpan.Zero)
             await Task.Delay(delay, _clock, ct);
 
-        var (_, failure) = await LoadModelListsAsync(connection, ct);
+        var (_, failure) = await LoadModelListsAsync(connection, await FetchCustomModelsAsync(connection, ct), ct);
         if (failure is not null)
             host.Log(PluginLogLevel.Warning, $"Reson8 model lists couldn't be fully refreshed ({failure}). Keeping the previous entries.");
     }
 
-    // Loads and saves both lists; one that couldn't be loaded keeps its previous entries.
+    // Loads Reson8's own models and saves both lists; one that couldn't be loaded keeps its previous entries.
     private async Task<(int? CustomModelCount, string? Failure)> LoadModelListsAsync(
-        Reson8Connection connection, CancellationToken ct)
+        Reson8Connection connection, Reson8CatalogFetch<Reson8CustomModel> fetch, CancellationToken ct)
     {
-        var fetch = await FetchCustomModelsAsync(connection, ct);
         var listedFetch = await FetchListedModelsAsync(connection, ct);
         var failure = fetch.FailureReason ?? listedFetch.FailureReason;
         var nothingLoaded = fetch.Models is null && listedFetch.Models is null;
@@ -304,11 +312,13 @@ public sealed partial class Reson8Plugin
         if (ConnectionProblem(connection) is { } problem)
             return new PluginSettingsValidationResult(false, problem);
 
-        var keyProblem = await ProbeApiKeyAsync(connection, ct) switch
+        var customModels = await FetchCustomModelsAsync(connection, ct);
+        var keyProblem = await CheckApiKeyAsync(connection, customModels, ct) switch
         {
             Reson8KeyCheck.Invalid => "Settings.InvalidApiKey",
             Reson8KeyCheck.Unreachable => "Settings.ServerUnreachable",
             Reson8KeyCheck.Redirected => "Settings.ServerRedirected",
+            Reson8KeyCheck.Unverified => "Settings.ApiKeyUnavailable",
             _ => null,
         };
         if (keyProblem is not null)
@@ -322,7 +332,7 @@ public sealed partial class Reson8Plugin
                 _modelRefresh.Cancel();
         }
 
-        var (customModelCount, failure) = await LoadModelListsAsync(connection, ct);
+        var (customModelCount, failure) = await LoadModelListsAsync(connection, customModels, ct);
         if (customModelCount is not { } count)
             return new PluginSettingsValidationResult(false, Loc.L("Settings.SettingsChangedDuringValidation"));
 
@@ -336,10 +346,25 @@ public sealed partial class Reson8Plugin
                 : Loc.L("Settings.ApiKeyValidShort"));
     }
 
-    internal Task<Reson8KeyCheck> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default) =>
-        ProbeApiKeyAsync(CaptureConnection() with { ApiKey = apiKey.Trim() }, ct);
+    // Self-hosted servers and some gateways have no custom model list.
+    private async Task<Reson8KeyCheck> CheckApiKeyAsync(
+        Reson8Connection connection, Reson8CatalogFetch<Reson8CustomModel> customModels, CancellationToken ct) =>
+        customModels.Status switch
+        {
+            HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed => await ProbeApiKeyAsync(connection, ct),
+            { } status => KeyCheckFor(status, authenticated: status == HttpStatusCode.OK && customModels.Models is not null),
+            null => Reson8KeyCheck.Unreachable,
+        };
 
-    // Mirrors the macOS check: an empty upload proves the key unless the server answers 401.
+    private static Reson8KeyCheck KeyCheckFor(HttpStatusCode status, bool authenticated) =>
+        status switch
+        {
+            HttpStatusCode.Unauthorized => Reson8KeyCheck.Invalid,
+            >= HttpStatusCode.MultipleChoices and < HttpStatusCode.BadRequest => Reson8KeyCheck.Redirected,
+            _ => authenticated ? Reson8KeyCheck.Valid : Reson8KeyCheck.Unverified,
+        };
+
+    // Reson8 checks the key before the audio, so its own error for an empty upload proves the key.
     private async Task<Reson8KeyCheck> ProbeApiKeyAsync(Reson8Connection connection, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(
@@ -351,25 +376,42 @@ public sealed partial class Reson8Plugin
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(s_validationRequestTimeout);
+        HttpStatusCode? status = null;
         try
         {
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
-            return response.StatusCode switch
-            {
-                HttpStatusCode.Unauthorized => Reson8KeyCheck.Invalid,
-                >= HttpStatusCode.MultipleChoices and < HttpStatusCode.BadRequest => Reson8KeyCheck.Redirected,
-                _ => Reson8KeyCheck.Valid,
-            };
+            status = response.StatusCode;
+            var authenticated = status >= HttpStatusCode.BadRequest
+                && status != HttpStatusCode.Unauthorized
+                && await ReadBoundedAsync(response.Content, deadline.Token) is { } body
+                && IsAuthenticatedError(body);
+            return KeyCheckFor(response.StatusCode, authenticated);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (Exception ex) when (IsConnectionFailure(ex, ct))
         {
-            return Reson8KeyCheck.Unreachable;
-        }
-        catch (HttpRequestException)
-        {
-            return Reson8KeyCheck.Unreachable;
+            return status is null ? Reson8KeyCheck.Unreachable : Reson8KeyCheck.Unverified;
         }
     }
+
+    private static bool IsAuthenticatedError(byte[] body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && GetString(doc.RootElement, "code") is { } code
+                && s_authenticatedErrorCodes.Contains(code);
+        }
+        // Text with a broken surrogate pair is an InvalidOperationException.
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    // Includes our own deadline. A body cut off mid-read is an IOException, not an HttpRequestException.
+    private static bool IsConnectionFailure(Exception ex, CancellationToken ct) =>
+        ex is HttpRequestException or IOException || (ex is OperationCanceledException && !ct.IsCancellationRequested);
 
     internal Task<Reson8CatalogFetch<Reson8CustomModel>> FetchCustomModelsAsync(CancellationToken ct = default) =>
         FetchCustomModelsAsync(CaptureConnection(), ct);
@@ -395,28 +437,25 @@ public sealed partial class Reson8Plugin
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(s_validationRequestTimeout);
+        HttpStatusCode? status = null;
         try
         {
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            status = response.StatusCode;
             if (missingListIsUnchanged && response.StatusCode == HttpStatusCode.NotFound)
-                return new Reson8CatalogFetch<T>(null, null);
+                return new Reson8CatalogFetch<T>(null, null, status);
             if (!response.IsSuccessStatusCode)
-                return Reson8CatalogFetch<T>.Failed(Loc.L("Settings.RefreshReasonStatus", (int)response.StatusCode));
+                return Reson8CatalogFetch<T>.Failed(Loc.L("Settings.RefreshReasonStatus", (int)response.StatusCode), status);
 
             var body = await ReadBoundedAsync(response.Content, deadline.Token);
             var models = body is null ? null : parse(body);
             return models is null
-                ? Reson8CatalogFetch<T>.Failed(Loc.L("Settings.RefreshReasonInvalid"))
-                : new Reson8CatalogFetch<T>(models, null);
+                ? Reson8CatalogFetch<T>.Failed(Loc.L("Settings.RefreshReasonInvalid"), status)
+                : new Reson8CatalogFetch<T>(models, null, status);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (Exception ex) when (IsConnectionFailure(ex, ct))
         {
-            return Reson8CatalogFetch<T>.Failed(Loc.L("Settings.RefreshReasonUnreachable"));
-        }
-        // A body cut off mid-read surfaces as an IOException rather than HttpRequestException.
-        catch (Exception ex) when (ex is HttpRequestException or IOException)
-        {
-            return Reson8CatalogFetch<T>.Failed(Loc.L("Settings.RefreshReasonUnreachable"));
+            return Reson8CatalogFetch<T>.Failed(Loc.L("Settings.RefreshReasonUnreachable"), status);
         }
     }
 
@@ -474,7 +513,8 @@ public sealed partial class Reson8Plugin
 
             return IsValidCatalog(models) ? models : null;
         }
-        catch (JsonException)
+        // Text with a broken surrogate pair is an InvalidOperationException.
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
             return null;
         }
@@ -530,6 +570,7 @@ internal enum Reson8KeyCheck
     Invalid,
     Unreachable,
     Redirected,
+    Unverified,
 }
 
 /// <param name="ListedModel">The selected model from Reson8's list; null for the default or a custom model.</param>
@@ -557,9 +598,10 @@ internal sealed record Reson8QueryOptions(
     double? BiasStrength = null,
     bool IncludeWords = false);
 
-internal sealed record Reson8CatalogFetch<T>(IReadOnlyList<T>? Models, string? FailureReason)
+/// <param name="Status">The server's answer, or null when none arrived.</param>
+internal sealed record Reson8CatalogFetch<T>(IReadOnlyList<T>? Models, string? FailureReason, HttpStatusCode? Status)
 {
-    public static Reson8CatalogFetch<T> Failed(string reason) => new(null, reason);
+    public static Reson8CatalogFetch<T> Failed(string reason, HttpStatusCode? status) => new(null, reason, status);
 }
 
 public sealed record Reson8CustomModelCatalog

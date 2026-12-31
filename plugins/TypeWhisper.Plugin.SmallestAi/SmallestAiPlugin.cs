@@ -9,6 +9,7 @@ using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.PluginSDK.WebSockets;
 using TypeWhisper.Plugins.Shared.Catalog;
 
 namespace TypeWhisper.Plugin.SmallestAi;
@@ -30,14 +31,25 @@ public sealed partial class SmallestAiPlugin
         new(DefaultModelId, "Pulse"),
     ];
 
+    // Keep complete for every region: the host refuses any language missing here.
+    // https://docs.smallest.ai/models/supported-languages
     private static readonly IReadOnlyList<string> s_languages =
     [
-        "ar", "bn", "de", "en", "es", "fr", "gu", "hi", "it", "ja",
-        "ka", "ko", "ml", "mr", "nl", "or", "pa", "pt", "ru", "ta",
-        "te", "yue", "zh", "multi-eu", "multi-indic", "multi-asian", "multi",
+        "bg", "bn", "cs", "da", "de", "en", "es", "et", "fi", "fr", "gu", "hi",
+        "hu", "it", "ja", "kn", "ko", "lt", "lv", "ml", "mr", "mt", "nl", "or",
+        "pl", "pt", "ro", "ru", "sk", "sv", "ta", "te", "uk", "zh",
+        "yue", // live text only
+    ];
+
+    // The realtime column of the same page, every region.
+    private static readonly IReadOnlyList<string> s_liveLanguages =
+    [
+        "bn", "de", "en", "es", "fr", "gu", "hi", "it", "ja", "kn", "ko", "ml",
+        "mr", "nl", "or", "pt", "ru", "ta", "te", "yue", "zh",
     ];
 
     private readonly HttpClient _httpClient;
+    private readonly IWebSocketTransportFactory? _transportFactory;
     private readonly SemaphoreSlim _apiKeyWriteLock = new(1, 1);
     private readonly ModelCatalogAutoRefresh _voiceRefresh;
     private IPluginHostServices? _host;
@@ -49,9 +61,11 @@ public sealed partial class SmallestAiPlugin
     }
 
     // Tests keep the background refresh off unless they opt in, so they never reach Smallest AI.
-    internal SmallestAiPlugin(HttpClient httpClient, bool refreshVoicesAutomatically = false, TimeProvider? clock = null)
+    internal SmallestAiPlugin(HttpClient httpClient, bool refreshVoicesAutomatically = false, TimeProvider? clock = null,
+        IWebSocketTransportFactory? transportFactory = null)
     {
         _httpClient = httpClient;
+        _transportFactory = transportFactory;
         _voiceRefresh = new ModelCatalogAutoRefresh(refreshVoicesAutomatically, clock);
     }
 
@@ -151,7 +165,12 @@ public sealed partial class SmallestAiPlugin
         if (!IsConfigured)
             throw new PluginRequestException(Loc.L("Settings.NotConfiguredApiKeyRequired"), PluginRequestFailureKind.Configuration);
 
-        return await SmallestAiStreamingSession.ConnectAsync(ApiKey!, NormalizeLanguage(language), ct);
+        var liveLanguage = NormalizeLanguage(language);
+        // The host transcribes the recording instead when a session cannot start.
+        if (liveLanguage is not null && !s_liveLanguages.Contains(liveLanguage, StringComparer.OrdinalIgnoreCase))
+            throw new NotSupportedException("Real-time dictation does not support this language.");
+
+        return await SmallestAiStreamingSession.ConnectAsync(ApiKey!, liveLanguage, ct, _transportFactory);
     }
 
     // Settings support

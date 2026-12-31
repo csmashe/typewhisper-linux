@@ -12,6 +12,7 @@ namespace TypeWhisper.Plugin.Gemini;
 internal static class GeminiTranscriptionClient
 {
     private const string AudioMimeType = "audio/wav";
+    private const int MaxErrorLength = 300;
 
     // Uploads the WAV, runs a stateless transcription interaction over it, then removes the upload.
     public static async Task<PluginTranscriptionResult> TranscribeAsync(
@@ -59,7 +60,7 @@ internal static class GeminiTranscriptionClient
                 Encoding.UTF8,
                 "application/json");
 
-            using var response = await SendAsync(httpClient, request, ct);
+            using var response = await SendAsync(httpClient, request, apiKey, ct);
             var json = await response.Content.ReadAsStringAsync(ct);
             // A hint is not a detection, so no language is claimed: under multi-hint automatic
             // detection the first hint is frequently not the language that was spoken.
@@ -247,7 +248,7 @@ internal static class GeminiTranscriptionClient
             Encoding.UTF8,
             "application/json");
 
-        using var startResponse = await SendAsync(httpClient, startRequest, ct);
+        using var startResponse = await SendAsync(httpClient, startRequest, apiKey, ct);
         if (!startResponse.Headers.TryGetValues("X-Goog-Upload-URL", out var uploadUrls)
             || uploadUrls.FirstOrDefault() is not { } uploadUrl
             || string.IsNullOrWhiteSpace(uploadUrl))
@@ -263,7 +264,7 @@ internal static class GeminiTranscriptionClient
         uploadRequest.Content = new ByteArrayContent(wavAudio);
         uploadRequest.Content.Headers.ContentType = new MediaTypeHeaderValue(AudioMimeType);
 
-        using var uploadResponse = await SendAsync(httpClient, uploadRequest, ct);
+        using var uploadResponse = await SendAsync(httpClient, uploadRequest, apiKey, ct);
         var json = await uploadResponse.Content.ReadAsStringAsync(ct);
         return ParseUploadedFileUri(json, onFileNameParsed);
     }
@@ -332,6 +333,7 @@ internal static class GeminiTranscriptionClient
     private static async Task<HttpResponseMessage> SendAsync(
         HttpClient httpClient,
         HttpRequestMessage request,
+        string apiKey,
         CancellationToken ct)
     {
         HttpResponseMessage response;
@@ -384,11 +386,51 @@ internal static class GeminiTranscriptionClient
             {
                 401 => "Invalid Gemini API key",
                 429 => "Gemini rate limit reached, please wait",
-                _ => $"Gemini API error {statusCode}",
+                _ => FormatError(statusCode, await response.Content.ReadAsByteArrayAsync(ct), apiKey),
             };
             throw new PluginRequestException(message, failureKind, statusCode, retryAfter);
         }
     }
+
+    private static string FormatError(int statusCode, byte[] body, string apiKey)
+    {
+        var message = $"Gemini API error {statusCode}";
+        if (ReadErrorMessage(body) is not { } detail)
+            return message;
+
+        // Redacted before the cut, which could otherwise leave part of the key behind.
+        detail = detail.Replace(apiKey, "[redacted]", StringComparison.Ordinal);
+        message = string.Join(
+            ' ',
+            $"{message}: {detail}".Split(default(char[]), StringSplitOptions.RemoveEmptyEntries));
+        if (message.Length <= MaxErrorLength)
+            return message;
+
+        const int end = MaxErrorLength - 1;
+        return message[..(char.IsHighSurrogate(message[end - 1]) ? end - 1 : end)] + "…";
+    }
+
+    // Google sends the error as an object or as a list holding that object.
+    private static string? ReadErrorMessage(byte[] body)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            return TryGetProperty(FirstEntry(document.RootElement), "error", out var error)
+                && TryGetString(FirstEntry(error), "message", out var message)
+                && !string.IsNullOrWhiteSpace(message)
+                    ? message
+                    : null;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            // GetString throws InvalidOperationException for text that is not valid Unicode.
+            return null;
+        }
+    }
+
+    private static JsonElement FirstEntry(JsonElement element) =>
+        element.ValueKind == JsonValueKind.Array && element.GetArrayLength() > 0 ? element[0] : element;
 
     private static bool TryGetString(JsonElement element, string propertyName, out string value)
     {

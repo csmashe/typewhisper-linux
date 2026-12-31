@@ -21,6 +21,7 @@
   "Settings.ApiKeyUnavailable": "暂时无法通过 AssemblyAI 验证 API 密钥。请检查网络连接，稍后重试。",
   "Settings.ApiKeyInvalid": "API密钥无效。",
   "Settings.NotConfiguredApiKeyRequired": "插件未配置。需要API密钥。",
+  "Errors.ApiKeyRejected": "AssemblyAI拒绝了此API密钥。",
   "Manifest.Name": "AssemblyAI",
   "Manifest.Description": "AssemblyAI-STT-3.7和Universal-2转录引擎"
 }

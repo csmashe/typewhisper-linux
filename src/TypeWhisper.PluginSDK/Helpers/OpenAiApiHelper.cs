@@ -153,28 +153,35 @@ public static class OpenAiApiHelper
 
     /// <summary>Extracts a string from an OpenAI-style JSON error or falls back to the raw body.</summary>
     /// <param name="errorBody">The error response body.</param>
-    /// <returns>The extracted message with whitespace collapsed and trimmed, capped at 300 characters
-    /// including a trailing ellipsis when truncated. This method does not redact credentials.</returns>
+    /// <returns>The full message. The caller must redact credentials before shortening it, because
+    /// a cut can leave part of a key behind.</returns>
     private static string ExtractErrorMessage(string errorBody)
     {
         try
         {
             using var doc = JsonDocument.Parse(errorBody);
-            if (doc.RootElement.ValueKind == JsonValueKind.Object
-                && doc.RootElement.TryGetProperty("error", out var error))
+            var root = FirstEntry(doc.RootElement);
+            if (root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("error", out var error))
             {
+                error = FirstEntry(error);
                 if (error.ValueKind == JsonValueKind.Object
                     && error.TryGetProperty("message", out var message)
                     && message.ValueKind == JsonValueKind.String)
-                    return OpenAiErrorMessage.Summarize(message.GetString() ?? errorBody);
+                    return message.GetString() ?? errorBody;
                 if (error.ValueKind == JsonValueKind.String)
-                    return OpenAiErrorMessage.Summarize(error.GetString() ?? errorBody);
+                    return error.GetString() ?? errorBody;
             }
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
+            // GetString throws InvalidOperationException for a lone surrogate escape.
         }
 
-        return OpenAiErrorMessage.Summarize(errorBody);
+        return errorBody;
     }
+
+    // Google's OpenAI-compatible endpoint wraps the error object in a list.
+    private static JsonElement FirstEntry(JsonElement element) =>
+        element.ValueKind == JsonValueKind.Array && element.GetArrayLength() > 0 ? element[0] : element;
 }

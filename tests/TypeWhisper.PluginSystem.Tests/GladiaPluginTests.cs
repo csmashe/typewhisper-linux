@@ -580,7 +580,8 @@ public class GladiaPluginTests
                 Assert.Equal("poll", failingStage);
                 return JsonResponse(
                     """{ "message": "poll rejected" }""",
-                    HttpStatusCode.BadGateway
+                    // Polling repeats a 5xx, but not a rejected request.
+                    HttpStatusCode.BadRequest
                 );
             }
 
@@ -601,7 +602,7 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains("502", exception.Message);
+        Assert.Contains(failingStage == "poll" ? "400" : "502", exception.Message);
         Assert.Contains(
             failingStage switch
             {

@@ -469,6 +469,60 @@ public sealed class SilentSseStreamTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => next);
     }
 
+    // Cleanup, translation and "Stream responses" off ask for the whole answer.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WholeAnswer_SilenceTimesOut(bool afterText)
+    {
+        using var service = new Service();
+        if (afterText)
+            await service.SendAsync(ClaudeText("partial"));
+        var answer = service.AskClaudeForWholeAnswer();
+        var limit = afterText ? s_betweenEvents : s_firstText;
+        while (await service.Clock.NextWaitAsync() != limit)
+        {
+        }
+
+        Assert.False(answer.IsCompleted);
+        service.Clock.Advance(limit);
+
+        await AssertTimedOutAsync(answer);
+        Assert.Equal(1, service.Requests);
+    }
+
+    [Fact]
+    public async Task WholeAnswer_OnlyPingsTimeOutAfterTenMinutes()
+    {
+        using var service = new Service();
+        var answer = service.AskClaudeForWholeAnswer();
+        for (var waited = TimeSpan.Zero; waited < s_withoutRealEvent - TimeSpan.FromSeconds(50); waited += TimeSpan.FromSeconds(50))
+        {
+            await service.Clock.NextWaitAsync();
+            service.Clock.Advance(TimeSpan.FromSeconds(50));
+            await service.SendAsync(Ping);
+        }
+
+        Assert.Equal(TimeSpan.FromSeconds(50), await service.Clock.NextWaitAsync());
+        Assert.False(answer.IsCompleted);
+        service.Clock.Advance(TimeSpan.FromSeconds(50));
+
+        await AssertTimedOutAsync(answer);
+    }
+
+    [Fact]
+    public async Task WholeAnswer_CancellationEndsTheWait()
+    {
+        using var service = new Service();
+        using var user = new CancellationTokenSource();
+        var answer = service.AskClaudeForWholeAnswer(user.Token);
+        await service.Clock.NextWaitAsync();
+
+        await user.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => answer.WaitAsync(TimeSpan.FromSeconds(30), CancellationToken.None));
+    }
+
     private static string ClaudeText(string text) =>
         $"event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{text}\"}}}}\n\n";
 
@@ -537,6 +591,13 @@ public sealed class SilentSseStreamTests
             // Without a host there is nothing to save, so this completes synchronously.
             Assert.True(plugin.SetApiKeyAsync("key").IsCompletedSuccessfully);
             return plugin.ProcessStreamingAsync("system", "user", "claude", ct).GetAsyncEnumerator(ct);
+        }
+
+        public Task<string> AskClaudeForWholeAnswer(CancellationToken ct = default)
+        {
+            var plugin = new ClaudePlugin(Client);
+            Assert.True(plugin.SetApiKeyAsync("key").IsCompletedSuccessfully);
+            return plugin.ProcessAsync("system", "user", "claude", ct);
         }
 
         public IAsyncEnumerable<string> StreamChat(CancellationToken ct) =>

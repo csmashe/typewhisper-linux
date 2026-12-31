@@ -7,6 +7,7 @@ using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -25,6 +26,8 @@ public sealed class SpeechmaticsPlugin
     // Speechmatics silently drops entries over 6 words; the other caps match upstream.
     private static readonly DictionaryTermsBudget s_vocabularyBudget =
         new(MaxTerms: 100, MaxWordsPerTerm: 6, MaxTotalChars: 4_000);
+
+    private static readonly TimeSpan s_pollLimit = TimeSpan.FromMinutes(4);
 
     private readonly HttpClient _httpClient;
     private IPluginHostServices? _host;
@@ -107,6 +110,7 @@ public sealed class SpeechmaticsPlugin
     internal string RegionId { get; private set; } = DefaultRegionId;
 
     internal TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(2);
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     // Live transcription has no automatic detection, so Automatic streams in this language.
     internal string? LiveLanguage { get; private set; }
@@ -287,31 +291,20 @@ public sealed class SpeechmaticsPlugin
         CancellationToken ct
     )
     {
-        const int maxAttempts = 120;
+        using var polling = new ProviderJobPolling(
+            "Speechmatics",
+            s_pollLimit,
+            $"Speechmatics job {jobId} did not complete within {s_pollLimit.TotalSeconds}s",
+            Clock,
+            ct
+        );
 
-        for (var i = 0; i < maxAttempts; i++)
+        while (true)
         {
-            ct.ThrowIfCancellationRequested();
-            await Task.Delay(PollInterval, ct);
+            await polling.DelayAsync(PollInterval);
 
-            using var statusRequest = new HttpRequestMessage(
-                HttpMethod.Get,
-                $"{baseUrl}/jobs/{jobId}"
-            );
-            statusRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-
-            using var statusResponse = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-                _httpClient, statusRequest, HttpCompletionOption.ResponseContentRead, ct,
-                // Status + reason only: the body can echo upload metadata and partial transcripts.
-                (errorResponse, _) =>
-                {
-                    _host?.Log(
-                        PluginLogLevel.Warning,
-                        $"Speechmatics status error {(int)errorResponse.StatusCode} ({errorResponse.ReasonPhrase}) for job {jobId}"
-                    );
-                    return $"Speechmatics status error {(int)errorResponse.StatusCode} for job {jobId}: {errorResponse.ReasonPhrase}";
-                });
-            var statusJson = await statusResponse.Content.ReadAsStringAsync(ct);
+            var statusJson = await polling.GetJsonAsync(
+                token => GetJobJsonAsync($"{baseUrl}/jobs/{jobId}", "status", apiKey, jobId, token));
 
             using var statusDoc = JsonDocument.Parse(statusJson);
             var job = statusDoc.RootElement.GetProperty("job");
@@ -328,31 +321,37 @@ public sealed class SpeechmaticsPlugin
                     throw new InvalidOperationException($"Speechmatics job {jobId} {status}");
             }
 
-            using var transcriptRequest = new HttpRequestMessage(
-                HttpMethod.Get,
-                $"{baseUrl}/jobs/{jobId}/transcript?format=json-v2"
-            );
-            transcriptRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-
-            using var transcriptResponse = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-                _httpClient, transcriptRequest, HttpCompletionOption.ResponseContentRead, ct,
-                // Status + reason only: the body can echo upload metadata and partial transcripts.
-                (errorResponse, _) =>
-                {
-                    _host?.Log(
-                        PluginLogLevel.Warning,
-                        $"Speechmatics transcript error {(int)errorResponse.StatusCode} ({errorResponse.ReasonPhrase}) for job {jobId}"
-                    );
-                    return $"Speechmatics transcript error {(int)errorResponse.StatusCode} for job {jobId}: {errorResponse.ReasonPhrase}";
-                });
-            var transcriptJson = await transcriptResponse.Content.ReadAsStringAsync(ct);
+            var transcriptJson = await polling.GetJsonAsync(
+                token => GetJobJsonAsync(
+                    $"{baseUrl}/jobs/{jobId}/transcript?format=json-v2", "transcript", apiKey, jobId, token));
 
             return ParseTranscript(transcriptJson, job, requestedLanguage);
         }
+    }
 
-        throw new TimeoutException(
-            $"Speechmatics job {jobId} did not complete within {maxAttempts * PollInterval.TotalSeconds}s"
-        );
+    private async Task<string> GetJobJsonAsync(
+        string url,
+        string operation,
+        string apiKey,
+        string jobId,
+        CancellationToken ct
+    )
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+
+        using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
+            _httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
+            // Status + reason only: the body can echo upload metadata and partial transcripts.
+            (errorResponse, _) =>
+            {
+                _host?.Log(
+                    PluginLogLevel.Warning,
+                    $"Speechmatics {operation} error {(int)errorResponse.StatusCode} ({errorResponse.ReasonPhrase}) for job {jobId}"
+                );
+                return $"Speechmatics {operation} error {(int)errorResponse.StatusCode} for job {jobId}: {errorResponse.ReasonPhrase}";
+            });
+        return await response.Content.ReadAsStringAsync(ct);
     }
 
     // A no-speech rejection is an empty transcript, not a failure. Other reasons (such as an
