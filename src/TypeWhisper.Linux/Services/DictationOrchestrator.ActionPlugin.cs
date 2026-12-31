@@ -70,11 +70,8 @@ public sealed partial class DictationOrchestrator
         // Also for a plugin that let its own request run out, which says only "A task was canceled".
         var message = Loc.Instance.GetString(
             canceled ? "ActionResult.Canceled" : "ActionResult.DidNotFinish", actionPlugin.PluginName);
-        if (!canceled || !IsContextStillOwningOverlay(context))
-        {
-            // The overlay can belong to a newer dictation, so the message would otherwise go unseen.
-            _errorLog.AddEntry(message, ErrorCategory.Plugin);
-        }
+        // The overlay can belong to a newer dictation, so the message would otherwise go unseen.
+        _errorLog.AddEntry(message, ErrorCategory.Plugin);
 
         return _actionPluginExecutionHost.Normalize(new ActionResult(false, message, DisplayDuration: 5)) with
         {
