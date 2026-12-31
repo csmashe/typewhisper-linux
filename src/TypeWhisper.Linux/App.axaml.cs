@@ -59,7 +59,7 @@ public class App : Application
     /// <summary>
     ///     While teardown runs, the Closing handler cancels closes (see the race
     ///     note there); ShutdownAndExitAsync sets this just before its final
-    ///     desktop.Shutdown(). Access is UI-thread-only.
+    ///     desktop.Shutdown(). Only the UI thread sets it.
     /// </summary>
     private static bool ClosePermitted { get; set; }
 
@@ -1241,6 +1241,7 @@ public class App : Application
                 () =>
                 {
                     X11OpenWindows.UnmapAll();
+                    X11OpenWindows.KeepUnmapping(() => ClosePermitted);
                     Dispatcher.UIThread.Post(() =>
                     {
                         if (ShuttingDown)

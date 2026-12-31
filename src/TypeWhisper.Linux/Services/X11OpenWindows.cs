@@ -15,6 +15,8 @@ internal static partial class X11OpenWindows
 {
     private const string Lib = "libX11.so.6";
 
+    private static readonly TimeSpan s_repeatInterval = TimeSpan.FromMilliseconds(5);
+
     // Dropdowns and menus are windows of their own here.
     private static readonly ConcurrentDictionary<WindowBase, nint> s_windows = new();
 
@@ -42,13 +44,29 @@ internal static partial class X11OpenWindows
     public static void WarmUp() => Task.Run(() =>
     {
         _ = s_windows.Values;
-        Unmap([0]);
+        Unmap([[0]]);
     });
 
     /// <summary>Returns once the X server has handled the request. Any thread; never throws.</summary>
-    public static void UnmapAll() => Unmap(s_windows.Values);
+    public static void UnmapAll() => Unmap([s_windows.Values]);
 
-    private static void Unmap(ICollection<nint> windows)
+    /// <summary>
+    ///     Repeats <see cref="UnmapAll" /> in the background until <paramref name="isDone" />. The window
+    ///     manager can map a window that was just being shown after the first pass.
+    /// </summary>
+    public static void KeepUnmapping(Func<bool> isDone) =>
+        new Thread(() => Unmap(PassesUntil(isDone))) { IsBackground = true, Name = "X11 unmap" }.Start();
+
+    private static IEnumerable<ICollection<nint>> PassesUntil(Func<bool> isDone)
+    {
+        while (!isDone())
+        {
+            yield return s_windows.Values;
+            Thread.Sleep(s_repeatInterval);
+        }
+    }
+
+    private static void Unmap(IEnumerable<ICollection<nint>> passes)
     {
         try
         {
@@ -58,13 +76,17 @@ internal static partial class X11OpenWindows
                 return;
             }
 
-            // A window that is gone only causes an X error, which Avalonia's handler ignores.
-            foreach (var window in windows)
+            foreach (var windows in passes)
             {
-                _ = XUnmapWindow(display, window);
+                // A window that is gone only causes an X error, which Avalonia's handler ignores.
+                foreach (var window in windows)
+                {
+                    _ = XUnmapWindow(display, window);
+                }
+
+                _ = XSync(display, false);
             }
 
-            _ = XSync(display, false);
             _ = X11StickyWindow.XCloseDisplay(display);
         }
         catch (Exception ex)

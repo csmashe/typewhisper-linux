@@ -108,6 +108,9 @@ public sealed class PromptPaletteWarningTests(UiSession ui)
             var opened = new List<Window>();
             using var subscription = Window.WindowOpenedEvent.AddClassHandler<Window>((w, _) => opened.Add(w));
 
+            // PromptPaletteService reads the session type itself; keep it the same on every host.
+            var sessionType = Environment.GetEnvironmentVariable("XDG_SESSION_TYPE");
+            Environment.SetEnvironmentVariable("XDG_SESSION_TYPE", "wayland");
             try
             {
                 var run = palette.ExecuteActionDirectAsync("answer");
@@ -122,6 +125,7 @@ public sealed class PromptPaletteWarningTests(UiSession ui)
             }
             finally
             {
+                Environment.SetEnvironmentVariable("XDG_SESSION_TYPE", sessionType);
                 foreach (var dialog in opened.OfType<MessageDialogWindow>())
                 {
                     dialog.Close();
