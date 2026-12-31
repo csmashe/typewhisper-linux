@@ -711,6 +711,17 @@ public sealed class GeminiTranscriptionTests
         Assert.Equal(PluginRequestFailureKind.Permission, failure.FailureKind);
     }
 
+    [Fact]
+    public async Task Transcribe_DoesNotCutALongReasonInsideAnEmoji()
+    {
+        const string start = "Gemini API error 400: ";
+        var filler = new string('x', 298 - start.Length);
+        var (failure, _) = await RefuseAsync(
+            "job", HttpStatusCode.BadRequest, $$$"""{"error":{"message":"{{{filler}}}😀xx"}}""");
+
+        Assert.Equal($"{start}{filler}…", failure.Message);
+    }
+
     [Theory]
     [InlineData("start", 401, "Invalid Gemini API key")]
     [InlineData("upload", 401, "Invalid Gemini API key")]

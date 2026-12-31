@@ -277,17 +277,14 @@ public sealed partial class OpenRouterPlugin
         var options = CreateChatOptions();
         if (fallbackLimit is { } smallerLimit)
         {
-            var refusal = new CreditRefusalHandler(_httpClient);
-            using var client = new HttpClient(refusal);
-            client.Timeout = _httpClient.Timeout;
-            await using var deltas = Stream(client, limit).GetAsyncEnumerator(ct);
+            await using var deltas = Stream(limit).GetAsyncEnumerator(ct);
             var refused = false;
             var hasDelta = false;
             try
             {
                 hasDelta = await deltas.MoveNextAsync();
             }
-            catch (PluginRequestException ex) when (SmallerLimitMayHelp(ex, refusal))
+            catch (PluginRequestException ex) when (SmallerLimitMayHelp(ex))
             {
                 refused = true;
             }
@@ -303,13 +300,13 @@ public sealed partial class OpenRouterPlugin
             limit = smallerLimit;
         }
 
-        await foreach (var delta in Stream(_httpClient, limit))
+        await foreach (var delta in Stream(limit))
             yield return delta;
         yield break;
 
-        IAsyncEnumerable<string> Stream(HttpClient client, int maxTokens) =>
+        IAsyncEnumerable<string> Stream(int maxTokens) =>
             OpenAiChatHelper.SendChatCompletionStreamingAsync(
-                client, BaseUrl, apiKey, modelId, systemPrompt, userText,
+                _httpClient, BaseUrl, apiKey, modelId, systemPrompt, userText,
                 options with { MaxOutputTokens = maxTokens }, ct);
     }
 
@@ -779,25 +776,22 @@ public sealed partial class OpenRouterPlugin
         // ReSharper disable once InvertIf -- inverting would duplicate the plain send below.
         if (fallbackLimit is { } smallerLimit)
         {
-            var refusal = new CreditRefusalHandler(_httpClient);
-            using var client = new HttpClient(refusal);
-            client.Timeout = _httpClient.Timeout;
             try
             {
-                return await Send(client, limit);
+                return await Send(limit);
             }
-            catch (PluginRequestException ex) when (SmallerLimitMayHelp(ex, refusal))
+            catch (PluginRequestException ex) when (SmallerLimitMayHelp(ex))
             {
                 ct.ThrowIfCancellationRequested();
                 limit = smallerLimit;
             }
         }
 
-        return await Send(_httpClient, limit);
+        return await Send(limit);
 
-        Task<string> Send(HttpClient client, int maxTokens) =>
+        Task<string> Send(int maxTokens) =>
             OpenAiChatHelper.SendChatCompletionAsync(
-                client, BaseUrl, apiKey, model, systemPrompt, userText,
+                _httpClient, BaseUrl, apiKey, model, systemPrompt, userText,
                 options with { MaxOutputTokens = maxTokens }, ct);
     }
 
@@ -834,9 +828,9 @@ public sealed partial class OpenRouterPlugin
         return (withReserve, withReserve > plain ? plain : null);
     }
 
-    // Only a refused request carries the status, so this never matches once text has arrived.
-    private static bool SmallerLimitMayHelp(PluginRequestException ex, CreditRefusalHandler refusal) =>
-        ex.HttpStatusCode == 402 && !refusal.KeyLimitReached;
+    // A 402 can mean the credit or the key's own limit doesn't cover max_tokens. Only a refused request
+    // carries the status, so this never matches once text has arrived.
+    private static bool SmallerLimitMayHelp(PluginRequestException ex) => ex.HttpStatusCode == 402;
 
     // OpenAI's gpt-* transcribe models accept only json/text; verbose_json is whisper-only there
     private static bool SupportsVerboseTimestamps(string model)
@@ -952,7 +946,10 @@ public sealed partial class OpenRouterPlugin
         if (!string.IsNullOrEmpty(apiKey))
             text = text.Replace(apiKey, "[redacted]", StringComparison.Ordinal);
         text = string.Join(' ', text.Split(default(char[]), StringSplitOptions.RemoveEmptyEntries));
-        return text.Length > 300 ? text[..299] + "…" : text;
+        if (text.Length <= 300)
+            return text;
+
+        return text[..(char.IsHighSurrogate(text[298]) ? 298 : 299)] + "…";
     }
 
     private static List<PluginTranscriptionSegment> ParseSegments(JsonElement root, bool removeSpeakerMarkers)

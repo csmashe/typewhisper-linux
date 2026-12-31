@@ -403,7 +403,11 @@ internal static class GeminiTranscriptionClient
         message = string.Join(
             ' ',
             $"{message}: {detail}".Split(default(char[]), StringSplitOptions.RemoveEmptyEntries));
-        return message.Length > MaxErrorLength ? message[..(MaxErrorLength - 1)] + "…" : message;
+        if (message.Length <= MaxErrorLength)
+            return message;
+
+        const int end = MaxErrorLength - 1;
+        return message[..(char.IsHighSurrogate(message[end - 1]) ? end - 1 : end)] + "…";
     }
 
     // Google sends the error as an object or as a list holding that object.

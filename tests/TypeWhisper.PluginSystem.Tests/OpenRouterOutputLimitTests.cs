@@ -118,6 +118,8 @@ public sealed class OpenRouterOutputLimitTests
     [InlineData(true, null)]
     [InlineData(false, "openrouter_credits")]
     [InlineData(true, "openrouter_in_flight_budget")]
+    [InlineData(false, "openrouter_key_limit")]
+    [InlineData(true, "openrouter_key_limit")]
     public async Task CreditRefusal_IsSentOnceMoreWithThePlainLimit(bool streaming, string? limitSource)
     {
         var server = new StandInServer
@@ -178,11 +180,10 @@ public sealed class OpenRouterOutputLimitTests
     }
 
     [Theory]
-    [InlineData(false, Thinker, 402, "openrouter_key_limit")]
-    [InlineData(true, Thinker, 402, "openrouter_key_limit")]
     [InlineData(false, "made-up/no-field", 402, "openrouter_credits")]
     [InlineData(true, "made-up/tiny-thinker", 402, "openrouter_credits")]
     [InlineData(false, Thinker, 403, "openrouter_key_limit")]
+    [InlineData(true, Thinker, 403, "openrouter_key_limit")]
     [InlineData(true, Thinker, 500, null)]
     public async Task Refusal_ThatASmallerLimitCannotHelp_IsNotRetried(
         bool streaming, string model, int status, string? limitSource)

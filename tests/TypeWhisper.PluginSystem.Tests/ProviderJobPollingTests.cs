@@ -293,6 +293,15 @@ public class ProviderJobPollingTests
         return data;
     }
 
+    // Not WaitAsync: its TimeoutException would pass for the provider's own.
+    private static async Task AssertCompletesAsync(Task task)
+    {
+        Assert.True(
+            await Task.WhenAny(task, Task.Delay(s_hangGuard, CancellationToken.None)) == task,
+            $"Still running after {s_hangGuard.TotalSeconds} seconds.");
+        await task;
+    }
+
     /// <summary>One transcription against a scripted provider that finishes the job unless told otherwise.</summary>
     private sealed class Job(string provider) : HttpMessageHandler
     {
@@ -386,13 +395,14 @@ public class ProviderJobPollingTests
                 await sut.ActivateAsync(host.Object);
                 try
                 {
-                    return await sut.TranscribeAsync([1, 2, 3], null, false, null, ct)
-                        .WaitAsync(s_hangGuard, CancellationToken.None);
+                    var run = sut.TranscribeAsync([1, 2, 3], null, false, null, ct);
+                    await AssertCompletesAsync(run);
+                    return await run;
                 }
                 finally
                 {
                     if (sut is SonioxPlugin soniox)
-                        await soniox.LastCleanupTask.WaitAsync(s_hangGuard, CancellationToken.None);
+                        await AssertCompletesAsync(soniox.LastCleanupTask);
                 }
             }
         }

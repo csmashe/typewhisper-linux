@@ -809,6 +809,17 @@ public class OpenRouterPluginTests
         Assert.EndsWith("x[redacted…", error.Message);
     }
 
+    [Fact]
+    public async Task TranscribeAsync_DoesNotCutALongProviderErrorInsideAnEmoji()
+    {
+        var filler = new string('x', 298);
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(
+            () => TranscribeAnswerAsync($$$"""{"error":{"message":"{{{filler}}}😀xx"}}"""));
+
+        Assert.EndsWith($" {filler}…", error.Message);
+    }
+
     [Theory]
     [InlineData("""{"text":""}""")]
     [InlineData("""{"text":" ","error":{"message":"ignored"}}""")]

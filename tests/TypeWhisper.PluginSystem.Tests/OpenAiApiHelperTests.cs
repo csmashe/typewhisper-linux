@@ -227,6 +227,41 @@ public sealed class OpenAiApiHelperTests
         Assert.EndsWith(" [redacted]", ex.Message);
     }
 
+    [Theory]
+    [InlineData("""{"message":"Bad key {0}"}""", """{"message":"Bad key [redacted]"}""")]
+    [InlineData("""{"detail":[{"msg":"Bad\nkey","input":"{0}"}]}""", """{"detail":[{"msg":"Bad\nkey","input":"[redacted]"}]}""")]
+    [InlineData("""{"error":{"message":"\ud800","param":"{0}"}}""", """{"error":{"message":"\ud800","param":"[redacted]"}}""")]
+    [InlineData("""{"message":"Bad key {0}""", """{"message":"Bad key [redacted]""")]
+    [InlineData(@"No file C:\new\u0041", @"No file C:\new\u0041")]
+    public async Task EscapedKeyInABodyShownWhole_IsRedacted(string body, string expected)
+    {
+        using var client = new HttpClient(new AsyncHandler((_, _) => Task.FromResult(
+            new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent(body.Replace("{0}", @"secret\u002Dpart\/one\\two")),
+            })));
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://example.test/api");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", @"secret-part/one\two");
+        var ex = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            OpenAiApiHelper.SendWithErrorHandlingAsync(client, request, CancellationToken.None));
+        Assert.Equal($"API error 400: {expected}", ex.Message);
+    }
+
+    [Fact]
+    public async Task LongMessage_IsNotCutInsideAnEmoji()
+    {
+        var start = $"API error 400: {new string('x', 283)}";
+        using var client = new HttpClient(new AsyncHandler((_, _) => Task.FromResult(
+            new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent($"{{\"error\":{{\"message\":\"{start["API error 400: ".Length..]}😀xx\"}}}}"),
+            })));
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://example.test/api");
+        var ex = await Assert.ThrowsAsync<PluginRequestException>(() =>
+            OpenAiApiHelper.SendWithErrorHandlingAsync(client, request, CancellationToken.None));
+        Assert.Equal($"{start}…", ex.Message);
+    }
+
     [Fact]
     public async Task ErrorList_IsReadAndCapped()
     {

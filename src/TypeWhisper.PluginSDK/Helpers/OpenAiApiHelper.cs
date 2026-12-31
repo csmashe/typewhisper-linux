@@ -1,5 +1,6 @@
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace TypeWhisper.PluginSDK.Helpers;
 
@@ -166,7 +167,7 @@ public static class OpenAiApiHelper
             {
                 var secret = value.Contains(' ') ? value[(value.IndexOf(' ') + 1)..] : value;
                 if (!string.IsNullOrEmpty(secret))
-                    message = message.Replace(secret, "[redacted]", StringComparison.Ordinal);
+                    message = Redact(message, secret);
             }
         }
 
@@ -184,13 +185,25 @@ public static class OpenAiApiHelper
 
                 var secret = Uri.UnescapeDataString(pair[1]);
                 if (pair[1].Length > 0 && !string.Equals(pair[1], secret, StringComparison.Ordinal))
-                    message = message.Replace(pair[1], "[redacted]", StringComparison.Ordinal);
+                    message = Redact(message, pair[1]);
                 if (secret.Length > 0)
-                    message = message.Replace(secret, "[redacted]", StringComparison.Ordinal);
+                    message = Redact(message, secret);
             }
         }
 
         return message;
+    }
+
+    private static string Redact(string message, string secret)
+    {
+        message = message.Replace(secret, "[redacted]", StringComparison.Ordinal);
+        if (!message.Contains('\\'))
+            return message;
+
+        // A raw JSON body can hold any character of the secret escaped.
+        var pattern = string.Concat(secret.Select(
+            character => $@"(?:\\?{Regex.Escape(character.ToString())}|(?i:\\u{(int)character:x4}))"));
+        return Regex.Replace(message, pattern, "[redacted]", RegexOptions.CultureInvariant);
     }
 
     /// <summary>Extracts a string from an OpenAI-style JSON error or falls back to the raw body.</summary>
@@ -230,6 +243,9 @@ public static class OpenAiApiHelper
     private static string Summarize(string message)
     {
         message = string.Join(' ', message.Split(default(char[]), StringSplitOptions.RemoveEmptyEntries));
-        return message.Length > 300 ? message[..299] + "…" : message;
+        if (message.Length <= 300)
+            return message;
+
+        return message[..(char.IsHighSurrogate(message[298]) ? 298 : 299)] + "…";
     }
 }
