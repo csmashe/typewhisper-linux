@@ -8,6 +8,7 @@
     </PropertyGroup>
     <ItemGroup>
         <InternalsVisibleTo Include="TypeWhisper.PluginSystem.Tests" />
+        <InternalsVisibleTo Include="TypeWhisper.Integration.Tests" />
     </ItemGroup>
     <ItemGroup>
         <!-- Shared daily list refresh, compiled into the plugin assembly. -->
