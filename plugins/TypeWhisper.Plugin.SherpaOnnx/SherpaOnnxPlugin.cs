@@ -1231,13 +1231,19 @@ public sealed partial class SherpaOnnxPlugin
 
         // The two download stages map to a single monotonic 0→1 bar for the host: the
         // math libs (cuDNN alone is ~1.7 GB unpacked) are the bulk, so weight them 60%
-        // and the sherpa GPU build 40%.
+        // and the sherpa GPU build 40%. With the libraries already there, the GPU build is
+        // the whole download.
+        var librariesShare = await Task
+            .Run(() => provisioner.IsProfileSatisfied(CudaRuntimeProfile.OnnxRuntimeCuda), ct)
+            .ConfigureAwait(false)
+            ? 0.0
+            : 0.6;
         // Preload the CUDA math libraries (cudart/cublas/cufft/curand/nvrtc/cuDNN),
         // downloading any the host doesn't already provide.
         await provisioner
             .EnsureReadyAsync(
                 CudaRuntimeProfile.OnnxRuntimeCuda,
-                ProvisionProgress("CUDA libraries", progress, 0.0, 0.6),
+                ProvisionProgress("CUDA libraries", progress, 0.0, librariesShare),
                 ct
             )
             .ConfigureAwait(false);
@@ -1245,7 +1251,7 @@ public sealed partial class SherpaOnnxPlugin
         // Download + extract the sherpa-onnx GPU native build.
         await installer
             .EnsureInstalledAsync(
-                ProvisionProgress("sherpa-onnx GPU runtime", progress, 0.6, 1.0),
+                ProvisionProgress("sherpa-onnx GPU runtime", progress, librariesShare, 1.0),
                 ct
             )
             .ConfigureAwait(false);

@@ -488,11 +488,12 @@ public sealed class CohereTranscribePlugin
     {
         var provisioner = CudaProvisioner!;
         var runtime = CrispAsrRuntimeCatalog.Cuda;
-        // The CUDA libraries are the bulk of the download.
+        // The CUDA libraries are the bulk of the download, unless they are already there.
+        var librariesShare = provisioner.IsProfileSatisfied(CudaRuntimeProfile.WhisperCublas) ? 0.0 : 0.8;
         await provisioner.DownloadAndExtractAsync(CudaRuntimeProfile.WhisperCublas,
-            progress is null ? null : new InlineProgress(value => progress.Report(value * 0.8)), ct).ConfigureAwait(false);
+            progress is null ? null : new InlineProgress(value => progress.Report(value * librariesShare)), ct).ConfigureAwait(false);
         await Assets!.EnsureRuntimeAsync(runtime,
-            bytes => progress?.Report(0.8 + 0.2 * bytes / runtime.Archive.Size), ct).ConfigureAwait(false);
+            bytes => progress?.Report(librariesShare + (1 - librariesShare) * bytes / runtime.Archive.Size), ct).ConfigureAwait(false);
         progress?.Report(1);
         return string.Join(':', provisioner.LibraryDirectories(CudaRuntimeProfile.WhisperCublas));
     }

@@ -15,6 +15,9 @@ public sealed record ModelStatus
     public double? BytesPerSecond { get; init; }
     public string? ErrorMessage { get; init; }
 
+    /// <summary>The download is for the model's GPU files, not for the model.</summary>
+    public bool IsAccelerationDownload { get; init; }
+
     public static ModelStatus NotDownloaded => new() { Type = ModelStatusType.NotDownloaded };
     public static ModelStatus Ready => new() { Type = ModelStatusType.Ready };
     public static ModelStatus LoadingModel => new() { Type = ModelStatusType.Loading };
