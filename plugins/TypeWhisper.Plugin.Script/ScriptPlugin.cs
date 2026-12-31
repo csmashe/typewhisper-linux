@@ -184,6 +184,7 @@ public sealed class ScriptService
     )
     {
         var current = text;
+        var failures = new List<(string MessageKey, string Name)>();
 
         // ReSharper disable once ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator -- explicit loop kept; the LINQ form switches enumerators and obscures the side effects.
         foreach (var script in Scripts.ToList())
@@ -193,7 +194,7 @@ public sealed class ScriptService
 
             try
             {
-                current = await RunSingleAsync(script, current, context, ct);
+                current = await RunSingleAsync(script, current, context, failures, ct);
             }
             catch (OperationCanceledException)
             {
@@ -203,10 +204,11 @@ public sealed class ScriptService
             {
                 _host.Log(PluginLogLevel.Warning, $"Script '{script.Name}' failed: {ex.Message}");
                 // Return the text as-is up to this point; don't break the pipeline
-                ReportFailure(script, context);
+                failures.Add(("Dictation.ScriptFailed", script.Name));
             }
         }
 
+        ReportFailures(failures, context);
         return current;
     }
 
@@ -283,6 +285,7 @@ public sealed class ScriptService
         ScriptEntry script,
         string text,
         PostProcessingContext context,
+        List<(string MessageKey, string Name)> failures,
         CancellationToken ct
     )
     {
@@ -305,15 +308,18 @@ public sealed class ScriptService
                 PluginLogLevel.Warning,
                 $"Script '{script.Name}' timed out after {Timeout.TotalSeconds:0} seconds"
             );
-            ReportFailure(script, context);
+            failures.Add(("Dictation.ScriptTimedOut", script.Name));
             return text;
         }
 
         if (result.Status == ProcessRunStatus.StartFailed)
         {
-            throw new InvalidOperationException(
-                result.StartError ?? $"Could not start {ResolveShell(script).FileName}."
+            _host.Log(
+                PluginLogLevel.Warning,
+                $"Script '{script.Name}' failed: {result.StartError ?? $"Could not start {ResolveShell(script).FileName}."}"
             );
+            failures.Add(("Dictation.ScriptNotStarted", script.Name));
+            return text;
         }
 
         var stdout = result.StandardOutputText;
@@ -324,7 +330,7 @@ public sealed class ScriptService
                 PluginLogLevel.Warning,
                 $"Script '{script.Name}' exited with code {result.ExitCode}: {stderr}"
             );
-            ReportFailure(script, context);
+            failures.Add(("Dictation.ScriptFailed", script.Name));
             return text;
         }
 
@@ -336,8 +342,29 @@ public sealed class ScriptService
         return stdout;
     }
 
-    private static void ReportFailure(ScriptEntry script, PostProcessingContext context) =>
-        context.ReportFailure?.Invoke($"Script '{script.Name}' failed.");
+    private void ReportFailures(List<(string MessageKey, string Name)> failures, PostProcessingContext context)
+    {
+        if (failures.Count == 0)
+            return;
+
+        var loc = _host.Localization;
+        var nameLimit = failures.Count == 1 ? 40 : 25;
+        var names = failures
+            .Take(3)
+            .Select(failure => string.IsNullOrWhiteSpace(failure.Name)
+                ? loc.L("Settings.Unnamed")
+                : Shorten(failure.Name.Trim(), nameLimit))
+            .ToList();
+        context.ReportFailure?.Invoke(failures.Count == 1
+            ? loc.L(failures[0].MessageKey, names[0])
+            : loc.L("Dictation.ScriptsFailed", failures.Count, string.Join(", ", names) + (failures.Count > 3 ? ", …" : "")));
+    }
+
+    // The message is shown on a single line. A surrogate pair is never cut in half.
+    private static string Shorten(string text, int limit) =>
+        text.Length <= limit
+            ? text
+            : text[..(char.IsHighSurrogate(text[limit - 2]) ? limit - 2 : limit - 1)] + "…";
 
     private int IndexOf(Guid id)
     {

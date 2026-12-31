@@ -975,6 +975,8 @@
   "Overlay.DictationCanceled": "听写已取消。",
   "Overlay.Done": "完成。",
   "Overlay.EnterSuppressed": "未发送回车键：焦点已离开听写所在的字段。",
+  "Overlay.EnterNotPressed": "未按回车键：{0}",
+  "Overlay.TextStepFailed": "某个文本处理步骤失败。",
   "Overlay.TargetAppNotOpen": "{0} 未打开，因此未插入任何内容。文本已在剪贴板中。",
   "Overlay.TargetAppUnsupported": "此桌面无法将 {0} 切换到前台，因此未插入任何内容。文本已在剪贴板中。",
   "Overlay.TargetAppActivationFailed": "{0} 未切换到前台，因此未插入任何内容。文本已在剪贴板中。",

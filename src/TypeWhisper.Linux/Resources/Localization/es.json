@@ -975,6 +975,8 @@
   "Overlay.DictationCanceled": "Dictado cancelado.",
   "Overlay.Done": "Listo.",
   "Overlay.EnterSuppressed": "No se envió Intro: el foco salió del campo del dictado.",
+  "Overlay.EnterNotPressed": "No se pulsó Intro: {0}",
+  "Overlay.TextStepFailed": "Falló un paso del procesamiento del texto.",
   "Overlay.TargetAppNotOpen": "{0} no está abierto, así que no se insertó nada. El texto está en el portapapeles.",
   "Overlay.TargetAppUnsupported": "Este escritorio no puede traer {0} al frente, así que no se insertó nada. El texto está en el portapapeles.",
   "Overlay.TargetAppActivationFailed": "{0} no pasó al frente, así que no se insertó nada. El texto está en el portapapeles.",

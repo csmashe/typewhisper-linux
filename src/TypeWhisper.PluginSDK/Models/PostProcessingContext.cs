@@ -41,7 +41,8 @@ public sealed record PostProcessingContext
 
     /// <summary>
     ///     Reports a short reason when part of the work failed but the returned text is usable; null when the
-    ///     host doesn't listen. The host keeps the text and counts the step as failed. Call it before
+    ///     host doesn't listen. The host keeps the text, counts the step as failed and shows the reason to the
+    ///     user, so keep it localized and free of dictated text. Call it before
     ///     <see cref="IPostProcessorPlugin.ProcessAsync" /> returns. A plugin that uses it needs a
     ///     <c>minHostVersion</c> of the first release that ships it, since older hosts lack it.
     /// </summary>

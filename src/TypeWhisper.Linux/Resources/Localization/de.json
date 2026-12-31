@@ -975,6 +975,8 @@
   "Overlay.DictationCanceled": "Diktat abgebrochen.",
   "Overlay.Done": "Fertig.",
   "Overlay.EnterSuppressed": "Eingabetaste nicht gesendet: Der Fokus hat das Feld des Diktats verlassen.",
+  "Overlay.EnterNotPressed": "Eingabetaste nicht gedrückt: {0}",
+  "Overlay.TextStepFailed": "Ein Schritt der Textverarbeitung ist fehlgeschlagen.",
   "Overlay.TargetAppNotOpen": "{0} ist nicht geöffnet, daher wurde nichts eingefügt. Der Text liegt in der Zwischenablage.",
   "Overlay.TargetAppUnsupported": "Dieser Desktop kann {0} nicht nach vorne holen, daher wurde nichts eingefügt. Der Text liegt in der Zwischenablage.",
   "Overlay.TargetAppActivationFailed": "{0} kam nicht nach vorne, daher wurde nichts eingefügt. Der Text liegt in der Zwischenablage.",

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Text;
@@ -50,6 +51,9 @@ internal sealed record RecordingContext(
 
     /// <summary>Shared across <c>with</c> copies, so cleanup can report a fallback to Light.</summary>
     public CleanupFallback CleanupFallback { get; } = new();
+
+    /// <summary>Shared across <c>with</c> copies: what plugins said through <see cref="PostProcessingContext.ReportFailure" />.</summary>
+    public ConcurrentQueue<string> ReportedFailures { get; } = new();
     public LockedFocusTarget? LockedFocusField { get; init; }
 
     /// <summary>The window focused at recording start, used to catch a focus move when there is no xdotool <see cref="WindowId" />.</summary>
@@ -2940,12 +2944,15 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
             var commandResult = ReadVoiceCommands(pipelineResult);
             finalText = ApplyProfileStyleFormatting(context, commandResult.Text);
+            var autoEnterMode = context.Profile?.AutoEnterMode ?? ProfileAutoEnterMode.SpokenCommand;
             var pressEnter = ProfileAutoEnterPolicy.ShouldPressEnter(
-                context.Profile?.AutoEnterMode ?? ProfileAutoEnterMode.SpokenCommand,
+                autoEnterMode,
                 commandResult.AutoEnter,
                 finalText,
                 pipelineResult.Steps.Any(step => !step.Succeeded) || context.CleanupFallback.Occurred
             );
+            var enterHeldBack = !pressEnter
+                && ProfileAutoEnterPolicy.ShouldPressEnter(autoEnterMode, commandResult.AutoEnter, finalText, false);
             _telemetry.Measure(context.SessionId, "transcript.chars", finalText.Length, "none");
 
             // Wait for every earlier-started session to finish inserting first
@@ -3254,6 +3261,18 @@ public sealed partial class DictationOrchestrator : IDisposable
                     || (insertion is InsertionResult.CopiedToClipboard && targetAppNotice is not null);
                 var isCanceled =
                     insertion is InsertionResult.NoText && commandResult.CancelInsertion;
+                if (!isCanceled && ReportedFailureNotice(context, rawText, finalText) is { } failureNotice)
+                {
+                    // Other insertion results never press Enter, so there the failure isn't the reason.
+                    if (enterHeldBack && insertion is InsertionResult.Pasted or InsertionResult.Typed)
+                    {
+                        failureNotice = Localization.Loc.Instance.GetString("Overlay.EnterNotPressed", failureNotice);
+                    }
+                    completionMessage = $"{completionMessage} {failureNotice}";
+                    actionExecutionResult = actionExecutionResult is null
+                        ? null
+                        : actionExecutionResult with { Message = completionMessage };
+                }
                 ReportStatus(context, completionMessage);
                 if (actionExecutionResult is not null)
                 {
