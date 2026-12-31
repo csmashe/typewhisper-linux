@@ -97,8 +97,15 @@ public sealed class ClientWebSocketTransport : IWebSocketTransport
         }
     }
 
+    // Lifetime zero: a connection kept from a refused session could be dead by the next one.
     private static HttpMessageInvoker CreateInvoker(bool useProxy) =>
-        new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = useProxy });
+        new(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            UseProxy = useProxy,
+            PooledConnectionLifetime = TimeSpan.Zero,
+        });
 
     public async ValueTask SendAsync(
         WebSocketOutboundMessage message,

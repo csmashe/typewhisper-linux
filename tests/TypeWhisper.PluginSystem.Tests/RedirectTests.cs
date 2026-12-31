@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -153,6 +154,31 @@ public sealed class RedirectTests(RedirectTests.Fixture fixture) : IClassFixture
             await stream.WriteAsync(Encoding.ASCII.GetBytes(
                 $"HTTP/1.1 {status} Redirect\r\nLocation: ws://127.0.0.1:{((IPEndPoint)elsewhere.LocalEndpoint).Port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                 timeout.Token);
+        }
+    }
+
+    [Fact]
+    public async Task RefusedWebSocket_LeavesNoConnectionForTheNextSession()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        // Kept open but silent after one answer, like a connection lost in a network change.
+        using var first = await RefuseAsync();
+        using var second = await RefuseAsync();
+
+        async Task<TcpClient> RefuseAsync()
+        {
+            await using var transport = ClientWebSocketTransportFactory.Instance.Create();
+            var connecting = Assert.ThrowsAsync<WebSocketException>(() => transport.ConnectAsync(
+                new WebSocketConnectionOptions(new Uri($"ws://127.0.0.1:{((IPEndPoint)server.LocalEndpoint).Port}/live")),
+                timeout.Token).AsTask());
+            var client = await server.AcceptTcpClientAsync(timeout.Token);
+            var stream = client.GetStream();
+            _ = await stream.ReadAtLeastAsync(new byte[4096], 1, cancellationToken: timeout.Token);
+            await stream.WriteAsync("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n"u8.ToArray(), timeout.Token);
+            await connecting;
+            return client;
         }
     }
 

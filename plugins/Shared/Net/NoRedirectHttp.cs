@@ -12,8 +12,17 @@ internal static class NoRedirectHttp
 {
     internal static HttpClient CreateClient(TimeSpan timeout) => new(CreateHandler()) { Timeout = timeout };
 
-    internal static HttpMessageHandler CreateHandler(bool useCookies = true) =>
-        new RefusingHandler(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = useCookies });
+    internal static HttpMessageHandler CreateHandler() =>
+        new RefusingHandler(new HttpClientHandler { AllowAutoRedirect = false });
+
+    /// <summary>For opening live connections, each on a connection of its own like <c>ClientWebSocket</c> does by default.</summary>
+    internal static HttpMessageInvoker CreateHandshakeInvoker() =>
+        new(new RefusingHandler(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            PooledConnectionLifetime = TimeSpan.Zero,
+        }));
 
     private sealed class RefusingHandler(HttpMessageHandler inner) : DelegatingHandler(inner)
     {

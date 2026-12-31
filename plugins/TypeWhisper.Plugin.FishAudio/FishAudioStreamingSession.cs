@@ -19,7 +19,7 @@ internal sealed class FishAudioStreamingSession : IStreamingSession, IStreamingS
     private static readonly TimeSpan s_startTimeout = TimeSpan.FromSeconds(15);
 
     // The same handling as ClientWebSocketTransport, which older hosts lack.
-    private static readonly HttpMessageInvoker s_handshakeInvoker = new(NoRedirectHttp.CreateHandler(useCookies: false));
+    private static readonly HttpMessageInvoker s_handshakeInvoker = NoRedirectHttp.CreateHandshakeInvoker();
 
     private readonly WebSocketSessionPump _pump;
 

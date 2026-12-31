@@ -106,7 +106,7 @@ internal static class OpenAiRealtimeSpeech
     private static TimeSpan CloseTimeout { get; } = TimeSpan.FromSeconds(2);
 
     // The same handling as ClientWebSocketTransport, which older hosts lack.
-    private static readonly HttpMessageInvoker s_handshakeInvoker = new(NoRedirectHttp.CreateHandler(useCookies: false));
+    private static readonly HttpMessageInvoker s_handshakeInvoker = NoRedirectHttp.CreateHandshakeInvoker();
 
     internal static async Task<byte[]> SynthesizeAsync(
         Func<CancellationToken, Task<IWebSocketTransport>> connect,
