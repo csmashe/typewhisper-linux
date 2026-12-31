@@ -1,3 +1,4 @@
+// ReSharper disable TypeWithSuspiciousEqualityIsUsedInRecord.Global -- no code compares whole settings objects.
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using TypeWhisper.Core.Services.Diagnostics;
@@ -106,6 +107,16 @@ public record AppSettings
         init => field = value ?? [];
     } = [];
     public string LocalModelAcceleration { get; init; } = LocalModelAccelerationAuto;
+
+    // Downloads of GPU files the user canceled, as "model id|acceleration". Until the user tries
+    // again, these models use the CPU, also after a restart.
+    public string[] CanceledAccelerationDownloads
+    {
+        get;
+        // JsonSerializer passes null for a null JSON value.
+        // ReSharper disable once NullCoalescingConditionIsAlwaysNotNullAccordingToAPIContract
+        init => field = value ?? [];
+    } = [];
 
     // Custom on-disk location for large local model assets. Null = default app-data path.
     public string? LocalModelStoragePath { get; init; }

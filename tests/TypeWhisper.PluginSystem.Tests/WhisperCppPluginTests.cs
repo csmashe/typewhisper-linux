@@ -628,6 +628,50 @@ public partial class WhisperCppPluginTests
         Assert.Equal(TranscriptionAccelerationPreference.NvidiaCuda, plugin.AccelerationPreference);
     }
 
+    [Theory]
+    [InlineData(true, 0, 0.1)]
+    [InlineData(false, 0.7, 0.73)]
+    public async Task CudaDownloadProgress_LeavesOutLibrariesThatAreAlreadyThere(
+        bool librariesPresent, double afterLibraries, double atTenPercentOfTheRuntime)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        using var temp = new TempAssetDir();
+        using var plugin = new WhisperCppPlugin();
+        plugin.SetCudaDependenciesForTests(
+            new ReadyProvisioner(temp.Path, librariesPresent), new TenPercentInstaller(temp.Path));
+        var progress = new RecordedProgress();
+
+        await plugin.EnsureCudaRuntimeReadyAsync(progress, CancellationToken.None);
+
+        Assert.Equal([afterLibraries, atTenPercentOfTheRuntime], await progress.WaitForAsync(2));
+    }
+
+    private sealed class ReadyProvisioner : CudaRuntimeProvisioner
+    {
+        public ReadyProvisioner(string root, bool librariesPresent)
+            : base(root, new HttpClient())
+        {
+            SystemLibraryProbeForTests = _ => librariesPresent;
+        }
+
+        public override Task EnsureReadyAsync(CudaRuntimeProfile profile, IProgress<double>? progress, CancellationToken ct)
+        {
+            progress?.Report(1);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class TenPercentInstaller(string root) : WhisperCudaRuntimeInstaller(root, new HttpClient())
+    {
+        public override Task EnsureInstalledAsync(IProgress<double>? progress, CancellationToken ct)
+        {
+            progress?.Report(0.1);
+            return Task.CompletedTask;
+        }
+    }
+
     // whisper.cpp accepts a model without tensors "for testing", so a header is enough to run it.
     private static void WriteUntrainedModel(string assetDir, string fileName)
     {

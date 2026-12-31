@@ -111,6 +111,12 @@ public sealed record PipelineOptions
     /// <summary>When true, translation failures abort processing instead of falling back to the current text.</summary>
     public bool RequireTranslationSuccess { get; init; }
 
+    /// <summary>
+    ///     What only translation takes as the source language, "auto" when unknown. Null uses
+    ///     <see cref="DetectedLanguage" />, then <see cref="EffectiveSourceLanguage" />.
+    /// </summary>
+    public string? TranslationSourceLanguage { get; init; }
+
     /// <summary>Effective source language for translation (e.g. "de", "en").</summary>
     public string? EffectiveSourceLanguage { get; init; }
 

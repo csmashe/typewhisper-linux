@@ -3,6 +3,7 @@
   "Settings.ApiKeyDescription": "Se usa para la transcripción y la transmisión de Pulse, y para la síntesis de voz de Lightning.",
   "Settings.EnterApiKey": "Introduce primero una clave de API.",
   "Settings.ApiKeyValid": "La clave de API es válida.",
+  "Settings.ApiKeyUnavailable": "No se pudo verificar la clave de API con Smallest AI. Comprueba tu conexión e inténtalo de nuevo más tarde.",
   "Settings.ApiKeyInvalid": "La clave de API no es válida.",
   "Settings.NotConfiguredApiKeyRequired": "El plugin no está configurado. Se requiere una clave de API.",
   "Manifest.Name": "Smallest AI",

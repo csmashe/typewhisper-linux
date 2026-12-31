@@ -1110,17 +1110,18 @@ public partial class DictationSectionViewModel : ObservableObject
         var saved = ModelOptions.FirstOrDefault(option => option.ModelId == savedId);
         // A local engine can't run a model it doesn't list.
         if (saved is null && savedId is not null
-            && _pluginManager.TranscriptionEngines.FirstOrDefault(candidate => !candidate.SupportsModelDownload
-                && savedId.StartsWith(
-                    ModelManagerService.GetPluginModelId(candidate.GetTranscriptionSelectionId(), ""),
-                    StringComparison.Ordinal)) is { } engine)
+            && FindUnlistedModelEngine(savedId) is { } engine)
         {
+            var modelId = ModelManagerService.ParsePluginModelId(savedId).ModelId;
+            var usedName = FindReplacementName(engine, modelId);
             saved = new DictationModelOption(
                 savedId,
-                Loc.Instance.GetString(
-                    "Dictation.ModelNotListedFormat", ModelManagerService.ParsePluginModelId(savedId).ModelId),
+                usedName is null
+                    ? Loc.Instance.GetString("Dictation.ModelNotListedFormat", modelId)
+                    : Loc.Instance.GetString("Dictation.ModelReplacedFormat", modelId, usedName),
                 engine.ProviderDisplayName,
-                IsUnlisted: true
+                IsUnlisted: true,
+                usedName
             );
             ModelOptions.Add(saved);
         }
@@ -1133,6 +1134,40 @@ public partial class DictationSectionViewModel : ObservableObject
         finally
         {
             _isShowingSavedModel = false;
+        }
+    }
+
+    private ITranscriptionEngineRole? FindUnlistedModelEngine(string fullModelId) =>
+        _pluginManager.TranscriptionEngines.FirstOrDefault(candidate => !candidate.SupportsModelDownload
+            && fullModelId.StartsWith(
+                ModelManagerService.GetPluginModelId(candidate.GetTranscriptionSelectionId(), ""),
+                StringComparison.Ordinal));
+
+    private static string? FindReplacementName(ITranscriptionEngineRole engine, string modelId)
+    {
+        var usedId = engine.TranscriptionModelForUnlistedSelection(modelId);
+        return engine.TranscriptionModels.FirstOrDefault(model => model.Id == usedId)?.DisplayName;
+    }
+
+    /// <summary>
+    ///     Reloads the list when the selected model left it, or its replacement changed, without a
+    ///     plugin notification, as on a shutdown date.
+    /// </summary>
+    public void RefreshDroppedModel()
+    {
+        if (SelectedModel is not { } selected)
+        {
+            return;
+        }
+
+        var isStale = selected.IsUnlisted
+            ? FindUnlistedModelEngine(selected.ModelId) is { } engine
+                && FindReplacementName(engine, ModelManagerService.ParsePluginModelId(selected.ModelId).ModelId)
+                    != selected.UsedInstead
+            : !_models.IsListed(selected.ModelId);
+        if (isStale)
+        {
+            RefreshModels();
         }
     }
 
@@ -1652,10 +1687,17 @@ public partial class DictationSectionViewModel : ObservableObject
 
         // Another card's download ticks leave the selected model unchanged.
         var snapshot = CaptureModelStateSnapshot();
-        if (!IsModelDownloading && snapshot != _lastModelStateSnapshot)
+        if (IsModelDownloading)
+        {
+            return;
+        }
+
+        if (snapshot != _lastModelStateSnapshot)
         {
             RefreshModelState();
         }
+
+        RefreshDroppedModel();
     }
 
     private ModelStateSnapshot? _lastModelStateSnapshot;
@@ -1725,6 +1767,8 @@ public partial class DictationSectionViewModel : ObservableObject
         ModelReady = status.Type == ModelStatusType.Ready && !selected.IsUnlisted;
         ModelStatusText = status.Type switch
         {
+            ModelStatusType.Ready when selected.UsedInstead is { } used =>
+                Loc.Instance.GetString("Dictation.StatusReplacedFormat", used),
             ModelStatusType.Ready when selected.IsUnlisted => Loc.Instance["Dictation.StatusNotListed"],
             ModelStatusType.Ready => Loc.Instance["Dictation.StatusReady"],
             ModelStatusType.Loading => Loc.Instance["Dictation.StatusLoading"],
@@ -1840,6 +1884,9 @@ public partial class DictationSectionViewModel : ObservableObject
         OnPropertyChanged(nameof(AccelerationStatusText));
         OnPropertyChanged(nameof(ShowCudaLibraryPathAction));
 
+        // A canceled download of GPU files counts only for the setting it was for.
+        RefreshLocalModelCards(checkDisk: false);
+
         // Reload so EnsureModelLoadedAsync re-evaluates; AccelerationStatus surfaces
         // RequiresRestart when the process-pinned runtime no longer matches.
         if (
@@ -1923,7 +1970,7 @@ public partial class DictationSectionViewModel : ObservableObject
         }
         catch (ModelDownloadCanceledException)
         {
-            // The user canceled the download of the GPU files.
+            // The user canceled a download of the model itself.
         }
         catch (Exception ex)
         {
@@ -2081,6 +2128,14 @@ public partial class DictationSectionViewModel : ObservableObject
             LocalModelAcceleration = AppSettings.LocalModelAccelerationNvidiaCuda;
             CudaSetupStatus = Loc.Instance["Dictation.CudaDownloaded"];
             StatusText = Loc.Instance["Dictation.CudaDownloadedShort"];
+
+            // With CUDA already chosen, nothing above moved a model whose own download was canceled.
+            if (SelectedModel is { } selected
+                && ReferenceEquals(SelectedModelPlugin, plugin)
+                && _models.IsAccelerationDownloadCanceled(selected.ModelId))
+            {
+                _ = DownloadAndLoadSelectedModelAsync(selected);
+            }
         }
         catch (Exception ex)
         {
@@ -2764,7 +2819,9 @@ public partial class DictationSectionViewModel : ObservableObject
 
 /// <summary>A choice in the default model picker.</summary>
 /// <param name="IsUnlisted">The saved default, missing from its provider's model list.</param>
-public sealed record DictationModelOption(string ModelId, string DisplayName, string EngineName, bool IsUnlisted = false) : IKeyedChoice
+/// <param name="UsedInstead">The model an unlisted one is replaced with, when the provider names it.</param>
+public sealed record DictationModelOption(
+    string ModelId, string DisplayName, string EngineName, bool IsUnlisted = false, string? UsedInstead = null) : IKeyedChoice
 {
     string IKeyedChoice.Value => ModelId;
 

@@ -1,3 +1,4 @@
+<!-- ReSharper disable Xaml.MissingGridIndex — the setting-row style in App.axaml places the controls -->
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:TypeWhisper.Linux.ViewModels.Sections"
@@ -56,7 +57,8 @@
     <ScrollViewer VerticalScrollBarVisibility="Auto"
                   HorizontalScrollBarVisibility="Disabled">
         <StackPanel Margin="28"
-                    MaxWidth="860">
+                    MaxWidth="860"
+                    Container.Name="SettingsPage" Container.Sizing="Width">
             <StackPanel Margin="0,0,0,18">
                 <TextBlock Text="{loc:Str Shortcuts.Title}"
                            Classes="page-title" />
@@ -104,16 +106,17 @@
                             <TextBlock Text="{Binding StaleIntegrationMessage}"
                                        Classes="row-hint"
                                        TextWrapping="Wrap" />
-                            <StackPanel Orientation="Horizontal"
-                                        Spacing="8"
-                                        Margin="0,10,0,0">
+                            <WrapPanel Orientation="Horizontal"
+                                       ItemSpacing="8"
+                                       LineSpacing="8"
+                                       Margin="0,10,0,0">
                                 <Button Content="{Binding SetupAutomaticallyLabel}"
                                         Command="{Binding SetupAutomaticallyCommand}"
                                         IsVisible="{Binding CanRefreshDesktopIntegration}" />
                                 <Button Content="{loc:Str Common.RemoveIntegration}"
                                         Command="{Binding RemoveIntegrationCommand}"
                                         IsEnabled="{Binding CanRemoveDesktopIntegration}" />
-                            </StackPanel>
+                            </WrapPanel>
                         </StackPanel>
                     </Border>
 
@@ -236,7 +239,9 @@
             <Border Classes="section-panel">
                 <StackPanel>
                     <Border Classes="section-row">
-                        <Grid ColumnDefinitions="*,Auto"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,Auto"
+                              RowDefinitions="Auto,Auto"
                               ColumnSpacing="16">
                             <StackPanel Margin="0,0,16,0">
                                 <TextBlock Text="{loc:Str Shortcuts.ActivationMode}"
@@ -246,10 +251,9 @@
                                     Classes="row-hint" />
                             </StackPanel>
 
-                            <StackPanel Grid.Column="1"
-                                        Orientation="Horizontal"
-                                        Spacing="14"
-                                        VerticalAlignment="Center">
+                            <WrapPanel Orientation="Horizontal"
+                                       ItemSpacing="14"
+                                       VerticalAlignment="Center">
                                 <RadioButton Content="{loc:Str Common.ModeToggle}"
                                              GroupName="mode"
                                              IsChecked="{Binding Mode, Mode=TwoWay,
@@ -265,7 +269,7 @@
                                              IsChecked="{Binding Mode, Mode=TwoWay,
                                                                  Converter={x:Static local:EnumBoolConverter.Instance},
                                                                  ConverterParameter={x:Static models:RecordingMode.Hybrid}}" />
-                            </StackPanel>
+                            </WrapPanel>
                         </Grid>
                     </Border>
 
@@ -274,8 +278,9 @@
                             Margin="18,0" />
 
                     <Border Classes="section-row">
-                        <Grid ColumnDefinitions="*,Auto"
-                              RowDefinitions="Auto,Auto"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,Auto"
+                              RowDefinitions="Auto,Auto,Auto"
                               ColumnSpacing="16">
                             <StackPanel Margin="0,0,16,0">
                                 <TextBlock Text="{loc:Str Shortcuts.PromptPalette}"
@@ -285,8 +290,7 @@
                                     Classes="row-hint" />
                             </StackPanel>
 
-                            <StackPanel Grid.Column="1"
-                                        Orientation="Horizontal"
+                            <StackPanel Orientation="Horizontal"
                                         Spacing="8"
                                         VerticalAlignment="Center">
                                 <TextBox Width="240"
@@ -297,7 +301,7 @@
                                         Click="OnApplyShortcutClick"
                                         Command="{Binding ApplyPromptPaletteHotkeyCommand}" />
                             </StackPanel>
-                            <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0"
+                            <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Margin="0,8,0,0"
                                        Classes="shortcut-feedback"
                                        Text="{Binding PromptPaletteHotkeyStatus}"
                                        IsVisible="{Binding PromptPaletteHotkeyStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
@@ -309,8 +313,9 @@
                             Margin="18,0" />
 
                     <Border Classes="section-row">
-                        <Grid ColumnDefinitions="*,Auto"
-                              RowDefinitions="Auto,Auto"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,Auto"
+                              RowDefinitions="Auto,Auto,Auto"
                               ColumnSpacing="16">
                             <StackPanel Margin="0,0,16,0">
                                 <TextBlock Text="{loc:Str Shortcuts.TransformSelection}"
@@ -320,8 +325,7 @@
                                     Classes="row-hint" />
                             </StackPanel>
 
-                            <StackPanel Grid.Column="1"
-                                        Orientation="Horizontal"
+                            <StackPanel Orientation="Horizontal"
                                         Spacing="8"
                                         VerticalAlignment="Center">
                                 <TextBox Width="240"
@@ -332,7 +336,7 @@
                                         Click="OnApplyShortcutClick"
                                         Command="{Binding ApplyTransformSelectionHotkeyCommand}" />
                             </StackPanel>
-                            <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0"
+                            <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Margin="0,8,0,0"
                                        Classes="shortcut-feedback"
                                        Text="{Binding TransformSelectionHotkeyStatus}"
                                        IsVisible="{Binding TransformSelectionHotkeyStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
@@ -344,8 +348,9 @@
                             Margin="18,0" />
 
                     <Border Classes="section-row">
-                        <Grid ColumnDefinitions="*,Auto"
-                              RowDefinitions="Auto,Auto"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,Auto"
+                              RowDefinitions="Auto,Auto,Auto"
                               ColumnSpacing="16">
                             <StackPanel Margin="0,0,16,0">
                                 <TextBlock Text="{loc:Str Shortcuts.RecentTranscriptions}"
@@ -355,8 +360,7 @@
                                     Classes="row-hint" />
                             </StackPanel>
 
-                            <StackPanel Grid.Column="1"
-                                        Orientation="Horizontal"
+                            <StackPanel Orientation="Horizontal"
                                         Spacing="8"
                                         VerticalAlignment="Center">
                                 <TextBox Width="240"
@@ -367,7 +371,7 @@
                                         Click="OnApplyShortcutClick"
                                         Command="{Binding ApplyRecentTranscriptionsHotkeyCommand}" />
                             </StackPanel>
-                            <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0"
+                            <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Margin="0,8,0,0"
                                        Classes="shortcut-feedback"
                                        Text="{Binding RecentTranscriptionsHotkeyStatus}"
                                        IsVisible="{Binding RecentTranscriptionsHotkeyStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
@@ -379,8 +383,9 @@
                             Margin="18,0" />
 
                     <Border Classes="section-row">
-                        <Grid ColumnDefinitions="*,Auto"
-                              RowDefinitions="Auto,Auto"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,Auto"
+                              RowDefinitions="Auto,Auto,Auto"
                               ColumnSpacing="16">
                             <StackPanel Margin="0,0,16,0">
                                 <TextBlock Text="{loc:Str Shortcuts.CopyLastTranscription}"
@@ -390,8 +395,7 @@
                                     Classes="row-hint" />
                             </StackPanel>
 
-                            <StackPanel Grid.Column="1"
-                                        Orientation="Horizontal"
+                            <StackPanel Orientation="Horizontal"
                                         Spacing="8"
                                         VerticalAlignment="Center">
                                 <TextBox Width="240"
@@ -402,7 +406,7 @@
                                         Click="OnApplyShortcutClick"
                                         Command="{Binding ApplyCopyLastTranscriptionHotkeyCommand}" />
                             </StackPanel>
-                            <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0"
+                            <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Margin="0,8,0,0"
                                        Classes="shortcut-feedback"
                                        Text="{Binding CopyLastTranscriptionHotkeyStatus}"
                                        IsVisible="{Binding CopyLastTranscriptionHotkeyStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
@@ -414,8 +418,9 @@
                             Margin="18,0" />
 
                     <Border Classes="section-row">
-                        <Grid ColumnDefinitions="*,Auto"
-                              RowDefinitions="Auto,Auto"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,Auto"
+                              RowDefinitions="Auto,Auto,Auto"
                               ColumnSpacing="16">
                             <StackPanel Margin="0,0,16,0">
                                 <TextBlock Text="{loc:Str Shortcuts.ReadLastTranscription}"
@@ -425,8 +430,7 @@
                                     Classes="row-hint" />
                             </StackPanel>
 
-                            <StackPanel Grid.Column="1"
-                                        Orientation="Horizontal"
+                            <StackPanel Orientation="Horizontal"
                                         Spacing="8"
                                         VerticalAlignment="Center">
                                 <TextBox Width="240"
@@ -437,7 +441,7 @@
                                         Click="OnApplyShortcutClick"
                                         Command="{Binding ApplyReadLastTranscriptionHotkeyCommand}" />
                             </StackPanel>
-                            <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0"
+                            <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Margin="0,8,0,0"
                                        Classes="shortcut-feedback"
                                        Text="{Binding ReadLastTranscriptionHotkeyStatus}"
                                        IsVisible="{Binding ReadLastTranscriptionHotkeyStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
@@ -449,8 +453,9 @@
                             Margin="18,0" />
 
                     <Border Classes="section-row">
-                        <Grid ColumnDefinitions="*,Auto"
-                              RowDefinitions="Auto,Auto"
+                        <Grid Classes="setting-row"
+                              ColumnDefinitions="*,Auto"
+                              RowDefinitions="Auto,Auto,Auto"
                               ColumnSpacing="16">
                             <StackPanel Margin="0,0,16,0">
                                 <TextBlock Text="{loc:Str Shortcuts.PasteLastTranscription}"
@@ -460,8 +465,7 @@
                                     Classes="row-hint" />
                             </StackPanel>
 
-                            <StackPanel Grid.Column="1"
-                                        Orientation="Horizontal"
+                            <StackPanel Orientation="Horizontal"
                                         Spacing="8"
                                         VerticalAlignment="Center">
                                 <TextBox Width="240"
@@ -472,7 +476,7 @@
                                         Click="OnApplyShortcutClick"
                                         Command="{Binding ApplyPasteLastTranscriptionHotkeyCommand}" />
                             </StackPanel>
-                            <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0"
+                            <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Margin="0,8,0,0"
                                        Classes="shortcut-feedback"
                                        Text="{Binding PasteLastTranscriptionHotkeyStatus}"
                                        IsVisible="{Binding PasteLastTranscriptionHotkeyStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
@@ -517,15 +521,16 @@
                                                      TextWrapping="Wrap" />
                             </Border>
 
-                            <StackPanel Orientation="Horizontal"
-                                        Spacing="8"
-                                        Margin="0,10,0,0">
+                            <WrapPanel Orientation="Horizontal"
+                                       ItemSpacing="8"
+                                       LineSpacing="8"
+                                       Margin="0,10,0,0">
                                 <Button Content="{Binding SetupAutomaticallyLabel}"
                                         Command="{Binding SetupAutomaticallyCommand}"
                                         IsVisible="{Binding CanWriteDesktopIntegration}" />
                                 <Button Content="{loc:Str Common.RemoveIntegration}"
                                         Command="{Binding RemoveIntegrationCommand}" />
-                            </StackPanel>
+                            </WrapPanel>
 
                             <Border Background="{DynamicResource TwSurfaceAltBrush}"
                                     BorderBrush="{DynamicResource TwBorderSubtleBrush}"

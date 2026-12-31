@@ -48,6 +48,26 @@ public sealed class SherpaOnnxCancellationTests
         Assert.Equal("parakeet-tdt-0.6b", plugin.SelectedModelId);
     }
 
+    [Theory]
+    [InlineData(true, 0, 0.1)]
+    [InlineData(false, 0.6, 0.64)]
+    public async Task CudaDownloadProgress_LeavesOutLibrariesThatAreAlreadyThere(
+        bool librariesPresent, double afterLibraries, double atTenPercentOfTheRuntime)
+    {
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        using var temp = new TempAssetDirectory();
+        using var plugin = new SherpaOnnxPlugin();
+        plugin.SetCudaDependenciesForTests(
+            new ReadyProvisioner(temp.Path, librariesPresent), new TenPercentInstaller(temp.Path));
+        var progress = new RecordedProgress();
+
+        await plugin.EnsureCudaRuntimeReadyAsync(progress, CancellationToken.None);
+
+        Assert.Equal([afterLibraries, atTenPercentOfTheRuntime], await progress.WaitForAsync(2));
+    }
+
     // New-contract test: the coordinator did not exist before this fix. It pins the
     // checkpoint immediately after each synchronous native-call delegate returns.
     [Fact]
@@ -212,6 +232,31 @@ public sealed class SherpaOnnxCancellationTests
         {
             _started.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+        }
+    }
+
+    private sealed class ReadyProvisioner : SherpaCuda.CudaRuntimeProvisioner
+    {
+        internal ReadyProvisioner(string root, bool librariesPresent)
+            : base(root, new HttpClient())
+        {
+            SystemLibraryProbeForTests = _ => librariesPresent;
+        }
+
+        public override Task EnsureReadyAsync(
+            SherpaCuda.CudaRuntimeProfile profile, IProgress<double>? progress, CancellationToken ct)
+        {
+            progress?.Report(1);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class TenPercentInstaller(string root) : SherpaCudaRuntimeInstaller(root, new HttpClient())
+    {
+        public override Task EnsureInstalledAsync(IProgress<double>? progress, CancellationToken ct)
+        {
+            progress?.Report(0.1);
+            return Task.CompletedTask;
         }
     }
 

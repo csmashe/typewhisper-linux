@@ -18,6 +18,7 @@
   "Settings.SpeakerLabelsDescription": "Starts each utterance with its speaker (\"Speaker A: …\") and keeps utterance timestamps. AssemblyAI charges extra. Turns off real-time dictation, so text appears after recording.",
   "Settings.EnterApiKey": "Enter an API key first.",
   "Settings.ApiKeyValid": "API key is valid.",
+  "Settings.ApiKeyUnavailable": "Could not verify the API key with AssemblyAI. Check your connection and try again later.",
   "Settings.ApiKeyInvalid": "API key is invalid.",
   "Settings.NotConfiguredApiKeyRequired": "Plugin not configured. API key required.",
   "Errors.ApiKeyRejected": "AssemblyAI rejected the API key.",

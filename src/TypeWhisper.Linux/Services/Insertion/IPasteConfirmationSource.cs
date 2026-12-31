@@ -31,7 +31,8 @@ public interface IPasteConfirmationSource
     ///     to its fixed floor delay exactly as if no confirmer were wired.
     /// </summary>
     /// <param name="expectedText">The exact clipboard text the target is expected to insert.</param>
-    IPasteWatch? BeginWatch(string expectedText);
+    /// <param name="targetProcessName">The program the text goes to, or <c>null</c> when unknown.</param>
+    IPasteWatch? BeginWatch(string expectedText, string? targetProcessName);
 }
 
 /// <summary>
@@ -41,6 +42,12 @@ public interface IPasteConfirmationSource
 /// </summary>
 public interface IPasteWatch : IDisposable
 {
+    /// <summary>
+    ///     Whether the target app has confirmed a paste before, so waiting the full time for it is worthwhile.
+    ///     <c>false</c> when the target is unknown.
+    /// </summary>
+    bool TargetHasConfirmed { get; }
+
     /// <summary>
     ///     Waits up to <paramref name="timeout" /> for a positive insertion signal, and
     ///     completes immediately when one was already latched between

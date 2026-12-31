@@ -3,6 +3,7 @@
   "Settings.ApiKeyDescription": "Pulseの文字起こしとストリーミング、およびLightningの音声合成に使用されます。",
   "Settings.EnterApiKey": "先にAPIキーを入力してください。",
   "Settings.ApiKeyValid": "APIキーは有効です。",
+  "Settings.ApiKeyUnavailable": "Smallest AI で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
   "Settings.NotConfiguredApiKeyRequired": "プラグインが設定されていません。APIキーが必要です。",
   "Manifest.Name": "Smallest AI",

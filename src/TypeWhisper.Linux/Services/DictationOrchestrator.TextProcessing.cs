@@ -110,7 +110,7 @@ public sealed partial class DictationOrchestrator
 
         var timings = new List<(string Name, TimeSpan Elapsed)>();
         var processed = await _pipeline.ProcessAsync(rawText,
-            BuildPipelineOptions(context, 0, language, configuredLanguage, languageHints, translate, supportsTranslation,
+            BuildPipelineOptions(context, 0, language, language, configuredLanguage, languageHints, translate, supportsTranslation,
                 false, false, engineProviderId, engineModelId, timings, recordUsage: false), ct);
         var finalText = ApplyProfileStyleFormatting(context, ReadVoiceCommands(processed).Text);
 

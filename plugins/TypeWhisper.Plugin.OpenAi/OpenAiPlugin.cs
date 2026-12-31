@@ -8,6 +8,7 @@ using System.Globalization;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -279,6 +280,8 @@ public sealed class OpenAiPlugin
     public bool SupportsStructuredDictionaryTerms => true;
 
     public string? SelectedModelId => SelectedModelEntry?.Id;
+
+    public string TranscriptionModelForUnlistedSelection(string modelId) => ResolveTranscriptionModel(modelId).Id;
 
     public bool SupportsTranslation =>
         IsConfigured && SelectedModelEntry is { SupportsTranslation: true };
@@ -818,8 +821,16 @@ public sealed class OpenAiPlugin
         return Math.Clamp(value.Value, 0.0, 2.0);
     }
 
-    public async Task RefreshModelCatalogAsync(CancellationToken ct = default) =>
-        await RefreshAvailableLlmModelsAsync(ct);
+    public async Task RefreshModelCatalogAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var revision = Interlocked.Read(ref _credentialRevision);
+        var result = await RefreshAvailableLlmModelsAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        // A newer credential owns the catalog and supersedes this request.
+        if (!result.Fetched && revision == Interlocked.Read(ref _credentialRevision))
+            throw new InvalidOperationException(Loc.L("Settings.CatalogRefreshFailed"));
+    }
 
     internal readonly record struct CatalogRefreshResult(bool Fetched, int LlmCount, int TranscriptionCount);
 
@@ -1360,23 +1371,11 @@ public sealed class OpenAiPlugin
         _host?.SetSetting(TtsInstructionsSettingName, TtsInstructions);
     }
 
-    internal async Task<bool> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
+    internal async Task<bool?> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/models");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        try
-        {
-            using var response = await _httpClient.SendAsync(request, ct);
-            return response.IsSuccessStatusCode;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            return false;
-        }
+        return await ApiKeyValidation.CheckAsync(_httpClient, request, ct);
     }
 
     public void Dispose()
@@ -1998,8 +1997,8 @@ public sealed class OpenAiPlugin
             return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterApiKey"));
 
         var valid = await ValidateApiKeyAsync(ApiKey, ct);
-        if (!valid)
-            return new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
+        if (valid != true)
+            return ApiKeyValidation.Failure(Loc, valid);
 
         var models = await RefreshAvailableLlmModelsAsync(ct);
         return new PluginSettingsValidationResult(

@@ -6,6 +6,7 @@
 
 using System.Net.Http.Headers;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -20,7 +21,7 @@ public sealed class DeepgramPlugin
 {
     private const string BaseUrl = "https://api.deepgram.com";
 
-    private readonly HttpClient _httpClient = new();
+    private readonly HttpClient _httpClient;
     private IPluginHostServices? _host;
 
     // https://developers.deepgram.com/docs/models-languages-overview (checked 2026-09-10)
@@ -43,6 +44,10 @@ public sealed class DeepgramPlugin
             LanguageCount = s_nova2Languages.Count(code => code != "multi" && !code.Contains('-')),
         },
     ];
+
+    public DeepgramPlugin() : this(new HttpClient()) { }
+
+    internal DeepgramPlugin(HttpClient httpClient) => _httpClient = httpClient;
 
     public string PluginId => "com.typewhisper.deepgram";
     public string PluginName => "Deepgram";
@@ -190,19 +195,11 @@ public sealed class DeepgramPlugin
         }
     }
 
-    internal async Task<bool> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
+    internal async Task<bool?> ValidateApiKeyAsync(string apiKey, CancellationToken ct = default)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/projects");
         request.Headers.Authorization = new AuthenticationHeaderValue("Token", apiKey);
-        try
-        {
-            using var response = await _httpClient.SendAsync(request, ct);
-            return response.IsSuccessStatusCode;
-        }
-        catch
-        {
-            return false;
-        }
+        return await ApiKeyValidation.CheckAsync(_httpClient, request, ct);
     }
 
     public void Dispose()
@@ -261,8 +258,8 @@ public sealed class DeepgramPlugin
             return new PluginSettingsValidationResult(false, Loc.L("Settings.EnterApiKey"));
 
         var valid = await ValidateApiKeyAsync(ApiKey, ct);
-        return valid
+        return valid == true
             ? new PluginSettingsValidationResult(true, Loc.L("Settings.ApiKeyValid"))
-            : new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid"));
+            : ApiKeyValidation.Failure(Loc, valid);
     }
 }

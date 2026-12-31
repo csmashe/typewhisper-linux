@@ -191,7 +191,7 @@ public partial class SmallestAiPluginTests
 
         Assert.True(await sut.ValidateApiKeyAsync("probe-key"));
         Assert.False(await sut.ValidateApiKeyAsync("probe-key"));
-        Assert.False(await sut.ValidateApiKeyAsync("probe-key"));
+        Assert.Null(await sut.ValidateApiKeyAsync("probe-key"));
     }
 
     [Fact]

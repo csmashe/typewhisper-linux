@@ -2164,10 +2164,10 @@ public class ModelManagerServiceTests
             SupportedAccelerationBackends = [TranscriptionAccelerationBackend.Cpu],
         };
         var gpuModel = ModelManagerService.GetPluginModelId(gpu.PluginId, "whisper");
-        _settings.Setup(s => s.Current).Returns(new AppSettings
-        {
-            SelectedModelId = gpuModel, LocalModelAcceleration = acceleration,
-        });
+        var current = new AppSettings { SelectedModelId = gpuModel, LocalModelAcceleration = acceleration };
+        _settings.Setup(s => s.Current).Returns(() => current);
+        _settings.Setup(s => s.Update(It.IsAny<Func<AppSettings, AppSettings>>()))
+            .Returns((Func<AppSettings, AppSettings> mutate) => current = mutate(current));
         var sut = new ModelManagerService(CreatePluginManager(gpu, other), _settings.Object)
         {
             CudaRuntimePreflight = () => (false, "no system CUDA"),
@@ -2243,20 +2243,92 @@ public class ModelManagerServiceTests
     }
 
     [Fact]
-    public async Task GpuFileDownload_CanBeCanceledAndThenLoadsNothing()
+    public async Task GpuFileDownload_ThatIsCanceledKeepsTheModelOnTheCpuUntilTheUserTriesAgain()
     {
         var gpu = MissingGpuFiles(gated: true);
         var (sut, gpuModel, _) = CreateAccelerationDownload(gpu);
         using var disposed = sut;
         var load = sut.DownloadAndLoadModelAsync(gpuModel);
         await gpu.AccelerationDownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(sut.GetTrackedStatus(gpuModel)?.IsAccelerationDownload);
+        var dictation = sut.AcquireTranscriptionAsync(gpuModel);
 
         Assert.True(sut.CancelDownload(gpuModel));
 
-        await Assert.ThrowsAsync<ModelDownloadCanceledException>(() => load.WaitAsync(TimeSpan.FromSeconds(10)));
+        // The dictation that waited for the download runs too.
+        await (await dictation.WaitAsync(TimeSpan.FromSeconds(10))).DisposeAsync();
+        await load.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotNull(gpu.AccelerationFailureAtLoad);
+        Assert.True(sut.IsAccelerationDownloadCanceled(gpuModel));
+
+        // As the idle timer does.
+        await sut.UnloadModelAsync();
+        await (await sut.AcquireTranscriptionAsync(gpuModel).WaitAsync(TimeSpan.FromSeconds(10))).DisposeAsync();
+        using (var restarted = new ModelManagerService(CreatePluginManager(gpu), _settings.Object))
+        {
+            await restarted.LoadModelAsync(gpuModel).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        Assert.Equal(1, gpu.AccelerationDownloadCount);
+        Assert.NotNull(gpu.AccelerationFailureAtLoad);
+
+        gpu.AccelerationDownloadGate!.SetResult();
+        sut.AllowAccelerationDownload(gpuModel);
+        await sut.DownloadAndLoadModelAsync(gpuModel).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(2, gpu.AccelerationDownloadCount);
+        Assert.Null(gpu.AccelerationFailureAtLoad);
+        Assert.False(sut.IsAccelerationDownloadCanceled(gpuModel));
+    }
+
+    [Theory]
+    [InlineData(true)] // the last file was complete when the user clicked
+    [InlineData(false)] // the files came later, such as with another model
+    public async Task GpuFilesThatArrivedDespiteACancel_AreUsed(bool beforeTheCancel)
+    {
+        var gpu = MissingGpuFiles(gated: true);
+        var (sut, gpuModel, _) = CreateAccelerationDownload(gpu);
+        using var disposed = sut;
+        var load = sut.DownloadAndLoadModelAsync(gpuModel);
+        await gpu.AccelerationDownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        if (beforeTheCancel)
+            gpu.MissingAcceleration = null;
+
+        Assert.True(sut.CancelDownload(gpuModel));
+        await load.WaitAsync(TimeSpan.FromSeconds(10));
+        if (!beforeTheCancel)
+        {
+            Assert.NotNull(gpu.AccelerationFailureAtLoad);
+            gpu.MissingAcceleration = null;
+            await sut.LoadModelAsync(gpuModel).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        Assert.Null(gpu.AccelerationFailureAtLoad);
+        Assert.False(sut.IsAccelerationDownloadCanceled(gpuModel));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // Cancel, then another model chosen while the download still winds down
+    public async Task GpuFileDownload_StoppedByItsCallerRemembersOnlyTheUsersCancel(bool userCanceled)
+    {
+        var gpu = MissingGpuFiles(gated: true);
+        gpu.AccelerationDownloadStop = new TaskCompletionSource();
+        var (sut, gpuModel, _) = CreateAccelerationDownload(gpu);
+        using var disposed = sut;
+        using var cts = new CancellationTokenSource();
+        var load = sut.DownloadAndLoadModelAsync(gpuModel, cts.Token);
+        await gpu.AccelerationDownloadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+
+        if (userCanceled)
+            Assert.True(sut.CancelDownload(gpuModel));
+        await cts.CancelAsync();
+        gpu.AccelerationDownloadStop.SetResult();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => load.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None));
         Assert.Equal(0, gpu.LoadCallCount);
-        Assert.False(sut.IsDownloading(gpuModel));
         Assert.Null(sut.GetTrackedStatus(gpuModel));
+        Assert.Equal(userCanceled, sut.IsAccelerationDownloadCanceled(gpuModel));
     }
 
     [Theory]
@@ -2387,6 +2459,10 @@ public class ModelManagerServiceTests
         public int AccelerationDownloadCount { get; private set; }
         public TaskCompletionSource AccelerationDownloadStarted { get; } = new();
         public TaskCompletionSource? AccelerationDownloadGate { get; init; }
+
+        /// <summary>When set, a canceled download ends only once it completes.</summary>
+        public TaskCompletionSource? AccelerationDownloadStop { get; set; }
+
         public Exception? AccelerationDownloadFault { get; set; }
         public string? AccelerationFailureAtLoad { get; private set; }
         private string? _accelerationFailure;
@@ -2401,7 +2477,18 @@ public class ModelManagerServiceTests
             progress?.Report(0.5);
             AccelerationDownloadStarted.TrySetResult();
             if (AccelerationDownloadGate is not null)
-                await AccelerationDownloadGate.Task.WaitAsync(ct);
+            {
+                try
+                {
+                    await AccelerationDownloadGate.Task.WaitAsync(ct);
+                }
+                catch (OperationCanceledException) when (AccelerationDownloadStop is not null)
+                {
+                    await AccelerationDownloadStop.Task;
+                    throw;
+                }
+            }
+
             if (AccelerationDownloadFault is not null)
                 throw AccelerationDownloadFault;
             if (!AccelerationDownloadLeavesFilesMissing)

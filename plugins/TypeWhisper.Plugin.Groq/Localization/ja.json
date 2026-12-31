@@ -9,6 +9,7 @@
   "Settings.StreamResponses": "応答をストリーミング",
   "Settings.StreamResponsesDescription": "プロンプトアクションの出力を、完全な応答を待たずに生成されたトークンから順に表示します。",
   "Settings.EnterApiKey": "先にAPIキーを入力してください。",
+  "Settings.ApiKeyUnavailable": "Groq で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
   "Settings.ApiKeyValidFetchedModels": "APIキーは有効です。Groq LLMモデルを{0}件取得しました。",
   "Settings.ApiKeyValidSavedModels": "APIキーは有効です。保存済み/既定のLLMモデルを使用します。",

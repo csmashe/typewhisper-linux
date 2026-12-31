@@ -16,6 +16,7 @@
   "Settings.StreamResponses": "Stream responses",
   "Settings.StreamResponsesDescription": "Render prompt-action output token-by-token as it is generated, instead of waiting for the full reply.",
   "Settings.EnterApiKey": "Enter an API key first.",
+  "Settings.ApiKeyUnavailable": "Could not verify the API key with OpenRouter. Check your connection and try again later.",
   "Settings.ApiKeyInvalid": "API key is invalid.",
   "Settings.ApiKeyValid": "API key is valid.",
   "Settings.FetchedLlmModels": "Fetched {0} LLM model(s).",

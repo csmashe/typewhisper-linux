@@ -5,6 +5,7 @@
   "Settings.StreamResponsesDescription": "プロンプトアクションの出力を、完全な応答を待たずに生成されたトークンから順に表示します。",
   "Settings.EnterApiKey": "先にAPIキーを入力してください。",
   "Settings.ApiKeyValid": "APIキーは有効です。",
+  "Settings.ApiKeyUnavailable": "Cohere で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
   "Settings.ApiKeyNotConfigured": "APIキーが設定されていません",
   "Errors.RecordingTooLarge": "録音がCohere Transcribeには大きすぎます（上限25 MB）。短い録音を使用してください。",
