@@ -77,10 +77,12 @@ public sealed class HiddenMainWindowDialogTests(UiSession ui)
         });
 
     [Theory]
-    [InlineData(MainState.Hidden, true)]
-    [InlineData(MainState.Hidden, false)]
-    [InlineData(MainState.Minimized, true)]
-    public Task Open_question_survives_the_main_window_leaving_the_screen(MainState leaving, bool answer) =>
+    [InlineData(MainState.Hidden, true, false)]
+    [InlineData(MainState.Hidden, false, false)]
+    [InlineData(MainState.Hidden, true, true)]
+    [InlineData(MainState.Minimized, true, true)]
+    public Task Open_question_survives_the_main_window_leaving_the_screen(
+        MainState leaving, bool answer, bool answerAfterReturn) =>
         WithMainWindow(MainState.Visible, async (main, dialogs) =>
         {
             var question = new MessageDialogWindow().ShowConfirmationAsync("Title", "Delete?");
@@ -94,13 +96,17 @@ public sealed class HiddenMainWindowDialogTests(UiSession ui)
             AssertOnScreen(dialog, leaving == MainState.Minimized ? main : null);
             Assert.Equal(leaving == MainState.Minimized, main!.IsVisible);
 
-            Return(main);
-            await SettleAsync();
-            Assert.False(question.IsCompleted);
-            Assert.True(dialog.IsVisible);
+            if (answerAfterReturn)
+            {
+                Return(main);
+                await SettleAsync();
+                Assert.False(question.IsCompleted);
+                Assert.True(dialog.IsVisible);
+            }
 
             Click(dialog, answer ? "OkButton" : "CancelButton");
             Assert.Equal(answer, await question.WaitAsync(s_limit));
+            Assert.Equal(leaving == MainState.Minimized || answerAfterReturn, main.IsVisible);
             Assert.Single(dialogs);
         });
 

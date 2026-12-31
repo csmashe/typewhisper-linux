@@ -1203,8 +1203,6 @@ public class App : Application
             return;
         }
 
-        // The wait may outlast the window: a hidden owner cannot host the dialog.
-        ShowMainWindow(window);
         await new MessageDialogWindow().ShowMessageAsync(
             Loc.Instance["Plugins.PageNotFoundTitle"],
             Loc.Instance.GetString("Plugins.PageNotFound", page.PluginId ?? "")
