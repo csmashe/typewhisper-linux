@@ -8,17 +8,20 @@ using TypeWhisper.PluginSDK.Models;
 
 namespace TypeWhisper.Plugin.SmallestAi;
 
-/// <summary>Lightning and Lightning Pro speech synthesis, sharing the Pulse API key.</summary>
+/// <summary>Lightning Pro speech synthesis, sharing the Pulse API key.</summary>
 public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettingsActions
 {
     private const string SpeechEndpoint = $"{BaseUrl}/waves/v1/tts";
+    // The catalog path spells the model with hyphens; synthesis uses underscores.
+    private const string VoicesEndpoint = $"{BaseUrl}/waves/v1/lightning-v3.1-pro/get_voices";
     private const string SpeechVoicesSettingName = "speechVoices";
     private const string SpeechVoicesFetchedAtSettingName = "speechVoicesFetchedAtUtc";
     private const string SpeechVoiceSettingName = "speechVoice";
     private const string SpeechSpeedSettingName = "speechSpeed";
     private const string RefreshVoicesActionId = "refresh-voices";
-    private const string StandardModel = "lightning_v3.1";
     private const string ProModel = "lightning_v3.1_pro";
+    // Retired by Smallest AI in favor of Pro, which has the same voices under the same ids.
+    private const string RetiredModel = "lightning_v3.1";
     private const int SpeechSampleRate = 24_000;
 
     internal const int MaximumSpeechTextLength = 8_000;
@@ -34,22 +37,8 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
 
     private static readonly double[] s_speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
-    private static readonly string[] s_voicePools = [StandardModel, ProModel];
-
-    private static readonly SmallestAiVoice s_defaultVoice = new("magnus", "Magnus", StandardModel, "en");
-
-    // Request codes from the synthesis reference; Pro adds the East Asian, Nordic and Middle Eastern set.
-    private static readonly HashSet<string> s_standardLanguages =
-    [
-        "en", "es", "fr", "de", "it", "nl", "sv", "pt", "pl", "ru",
-        "hi", "mr", "gu", "pa", "bn", "or", "ta", "te", "kn", "ml",
-    ];
-
-    private static readonly HashSet<string> s_proLanguages =
-    [
-        .. s_standardLanguages,
-        "el", "fi", "no", "zh", "ja", "ko", "id", "ms", "vi", "tr", "ar",
-    ];
+    private static readonly SmallestAiVoice s_defaultVoice =
+        new("magnus", "Magnus", ProModel, "en", "en es fr de it nl sv pt pl ru");
 
     private SmallestAiVoice[] _voices = [s_defaultVoice];
     private string? _selectedVoiceId;
@@ -110,12 +99,11 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
         {
             text,
             voice_id = voice.Id,
-            // A voice only speaks correctly with the model whose pool it came from.
             model = voice.Model,
             sample_rate = SpeechSampleRate,
             output_format = "wav",
             speed = SpeechSpeed,
-            language = SpeechLanguage(request.Language, voice.Model),
+            language = SpeechLanguage(request.Language, voice),
         });
 
         var wav = await DownloadSpeechAudioAsync(httpRequest, ct);
@@ -129,7 +117,6 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
             ct);
     }
 
-    // The default stays Magnus when the catalog has him, not whichever voice sorts first.
     internal static TimeSpan EstimateSpeechDuration(string text, double speed)
     {
         var units = 0;
@@ -147,21 +134,21 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
             or >= 0xF900 and <= 0xFAFF // CJK compatibility ideographs
             or >= 0x20000 and <= 0x3134F; // CJK extensions B–G
 
+    // The default stays Magnus when the catalog has him, not whichever voice sorts first.
     private SmallestAiVoice ResolveVoice(string? key)
     {
         var voices = Voices;
         return voices.FirstOrDefault(voice => voice.Key == key)
             ?? voices.FirstOrDefault(voice => voice.Key == s_defaultVoice.Key)
-            ?? voices.FirstOrDefault(voice => voice is { Model: StandardModel, Language: "en" })
+            ?? voices.FirstOrDefault(voice => voice.Language == "en")
             ?? voices[0];
     }
 
-    internal static string SpeechLanguage(string? language, string model)
+    internal static string SpeechLanguage(string? language, SmallestAiVoice voice)
     {
         var code = NormalizeLanguage(language)?.Split('-', '_')[0].ToLowerInvariant();
-        var supported = model == ProModel ? s_proLanguages : s_standardLanguages;
-        // Codes a model doesn't know come back English-pronounced, so let the API detect instead.
-        return code is not null && supported.Contains(code) ? code : "auto";
+        // Codes a voice wasn't trained on come back English-pronounced, so let the API detect instead.
+        return code is not null && voice.Speaks(code) ? code : "auto";
     }
 
     private async Task<byte[]> DownloadSpeechAudioAsync(HttpRequestMessage request, CancellationToken ct)
@@ -211,11 +198,14 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
 
     private void RestoreSpeechSettings(IPluginHostServices host)
     {
-        var cached = host.GetSetting<List<SmallestAiVoice>>(SpeechVoicesSettingName);
-        var voices = NormalizeVoices(cached ?? []);
+        var cached = host.GetSetting<List<SmallestAiVoice?>>(SpeechVoicesSettingName);
+        var voices = NormalizeVoices((cached ?? []).Select(voice =>
+            voice?.Model == RetiredModel ? voice with { Model = ProModel } : voice));
         Volatile.Write(ref _voices, voices.Length > 0 ? voices : [s_defaultVoice]);
         VoicesFetchedAt = voices.Length > 0 ? LoadVoicesFetchedAt(host) : null;
         _selectedVoiceId = host.GetSetting<string>(SpeechVoiceSettingName);
+        if (_selectedVoiceId?.StartsWith($"{RetiredModel}:", StringComparison.Ordinal) == true)
+            _selectedVoiceId = ProModel + _selectedVoiceId[RetiredModel.Length..];
         var speed = host.GetSetting<double?>(SpeechSpeedSettingName);
         SpeechSpeed = speed is { } value && s_speeds.Contains(value) ? value : 1;
     }
@@ -275,10 +265,9 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
     private async Task RefreshVoicesInBackgroundAsync(IPluginHostServices host, string apiKey, CancellationToken ct)
     {
         var voices = await FetchVoicesAsync(apiKey, ct);
-        // A pool that comes back empty is a provider fault. Saving it would silence spoken feedback that
-        // uses one of its voices; only the button accepts it.
-        if (s_voicePools.Except(voices.Select(voice => voice.Model)).Any())
-            throw new InvalidDataException("Smallest AI listed no voices for a voice pool.");
+        // An empty list is a provider fault; saving it would drop every voice.
+        if (voices.Length == 0)
+            throw new InvalidDataException("Smallest AI listed no voices.");
 
         await TryCommitVoicesAsync(host, apiKey, voices, ct);
     }
@@ -289,21 +278,12 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
             ? $"{request.FailureKind}{(request.HttpStatusCode is { } status ? $", HTTP {status}" : "")}"
             : ex.GetType().Name;
 
-    // A pool that fails fails the whole fetch, so no partial catalog is saved.
     private async Task<SmallestAiVoice[]> FetchVoicesAsync(string apiKey, CancellationToken ct)
     {
-        var voices = new List<SmallestAiVoice>();
-        foreach (var model in s_voicePools)
-        {
-            // The catalog path spells the model with hyphens; synthesis uses underscores.
-            using var request = new HttpRequestMessage(
-                HttpMethod.Get, $"{BaseUrl}/waves/v1/{model.Replace('_', '-')}/get_voices");
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-            using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_httpClient, request, ct);
-            voices.AddRange(ParseVoices(await response.Content.ReadAsStringAsync(ct), model));
-        }
-
-        return NormalizeVoices(voices);
+        using var request = new HttpRequestMessage(HttpMethod.Get, VoicesEndpoint);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_httpClient, request, ct);
+        return NormalizeVoices(ParseVoices(await response.Content.ReadAsStringAsync(ct)));
     }
 
     // False when the key changed or the plugin was reactivated since the fetch began; the voices are then
@@ -358,7 +338,7 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
         }
     }
 
-    /// <summary>Fetches both voice pools; a failed refresh keeps the previous catalog.</summary>
+    /// <summary>Fetches the voices; a failed refresh keeps the previous catalog.</summary>
     internal async Task<PluginSettingsValidationResult> RefreshVoicesAsync(CancellationToken ct)
     {
         IPluginHostServices? host;
@@ -401,7 +381,7 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
             : new PluginSettingsValidationResult(false, Loc.L("Speech.ConnectionChanged"));
     }
 
-    private static List<SmallestAiVoice> ParseVoices(string json, string model)
+    private static List<SmallestAiVoice> ParseVoices(string json)
     {
         using var document = JsonDocument.Parse(json);
         if (document.RootElement.ValueKind != JsonValueKind.Object
@@ -413,11 +393,16 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
 
         return voices.EnumerateArray()
             .Where(voice => voice.ValueKind == JsonValueKind.Object)
-            .Select(voice => new SmallestAiVoice(
-                GetString(voice, "voiceId")?.Trim() ?? "",
-                GetString(voice, "displayName")?.Trim() ?? "",
-                model,
-                VoiceLanguage(voice)))
+            .Select(voice =>
+            {
+                var languages = VoiceLanguages(voice);
+                return new SmallestAiVoice(
+                    GetString(voice, "voiceId")?.Trim() ?? "",
+                    GetString(voice, "displayName")?.Trim() ?? "",
+                    ProModel,
+                    languages.FirstOrDefault(),
+                    string.Join(' ', languages));
+            })
             .ToList();
     }
 
@@ -426,26 +411,26 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
             .OfType<SmallestAiVoice>()
             .Where(voice => !string.IsNullOrWhiteSpace(voice.Id)
                 && !string.IsNullOrWhiteSpace(voice.Name)
-                && voice.Model is StandardModel or ProModel)
+                && voice.Model == ProModel)
             .DistinctBy(voice => voice.Key)
             .OrderBy(voice => voice.Name, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(voice => voice.Model, StringComparer.Ordinal)
             .ToArray();
 
-    private static string? VoiceLanguage(JsonElement voice)
+    private static string[] VoiceLanguages(JsonElement voice)
     {
         if (!voice.TryGetProperty("tags", out var tags)
             || tags.ValueKind != JsonValueKind.Object
             || !tags.TryGetProperty("language", out var languages)
             || languages.ValueKind != JsonValueKind.Array)
         {
-            return null;
+            return [];
         }
 
         return languages.EnumerateArray()
             .Where(language => language.ValueKind == JsonValueKind.String)
             .Select(language => LanguageCode(language.GetString()))
-            .FirstOrDefault(code => code is not null);
+            .OfType<string>()
+            .ToArray();
     }
 
     // The catalog tags languages by English name; the host shows a locale code beside each voice.
@@ -504,14 +489,19 @@ public sealed partial class SmallestAiPlugin : ITtsProviderPlugin, IPluginSettin
             : throw new ArgumentException($"Unknown action: {actionId}", nameof(actionId));
 }
 
-/// <summary>A catalog voice paired with the model pool it must be synthesized with.</summary>
-internal sealed record SmallestAiVoice(string Id, string Name, string Model, string? Language)
+/// <param name="Language">The catalog's first language, shown beside the voice.</param>
+/// <param name="Languages">
+///     Every language code the voice was trained on, separated by spaces; null in lists saved by older
+///     versions, which kept only the first.
+/// </param>
+internal sealed record SmallestAiVoice(
+    string Id, string Name, string Model, string? Language, string? Languages = null)
 {
     public string Key => $"{Model}:{Id}";
 
-    public string DisplayName => Model.EndsWith("_pro", StringComparison.Ordinal)
-        ? $"{Name} · Lightning Pro"
-        : $"{Name} · Lightning";
+    public string DisplayName => $"{Name} · Lightning Pro";
+
+    public bool Speaks(string code) => (Languages ?? Language)?.Split(' ').Contains(code) == true;
 }
 
 internal sealed class SmallestAiInactivePlaybackSession : ITtsPlaybackSession

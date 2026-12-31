@@ -12,7 +12,7 @@
   "Settings.SpeechSpeed": "Speech speed",
   "Settings.SpeechSpeedDescription": "How fast Lightning voices speak. Choose the voice under Spoken feedback.",
   "Settings.RefreshVoices": "Refresh voices",
-  "Settings.RefreshVoicesDescription": "Load the current Lightning and Lightning Pro voices from Smallest AI.",
+  "Settings.RefreshVoicesDescription": "Load the current Lightning Pro voices from Smallest AI.",
   "Speech.VoicesRefreshed": "{0} voice(s) are available under Spoken feedback.",
   "Speech.InvalidVoiceCatalog": "Smallest AI returned a voice list that could not be read. The previous list is kept.",
   "Speech.NoVoices": "Smallest AI returned no voices. The previous list is kept.",

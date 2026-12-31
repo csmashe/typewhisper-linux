@@ -80,7 +80,7 @@ public partial class SmallestAiPluginTests
         Assert.Contains("de", sut.SupportedLanguages);
         Assert.Contains("multi", sut.SupportedLanguages);
         var voice = Assert.Single(sut.AvailableVoices);
-        Assert.Equal("lightning_v3.1:magnus", voice.Id);
+        Assert.Equal("lightning_v3.1_pro:magnus", voice.Id);
         Assert.Null(sut.SelectedVoiceId);
     }
 

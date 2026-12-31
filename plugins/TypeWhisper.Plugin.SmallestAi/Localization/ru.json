@@ -12,7 +12,7 @@
   "Settings.SpeechSpeed": "Скорость речи",
   "Settings.SpeechSpeedDescription": "Скорость речи голосов Lightning. Голос выбирается в разделе «Голосовое подтверждение».",
   "Settings.RefreshVoices": "Обновить голоса",
-  "Settings.RefreshVoicesDescription": "Загружает актуальные голоса Lightning и Lightning Pro из Smallest AI.",
+  "Settings.RefreshVoicesDescription": "Загружает актуальные голоса Lightning Pro из Smallest AI.",
   "Speech.VoicesRefreshed": "В разделе «Голосовое подтверждение» доступно голосов: {0}.",
   "Speech.InvalidVoiceCatalog": "Smallest AI вернул нечитаемый список голосов. Сохранён прежний список.",
   "Speech.NoVoices": "Smallest AI не вернул ни одного голоса. Сохранён прежний список.",

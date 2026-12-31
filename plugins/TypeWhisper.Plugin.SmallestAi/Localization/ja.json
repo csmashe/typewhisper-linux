@@ -12,7 +12,7 @@
   "Settings.SpeechSpeed": "読み上げ速度",
   "Settings.SpeechSpeedDescription": "Lightningの音声が話す速さです。音声は「音声フィードバック」で選択します。",
   "Settings.RefreshVoices": "音声を更新",
-  "Settings.RefreshVoicesDescription": "Smallest AIから最新のLightningおよびLightning Proの音声を読み込みます。",
+  "Settings.RefreshVoicesDescription": "Smallest AIから最新のLightning Proの音声を読み込みます。",
   "Speech.VoicesRefreshed": "「音声フィードバック」で{0}件の音声を利用できます。",
   "Speech.InvalidVoiceCatalog": "Smallest AIから読み取れない音声一覧が返されました。以前の一覧を保持します。",
   "Speech.NoVoices": "Smallest AIから音声が返されませんでした。以前の一覧を保持します。",

@@ -12,7 +12,7 @@
   "Settings.SpeechSpeed": "Sprechgeschwindigkeit",
   "Settings.SpeechSpeedDescription": "Wie schnell Lightning-Stimmen sprechen. Die Stimme wählen Sie unter Sprachausgabe.",
   "Settings.RefreshVoices": "Stimmen aktualisieren",
-  "Settings.RefreshVoicesDescription": "Lädt die aktuellen Lightning- und Lightning-Pro-Stimmen von Smallest AI.",
+  "Settings.RefreshVoicesDescription": "Lädt die aktuellen Lightning-Pro-Stimmen von Smallest AI.",
   "Speech.VoicesRefreshed": "Unter Sprachausgabe stehen {0} Stimme(n) zur Verfügung.",
   "Speech.InvalidVoiceCatalog": "Smallest AI hat eine unlesbare Stimmenliste geliefert. Die bisherige Liste bleibt erhalten.",
   "Speech.NoVoices": "Smallest AI hat keine Stimmen geliefert. Die bisherige Liste bleibt erhalten.",
