@@ -27,4 +27,8 @@
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </Content>
     </ItemGroup>
+    <ItemGroup>
+        <Compile Include="..\Shared\Transcription\WordCues.cs"
+                 Link="Shared\Transcription\WordCues.cs" />
+    </ItemGroup>
 </Project>

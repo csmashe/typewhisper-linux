@@ -506,6 +506,8 @@ public class OpenRouterPluginTests
         var handler = new CapturingHandler((request, _) =>
         {
             Assert.Equal(HttpMethod.Get, request.Method);
+            if (request.RequestUri?.AbsolutePath == "/api/v1/audio/transcriptions/models")
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
             Assert.Equal(
                 "https://openrouter.ai/api/v1/models?output_modalities=transcription",
                 request.RequestUri?.ToString());

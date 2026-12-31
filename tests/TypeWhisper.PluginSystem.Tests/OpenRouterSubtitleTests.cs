@@ -1,0 +1,357 @@
+using System.Net;
+using System.Text.Json;
+using TypeWhisper.Plugin.OpenRouter;
+using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
+using static TypeWhisper.PluginSystem.Tests.ProviderListHandler;
+
+namespace TypeWhisper.PluginSystem.Tests;
+
+/// <summary>Which times the plugin asks OpenRouter for, and the subtitles it builds from the answer.</summary>
+public sealed class OpenRouterSubtitleTests
+{
+    private const string AudioSetting = "fetchedTranscriptionModels";
+    private const string PlainAnswer = """{"text":"Hello there."}""";
+    private const string FishModel = "fish-audio/transcribe-2-pro:free";
+
+    [Theory]
+    [InlineData("""["word","segment"]""", "segment,word")]
+    [InlineData("""["segment"]""", "segment")]
+    [InlineData("""["word"]""", "word")]
+    [InlineData(null, "")]
+    public async Task File_AsksForTheTimesTheListAllows(string? granularities, string expected)
+    {
+        var server = new StandInServer("some/model", Abilities("""["json","verbose_json"]""", granularities));
+        using var sut = await RefreshedAsync(server);
+
+        await TranscribeAsync(sut);
+
+        AssertTimed(Assert.Single(server.Bodies), expected);
+    }
+
+    [Fact]
+    public async Task File_ModelWithoutTimes_AsksForPlainJson()
+    {
+        var server = new StandInServer("some/model", Abilities("""["json"]""", null));
+        using var sut = await RefreshedAsync(server);
+
+        await TranscribeAsync(sut);
+
+        AssertPlain(Assert.Single(server.Bodies));
+    }
+
+    [Theory]
+    [InlineData(TranscriptionPurpose.Verbatim)]
+    [InlineData(TranscriptionPurpose.Dictation)]
+    public async Task Whisper_AlwaysAsksForSegments(TranscriptionPurpose purpose)
+    {
+        const string whisper = "openai/whisper-large-v3-turbo";
+        var server = new StandInServer(whisper, Abilities("""["json","verbose_json"]""", """["word","segment"]""", whisper));
+        using var sut = await RefreshedAsync(server);
+
+        await TranscribeAsync(sut, purpose);
+
+        AssertTimed(Assert.Single(server.Bodies), "segment");
+    }
+
+    [Theory]
+    [InlineData("some/model")]
+    [InlineData(FishModel)]
+    public async Task Dictation_AsksForPlainJson(string model)
+    {
+        var server = new StandInServer(model, Abilities("""["json","verbose_json"]""", """["word","segment"]""", model));
+        using var sut = await RefreshedAsync(server);
+
+        await TranscribeAsync(sut, TranscriptionPurpose.Dictation);
+
+        AssertPlain(Assert.Single(server.Bodies));
+    }
+
+    [Fact]
+    public async Task RefusedTimes_AreAskedForOnceAndTheTextStillArrives()
+    {
+        var server = new StandInServer("some/model", Abilities("""["verbose_json"]""", """["word"]"""))
+        {
+            Answer = body => body.TryGetProperty("response_format", out _)
+                ? Json("""{"error":{"message":"verbose_json is not supported"}}""", HttpStatusCode.BadRequest)
+                : Json(PlainAnswer),
+        };
+        using var sut = await RefreshedAsync(server);
+
+        var result = await TranscribeAsync(sut);
+
+        Assert.Equal("Hello there.", result.Text);
+        Assert.Empty(result.Segments);
+        Assert.Equal(2, server.Bodies.Count);
+        AssertTimed(server.Bodies[0], "word");
+        AssertPlain(server.Bodies[1]);
+        Assert.Equal(
+            server.Bodies[0].GetProperty("input_audio").GetRawText(),
+            server.Bodies[1].GetProperty("input_audio").GetRawText());
+    }
+
+    [Theory]
+    [InlineData(400, 2)]
+    [InlineData(401, 1)]
+    [InlineData(402, 1)]
+    [InlineData(403, 1)]
+    [InlineData(413, 1)]
+    [InlineData(422, 1)]
+    [InlineData(429, 1)]
+    [InlineData(500, 1)]
+    [InlineData(503, 1)]
+    public async Task OnlyABadRequest_IsSentAgain(int status, int requests)
+    {
+        var server = new StandInServer("some/model", Abilities("""["verbose_json"]""", null))
+        {
+            Answer = _ => Json("""{"error":{"message":"no"}}""", (HttpStatusCode)status),
+        };
+        using var sut = await RefreshedAsync(server);
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(() => TranscribeAsync(sut));
+
+        Assert.Equal(status, error.HttpStatusCode);
+        Assert.Equal(requests, server.Bodies.Count);
+    }
+
+    [Fact]
+    public async Task BadRequestWithoutTimes_IsNotSentAgain()
+    {
+        var server = new StandInServer("some/model", Abilities("""["json"]""", null))
+        {
+            Answer = _ => Json("{}", HttpStatusCode.BadRequest),
+        };
+        using var sut = await RefreshedAsync(server);
+
+        await Assert.ThrowsAsync<PluginRequestException>(() => TranscribeAsync(sut));
+
+        Assert.Single(server.Bodies);
+    }
+
+    [Fact]
+    public async Task Words_BecomeCuesInsteadOfOneLongSegment()
+    {
+        var result = await AnswerAsync("""
+            {"text":"Good morning everyone. Welcome back.","duration":"4.5",
+             "segments":[{"text":"Good morning everyone. Welcome back.","start":0,"end":60}],
+             "words":[{"word":"Good","start":0.07,"end":0.4},{"word":"morning","start":0.4,"end":0.8},
+              {"word":"everyone.","start":0.8,"end":1.5},{"word":"Welcome","start":"3","end":"3.5"},
+              {"word":"back.","start":3.5,"end":4,"type":"word"}]}
+            """);
+
+        Assert.Equal(
+            [("Good morning everyone.", 0.07, 1.5), ("Welcome back.", 3, 4)],
+            result.Segments.Select(segment => (segment.Text, segment.Start, segment.End)));
+        Assert.Equal(5, result.TokenTimings.Count);
+        Assert.Equal(4.5, result.DurationSeconds);
+    }
+
+    [Fact]
+    public async Task AudioEvents_AreNoWords()
+    {
+        var result = await AnswerAsync("""
+            {"text":"Hello there.","words":[{"word":"(music)","start":0,"end":5,"type":"audio_event"},
+             {"word":"Hello","start":5,"end":5.5},{"word":"(laughter)","start":5.5,"end":6,"type":"audio_event"},
+             {"word":"there.","start":6,"end":6.5}]}
+            """);
+
+        Assert.Equal(("Hello there.", 5, 6.5), Assert.Single(result.Segments.Select(s => (s.Text, s.Start, s.End))));
+        Assert.Equal(2, result.TokenTimings.Count);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("""[null,42,{},{"word":7},{"word":" ","start":0,"end":1}]""")]
+    [InlineData("""[{"word":"Hello","start":null,"end":null},{"word":"there."}]""")]
+    [InlineData("""[{"word":"Hello","start":0,"end":0},{"word":"there.","start":-1,"end":"x"}]""")]
+    [InlineData("""[{"word":"(music)","start":0,"end":5,"type":"audio_event"}]""")]
+    public async Task UnusableWords_LeaveTheSegments(string words)
+    {
+        var withSegment = await AnswerAsync(
+            $$"""{"text":"Hello there.","words":{{words}},"segments":[{"text":"Hello there.","start":0,"end":2}]}""");
+        var without = await AnswerAsync($$"""{"text":"Hello there.","words":{{words}}}""");
+
+        Assert.Equal(2, Assert.Single(withSegment.Segments).End);
+        Assert.Equal("Hello there.", without.Text);
+        Assert.Empty(without.Segments);
+    }
+
+    [Theory]
+    [InlineData("\"duration\":3.5", 3.5)]
+    [InlineData("\"duration\":\"3.5\"", 3.5)]
+    [InlineData("\"duration\":null,\"usage\":{\"seconds\":\"2.5\"}", 2.5)]
+    [InlineData("\"duration\":{},\"usage\":{\"seconds\":2.5}", 2.5)]
+    [InlineData("\"duration\":\"NaN\",\"usage\":null", 0)]
+    [InlineData("\"duration\":-1", 0)]
+    public async Task Duration_IsReadInAnyForm(string json, double expected) =>
+        Assert.Equal(expected, (await AnswerAsync($$"""{"text":"Hello",{{json}}}""")).DurationSeconds);
+
+    [Fact]
+    public async Task FishAudio_SendsSegmentsThoughTheListLacksIt_WithoutSpeakerMarkers()
+    {
+        // No granularities: the model documents none.
+        var server = new StandInServer(FishModel, Abilities("""["json"]""", null, "other/model"))
+        {
+            Answer = _ => Json("""
+                {"text":"<|speaker:0|> [music] Hello. <|speaker:1|> Hi.",
+                 "segments":[{"text":"<|speaker:0|> [music] Hello.","start":0,"end":1},{"text":"<|speaker:1|> Hi.","start":1,"end":2}]}
+                """),
+        };
+        using var sut = await RefreshedAsync(server);
+
+        var result = await TranscribeAsync(sut);
+
+        AssertTimed(Assert.Single(server.Bodies), "");
+        Assert.Equal("Hello. Hi.", result.Text);
+        Assert.Equal(["Hello.", "Hi."], result.Segments.Select(segment => segment.Text));
+
+        server.Answer = _ => Json("""
+            {"text":"<|speaker:0|> Hello.","words":[{"word":"<|speaker:0|>","start":0,"end":0.1},{"word":"Hello.","start":0.1,"end":1}]}
+            """);
+        Assert.Equal("Hello.", Assert.Single((await TranscribeAsync(sut)).Segments).Text);
+    }
+
+    [Fact]
+    public async Task ModelsSavedByAnOlderVersion_StillTranscribeAndLearnTheirTimesOnRefresh()
+    {
+        var host = NewHost("some/model");
+        host.SetSetting(AudioSetting, JsonDocument.Parse(
+            """[{"Id":"some/model","Name":"Some","PromptPrice":"0","CompletionPrice":"0"}]""").RootElement);
+        var server = new StandInServer("some/model", Abilities("""["verbose_json"]""", """["segment"]"""));
+        using (var sut = new OpenRouterPlugin(new HttpClient(server)))
+        {
+            await sut.ActivateAsync(host);
+            Assert.Equal("Hello there.", (await TranscribeAsync(sut)).Text);
+            AssertPlain(server.Bodies[0]);
+            await sut.RefreshModelCatalogAsync();
+        }
+
+        // The abilities are saved, so a restart keeps them.
+        using var restarted = new OpenRouterPlugin(new HttpClient(server));
+        await restarted.ActivateAsync(host);
+        await TranscribeAsync(restarted);
+        AssertTimed(server.Bodies[1], "segment");
+    }
+
+    [Theory]
+    [InlineData("""{"data":[]}""", HttpStatusCode.OK)]
+    [InlineData("""{"data":[{"id":"some/model","output_modalities":["transcription"]}]}""", HttpStatusCode.OK)]
+    [InlineData("oops", HttpStatusCode.OK)]
+    [InlineData("", HttpStatusCode.ServiceUnavailable)]
+    public async Task FailedAbilitiesList_KeepsTheKnownTimesAndTheNewModels(string body, HttpStatusCode status)
+    {
+        var server = new StandInServer("some/model", Abilities("""["verbose_json"]""", """["word"]"""));
+        using var sut = await RefreshedAsync(server);
+        server.Abilities = () => Json(body, status);
+        server.Models = ["some/model", "new/model"];
+
+        await sut.RefreshModelCatalogAsync();
+        await TranscribeAsync(sut);
+
+        Assert.Equal(["new/model", "some/model"], sut.TranscriptionModels.Select(model => model.Id));
+        AssertTimed(Assert.Single(server.Bodies), "word");
+    }
+
+    [Fact]
+    public async Task StalledAbilitiesList_DoesNotCostTheModelList()
+    {
+        var server = new StandInServer("some/model", "")
+        {
+            AbilitiesDelay = Timeout.InfiniteTimeSpan,
+            // With the abilities' own 1 s after it, the list would miss the deadline.
+            ModelsDelay = TimeSpan.FromSeconds(3.2),
+        };
+        using var sut = new OpenRouterPlugin(new HttpClient(server), TimeSpan.FromSeconds(4));
+        await sut.ActivateAsync(NewHost("some/model"));
+
+        await sut.RefreshModelCatalogAsync();
+
+        Assert.Equal("some/model", Assert.Single(sut.TranscriptionModels).Id);
+    }
+
+    private static async Task<PluginTranscriptionResult> AnswerAsync(string json)
+    {
+        var server = new StandInServer("some/model", Abilities("""["verbose_json"]""", """["word","segment"]"""))
+        {
+            Answer = _ => Json(json),
+        };
+        using var sut = await RefreshedAsync(server);
+        return await TranscribeAsync(sut);
+    }
+
+    private static string Abilities(string formats, string? granularities, string model = "some/model")
+    {
+        var times = granularities is null
+            ? ""
+            : $$$""","timestamp_granularities":{"type":"array","items":{"type":"enum","values":{{{granularities}}}}}""";
+        return $$$"""
+            {"data":[{"id":"{{{model}}}","output_modalities":[{"type":"transcription","supported_parameters":
+             {"response_format":{"type":"enum","values":{{{formats}}}}{{{times}}}}}]}]}
+            """;
+    }
+
+    private static RefreshTestHost NewHost(string model)
+    {
+        var host = new RefreshTestHost { Secrets = { ["api-key"] = "key-a" } };
+        host.SetSetting("selectedTranscriptionModel", model);
+        return host;
+    }
+
+    private static async Task<OpenRouterPlugin> RefreshedAsync(StandInServer server)
+    {
+        var sut = new OpenRouterPlugin(new HttpClient(server));
+        await sut.ActivateAsync(NewHost(server.Models[0]));
+        await sut.RefreshModelCatalogAsync();
+        return sut;
+    }
+
+    private static async Task<PluginTranscriptionResult> TranscribeAsync(
+        OpenRouterPlugin sut, TranscriptionPurpose purpose = TranscriptionPurpose.Verbatim)
+    {
+        using var scope = TranscriptionRequestContext.Begin(purpose);
+        return await sut.TranscribeAsync([1, 2], null, false, null, CancellationToken.None);
+    }
+
+    private static void AssertTimed(JsonElement body, string granularities)
+    {
+        Assert.Equal("verbose_json", body.GetProperty("response_format").GetString());
+        Assert.Equal(granularities.Length > 0, body.TryGetProperty("timestamp_granularities", out var sent));
+        if (granularities.Length > 0)
+            Assert.Equal(granularities, string.Join(',', sent.EnumerateArray().Select(item => item.GetString())));
+    }
+
+    private static void AssertPlain(JsonElement body)
+    {
+        Assert.False(body.TryGetProperty("response_format", out _));
+        Assert.False(body.TryGetProperty("timestamp_granularities", out _));
+    }
+
+    private sealed class StandInServer(string model, string abilities) : HttpMessageHandler
+    {
+        public string[] Models { get; set; } = [model];
+        public Func<HttpResponseMessage> Abilities { get; set; } = () => Json(abilities);
+        public TimeSpan AbilitiesDelay { get; init; }
+        public TimeSpan ModelsDelay { get; init; }
+        public Func<JsonElement, HttpResponseMessage> Answer { get; set; } = _ => Json(PlainAnswer);
+        public List<JsonElement> Bodies { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            switch (request.RequestUri!.AbsolutePath)
+            {
+                case "/api/v1/models":
+                    await Task.Delay(ModelsDelay, cancellationToken);
+                    return ProviderListHandler.Models(Models);
+                case "/api/v1/audio/transcriptions/models":
+                    await Task.Delay(AbilitiesDelay, cancellationToken);
+                    return Abilities();
+                default:
+                    Assert.Equal("/api/v1/audio/transcriptions", request.RequestUri.AbsolutePath);
+                    using (var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken)))
+                        Bodies.Add(body.RootElement.Clone());
+                    return Answer(Bodies[^1]);
+            }
+        }
+    }
+}

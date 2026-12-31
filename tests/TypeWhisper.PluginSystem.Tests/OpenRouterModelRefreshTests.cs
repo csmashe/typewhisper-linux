@@ -12,6 +12,8 @@ public sealed class OpenRouterModelRefreshTests
     private const string AudioDateSetting = "fetchedTranscriptionModelsAtUtc";
     private const string TextRequest = "/api/v1/models key-a";
     private const string AudioRequest = "/api/v1/models?output_modalities=transcription key-a";
+    // A public list, so it goes out without the key.
+    private const string AbilitiesRequest = "/api/v1/audio/transcriptions/models ";
     private static readonly DateTimeOffset s_start = new(2026, 12, 22, 9, 0, 0, TimeSpan.Zero);
 
     [Fact]
@@ -37,7 +39,7 @@ public sealed class OpenRouterModelRefreshTests
         await sut.ActivateAsync(host);
         await sut.CatalogRefreshTask;
 
-        Assert.Equal([TextRequest, AudioRequest], handler.Requests);
+        Assert.Equal([TextRequest, AbilitiesRequest, AudioRequest], handler.Requests);
         Assert.Equal(["openrouter/free", "new/text"], sut.SupportedModels.Select(m => m.Id));
         Assert.Equal(["new/audio", OpenRouterPlugin.DefaultTranscriptionModelId], sut.TranscriptionModels.Select(m => m.Id));
         Assert.Equal(s_start, host.GetSetting<DateTimeOffset?>(TextDateSetting));
@@ -94,9 +96,9 @@ public sealed class OpenRouterModelRefreshTests
     }
 
     [Theory]
-    [InlineData(1, 48, AudioRequest)]
+    [InlineData(1, 48, AbilitiesRequest, AudioRequest)]
     [InlineData(48, 1, TextRequest)]
-    public async Task Activation_LoadsOnlyTheStaleList(int textHoursAgo, int audioHoursAgo, string expected)
+    public async Task Activation_LoadsOnlyTheStaleList(int textHoursAgo, int audioHoursAgo, params string[] expected)
     {
         var handler = new ProviderListHandler(Answer("new/text", "new/audio"));
         using var sut = CreatePlugin(handler, new SteppingClock(s_start));
@@ -105,7 +107,7 @@ public sealed class OpenRouterModelRefreshTests
             s_start - TimeSpan.FromHours(textHoursAgo), s_start - TimeSpan.FromHours(audioHoursAgo)));
         await sut.CatalogRefreshTask;
 
-        Assert.Equal([expected], handler.Requests);
+        Assert.Equal(expected, handler.Requests);
         Assert.Equal(textHoursAgo == 48 ? s_start : s_start - TimeSpan.FromHours(1), sut.ModelsFetchedAt);
         Assert.Equal(audioHoursAgo == 48 ? s_start : s_start - TimeSpan.FromHours(1), sut.TranscriptionModelsFetchedAt);
     }
@@ -155,7 +157,7 @@ public sealed class OpenRouterModelRefreshTests
         clock.Advance(TimeSpan.FromHours(1));
         await sut.CatalogRefreshTask;
 
-        Assert.Equal([TextRequest, AudioRequest, AudioRequest], handler.Requests);
+        Assert.Equal([TextRequest, AbilitiesRequest, AudioRequest, AbilitiesRequest, AudioRequest], handler.Requests);
         Assert.Equal(["new/audio"], sut.TranscriptionModels.Select(m => m.Id));
         await sut.DeactivateAsync();
         Assert.Equal(0, clock.ActiveTimerCount);
