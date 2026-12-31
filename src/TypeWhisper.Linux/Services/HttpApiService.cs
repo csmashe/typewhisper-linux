@@ -2498,10 +2498,14 @@ public sealed partial class HttpApiService : IDisposable
 
         var finalText = processed.Text;
         string? untranslatedSegments = null;
-        var sourceLanguage = result.DetectedLanguage ?? configuredLanguage ?? "en";
+        // An engine that translated reports the spoken language, but its text is English.
+        var engineTranslated = effectiveTask == TranscriptionTask.Translate;
+        var sourceLanguage = engineTranslated ? "en" : result.DetectedLanguage ?? configuredLanguage ?? "en";
         var needsTranslation = !string.IsNullOrWhiteSpace(opts.TargetLanguage)
             && !TranslationLanguageCode.IsSame(sourceLanguage, opts.TargetLanguage);
-        var outputLanguage = needsTranslation ? opts.TargetLanguage : result.DetectedLanguage;
+        var outputLanguage = needsTranslation || (engineTranslated && !string.IsNullOrWhiteSpace(opts.TargetLanguage))
+            ? opts.TargetLanguage
+            : result.DetectedLanguage;
         var responseSegments = result.Segments;
         var returnsSegments = opts.ResponseFormat is "verbose_json" or "srt" or "vtt";
         if (opts.ApplyCorrections && returnsSegments && result.Segments.Count > 0)

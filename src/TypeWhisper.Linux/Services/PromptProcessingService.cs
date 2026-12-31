@@ -486,8 +486,7 @@ public sealed partial class PromptProcessingService
                 continue;
             }
 
-            var firstModel = provider.SupportedModels.Count > 0 ? provider.SupportedModels[0] : null;
-            if (firstModel is not null)
+            if (provider.SupportedModels is [{ } firstModel, ..])
             {
                 return (provider, firstModel.Id);
             }

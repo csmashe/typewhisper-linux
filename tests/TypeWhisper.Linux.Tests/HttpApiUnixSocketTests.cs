@@ -1168,6 +1168,27 @@ public sealed class HttpApiUnixSocketTests
     }
 
     [Fact]
+    public async Task EnglishFromATranslatingEngineIsNotTranslatedAgain()
+    {
+        using var plugins = TestPluginManagerFactory.Create();
+        var settings = TestPluginManagerFactory.CreateSettings(
+            new AppSettings { DefaultLlmProvider = "plugin:missing:model" }).Object;
+        using var translation = new TranslationService(plugins, settings);
+        using var fixture = CreateSegmentFixture(translation, detectedLanguage: "de", translates: true);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, "verbose_json", "en", task: "translate");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("Hello World", json.RootElement.GetProperty("text").GetString());
+        Assert.Equal("en", json.RootElement.GetProperty("language").GetString());
+        AssertSegments(json.RootElement, "Hello", "World");
+    }
+
+    [Fact]
     public async Task RegionalSourceWithoutATranslationModelIsStillAnError()
     {
         using var plugins = TestPluginManagerFactory.Create();
@@ -2002,7 +2023,8 @@ public sealed class HttpApiUnixSocketTests
         IReadOnlyList<PluginTranscriptionSegment>? segments = null,
         Mock<IPostProcessingPipeline>? pipeline = null,
         Mock<IDictionaryService>? dictionary = null,
-        string detectedLanguage = "en")
+        string detectedLanguage = "en",
+        bool translates = false)
     {
         if (dictionary is null)
         {
@@ -2016,7 +2038,8 @@ public sealed class HttpApiUnixSocketTests
                 "Hello World", It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new PostProcessingResult { Text = "Hello World" });
         return new ApiFixture(
-            transcriptionEngine: new SegmentedTranscriptionEngine(segments, detectedLanguage: detectedLanguage),
+            transcriptionEngine: new SegmentedTranscriptionEngine(
+                segments, detectedLanguage: detectedLanguage, translates: translates),
             dictionary: dictionary.Object,
             pipeline: pipeline.Object,
             translation: translation,
@@ -2024,7 +2047,7 @@ public sealed class HttpApiUnixSocketTests
                 ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
     }
 
-    private static StringContent CreateSegmentRequest(ApiFixture fixture, string format, string? target, bool? applyCorrections = null)
+    private static StringContent CreateSegmentRequest(ApiFixture fixture, string format, string? target, bool? applyCorrections = null, string? task = null)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -2034,6 +2057,8 @@ public sealed class HttpApiUnixSocketTests
         };
         if (applyCorrections.HasValue)
             payload["apply_corrections"] = applyCorrections.Value;
+        if (task is not null)
+            payload["task"] = task;
         return new StringContent(
             JsonSerializer.Serialize(payload),
             Encoding.UTF8,
@@ -2058,7 +2083,8 @@ public sealed class HttpApiUnixSocketTests
         IReadOnlyList<PluginTranscriptionSegment>? segments = null,
         IReadOnlyList<VocabularyTokenTiming>? timings = null,
         bool parakeet = false,
-        string detectedLanguage = "en"
+        string detectedLanguage = "en",
+        bool translates = false
     ) : ITranscriptionEngineRole
     {
         public string PluginId => "test-segments";
@@ -2067,7 +2093,7 @@ public sealed class HttpApiUnixSocketTests
         public bool IsConfigured => true;
         public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new(SelectedModelId, "Test")];
         public string SelectedModelId => parakeet ? "parakeet-tdt-0.6b" : "test";
-        public bool SupportsTranslation => false;
+        public bool SupportsTranslation => translates;
 
         public void SelectModel(string modelId) { }
         public Task<PluginTranscriptionResult> TranscribeAsync(
