@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Integration.Tests.TestDoubles;
 using TypeWhisper.Linux.Models;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
@@ -261,25 +262,5 @@ public sealed class DictationMixedLanguageTranslationTests
         public Task FinalizeAsync(CancellationToken ct) => Task.CompletedTask;
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
-
-    /// <summary>The real service, except that a known language is translated without a local model.</summary>
-    private sealed class OfflineTranslation(PluginManager plugins) : ITranslationService, IDisposable
-    {
-        private readonly TranslationService _real = new(plugins);
-
-        public bool NeedsSourceLanguage(string targetLang) => _real.NeedsSourceLanguage(targetLang);
-
-        public Task<string> TranslateAsync(string text, string sourceLang, string targetLang,
-            LlmCallCapture? capture = null, CancellationToken ct = default) =>
-            sourceLang == "auto"
-                ? _real.TranslateAsync(text, sourceLang, targetLang, capture, ct)
-                : Task.FromResult($"[{sourceLang}>{targetLang}] {text}");
-
-        public Task<IReadOnlyList<string?>> TranslateSegmentsAsync(IReadOnlyList<string> texts, string sourceLang,
-            string targetLang, LlmCallCapture? capture = null, CancellationToken ct = default) =>
-            throw new NotSupportedException();
-
-        public void Dispose() => _real.Dispose();
     }
 }
