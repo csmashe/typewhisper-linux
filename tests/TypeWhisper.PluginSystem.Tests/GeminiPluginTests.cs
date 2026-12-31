@@ -557,6 +557,8 @@ public sealed class GeminiPluginTests
     [InlineData(400, """{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}""", "Settings.ApiKeyInvalid")]
     [InlineData(401, "{}", "Settings.ApiKeyInvalid")]
     [InlineData(402, "{}", "Settings.ApiKeyUnavailable")]
+    [InlineData(403, """{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}""", "Settings.ApiKeyInvalid")]
+    [InlineData(403, """{"error":{"details":[{"reason":"SERVICE_DISABLED"}]}}""", "Settings.ApiKeyUnavailable")]
     [InlineData(404, "{}", "Settings.ApiKeyUnavailable")]
     [InlineData(429, "{}", "Settings.ApiKeyUnavailable")]
     [InlineData(500, "{}", "Settings.ApiKeyUnavailable")]

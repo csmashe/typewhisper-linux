@@ -116,7 +116,7 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
         Assert.Equal("false", plugin.Values["streaming"]);
         Assert.StartsWith(
             Loc.Instance.GetString("Plugins.SettingSaveUnconfirmed", Field(row, "timeout").Label), row.Status);
-        Assert.Equal(["false", "secret", "soon"], row.SettingFields.Select(field => field.Value));
+        Assert.Equal(["false", "secret", "soon", "old-1"], row.SettingFields.Select(field => field.Value));
         Assert.True(row.HasUnsavedSettings);
 
         Field(row, "timeout").Value = "300";
@@ -176,8 +176,7 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
 
         // Without the unsaved second collection, the row matches what is stored.
         row.Collections[1].RemoveItemCommand.Execute(row.Collections[1].Items.Single());
-        Assert.True(row.HasUnsavedSettings);
-        SetName(server, "New");
+        Assert.Equal("New", Name(server));
         Assert.False(row.HasUnsavedSettings);
         Field(row, "streaming").Value = "true";
         Assert.True(row.HasUnsavedSettings);
@@ -303,6 +302,212 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
     }
 
     [Fact]
+    public async Task SaveThatClearsAChoice_ShowsNoChoice()
+    {
+        var plugin = new FakeStoringPlugin { ClearsModel = true };
+        var (vm, row) = await ExpandAsync(plugin);
+        Field(row, "model").Value = "old-2";
+        row.Collections[0].AddItemCommand.Execute(null);
+        SetName(row.Collections[0].Items.Single(), "New");
+        plugin.DuringSetItems = _ => SetName(row.Collections[0].Items.Single(), "Renamed");
+
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.Equal("", Field(row, "model").Value);
+        SetName(row.Collections[0].Items.Single(), "New");
+        Assert.False(row.HasUnsavedSettings);
+    }
+
+    [Theory]
+    [InlineData("http://mine", "http://outside")]
+    [InlineData("http://host/team2", "http://host/team")]
+    [InlineData("http://same", "http://same")]
+    public async Task FailedSaveWhileAnItemWithTheSameNameWasStored_KeepsBoth(string mine, string outside)
+    {
+        var plugin = new FakeStoringPlugin();
+        var (vm, row) = await ExpandAsync(plugin);
+        var servers = row.Collections[0];
+        servers.AddItemCommand.Execute(null);
+        SetName(servers.Items.Single(), "New");
+        Field(servers.Items.Single(), "url").Value = mine;
+        Field(servers.Items.Single(), "limit").Value = "3000";
+        plugin.DuringSetItems = _ =>
+        {
+            plugin.Store("servers", "stored-outside", "New", outside, "120");
+            throw new InvalidOperationException("disk full");
+        };
+
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.Equal([mine, outside], servers.Items.Select(item => Field(item, "url").Value));
+        plugin.DuringSetItems = null;
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.Equal([mine, outside], plugin.LastServers.Select(item => item.Values["url"]));
+        Assert.Equal(["3000", "120"], plugin.LastServers.Select(item => item.Values["limit"]));
+        Assert.Equal("stored-outside", plugin.LastServers[1].Values["__id"]);
+    }
+
+    [Fact]
+    public async Task FailedSaveThatStoredAdjustedValues_TheNextSaveUpdatesTheSameItem()
+    {
+        var plugin = new FakeStoringPlugin();
+        var (vm, row) = await ExpandAsync(plugin);
+        var servers = row.Collections[0];
+        servers.AddItemCommand.Execute(null);
+        Field(servers.Items.Single(), "url").Value = "http://a/v1";
+        Field(servers.Items.Single(), "limit").Value = "0300";
+        plugin.AfterSetItems = _ => throw new TimeoutException();
+
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.StartsWith("stored-", servers.Items.Single().HiddenId, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task UnconfirmedKey_IsNotSentToAnotherAddress(bool unreadable, bool changedDuringSave)
+    {
+        var plugin = new FakeStoringPlugin();
+        var (vm, row) = await ExpandAsync(plugin);
+        var server = AddServerWithKey(row);
+        plugin.AfterSetItems = _ =>
+        {
+            plugin.ThrowOnGetItems = unreadable;
+            if (changedDuringSave)
+            {
+                Field(server, "url").Value = "http://b";
+            }
+
+            throw new TimeoutException();
+        };
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+        Field(server, "url").Value = "http://b";
+        plugin.AfterSetItems = null;
+        plugin.ThrowOnGetItems = false;
+
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.Equal("http://b", plugin.LastServers.Single().Values["url"]);
+        Assert.Null(plugin.LastServers.Single().Values["key"]);
+    }
+
+    [Fact]
+    public async Task SavedKeyThatCouldNotBeReadBack_IsNotSentToAnotherAddress()
+    {
+        var plugin = new FakeStoringPlugin();
+        var (vm, row) = await ExpandAsync(plugin);
+        var server = AddServerWithKey(row);
+        plugin.AfterSetItems = _ =>
+        {
+            plugin.ThrowOnGetItems = true;
+            SetName(server, "Renamed");
+        };
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+        plugin.AfterSetItems = null;
+        plugin.ThrowOnGetItems = false;
+        Assert.Equal("secret", Field(server, "key").Value);
+
+        Field(server, "url").Value = "http://b";
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.Null(plugin.LastServers.Single().Values["key"]);
+    }
+
+    [Theory]
+    [InlineData(false, "for b")]
+    [InlineData(true, "for b")]
+    [InlineData(true, "secret")]
+    public async Task KeyTypedDuringOrAfterAFailedSave_IsSentToTheNewAddress(bool duringSave, string key)
+    {
+        var plugin = new FakeStoringPlugin();
+        var (vm, row) = await ExpandAsync(plugin);
+        var server = AddServerWithKey(row);
+        plugin.AfterSetItems = _ =>
+        {
+            if (!duringSave)
+            {
+                throw new TimeoutException();
+            }
+
+            Field(server, "key").Value = "";
+            Field(server, "key").Value = key;
+            throw new TimeoutException();
+        };
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+        plugin.AfterSetItems = null;
+        if (!duringSave)
+        {
+            Field(server, "key").Value = key;
+        }
+
+        Field(server, "url").Value = "http://b";
+
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.Equal(key, plugin.LastServers.Single().Values["key"]);
+    }
+
+    [Fact]
+    public async Task UnconfirmedKey_IsSentAgainWhenOnlyTheNameChanged()
+    {
+        var plugin = new FakeStoringPlugin();
+        var (vm, row) = await ExpandAsync(plugin);
+        var server = AddServerWithKey(row);
+        plugin.DuringSetItems = _ => throw new TimeoutException();
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+        plugin.DuringSetItems = null;
+        SetName(server, "Renamed");
+
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.Equal("secret", plugin.LastServers.Single().Values["key"]);
+    }
+
+    [Fact]
+    public async Task EditDuringSave_OtherValuesShowWhatThePluginStored()
+    {
+        var plugin = new FakeStoringPlugin();
+        var (vm, row) = await ExpandAsync(plugin);
+        var server = AddServerWithKey(row);
+        Field(server, "url").Value = "http://a/v1";
+        Field(row, "timeout").Value = "9999";
+        plugin.DuringSetItems = _ => SetName(server, "Renamed");
+
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.Equal("3600", Field(row, "timeout").Value);
+        Assert.Equal("http://a", Field(server, "url").Value);
+        Assert.Equal("Renamed", Name(server));
+        Assert.True(row.HasUnsavedSettings);
+        SetName(server, "New");
+        Assert.False(row.HasUnsavedSettings);
+        Field(row, "timeout").Value = "9999";
+        Assert.True(row.HasUnsavedSettings);
+    }
+
+    [Fact]
+    public async Task ValueTypedAgainDuringSave_StaysUnsaved()
+    {
+        var plugin = new FakeStoringPlugin();
+        var (vm, row) = await ExpandAsync(plugin);
+        Field(row, "timeout").Value = "9999";
+        plugin.DuringSetItems = _ =>
+        {
+            Field(row, "timeout").Value = "";
+            Field(row, "timeout").Value = "9999";
+        };
+
+        await vm.SaveSettingsCommand.ExecuteAsync(row);
+
+        Assert.Equal("9999", Field(row, "timeout").Value);
+        Assert.True(row.HasUnsavedSettings);
+    }
+
+    [Fact]
     public async Task FailedSaveAfterReplacingAnItem_DoesNotGiveTheNewItemTheOldId()
     {
         var plugin = new FakeStoringPlugin();
@@ -333,6 +538,16 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
         return (vm, row);
     }
 
+    private static PluginCollectionItemRow AddServerWithKey(PluginRow row)
+    {
+        row.Collections[0].AddItemCommand.Execute(null);
+        var server = row.Collections[0].Items.Single();
+        SetName(server, "New");
+        Field(server, "url").Value = "http://a";
+        Field(server, "key").Value = "secret";
+        return server;
+    }
+
     private static PluginSettingFieldRow Field(PluginRow row, string key) =>
         row.SettingFields.Single(field => field.Key == key);
 
@@ -350,13 +565,15 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
         private int _lastId;
 
         public Dictionary<string, string?> Values { get; } =
-            new() { ["streaming"] = "true", ["token"] = "", ["timeout"] = "300" };
+            new() { ["streaming"] = "true", ["token"] = "", ["timeout"] = "300", ["model"] = "old-1" };
+        public bool ClearsModel { get; init; }
         public Action<string>? DuringSetItems { get; set; }
         public Action<string>? AfterSetItems { get; set; }
         public string? RejectKey { get; set; }
         public List<string> Writes { get; } = [];
         public IReadOnlyList<PluginCollectionItem> LastServers { get; private set; } = [];
         public bool ThrowOnGetValue { get; set; }
+        public bool ThrowOnGetItems { get; set; }
         public string PluginId => "com.test.storing";
         public string PluginName => "Storing";
         public string PluginVersion => "1.0.0";
@@ -365,8 +582,14 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
         public Task RefreshModelCatalogAsync(CancellationToken ct) => Task.CompletedTask;
         public void Dispose() { }
 
-        public void Store(string key, string id, string name) =>
-            _items[key].Add(new PluginCollectionItem(new Dictionary<string, string?> { ["name"] = name, ["__id"] = id }));
+        public void Store(string key, string id, string name, string? url = null, string? limit = null) =>
+            _items[key].Add(new PluginCollectionItem(new Dictionary<string, string?>
+            {
+                ["name"] = name,
+                ["url"] = url,
+                ["limit"] = limit,
+                ["__id"] = id,
+            }));
 
         public string? StoredId(string key, string name) =>
             _items[key].Single(item => item.Values["name"] == name).Values["__id"];
@@ -376,6 +599,7 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
             new("streaming", "Streaming", Kind: PluginSettingKind.Boolean),
             new("token", "Token", IsSecret: true),
             new("timeout", "Timeout", Kind: PluginSettingKind.Text),
+            new("model", "Model", Options: [new PluginSettingOption("old-1", "Old 1"), new PluginSettingOption("old-2", "Old 2")], Kind: PluginSettingKind.Dropdown),
         ];
 
         public Task<string?> GetSettingValueAsync(string key, CancellationToken ct = default) =>
@@ -391,7 +615,7 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
                 Writes.Add(key);
             }
 
-            Values[key] = value;
+            Values[key] = key == "model" && ClearsModel ? null : value;
             return Task.CompletedTask;
         }
 
@@ -399,11 +623,15 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
             _items.Keys.Select(key => new PluginCollectionDefinition(key, key, null,
             [
                 new PluginSettingDefinition("name", "Name", Kind: PluginSettingKind.Text),
+                new PluginSettingDefinition("url", "URL", Kind: PluginSettingKind.Text),
+                new PluginSettingDefinition("limit", "Limit", Kind: PluginSettingKind.Text),
                 new PluginSettingDefinition("key", "Key", IsSecret: true),
             ])).ToList();
 
         public Task<IReadOnlyList<PluginCollectionItem>> GetItemsAsync(string collectionKey, CancellationToken ct = default) =>
-            Task.FromResult<IReadOnlyList<PluginCollectionItem>>(_items[collectionKey].ToList());
+            ThrowOnGetItems
+                ? throw new InvalidOperationException("unreadable")
+                : Task.FromResult<IReadOnlyList<PluginCollectionItem>>(_items[collectionKey].ToList());
 
         public Task<PluginSettingsValidationResult> SetItemsAsync(
             string collectionKey,
@@ -430,7 +658,9 @@ public sealed class PluginSettingsStoredBaselineTests : IDisposable
                 Store(
                     collectionKey,
                     id.StartsWith("stored-", StringComparison.Ordinal) ? id : $"stored-{++_lastId}",
-                    item.Values["name"]!.Trim()
+                    item.Values["name"]!.Trim(),
+                    item.Values["url"]?.Replace("/v1", ""),
+                    int.TryParse(item.Values["limit"], out var limit) ? Math.Min(limit, 3600).ToString() : null
                 );
             }
 

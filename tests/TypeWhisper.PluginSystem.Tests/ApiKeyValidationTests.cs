@@ -56,8 +56,13 @@ public sealed class ApiKeyValidationTests
         {
             var result = await Probe(provider, _ => Response(status));
             Assert.False(result.IsSuccess);
-            Assert.Equal(status == 403 && provider == "Xai" ? "Settings.ApiKeyForbidden" : "Settings.ApiKeyInvalid",
-                result.Message);
+            Assert.Equal((status, provider) switch
+            {
+                (403, "Xai") => "Settings.ApiKeyForbidden",
+                // Gemini gives a reason when it rejects the key itself.
+                (403, "Gemini") => "Settings.ApiKeyUnavailable",
+                _ => "Settings.ApiKeyInvalid",
+            }, result.Message);
         }
     }
 

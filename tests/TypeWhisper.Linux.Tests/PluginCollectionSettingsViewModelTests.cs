@@ -776,7 +776,8 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
 
         await vm.SaveSettingsCommand.ExecuteAsync(row);
 
-        Assert.Equal(2, plugin.GetSettingValueCallCount);
+        // Read on expanding, after the save and by the reload.
+        Assert.Equal(3, plugin.GetSettingValueCallCount);
         Assert.Equal("saved flat", row.SettingFields.Single().Value);
         Assert.Equal(
             "Saved item",

@@ -1005,11 +1005,11 @@ public sealed class GeminiPlugin
         // The OpenAI-compatible address rejects a key with only a message; the native one gives a reason.
         using var request = CreateNativeRequest(HttpMethod.Get, $"{NativeBaseUrl}/models?pageSize=1", normalized);
         using var response = await ApiKeyValidation.TrySendAsync(_httpClient, request, ct);
-        if (response?.StatusCode != HttpStatusCode.BadRequest)
+        if (response?.StatusCode is not (HttpStatusCode.BadRequest or HttpStatusCode.Forbidden))
             return ApiKeyValidation.Classify(response);
 
-        // Gemini can reject a key with HTTP 400. Only the structured reason
-        // identifies that case. Other bad requests do not establish key validity.
+        // Gemini also answers other problems, such as a disabled API, with HTTP 400 or 403.
+        // Only the structured reason identifies a rejected key.
         try
         {
             using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));

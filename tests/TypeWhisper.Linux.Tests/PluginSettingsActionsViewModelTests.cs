@@ -167,6 +167,24 @@ public sealed class PluginSettingsActionsViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task ActionSave_ShowsTheValueThePluginStored()
+    {
+        var plugin = new FakeActionsPlugin { HoldUntilCancelled = true, NormalizeValue = value => value.Trim() };
+        var (vm, row) = await CreateExpandedAsync(plugin);
+        row.SettingFields.Single().Value = " edited ";
+
+        var run = vm.RunSettingsActionCommand.ExecuteAsync(row.Actions[0]);
+        await plugin.Started.Task.WaitAsync(s_hangGuard);
+
+        Assert.Equal("edited", row.SettingFields.Single().Value);
+        Assert.False(row.HasUnsavedSettings);
+        row.SettingFields.Single().Value = " edited ";
+        Assert.True(row.HasUnsavedSettings);
+        vm.CancelSettingsActionCommand.Execute(row);
+        await run.WaitAsync(s_hangGuard);
+    }
+
+    [Fact]
     public async Task UnsavedCollectionEdits_SurviveAnAction()
     {
         var plugin = new FakeCollectionActionsPlugin();
