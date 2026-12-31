@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Plugin.ElevenLabs;
+using TypeWhisper.Plugin.FishAudio;
 using TypeWhisper.Plugin.Gemini;
 using TypeWhisper.Plugin.Groq;
 using TypeWhisper.Plugin.OpenAi;
@@ -11,6 +12,7 @@ using TypeWhisper.Plugin.OpenAiCompatible;
 using TypeWhisper.Plugin.OpenRouter;
 using TypeWhisper.Plugin.Voxtral;
 using TypeWhisper.Plugin.Xai;
+using TypeWhisper.Plugin.Zoom;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 
@@ -87,6 +89,22 @@ public sealed class UnfinishedErrorAnswerTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => OpenAiApiHelper.SendWithErrorHandlingAsync(
             client, request, Completion(streamed), caller.Token).WaitAsync(s_guard, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ZoomAndFishAudio_ReportTheStatusOfAnUnfinishedError()
+    {
+        using var client = Client(_ => Answer(401, Body.Silent));
+        using var zoom = await WithKeyAsync(new ZoomPlugin(client));
+        using var fishAudio = await WithKeyAsync(new FishAudioPlugin(client));
+
+        var failures = await Task.WhenAll(
+            Assert.ThrowsAsync<PluginRequestException>(() => zoom.TranscribeAsync(
+                new byte[64], "en", false, null, CancellationToken.None).WaitAsync(s_guard)),
+            Assert.ThrowsAsync<PluginRequestException>(() => fishAudio.TranscribeAsync(
+                new byte[64], "en", false, null, CancellationToken.None).WaitAsync(s_guard)));
+
+        Assert.All(failures, failure => Assert.Equal(PluginRequestFailureKind.Authentication, failure.FailureKind));
     }
 
     [Fact]

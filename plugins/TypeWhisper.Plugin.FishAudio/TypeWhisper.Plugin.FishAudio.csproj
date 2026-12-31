@@ -13,6 +13,9 @@
         <ProjectReference Include="..\..\src\TypeWhisper.PluginSDK\TypeWhisper.PluginSDK.csproj" />
     </ItemGroup>
     <ItemGroup>
+        <Compile Include="..\..\src\TypeWhisper.PluginSDK\Helpers\ProviderResponse.cs" Link="Net\ProviderResponse.cs" />
+    </ItemGroup>
+    <ItemGroup>
         <Content Include="manifest.json">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </Content>
