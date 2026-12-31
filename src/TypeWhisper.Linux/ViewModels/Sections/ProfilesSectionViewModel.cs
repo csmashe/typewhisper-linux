@@ -1,8 +1,6 @@
 // ReSharper disable ArrangeObjectCreationWhenTypeNotEvident -- target-typed `new(...)` inside collection
 // expressions and record construction is the prevailing style across this codebase.
-using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -1348,9 +1346,7 @@ public partial class ProfilesSectionViewModel : ObservableObject
             }
         };
 
-        if (
-            Application.Current?.ApplicationLifetime
-            is IClassicDesktopStyleApplicationLifetime { MainWindow: { } owner })
+        if (MessageDialogWindow.AvailableOwner is { } owner)
         {
             contextWindow.WindowStartupLocation = WindowStartupLocation.CenterOwner;
             contextWindow.Show(owner);
