@@ -19,6 +19,7 @@
   "Settings.InsecureBaseUrl": "URL сервера использует HTTP к другому компьютеру, поэтому ключ API передавался бы без шифрования. Введите URL с https:// или http:// только для localhost.",
   "Settings.InvalidAuthHeader": "Введите допустимое имя HTTP-заголовка для своего заголовка авторизации.",
   "Settings.ServerUnreachable": "Не удалось связаться с сервером Reson8. Проверьте подключение и базовую URL.",
+  "Settings.ApiKeyUnavailable": "Не удалось проверить API-ключ в Reson8. Проверьте базовую URL или повторите попытку позже.",
   "Settings.ServerRedirected": "Сервер Reson8 перенаправил запрос. Укажите конечный адрес в качестве базовой URL.",
   "Settings.CustomModelsRefreshFailed": "API-ключ действителен, но обновить списки моделей не удалось ({0}). Ранее загруженные модели сохранены.",
   "Settings.RefreshReasonStatus": "HTTP {0}",

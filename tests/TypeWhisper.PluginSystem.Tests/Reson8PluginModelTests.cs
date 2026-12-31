@@ -49,12 +49,19 @@ public partial class Reson8PluginTests
     public async Task ValidateAsync_LoadsReson8ModelsNextToCustomModels()
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
-        using var httpClient = new HttpClient(ModelListHandler(ModelListJson));
+        var requests = new List<string>();
+        using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            requests.Add($"{request.Method} {path}");
+            return JsonResponse(path == "/v1/model" ? ModelListJson : CatalogJson);
+        }));
         var sut = new Reson8Plugin(httpClient);
         await sut.ActivateAsync(host);
 
         var result = await sut.ValidateAsync();
 
+        Assert.Equal(["GET /v1/custom-model", "GET /v1/model"], requests);
         Assert.True(result!.IsSuccess);
         Assert.Equal("Settings.ApiKeyValidWithModels", result.Message);
         Assert.Equal(
@@ -552,17 +559,11 @@ public partial class Reson8PluginTests
         return sut;
     }
 
-    // POST answers the key check; GET /v1/model answers with the given list, other GETs with the custom models.
+    // GET /v1/model answers with the given list, other GETs with the custom models.
     private static CapturingHandler ModelListHandler(string modelListJson, HttpStatusCode modelListStatus = HttpStatusCode.OK) =>
-        new((request, _) =>
-        {
-            if (request.Method == HttpMethod.Post)
-                return JsonResponse("{}", HttpStatusCode.BadRequest);
-
-            return request.RequestUri!.AbsolutePath.EndsWith("/v1/model", StringComparison.Ordinal)
-                ? JsonResponse(modelListJson, modelListStatus)
-                : JsonResponse(CatalogJson);
-        });
+        new((request, _) => request.RequestUri!.AbsolutePath.EndsWith("/v1/model", StringComparison.Ordinal)
+            ? JsonResponse(modelListJson, modelListStatus)
+            : JsonResponse(CatalogJson));
 
     private static int FreeTcpPort()
     {
