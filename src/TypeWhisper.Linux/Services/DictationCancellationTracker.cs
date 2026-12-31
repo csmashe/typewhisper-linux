@@ -142,6 +142,19 @@ internal sealed class DictationCancellationTracker(Action<bool> setShortcutEnabl
         }
     }
 
+    /// <summary>True while a stopped dictation still works on its text or waits for its turn.</summary>
+    internal bool IsAnyProcessing
+    {
+        get
+        {
+            lock (_lock)
+            {
+                // Without a session it is still starting.
+                return _dictations.Exists(dictation => dictation is { IsCancellable: true, SessionId: < int.MaxValue });
+            }
+        }
+    }
+
     /// <summary>The newest dictation, cancellable or already delivering, that was not cancelled.</summary>
     internal CancellableDictation? NewestRunning()
     {

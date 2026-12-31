@@ -910,9 +910,8 @@ public sealed class SpeechFeedbackServiceTests
 
         Assert.Single(provider.Requests);
         sut.ReadBack("manual readback after hung announcement");
-        Assert.Equal(2, provider.Requests.Length);
-
         var readBackCall = await provider.NextRequestAsync();
+        Assert.Equal(2, provider.Requests.Length);
         Assert.Equal("manual readback after hung announcement", readBackCall.Request.Text);
         Assert.Equal(TtsPurpose.ManualReadback, readBackCall.Request.Purpose);
 
@@ -1157,7 +1156,7 @@ public sealed class SpeechFeedbackServiceTests
     }
 
     [Fact]
-    public void BeginAnnounce_registers_only_and_defers_provider_calls_until_launch()
+    public async Task BeginAnnounce_registers_only_and_defers_provider_calls_until_launch()
     {
         var settings = TestPluginManagerFactory.CreateSettings(
             new AppSettings { SpokenFeedbackEnabled = true }
@@ -1169,6 +1168,7 @@ public sealed class SpeechFeedbackServiceTests
         using var sut = new SpeechFeedbackService(settings.Object, manager, provider);
 
         sut.AnnounceError("first");
+        await firstSession.HandlerAttached.Task.WaitAsync(s_testGuard);
         Assert.Single(provider.Requests);
 
         // Begin must not cross the provider trust boundary: no SpeakAsync call
@@ -1181,6 +1181,7 @@ public sealed class SpeechFeedbackServiceTests
         Assert.Equal(0, firstSession.StopCount);
 
         launch();
+        await secondSession.HandlerAttached.Task.WaitAsync(s_testGuard);
 
         Assert.Equal(2, provider.Requests.Length);
         Assert.True(firstSession.StopCount >= 1);

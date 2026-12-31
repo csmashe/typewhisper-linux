@@ -361,7 +361,10 @@ public sealed partial class DictationOrchestrator : IDisposable
                 snapshot = _overlayState;
             }
 
-            return MapOverlayPhaseToStateLabel(snapshot.Phase);
+            // The result of a newer dictation can be on screen while an older one still runs.
+            return snapshot.Phase is DictationOverlayPhase.Idle && _cancellation.IsAnyProcessing
+                ? "transcribing"
+                : MapOverlayPhaseToStateLabel(snapshot.Phase);
         }
     }
 
@@ -1577,6 +1580,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         CancellableDictation? dictation = null;
         LiveCleanupDraft? stoppedLiveCleanup = null;
         int? insertionOrderSessionId = null;
+        RecordingContext? endedContext = null;
         int? telemetrySessionId = null;
         try
         {
@@ -2024,6 +2028,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 // padding, capture persistence, the RecordingCaptured event), or a
                 // rethrow from its `await using` lease disposal. Either way the session must
                 // not stay "in_progress" forever (audit §2 H1).
+                _insertionOrder.Release(recordingContext.SessionId);
                 CaptureDiagnostic(ex, "dictation.post-stop",
                     recordingContext.StreamingProviderId, recordingContext.StreamingModelId);
                 var safeMessage = SanitizeForDisplay(ex.Message, recordingContext.StreamingFinalText, recordingContext.RecoveredPartialPreview);
@@ -2048,6 +2053,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                     true
                 );
             }
+
+            endedContext = recordingContext;
         }
         finally
         {
@@ -2084,6 +2091,11 @@ public sealed partial class DictationOrchestrator : IDisposable
             if (dictation is not null)
             {
                 EndCancellation(dictation);
+            }
+
+            if (endedContext is not null)
+            {
+                _ = ReturnOverlayAfterFeedbackAsync(endedContext);
             }
 
             stoppedLiveCleanup?.Dispose();
@@ -2449,7 +2461,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             ?? (context.TranscriptionTaskUsed == "translate" ? _models.GetTranslationRejection(effectiveModelId) : null);
         if (rejection is not null)
         {
-            CommitOutcome(context);
+            CommitWithoutInsertion(context);
             Trace.WriteLine($"[Dictation] Transcription refused for model '{effectiveModelId}': {rejection}");
             var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
                 rejection, disabled?.Name ?? _models.GetTranscriptionPlugin(effectiveModelId)?.ProviderId ?? "unknown",
@@ -2488,6 +2500,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         }
         catch (Exception ex)
         {
+            _insertionOrder.Release(context.SessionId);
             CaptureDiagnostic(ex, "dictation.model-load", modelId: effectiveModelId);
             var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
                 ex.Message, _models.ActiveTranscriptionPlugin?.ProviderId ?? "unknown", effectiveModelId);
@@ -2684,6 +2697,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
             catch (Exception ex)
             {
+                _insertionOrder.Release(context.SessionId);
                 transcribeOperation?.Finish(DiagnosticsOutcome.Failed);
                 CaptureDiagnostic(ex, "dictation.transcribe", engineProviderId, engineModelId);
                 var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
@@ -2768,7 +2782,7 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             if (string.IsNullOrEmpty(rawText))
             {
-                CommitOutcome(context);
+                CommitWithoutInsertion(context);
                 ReportStatus(context, Localization.Loc.Instance["Overlay.TranscriptionEmpty"]);
                 ShowFeedback(context, Localization.Loc.Instance["Overlay.TranscriptionEmpty"], true);
                 PublishSessionTerminal(
@@ -2790,7 +2804,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 && !_settings.Current.TranscribeShortQuietClipsAggressively
             )
             {
-                CommitOutcome(context);
+                CommitWithoutInsertion(context);
                 ReportStatus(context, Localization.Loc.Instance["Overlay.NoSpeech"]);
                 ShowFeedback(context, Localization.Loc.Instance["Overlay.NoSpeech"], true);
                 PublishSessionTerminal(context.SessionId, "discarded", "No speech detected.");
@@ -2804,7 +2818,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 Trace.WriteLine(
                     $"[Dictation] Discarded likely Whisper hallucination ('{rawText}', {recordedDuration:0.00}s)."
                 );
-                CommitOutcome(context);
+                CommitWithoutInsertion(context);
                 ReportStatus(context, Localization.Loc.Instance["Overlay.NoSpeech"]);
                 ShowFeedback(context, Localization.Loc.Instance["Overlay.NoSpeech"], true);
                 PublishSessionTerminal(context.SessionId, "discarded", "No speech detected.");
@@ -3120,6 +3134,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 {
                     _telemetry.Finish(context.SessionId, "canceled");
                     Trace.WriteLine("[Dictation] Insertion suppressed: session locked or inactive.");
+                    _insertionOrder.Release(context.SessionId);
                     KeepUndeliveredText(wavPath);
                     ReportCanceled(context);
                     return;
@@ -3237,6 +3252,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
             catch (Exception ex)
             {
+                _insertionOrder.Release(context.SessionId);
                 CaptureDiagnostic(ex, "dictation.insert", engineProviderId, engineModelId);
                 // Insertion/action failures must NOT republish the dictation
                 // as a transcription failure — TranscriptionCompletedEvent has
@@ -3374,7 +3390,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 else
                 {
                     // ReSharper disable once MethodSupportsCancellation -- fire-and-forget background memory extraction; intentionally not tied to a cancellation token.
-                    FireAndLog(() => _memory.ExtractAndStoreAsync(finalText, memoryLlm, memoryModel), "memory extraction");
+                    // Off this thread, because a plugin that blocks would keep the text out of History below.
+                    FireAndLog(() => Task.Run(() => _memory.ExtractAndStoreAsync(finalText, memoryLlm, memoryModel)), "memory extraction");
                 }
             }
 
@@ -3416,6 +3433,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         }
         catch (Exception ex) when (!transcriptionCompletedPublished)
         {
+            _insertionOrder.Release(context.SessionId);
             CaptureDiagnostic(ex, "dictation.post-process", engineProviderId, engineModelId);
             _telemetry.Finish(context.SessionId, "failed");
             var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, rawText ?? "", TranscriptionRecordStatus.ProcessingFailed,
@@ -3448,6 +3466,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         }
         catch (Exception ex)
         {
+            _insertionOrder.Release(context.SessionId);
             CaptureDiagnostic(ex, "dictation.bookkeeping", engineProviderId, engineModelId);
             _telemetry.Finish(context.SessionId, "failed");
             // Something after TranscriptionCompletedEvent threw (e.g. history
@@ -5348,6 +5367,12 @@ public sealed partial class DictationOrchestrator : IDisposable
         if (context.Dictation is { } dictation)
         {
             dictation.IsWaitingForTurn = true;
+        }
+
+        // A newer recording has its own status; the message comes if the overlay is given back.
+        if (!IsContextStillOwningOverlay(context))
+        {
+            return;
         }
 
         ReportStatus(

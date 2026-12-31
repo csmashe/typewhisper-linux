@@ -170,6 +170,65 @@ public sealed class DictationInsertionOrderTests
         Assert.Equal(["older ", "newer "], run.Fixture.InsertionPlatform.Typed);
     });
 
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData("too short")]
+    [InlineData("empty")]
+    [InlineData("fails")]
+    public Task NewerDictationThatInsertsNothing_GivesTheOverlayBackAfterItsResult(string end) => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        run.Fixture.Settings.Update(settings => settings with { PreviewBubbleAutoHideMilliseconds = 400 });
+        var older = await run.StartSlowAsync("older");
+        var newer = await run.DictateAsync("newer");
+        await run.WaitForStatusAsync(Waiting);
+        var messages = new ConcurrentQueue<string>();
+        run.Fixture.Orchestrator.StatusMessage += (_, message) => messages.Enqueue(message);
+
+        Assert.True(await run.Fixture.Orchestrator.StartAsync("plain") > 0);
+        if (end == "fails")
+            run.Fixture.Plugin.EnqueueFailure("engine down");
+        else if (end == "empty")
+            run.Fixture.Plugin.EnqueueText("");
+        run.Fixture.Audio.ProcessAudioBufferForTest(Enumerable.Repeat(0.2f, end == "too short" ? 320 : 16_000).ToArray());
+        await BoundedTest.WaitAsync(run.Fixture.Orchestrator.StopAsync());
+
+        var overlay = run.Fixture.Provider.GetRequiredService<OverlayCoordinator>();
+        Assert.True(overlay.PresentedState.ShowFeedback);
+        Assert.Equal("transcribing", run.Fixture.Orchestrator.CurrentStateLabel);
+        Assert.True(SpinWait.SpinUntil(() => messages.LastOrDefault() == Waiting, TimeSpan.FromSeconds(3)));
+        Assert.True(overlay.PresentedState is { IsOverlayVisible: true, ShowFeedback: false });
+        Assert.Equal(Waiting, overlay.PresentedState.StatusText);
+
+        older.Release.SetResult();
+        await BoundedTest.WaitAsync(Task.WhenAll(older.Stop, newer.Stop));
+        Assert.Equal(["older ", "newer "], run.Fixture.InsertionPlatform.Typed);
+        Assert.Equal("idle", run.Fixture.Orchestrator.CurrentStateLabel);
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task WaitingMessage_DoesNotReplaceTheStatusOfANewRecording() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        var messages = new ConcurrentQueue<string>();
+        run.Fixture.Orchestrator.StatusMessage += (_, message) => messages.Enqueue(message);
+        var older = await run.StartSlowAsync("older");
+        var newer = await run.DictateAsync("newer");
+        while (run.Fixture.Plugin.TranscriptionCount < 2)
+            await Task.Delay(2);
+        while (await run.Fixture.Orchestrator.StartAsync("plain") == 0)
+            await Task.Delay(2);
+
+        await Task.Delay(900);
+        Assert.DoesNotContain(Waiting, messages);
+
+        await BoundedTest.WaitAsync(run.Fixture.Orchestrator.CancelAsync());
+        Assert.Equal(Waiting, messages.Last());
+        older.Release.SetResult();
+        await BoundedTest.WaitAsync(Task.WhenAll(older.Stop, newer.Stop));
+    });
+
     [Fact]
     [Trait("Category", "Integration")]
     public Task WaitingMessage_IsGoneWhileAnActionPluginRuns() => BoundedTest.RunAsync(async () =>

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services.Localization;
 
 namespace TypeWhisper.Linux.Services;
@@ -19,6 +20,13 @@ public sealed partial class DictationOrchestrator
     {
         if (!TryCommitOutcome(context))
             throw new OperationCanceledException(context.CancelToken);
+    }
+
+    /// <summary>Nothing will be inserted, so the next dictation need not wait for the messages and History.</summary>
+    private void CommitWithoutInsertion(RecordingContext context)
+    {
+        CommitOutcome(context);
+        _insertionOrder.Release(context.SessionId);
     }
 
     private static void RecordUsage(List<Action> usageOnDelivery)
@@ -107,6 +115,21 @@ public sealed partial class DictationOrchestrator
             });
             return true;
         }
+    }
+
+    /// <summary>
+    ///     Gives the overlay back to an older dictation that still runs, once the result of the newer one
+    ///     has been on screen for its time. A cancelled one has done so already.
+    /// </summary>
+    private async Task ReturnOverlayAfterFeedbackAsync(RecordingContext ended)
+    {
+        if (ended.CancelToken.IsCancellationRequested || _cancellation.NewestRunning() is null)
+            return;
+
+        await Task.Delay(AppSettings.NormalizePreviewBubbleAutoHideMilliseconds(
+            _settings.Current.PreviewBubbleAutoHideMilliseconds)).ConfigureAwait(false);
+        if (TryReturnOverlayToOlderDictation(ended))
+            RestoreRunningStatus();
     }
 
     // The token the dictation was handed, if any; its own one died with the next start.

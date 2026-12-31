@@ -1,0 +1,228 @@
+// ReSharper disable AccessToDisposedClosure -- every hook ends or is released before the fixture is disposed.
+using System.Collections.Concurrent;
+using System.Reflection;
+using Microsoft.Extensions.DependencyInjection;
+using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Models;
+using TypeWhisper.Linux.Services;
+using TypeWhisper.Linux.Services.Localization;
+using TypeWhisper.Linux.Services.Plugins;
+using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
+using Xunit;
+
+namespace TypeWhisper.Integration.Tests;
+
+/// <summary>Plugins that block their thread around a dictation must not hold up the ones after it.</summary>
+public sealed class DictationBlockedPluginTests
+{
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData("speak", "inserted")]
+    [InlineData("stop", "inserted")]
+    [InlineData("speak", "transcription fails")]
+    [InlineData("speak", "AI step fails")]
+    public Task SpeechThatBlocks_LetsTheNextDictationThrough(string where, string end) => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        using var blocker = new Blocker();
+        using var speech = UseSpeech(run, new BlockingTts(where, request => request.Text != Loc.Instance["Speech.Recording"], blocker));
+        if (end == "AI step fails")
+            run.Fixture.Llm.Failure = new InvalidOperationException("service down");
+        Assert.True(await run.Fixture.Orchestrator.StartAsync(end == "AI step fails" ? "prompt" : "plain") > 0);
+        if (where == "stop")
+        {
+            // Read out by the user meanwhile, so the readback of the finished text has to stop it first.
+            speech.ReadBack("older text");
+            await Task.Delay(100);
+        }
+        if (end == "transcription fails")
+            run.Fixture.Plugin.EnqueueFailure("engine down");
+        else
+            run.Fixture.Plugin.EnqueueText("first");
+        run.Fixture.FeedNonSilentAudio();
+        var first = Task.Run(run.Fixture.Orchestrator.StopAsync);
+        await BoundedTest.WaitAsync(blocker.Entered.Task);
+        run.Fixture.Settings.Update(settings => settings with { SpokenFeedbackEnabled = false });
+
+        var next = await run.DictateAsync("next");
+
+        await BoundedTest.WaitAsync(Task.WhenAll(first, next.Stop));
+        Assert.Equal(end == "inserted" ? ["first ", "next "] : ["next "], run.Fixture.InsertionPlatform.Typed);
+        Assert.False(run.Fixture.Orchestrator.HasDictationInFlight);
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task SpeechThatBlocksOnTheRecordingCue_StillLetsTheUserDictate() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        using var blocker = new Blocker();
+        using var speech = UseSpeech(run, new BlockingTts("speak", _ => true, blocker));
+
+        var session = await BoundedTest.WaitAsync(Task.Run(() => run.Fixture.Orchestrator.StartAsync("plain")));
+
+        Assert.True(session > 0);
+        run.Fixture.Plugin.EnqueueText("text");
+        run.Fixture.FeedNonSilentAudio();
+        await BoundedTest.WaitAsync(run.Fixture.Orchestrator.StopAsync());
+        Assert.Equal(["text "], run.Fixture.InsertionPlatform.Typed);
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task EventSubscriberThatBlocks_LetsTheNextDictationThrough() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        using var blocker = new Blocker();
+        using var completed = run.Fixture.EventBus.Subscribe<TranscriptionCompletedEvent>(_ => blocker.BlockAsync());
+        using var inserted = run.Fixture.EventBus.Subscribe<TextInsertedEvent>(_ => blocker.BlockAsync());
+
+        var first = await run.DictateAsync("first");
+        await BoundedTest.WaitAsync(blocker.Entered.Task);
+        var next = await run.DictateAsync("next");
+
+        await BoundedTest.WaitAsync(Task.WhenAll(first.Stop, next.Stop));
+        Assert.Equal(["first ", "next "], run.Fixture.InsertionPlatform.Typed);
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task MemoryPluginThatBlocks_KeepsNeitherTheNextDictationNorHistoryWaiting() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        using var blocker = new Blocker();
+        run.Fixture.Settings.Update(settings => settings with
+        {
+            MemoryEnabled = true, DefaultLlmProvider = "plugin:integration.scripted-llm:scripted-llm-model",
+        });
+        AddPlugin(run.Fixture.PluginManager, new BlockingMemory(blocker));
+        run.Fixture.Llm.EnqueueStream("- The user wants meeting notes as a list");
+        const string text = "I always want my meeting notes as a short list with bullet points.";
+
+        var first = await run.DictateAsync(text);
+        await BoundedTest.WaitAsync(blocker.Entered.Task);
+        var next = await run.DictateAsync("next");
+
+        await BoundedTest.WaitAsync(Task.WhenAll(first.Stop, next.Stop));
+        Assert.Equal([text + " ", "next "], run.Fixture.InsertionPlatform.Typed);
+        Assert.Contains(run.Fixture.History.Records, record => record.FinalText == text);
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task HistoryThatBlocksForATextTheLockScreenDropped_LetsTheNextDictationThrough() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        using var blocker = new Blocker();
+        var older = await run.StartSlowAsync("older");
+        var newer = await run.DictateAsync("newer");
+        await run.WaitForStatusAsync(Loc.Instance["Overlay.WaitingForPreviousDictation"]);
+        run.Fixture.Statistics.StatisticsChanged += blocker.Block;
+
+        run.Fixture.SessionActivity.SetInputAllowed(false);
+        older.Release.SetResult();
+        await BoundedTest.WaitAsync(blocker.Entered.Task);
+        // The newer one can have had its turn already while the screen was locked.
+        await BoundedTest.WaitAsync(newer.Stop);
+
+        Assert.False(older.Stop.IsCompleted);
+        Assert.Contains(run.Fixture.History.Records, record => record.FinalText == "newer");
+    });
+
+    private static SpeechFeedbackService UseSpeech(DictationRun run, ITtsProviderPlugin provider)
+    {
+        run.Fixture.Settings.Update(settings => settings with { SpokenFeedbackEnabled = true });
+        var speech = new SpeechFeedbackService(run.Fixture.Settings, run.Fixture.PluginManager, provider);
+        typeof(DictationOrchestrator).GetField("_speechFeedback", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(run.Fixture.Orchestrator, speech);
+        return speech;
+    }
+
+    private static void AddPlugin(PluginManager manager, ITypeWhisperPlugin plugin)
+    {
+        var assembly = typeof(DictationBlockedPluginTests).Assembly.Location;
+        var manifest = new PluginManifest
+        {
+            Id = plugin.PluginId, Name = plugin.PluginName, Version = "1.0.0", AssemblyName = "fake.dll", PluginClass = "Fake",
+        };
+        Field<List<LoadedPlugin>>(manager, "_allPlugins").Add(new LoadedPlugin(manifest, plugin,
+            new PluginAssemblyLoadContext(assembly), Path.GetDirectoryName(assembly)!, PluginLoader.ResolveMetadata(manifest)));
+        Field<HashSet<string>>(manager, "_activatedPlugins").Add(plugin.PluginId);
+    }
+
+    private static T Field<T>(object owner, string name) =>
+        (T)owner.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(owner)!;
+
+    /// <summary>Blocks the first caller until the test is over.</summary>
+    private sealed class Blocker : IDisposable
+    {
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _calls;
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal void Block()
+        {
+            if (Interlocked.Increment(ref _calls) != 1)
+                return;
+            Entered.TrySetResult();
+            // Ends by itself, so a failed test leaves no blocked thread behind.
+            _release.Task.Wait(TimeSpan.FromSeconds(8));
+        }
+
+        internal Task BlockAsync()
+        {
+            Block();
+            return Task.CompletedTask;
+        }
+
+        public void Dispose() => _release.TrySetResult();
+    }
+
+    private abstract class FakePlugin : ITypeWhisperPlugin
+    {
+        public string PluginId => "test-blocking";
+        public string PluginName => PluginId;
+        public string PluginVersion => "1.0.0";
+        public Task ActivateAsync(IPluginHostServices host) => Task.CompletedTask;
+        public Task DeactivateAsync() => Task.CompletedTask;
+        public void Dispose() { }
+    }
+
+    private sealed class BlockingTts(string where, Func<TtsSpeakRequest, bool> blocks, Blocker blocker)
+        : FakePlugin, ITtsProviderPlugin
+    {
+        public string ProviderId => PluginId;
+        public string ProviderDisplayName => PluginId;
+        public bool IsConfigured => true;
+        public IReadOnlyList<PluginVoiceInfo> AvailableVoices => [];
+        public string? SelectedVoiceId => null;
+        public void SelectVoice(string? voiceId) { }
+
+        public Task<ITtsPlaybackSession> SpeakAsync(TtsSpeakRequest request, CancellationToken ct)
+        {
+            if (where == "speak" && blocks(request))
+                blocker.Block();
+            return Task.FromResult<ITtsPlaybackSession>(new Session(where == "stop" && request.Purpose == TtsPurpose.ManualReadback ? blocker : null));
+        }
+
+        private sealed class Session(Blocker? blocker) : ITtsPlaybackSession
+        {
+            public bool IsActive => true;
+            public event EventHandler? Completed { add { } remove { } }
+            public void Stop() => blocker?.Block();
+        }
+    }
+
+    private sealed class BlockingMemory(Blocker blocker) : FakePlugin, IMemoryStoragePlugin
+    {
+        public Task StoreAsync(string content, CancellationToken ct = default) => blocker.BlockAsync();
+        public Task<IReadOnlyList<string>> SearchAsync(string query, int maxResults = 5, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<string>>([]);
+        public Task<IReadOnlyList<string>> GetAllAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<string>>([]);
+        public Task DeleteAsync(string content, CancellationToken ct = default) => Task.CompletedTask;
+        public Task ClearAllAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public Task<int> CountAsync(CancellationToken ct = default) => Task.FromResult(0);
+    }
+}
