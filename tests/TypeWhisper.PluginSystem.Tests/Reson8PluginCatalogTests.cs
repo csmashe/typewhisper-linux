@@ -20,8 +20,7 @@ public partial class Reson8PluginTests
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
         using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
-            request.Method == HttpMethod.Post ? JsonResponse("{}", HttpStatusCode.BadRequest)
-            : request.RequestUri!.AbsolutePath.EndsWith("/v1/model", StringComparison.Ordinal) ? JsonResponse("{}", HttpStatusCode.NotFound)
+            request.RequestUri!.AbsolutePath.EndsWith("/v1/model", StringComparison.Ordinal) ? JsonResponse("{}", HttpStatusCode.NotFound)
             : JsonResponse("""[{ "id": "other-model", "name": "Other", "description": null, "phraseCount": 3 }]""")));
         var sut = await ActivateWithCatalogAsync(host, httpClient);
 
@@ -42,8 +41,16 @@ public partial class Reson8PluginTests
     [InlineData(HttpStatusCode.InternalServerError, "[]")]
     [InlineData(HttpStatusCode.NotFound, "[]")]
     [InlineData(HttpStatusCode.TooManyRequests, "[]")]
-    [InlineData(HttpStatusCode.Unauthorized, "[]")]
-    [InlineData(HttpStatusCode.Found, "[]")]
+    [InlineData(HttpStatusCode.Unauthorized, "[]", "Settings.InvalidApiKey")]
+    [InlineData(HttpStatusCode.Found, "[]", "Settings.ServerRedirected")]
+    [InlineData(HttpStatusCode.Forbidden, "[]")]
+    [InlineData(HttpStatusCode.ServiceUnavailable, "[]")]
+    [InlineData(HttpStatusCode.PartialContent, "[]")]
+    [InlineData(HttpStatusCode.OK, "")]
+    [InlineData(HttpStatusCode.OK, "{}")]
+    [InlineData(HttpStatusCode.OK, "<!DOCTYPE html><html><body>Welcome</body></html>")]
+    [InlineData(HttpStatusCode.OK, """[{ "id": "a", "name": "A" }""")]
+    [InlineData(HttpStatusCode.OK, """[{ "id": "\ud800", "name": "Broken text" }]""")]
     [InlineData(HttpStatusCode.OK, "invalid-json")]
     [InlineData(HttpStatusCode.OK, """{ "models": [] }""")]
     [InlineData(HttpStatusCode.OK, "[null]")]
@@ -57,7 +64,8 @@ public partial class Reson8PluginTests
     [InlineData(HttpStatusCode.OK, """[{ "id": "a", "name": "A", "description": 5 }]""")]
     [InlineData(HttpStatusCode.OK, """[{ "id": "a", "name": "A", "phraseCount": -1 }]""")]
     [InlineData(HttpStatusCode.OK, """[{ "id": "a", "name": "A", "phraseCount": 1.5 }]""")]
-    public async Task ValidateAsync_FailedRefreshKeepsCatalogAndSelection(HttpStatusCode status, string json)
+    public async Task ValidateAsync_FailedRefreshKeepsCatalogAndSelection(
+        HttpStatusCode status, string json, string message = "Settings.ApiKeyUnavailable")
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
         using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
@@ -66,8 +74,8 @@ public partial class Reson8PluginTests
 
         var result = await sut.ValidateAsync();
 
-        Assert.True(result!.IsSuccess);
-        Assert.Equal("Settings.CustomModelsRefreshFailed", result.Message);
+        Assert.False(result!.IsSuccess);
+        Assert.Equal(message, result.Message);
         await AssertCatalogKeptAsync(sut, host);
     }
 
@@ -77,13 +85,13 @@ public partial class Reson8PluginTests
         var description = new string('d', 200_000);
         var json = "[" + string.Join(",", Enumerable.Range(0, 6).Select(i => $$"""{ "id": "m{{i}}", "name": "M", "description": "{{description}}" }""")) + "]";
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
-        using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
-            request.Method == HttpMethod.Post ? JsonResponse("{}", HttpStatusCode.BadRequest) : JsonResponse(json)));
+        using var httpClient = new HttpClient(new CapturingHandler((_, _) => JsonResponse(json)));
         var sut = await ActivateWithCatalogAsync(host, httpClient);
 
         var result = await sut.ValidateAsync();
 
-        Assert.Equal("Settings.CustomModelsRefreshFailed", result!.Message);
+        Assert.False(result!.IsSuccess);
+        Assert.Equal("Settings.ApiKeyUnavailable", result.Message);
         await AssertCatalogKeptAsync(sut, host);
     }
 
@@ -105,11 +113,10 @@ public partial class Reson8PluginTests
     public async Task ValidateAsync_RejectedKeyCheckKeepsCatalogAndSkipsRefresh(HttpStatusCode status, string message)
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
-        var catalogRequests = 0;
+        var requests = new List<string>();
         using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
         {
-            if (request.Method == HttpMethod.Get)
-                catalogRequests++;
+            requests.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
             return JsonResponse("{}", status);
         }));
         var sut = await ActivateWithCatalogAsync(host, httpClient);
@@ -118,7 +125,7 @@ public partial class Reson8PluginTests
 
         Assert.False(result!.IsSuccess);
         Assert.Equal(message, result.Message);
-        Assert.Equal(0, catalogRequests);
+        Assert.Equal(["GET /v1/custom-model"], requests);
         await AssertCatalogKeptAsync(sut, host);
     }
 
@@ -139,30 +146,35 @@ public partial class Reson8PluginTests
         await AssertCatalogKeptAsync(sut, host);
     }
 
-    [Fact]
-    public async Task ValidateAsync_CatalogBodyCutOffKeepsCatalog()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ValidateAsync_CatalogBodyCutOffKeepsCatalog(bool timeout)
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
-        using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
-            request.Method == HttpMethod.Post
-                ? JsonResponse("{}", HttpStatusCode.BadRequest)
-                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new FailingStream()) }));
+        using var httpClient = new HttpClient(new CapturingHandler((_, _) =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new FailingStream(timeout)) }));
         var sut = await ActivateWithCatalogAsync(host, httpClient);
 
         var result = await sut.ValidateAsync();
 
-        Assert.Equal("Settings.CustomModelsRefreshFailed", result!.Message);
+        Assert.False(result!.IsSuccess);
+        Assert.Equal("Settings.ApiKeyUnavailable", result.Message);
         await AssertCatalogKeptAsync(sut, host);
     }
 
-    [Fact]
-    public async Task ValidateAsync_UnreachableCatalogAfterKeyCheckKeepsCatalog()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ValidateAsync_UnreachableCatalogAfterKeyCheckKeepsCatalog(bool hasCustomModelList)
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
         using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
             request.Method == HttpMethod.Post
-                ? JsonResponse("{}", HttpStatusCode.BadRequest)
-                : throw new HttpRequestException("connection reset")));
+                ? JsonResponse("""{ "code": "invalid_audio" }""", HttpStatusCode.BadRequest)
+                : !request.RequestUri!.AbsolutePath.EndsWith("/v1/custom-model", StringComparison.Ordinal)
+                    ? throw new HttpRequestException("connection reset")
+                    : hasCustomModelList ? JsonResponse(CatalogJson) : JsonResponse("{}", HttpStatusCode.NotFound)));
         var sut = await ActivateWithCatalogAsync(host, httpClient);
 
         var result = await sut.ValidateAsync();
@@ -170,6 +182,141 @@ public partial class Reson8PluginTests
         Assert.True(result!.IsSuccess);
         Assert.Equal("Settings.CustomModelsRefreshFailed", result.Message);
         await AssertCatalogKeptAsync(sut, host);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.MethodNotAllowed)]
+    public async Task ValidateAsync_WithoutACustomModelListAnEmptyUploadChecksTheKey(HttpStatusCode listStatus)
+    {
+        var requests = new List<string>();
+        using var httpClient = new HttpClient(new CapturingHandler((request, body) =>
+        {
+            requests.Add($"{request.Method} {request.RequestUri!.GetLeftPart(UriPartial.Path)}");
+            Assert.Equal("ApiKey reson-key", request.Headers.Authorization?.ToString());
+            if (request.Method == HttpMethod.Get)
+                return request.RequestUri.AbsolutePath == "/v1/model" ? JsonResponse(ModelListJson) : JsonResponse("{}", listStatus);
+
+            Assert.Equal("application/octet-stream", request.Content?.Headers.ContentType?.MediaType);
+            Assert.Empty(body ?? []);
+            return JsonResponse("""{ "code": "invalid_audio" }""", HttpStatusCode.BadRequest);
+        }));
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
+        var sut = await ActivateWithCatalogAsync(host, httpClient);
+
+        var result = await sut.ValidateAsync();
+
+        Assert.True(result!.IsSuccess);
+        Assert.Equal("Settings.CustomModelsRefreshFailed", result.Message);
+        Assert.Equal(
+            [
+                "GET https://api.reson8.dev/v1/custom-model",
+                "POST https://api.reson8.dev/v1/speech-to-text/prerecorded",
+                "GET https://api.reson8.dev/v1/model",
+            ],
+            requests);
+        Assert.Equal(2, sut.FetchedListedModels.Count);
+        await AssertCatalogKeptAsync(sut, host);
+    }
+
+    [Theory]
+    [InlineData(400, """{ "code": "invalid_audio" }""", null)]
+    [InlineData(400, """{ "code": "invalid_query_parameter" }""", null)]
+    [InlineData(400, """{ "code": "session_rejected" }""", null)]
+    [InlineData(402, """{ "code": "session_rejected" }""", null)]
+    [InlineData(413, """{ "code": "audio_too_long" }""", null)]
+    [InlineData(429, """{ "code": "session_rejected" }""", null)]
+    [InlineData(500, """{ "code": "internal_server_error" }""", null)]
+    [InlineData(503, """{ "code": "session_rejected" }""", null)]
+    [InlineData(401, """{ "code": "unauthorized" }""", "Settings.InvalidApiKey")]
+    [InlineData(401, """{ "code": "invalid_audio" }""", "Settings.InvalidApiKey")]
+    [InlineData(307, "", "Settings.ServerRedirected")]
+    [InlineData(200, """{ "code": "invalid_audio" }""", "Settings.ApiKeyUnavailable")]
+    [InlineData(200, """{ "text": "" }""", "Settings.ApiKeyUnavailable")]
+    [InlineData(400, "{}", "Settings.ApiKeyUnavailable")]
+    [InlineData(400, """{ "code": "unauthorized" }""", "Settings.ApiKeyUnavailable")]
+    [InlineData(400, """{ "code": 7 }""", "Settings.ApiKeyUnavailable")]
+    [InlineData(400, """{ "code": "\ud800" }""", "Settings.ApiKeyUnavailable")]
+    [InlineData(403, """{ "message": "probe" }""", "Settings.ApiKeyUnavailable")]
+    [InlineData(404, "<html>Not found</html>", "Settings.ApiKeyUnavailable")]
+    [InlineData(405, "", "Settings.ApiKeyUnavailable")]
+    [InlineData(429, """[{ "code": "session_rejected" }]""", "Settings.ApiKeyUnavailable")]
+    [InlineData(500, """{ "code": "upstream_failed" }""", "Settings.ApiKeyUnavailable")]
+    [InlineData(503, "null", "Settings.ApiKeyUnavailable")]
+    public async Task ValidateAsync_EmptyUploadProvesTheKeyOnlyWithReson8sOwnError(int status, string body, string? problem)
+    {
+        var requests = new List<string>();
+        using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
+        {
+            requests.Add($"{request.Method} {request.RequestUri!.AbsolutePath}");
+            return request.Method == HttpMethod.Post
+                ? JsonResponse(body, (HttpStatusCode)status)
+                : JsonResponse("{}", HttpStatusCode.NotFound);
+        }));
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
+        var sut = await ActivateWithCatalogAsync(host, httpClient);
+
+        var result = await sut.ValidateAsync();
+
+        Assert.Equal(problem is null, result!.IsSuccess);
+        Assert.Equal(problem ?? "Settings.CustomModelsRefreshFailed", result.Message);
+        string[] keyCheck = ["GET /v1/custom-model", "POST /v1/speech-to-text/prerecorded"];
+        Assert.Equal(problem is null ? [.. keyCheck, "GET /v1/model"] : keyCheck, requests);
+        await AssertCatalogKeptAsync(sut, host);
+    }
+
+    [Theory]
+    [InlineData("refused", "Settings.ServerUnreachable")]
+    [InlineData("timeout", "Settings.ServerUnreachable")]
+    [InlineData("cut off", "Settings.ApiKeyUnavailable")]
+    [InlineData("stalled", "Settings.ApiKeyUnavailable")]
+    [InlineData("oversized", "Settings.ApiKeyUnavailable")]
+    public async Task ValidateAsync_EmptyUploadWithoutACompleteAnswerDoesNotProveTheKey(string failure, string message)
+    {
+        using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
+            request.Method == HttpMethod.Get
+                ? JsonResponse("{}", HttpStatusCode.NotFound)
+                : failure switch
+                {
+                    "refused" => throw new HttpRequestException("connection refused"),
+                    "timeout" => throw new TaskCanceledException("timed out"),
+                    "oversized" => JsonResponse(
+                        $$"""{ "code": "invalid_audio", "detail": "{{new string('d', 1024 * 1024)}}" }""", HttpStatusCode.BadRequest),
+                    _ => new HttpResponseMessage(HttpStatusCode.BadRequest)
+                    {
+                        Content = new StreamContent(new FailingStream(timeout: failure == "stalled")),
+                    },
+                }));
+        var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
+        var sut = await ActivateWithCatalogAsync(host, httpClient);
+
+        var result = await sut.ValidateAsync();
+
+        Assert.False(result!.IsSuccess);
+        Assert.Equal(message, result.Message);
+        await AssertCatalogKeptAsync(sut, host);
+    }
+
+    [Theory]
+    [InlineData("reson-key", "Settings.ApiKeyValidWithModels")]
+    [InlineData("wrong-key", "Settings.InvalidApiKey")]
+    public async Task ValidateAsync_WrongBaseUrlPathIsNotReportedAsAValidKey(string apiKey, string messageWithRightPath)
+    {
+        using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
+            !request.RequestUri!.AbsolutePath.StartsWith("/v1/", StringComparison.Ordinal) ? JsonResponse("{}", HttpStatusCode.NotFound)
+            : request.Headers.Authorization?.Parameter != "reson-key" ? JsonResponse("""{ "code": "unauthorized" }""", HttpStatusCode.Unauthorized)
+            : JsonResponse(request.RequestUri.AbsolutePath == "/v1/model" ? ModelListJson : CatalogJson)));
+        var sut = new Reson8Plugin(httpClient);
+        await sut.ActivateAsync(new TestPluginHostServices { Secrets = { ["api-key"] = apiKey } });
+
+        sut.SetCustomBaseUrl("https://api.reson8.dev/wrong");
+        var wrongPath = await sut.ValidateAsync();
+        sut.SetCustomBaseUrl(null);
+        var rightPath = await sut.ValidateAsync();
+
+        Assert.False(wrongPath!.IsSuccess);
+        Assert.Equal("Settings.ApiKeyUnavailable", wrongPath.Message);
+        Assert.Equal(messageWithRightPath, rightPath!.Message);
     }
 
     [Fact]
@@ -195,11 +342,8 @@ public partial class Reson8PluginTests
     {
         var host = new TestPluginHostServices { Secrets = { ["api-key"] = "reson-key" } };
         Reson8Plugin? sut = null;
-        using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
+        using var httpClient = new HttpClient(new CapturingHandler((_, _) =>
         {
-            if (request.Method == HttpMethod.Post)
-                return JsonResponse("{}", HttpStatusCode.BadRequest);
-
             // ReSharper disable once AccessToModifiedClosure -- assigned before the first request is sent.
             sut!.SetCustomBaseUrl("https://proxy.example.test");
             return JsonResponse("""[{ "id": "old-server-model", "name": "Old" }]""");
@@ -346,7 +490,9 @@ public partial class Reson8PluginTests
         using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
         {
             paths.Add(request.RequestUri!.GetLeftPart(UriPartial.Path));
-            return request.Method == HttpMethod.Post ? JsonResponse("{}", HttpStatusCode.BadRequest) : JsonResponse(CatalogJson);
+            return request.RequestUri.AbsolutePath.EndsWith("/v1/custom-model", StringComparison.Ordinal)
+                ? JsonResponse("{}", HttpStatusCode.NotFound)
+                : JsonResponse("""{ "code": "invalid_audio" }""", HttpStatusCode.BadRequest);
         }));
         var sut = new Reson8Plugin(httpClient);
         await sut.ActivateAsync(host);
@@ -356,8 +502,8 @@ public partial class Reson8PluginTests
 
         Assert.Equal(
             [
-                "https://proxy.example.test:8443/reson8/v1/speech-to-text/prerecorded",
                 "https://proxy.example.test:8443/reson8/v1/custom-model",
+                "https://proxy.example.test:8443/reson8/v1/speech-to-text/prerecorded",
                 "https://proxy.example.test:8443/reson8/v1/model",
             ],
             paths);
@@ -471,12 +617,14 @@ public partial class Reson8PluginTests
         }
     }
 
-    private sealed class FailingStream : MemoryStream
+    private sealed class FailingStream(bool timeout) : MemoryStream
     {
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            throw new IOException("connection closed");
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => throw Failure();
 
-        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("connection closed");
+        public override int Read(byte[] buffer, int offset, int count) => throw Failure();
+
+        private Exception Failure() =>
+            timeout ? new TaskCanceledException("timed out") : new IOException("connection closed");
     }
 
     private static Reson8CustomModelCatalog StoredCatalog(TestPluginHostServices host) =>

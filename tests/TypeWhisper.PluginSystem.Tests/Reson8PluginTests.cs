@@ -173,48 +173,15 @@ public partial class Reson8PluginTests
         Assert.Equal("X-Api-Key", host.GetSetting<string>("customAuthHeader"));
     }
 
-    [Fact]
-    public async Task ValidateApiKeyAsync_TreatsBadAudioAsAuthenticatedAndUnauthorizedAsInvalid()
-    {
-        var statuses = new Queue<HttpStatusCode>([HttpStatusCode.BadRequest, HttpStatusCode.Unauthorized]);
-        var handler = new CapturingHandler((request, body) =>
-        {
-            Assert.Equal(HttpMethod.Post, request.Method);
-            Assert.Equal("https://api.reson8.dev/v1/speech-to-text/prerecorded", request.RequestUri?.GetLeftPart(UriPartial.Path));
-            Assert.Equal("ApiKey probe-key", request.Headers.Authorization?.ToString());
-            Assert.Equal("application/octet-stream", request.Content?.Headers.ContentType?.MediaType);
-            Assert.Empty(body ?? []);
-
-            return JsonResponse("""{ "message": "probe" }""", statuses.Dequeue());
-        });
-
-        using var httpClient = new HttpClient(handler);
-        var sut = new Reson8Plugin(httpClient);
-
-        Assert.Equal(Reson8KeyCheck.Valid, await sut.ValidateApiKeyAsync("probe-key"));
-        Assert.Equal(Reson8KeyCheck.Invalid, await sut.ValidateApiKeyAsync("probe-key"));
-    }
-
-    [Fact]
-    public async Task ValidateApiKeyAsync_MatchesMacBehaviorAndOnlyTreatsUnauthorizedAsInvalid()
-    {
-        var statuses = new Queue<HttpStatusCode>([
-            HttpStatusCode.InternalServerError,
-            HttpStatusCode.MethodNotAllowed,
-            HttpStatusCode.Forbidden,
-            HttpStatusCode.Unauthorized,
-        ]);
-        var handler = new CapturingHandler((_, _) =>
-            JsonResponse("""{ "message": "probe" }""", statuses.Dequeue()));
-
-        using var httpClient = new HttpClient(handler);
-        var sut = new Reson8Plugin(httpClient);
-
-        Assert.Equal(Reson8KeyCheck.Valid, await sut.ValidateApiKeyAsync("probe-key"));
-        Assert.Equal(Reson8KeyCheck.Valid, await sut.ValidateApiKeyAsync("probe-key"));
-        Assert.Equal(Reson8KeyCheck.Valid, await sut.ValidateApiKeyAsync("probe-key"));
-        Assert.Equal(Reson8KeyCheck.Invalid, await sut.ValidateApiKeyAsync("probe-key"));
-    }
+    [Theory]
+    [InlineData("en")]
+    [InlineData("de")]
+    [InlineData("es")]
+    [InlineData("ja")]
+    [InlineData("ru")]
+    [InlineData("zh")]
+    public void Localization_HasAMessageForAKeyThatCouldNotBeVerified(string language) =>
+        Assert.Contains("Reson8", LoadLocalization(language).GetProperty("Settings.ApiKeyUnavailable").GetString());
 
     [Fact]
     public async Task TranscribeAsync_PostsPcm16ToPrerecordedEndpointWithLanguageAndCustomModel()

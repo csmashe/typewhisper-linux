@@ -215,8 +215,6 @@ public sealed class Reson8ModelRefreshTests
         var host = NewHost();
         using var sut = CreatePlugin(new ListHandler(async request =>
         {
-            if (request.Method == HttpMethod.Post)
-                return Json("{}", HttpStatusCode.BadRequest);
             if (IsCustom(request))
                 return Custom(Volatile.Read(ref first) == 1 ? "late" : "manual");
             // The background refresh is held at its last request, so only the save can drop its result.

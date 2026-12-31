@@ -19,6 +19,7 @@
   "Settings.InsecureBaseUrl": "サーバーURLが別のコンピューターへのHTTPを使用しているため、APIキーが暗号化されずに送信されます。https://のURL、またはlocalhostの場合のみhttp://を入力してください。",
   "Settings.InvalidAuthHeader": "カスタム認証ヘッダーには有効なHTTPヘッダー名を入力してください。",
   "Settings.ServerUnreachable": "Reson8サーバーに接続できませんでした。接続とベースURLを確認してください。",
+  "Settings.ApiKeyUnavailable": "Reson8でAPIキーを確認できませんでした。ベースURLを確認するか、しばらくしてからもう一度お試しください。",
   "Settings.ServerRedirected": "Reson8サーバーがリクエストをリダイレクトしました。最終的なアドレスをベースURLとして入力してください。",
   "Settings.RequestAddressTooLong": "リクエストのアドレスが長すぎるため、Reson8サーバーに拒否されました。辞書の用語を減らすか短くする、またはカスタムベースURLを短くしてください。",
   "Settings.CustomModelsRefreshFailed": "APIキーは有効ですが、モデル一覧を更新できませんでした（{0}）。以前に読み込んだモデルは保持されます。",

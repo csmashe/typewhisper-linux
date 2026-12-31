@@ -19,6 +19,7 @@
   "Settings.InsecureBaseUrl": "Die Server-URL verwendet HTTP zu einem anderen Computer, der API-Schlüssel würde also unverschlüsselt übertragen. Gib eine https://-URL ein oder http:// nur für localhost.",
   "Settings.InvalidAuthHeader": "Gib einen gültigen HTTP-Headernamen als eigenen Auth-Header ein.",
   "Settings.ServerUnreachable": "Der Reson8-Server ist nicht erreichbar. Prüfe die Verbindung und die Basis-URL.",
+  "Settings.ApiKeyUnavailable": "Der API-Schlüssel konnte bei Reson8 nicht überprüft werden. Prüfe die Basis-URL oder versuche es später erneut.",
   "Settings.ServerRedirected": "Der Reson8-Server hat die Anfrage umgeleitet. Gib die endgültige Adresse als Basis-URL ein.",
   "Settings.RequestAddressTooLong": "Der Reson8-Server hat die Anfrage abgelehnt, weil ihre Adresse zu lang ist. Verwende weniger oder kürzere Wörterbuchbegriffe oder eine kürzere eigene Basis-URL.",
   "Settings.CustomModelsRefreshFailed": "API-Schlüssel gültig, aber die Modelllisten konnten nicht aktualisiert werden ({0}). Die bisher geladenen Modelle bleiben erhalten.",
