@@ -24,5 +24,5 @@
   "Settings.ApiKeyNotConfigured": "未配置API密钥",
   "Settings.NotConfiguredApiKeyRequired": "插件未配置。需要API密钥。",
   "Manifest.Name": "OpenRouter",
-  "Manifest.Description": "通过OpenRouter访问OpenAI、Anthropic、Meta、Google等的LLM和语音转文字模型。显示模型价格和账户余额。需要API密钥。"
+  "Manifest.Description": "通过OpenRouter访问OpenAI、Anthropic、Meta、Google等的LLM和语音转文字模型。对于设有消费限额的API密钥，显示剩余额度。需要API密钥。"
 }

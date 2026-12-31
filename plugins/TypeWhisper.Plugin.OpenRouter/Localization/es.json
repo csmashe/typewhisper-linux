@@ -24,5 +24,5 @@
   "Settings.ApiKeyNotConfigured": "Clave de API no configurada",
   "Settings.NotConfiguredApiKeyRequired": "Plugin no configurado. Se requiere una clave de API.",
   "Manifest.Name": "OpenRouter",
-  "Manifest.Description": "Accede a LLM y modelos de voz a texto de OpenAI, Anthropic, Meta, Google y más a través de OpenRouter. Muestra los precios de los modelos y el saldo de la cuenta. Requiere una clave de API."
+  "Manifest.Description": "Accede a LLM y modelos de voz a texto de OpenAI, Anthropic, Meta, Google y más a través de OpenRouter. Para las claves de API con límite de gasto, muestra cuánto queda del límite. Requiere una clave de API."
 }
