@@ -23,6 +23,9 @@ internal sealed class CancellableDictation
     /// <summary>Set once delivery begins. From then on the dictation can't be cancelled.</summary>
     internal bool IsCommitted { get; set; }
 
+    /// <summary>Set once the text is finished but an earlier dictation still has to be inserted first.</summary>
+    internal bool IsWaitingForTurn { get; set; }
+
     internal bool IsCancellable => !IsCommitted && !Source.IsCancellationRequested;
 }
 

@@ -697,7 +697,8 @@ public sealed partial class DictationOrchestrator : IDisposable
     /// <summary>
     ///     Cancels one dictation: the live recording if there is one, otherwise the newest dictation
     ///     that is still being transcribed or post-processed. A cancelled dictation leaves no text,
-    ///     History entry or event. Once its text is being delivered it can't be cancelled any more.
+    ///     History entry or event; only one that was already finished and waited for an earlier
+    ///     dictation keeps its text in History. Once its text is being delivered it can't be cancelled any more.
     /// </summary>
     public Task CancelAsync()
     {
@@ -2952,14 +2953,41 @@ public sealed partial class DictationOrchestrator : IDisposable
             // (audit §2 H3) — but only around the delivery itself, not the
             // transcription/post-processing above, which stays concurrent. Ahead of the
             // completion events and the status/focus handoff below, so a queued session
-            // can still be cancelled without a trace and doesn't announce "Inserting…"
-            // minutes before it can deliver. Cancellation here flows to the pipeline's
+            // can still be cancelled before anything outside the app sees it and doesn't announce
+            // "Inserting…" minutes before it can deliver. Cancellation here flows to the pipeline's
             // own handler, and the terminal safety net still releases this session's slot.
-            await _insertionOrder.WaitForTurnAsync(context.SessionId, cancelToken)
-                .ConfigureAwait(false);
+            var insertionTurn = _insertionOrder.WaitForTurnAsync(context.SessionId, cancelToken);
+            var queued = !insertionTurn.IsCompleted;
+            try
+            {
+                await ReportLongInsertionWaitAsync(context, insertionTurn).ConfigureAwait(false);
+                await insertionTurn.ConfigureAwait(false);
 
-            // The point of no return: webhooks, plugins and the target app get the text next.
-            CommitOutcome(context);
+                // The point of no return: webhooks, plugins and the target app get the text next.
+                CommitOutcome(context);
+            }
+            catch (OperationCanceledException) when (queued)
+            {
+                // The text is finished, so History keeps it. The recording is deleted with the cancel.
+                AddHistoryRecord(
+                    context,
+                    Guid.NewGuid().ToString(),
+                    context.RecordingStart == default ? DateTime.UtcNow : context.RecordingStart,
+                    rawText,
+                    finalText,
+                    duration,
+                    result,
+                    wavPath: null,
+                    InsertionResult.NoText,
+                    pipelineResult,
+                    cleanupLevel,
+                    engineProviderId,
+                    engineModelId,
+                    promptActionUnavailable
+                );
+                throw;
+            }
+
             RecordUsage(usageOnDelivery);
 
             TranscriptionCompleted?.Invoke(this, finalText);
@@ -3098,6 +3126,13 @@ public sealed partial class DictationOrchestrator : IDisposable
                 else if (actionPlugin is not null)
                 {
                     insertionOperation?.SetTag("insertion.kind", "action");
+                    if (queued)
+                    {
+                        // Nothing else replaces the waiting message while the action runs.
+                        ReportStatus(context, Localization.Loc.Instance["Overlay.ProcessingPromptAction"],
+                            DictationOverlayPhase.Transcribing);
+                    }
+
                     actionExecutionResult = await ExecuteActionPluginAsync(
                         actionPlugin,
                         context,
@@ -5305,6 +5340,26 @@ public sealed partial class DictationOrchestrator : IDisposable
                 NotificationIconName = null,
                 FeedbackDurationMilliseconds = null,
             }
+        );
+    }
+
+    private async Task ReportLongInsertionWaitAsync(RecordingContext context, Task turn)
+    {
+        // An ordinary insertion ahead is over sooner, and the message would only flicker.
+        if (turn.IsCompleted || await Task.WhenAny(turn, Task.Delay(500)).ConfigureAwait(false) == turn)
+        {
+            return;
+        }
+
+        if (context.Dictation is { } dictation)
+        {
+            dictation.IsWaitingForTurn = true;
+        }
+
+        ReportStatus(
+            context,
+            Localization.Loc.Instance["Overlay.WaitingForPreviousDictation"],
+            DictationOverlayPhase.Transcribing
         );
     }
 

@@ -1012,6 +1012,7 @@
   "Overlay.TransformProcessing": "正在处理转换命令...",
   "Overlay.TransformPrompt": "转换命令：说出要进行的编辑，然后再次按下快捷键。",
   "Overlay.TypedChars": "已输入 {0} 个字符。",
+  "Overlay.WaitingForPreviousDictation": "正在等待上一次听写…",
   "Overlay.WindowDetectionFailed": "活动窗口检测失败",
   "Plugins.ActionCancelled": "已取消。",
   "Plugins.ActionFailed": "操作失败。详情请查看错误日志。",

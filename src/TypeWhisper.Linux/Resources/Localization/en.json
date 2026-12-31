@@ -1012,6 +1012,7 @@
   "Overlay.TransformProcessing": "Processing transform command...",
   "Overlay.TransformPrompt": "Transform command: speak the edit, then press the hotkey again.",
   "Overlay.TypedChars": "Typed {0} char(s).",
+  "Overlay.WaitingForPreviousDictation": "Waiting for the previous dictation…",
   "Overlay.WindowDetectionFailed": "Active-window detection failed",
   "Plugins.ActionCancelled": "Cancelled.",
   "Plugins.ActionFailed": "The action failed. See the error log for details.",

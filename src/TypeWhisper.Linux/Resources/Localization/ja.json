@@ -1012,6 +1012,7 @@
   "Overlay.TransformProcessing": "変換コマンドを処理中...",
   "Overlay.TransformPrompt": "変換コマンド: 編集内容を話してから、もう一度ショートカットを押してください。",
   "Overlay.TypedChars": "{0}文字を入力しました。",
+  "Overlay.WaitingForPreviousDictation": "前の音声入力を待っています…",
   "Overlay.WindowDetectionFailed": "アクティブウィンドウの検出に失敗しました",
   "Plugins.ActionCancelled": "キャンセルしました。",
   "Plugins.ActionFailed": "アクションに失敗しました。詳細はエラーログを確認してください。",

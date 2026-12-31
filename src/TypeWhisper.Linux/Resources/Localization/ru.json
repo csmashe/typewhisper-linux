@@ -1012,6 +1012,7 @@
   "Overlay.TransformProcessing": "Обработка команды преобразования...",
   "Overlay.TransformPrompt": "Команда преобразования: произнесите правку, затем нажмите горячую клавишу ещё раз.",
   "Overlay.TypedChars": "Введено символов: {0}.",
+  "Overlay.WaitingForPreviousDictation": "Ожидание предыдущей диктовки…",
   "Overlay.WindowDetectionFailed": "Не удалось определить активное окно",
   "Plugins.ActionCancelled": "Отменено.",
   "Plugins.ActionFailed": "Не удалось выполнить действие. Подробности в журнале ошибок.",

@@ -84,7 +84,8 @@ public sealed partial class DictationOrchestrator
                 NotificationIconName = null,
                 FeedbackDurationMilliseconds = null,
                 IsRecording = false,
-                StatusText = Loc.Instance[older.IsCommitted ? "Overlay.Inserting" : "Overlay.Processing"],
+                StatusText = Loc.Instance[older.IsCommitted ? "Overlay.Inserting"
+                    : older.IsWaitingForTurn ? "Overlay.WaitingForPreviousDictation" : "Overlay.Processing"],
                 Phase = older.IsCommitted ? DictationOverlayPhase.Injecting : DictationOverlayPhase.Transcribing,
                 PartialText = null,
                 LlmResponseText = null,
