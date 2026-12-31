@@ -20,6 +20,7 @@
   "Settings.InvalidAuthHeader": "Введите допустимое имя HTTP-заголовка для своего заголовка авторизации.",
   "Settings.ServerUnreachable": "Не удалось связаться с сервером Reson8. Проверьте подключение и базовую URL.",
   "Settings.ServerRedirected": "Сервер Reson8 перенаправил запрос. Укажите конечный адрес в качестве базовой URL.",
+  "Settings.RequestAddressTooLong": "Сервер Reson8 отклонил запрос, потому что его адрес слишком длинный. Сократите число или длину терминов словаря либо укажите более короткую свою базовую URL.",
   "Settings.CustomModelsRefreshFailed": "API-ключ действителен, но обновить списки моделей не удалось ({0}). Ранее загруженные модели сохранены.",
   "Settings.RefreshReasonStatus": "HTTP {0}",
   "Settings.RefreshReasonUnreachable": "сервер недоступен",

@@ -20,6 +20,7 @@
   "Settings.InvalidAuthHeader": "Enter a valid HTTP header name as the custom auth header.",
   "Settings.ServerUnreachable": "Couldn't reach the Reson8 server. Check your connection and the base URL.",
   "Settings.ServerRedirected": "The Reson8 server redirected the request. Enter the final address as the base URL.",
+  "Settings.RequestAddressTooLong": "The Reson8 server refused the request because its address is too long. Use fewer or shorter dictionary terms, or a shorter custom base URL.",
   "Settings.CustomModelsRefreshFailed": "API key valid, but the model lists couldn't be refreshed ({0}). Previously loaded models are kept.",
   "Settings.RefreshReasonStatus": "HTTP {0}",
   "Settings.RefreshReasonUnreachable": "server unreachable",
