@@ -30,7 +30,7 @@ public sealed class UnreadableFileMessageTests(UiSession ui)
             try
             {
                 MainWindowRenderTests.Settle();
-                dialog.CaptureRenderedFrame()?.Save(
+                dialog.SaveSnapshot(
                     Path.Join(UiEnvironment.SnapshotDir, $"Unreadable-file-{language}.png"), PngBitmapEncoderOptions.Default);
 
                 Assert.True(dialog.IsVisible);

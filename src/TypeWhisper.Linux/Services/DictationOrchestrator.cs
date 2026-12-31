@@ -122,6 +122,8 @@ public sealed partial class DictationOrchestrator : IDisposable
     // A slow accessibility provider must not hold up the paste; past this the plain trailing space is used.
     private static readonly TimeSpan s_insertionContextReadLimit = TimeSpan.FromMilliseconds(500);
 
+    private static readonly TimeSpan s_focusTrackingPollInterval = TimeSpan.FromMilliseconds(20);
+
     private readonly ActiveWindowService _activeWindow;
     private readonly TargetAppSwitcher _targetApps;
     private readonly ActionPluginExecutionHost _actionPluginExecutionHost;
@@ -920,15 +922,17 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
 
             var liveTarget = startupForcedMatch is null
-                ? DictationLiveTarget.ForActiveWindow(() => _profiles.Profiles, () => _settings.Current)
-                : DictationLiveTarget.ForProfile(startupForcedMatch.Profile, () => _settings.Current);
+                ? DictationLiveTarget.ForActiveWindow(
+                    () => _profiles.Profiles, () => _settings.Current, dictation!.Token)
+                : DictationLiveTarget.ForProfile(
+                    startupForcedMatch.Profile, () => _settings.Current, dictation!.Token);
             lock (_recordingSessionLock)
             {
                 _liveTarget = liveTarget;
             }
 
             // Cuts the live audio off as soon as this dictation is cancelled, also during the rest of the startup.
-            _ = dictation!.Token.Register(() => RevokeLiveStream(liveTarget));
+            _ = dictation.Token.Register(() => RevokeLiveStream(liveTarget));
 
             // One immutable view controls cue arbitration and the initial capture
             // mode even if settings change while the bounded cue is playing.
@@ -1029,15 +1033,29 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             // AT-SPI only runs with correction-learning consent; the focused field also guards delivery
             // against a focus move within the same window.
+            var focusTracking = startupSettings is
+                { TargetAppCorrectionLearningEnabled: true, AutoPaste: true, LockPasteToFocusedField: true }
+                ? _atSpiClient?.FocusTracking ?? AtSpiFocusTracking.Unavailable
+                : AtSpiFocusTracking.Unavailable;
             var trackFocusedField = startupSettings.TargetAppCorrectionLearningEnabled && _atSpiClient?.IsRunning == true;
-            var captureLockedField = trackFocusedField
-                && startupSettings is { AutoPaste: true, LockPasteToFocusedField: true };
+            if (focusTracking == AtSpiFocusTracking.Ready && !trackFocusedField)
+            {
+                focusTracking = AtSpiFocusTracking.Lost;
+            }
+
             AtSpiElementRef? initialFocusedElement;
+            // Read before the element, so that a reconnect in between can only make the lock refuse.
+            var accessibilityConnection = _atSpiClient?.ConnectionId ?? 0;
             lock (_recordingSessionLock)
             {
                 _recordingWindowId = _activeWindow.GetActiveWindowId();
                 initialFocusedElement = trackFocusedField ? _atSpiClient!.CurrentFocusedElement : null;
-                _recordingLockedField = captureLockedField ? new LockedFocusTarget(null) : null;
+                _recordingLockedField = focusTracking switch
+                {
+                    AtSpiFocusTracking.Unavailable => null,
+                    AtSpiFocusTracking.Ready => LockedFocusTarget.Refused,
+                    _ => LockedFocusTarget.ServiceUnavailable,
+                };
             }
 
             // Set overlay to "Recording…" after the stream is confirmed open but
@@ -1163,8 +1181,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                     TimeSpan.FromMilliseconds(500)
                 );
                 var lockedFieldTask = CaptureLockedFieldAsync(
-                    captureLockedField,
+                    focusTracking,
                     initialFocusedElement,
+                    accessibilityConnection,
                     initialCts.Token
                 );
 
@@ -2243,6 +2262,36 @@ public sealed partial class DictationOrchestrator : IDisposable
             || string.IsNullOrWhiteSpace(translationTarget)
         );
 
+    // Whether a second transcription, made only to learn the language, may replace the live text.
+    private static bool SuppliesMissingLanguage(
+        PluginTranscriptionResult? result,
+        double recordedDuration,
+        bool transcribeQuietClips
+    )
+    {
+        if (result is null || string.IsNullOrWhiteSpace(result.DetectedLanguage))
+        {
+            return false;
+        }
+
+        var text = LinuxDictationFinalTextPolicy.SelectRawText(result.Text);
+        return !string.IsNullOrEmpty(text)
+            && (transcribeQuietClips
+                || (!ReportsNoSpeech(result) && !IsSilenceArtifact(result, text, recordedDuration)));
+    }
+
+    private static bool ReportsNoSpeech(PluginTranscriptionResult? result) =>
+        result?.NoSpeechProbability is > 0.8f;
+
+    // Whisper's stock silence artifacts ("Thank you.") slip past ReportsNoSpeech.
+    // Scope this to engines that report a no-speech probability — it's a Whisper-family
+    // signal, and applying it when the engine returns null (as many non-Whisper plugins do)
+    // would discard short real dictations like "you" or "bye" as hallucinations.
+    private static bool IsSilenceArtifact(
+        PluginTranscriptionResult? result, string text, double recordedDuration) =>
+        result?.NoSpeechProbability is { } noSpeech
+        && WhisperHallucinationFilter.IsLikelyHallucination(text, recordedDuration, noSpeech);
+
     /// <summary>
     ///     Resolves the language post-processing should treat the transcript as.
     ///     "en" only when a translate task was requested AND the engine supports
@@ -2490,7 +2539,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                     plugin.SupportsLanguageHints,
                     languageHints.Count
                 );
-                if (
+                var liveTranslationTarget =
+                    context.Profile?.TranslationTarget ?? _settings.Current.TranslationTargetLanguage;
+                var liveResult =
                     CanReuseStreamingText(
                         context.StreamingFinalText,
                         context.StreamingFaulted,
@@ -2501,21 +2552,27 @@ public sealed partial class DictationOrchestrator : IDisposable
                         languageHints,
                         translate,
                         plugin.SupportsLanguageHints,
-                        context.Profile?.TranslationTarget ?? _settings.Current.TranslationTargetLanguage
+                        liveTranslationTarget
                     )
-                )
+                        ? new PluginTranscriptionResult(
+                            context.StreamingFinalText!,
+                            ResolveStreamingResultLanguage(
+                                context.StreamingDetectedLanguage,
+                                streamedSeveralLanguages,
+                                configuredLanguage
+                            ),
+                            DurationSeconds: duration
+                        )
+                        : null;
+                var liveTextLacksLanguage =
+                    liveResult is { DetectedLanguage: null }
+                    && !string.IsNullOrWhiteSpace(liveTranslationTarget)
+                    && _translation.NeedsSourceLanguage(liveTranslationTarget);
+                if (liveResult is not null && !liveTextLacksLanguage)
                 {
                     // Streaming finalized cleanly within its deadlines — skip
                     // the redundant batch call.
-                    result = new PluginTranscriptionResult(
-                        context.StreamingFinalText!,
-                        ResolveStreamingResultLanguage(
-                            context.StreamingDetectedLanguage,
-                            streamedSeveralLanguages,
-                            configuredLanguage
-                        ),
-                        DurationSeconds: duration
-                    );
+                    result = liveResult;
                     if (streamedSeveralLanguages)
                     {
                         // The stream could be any hinted language, so post-processing and
@@ -2526,28 +2583,42 @@ public sealed partial class DictationOrchestrator : IDisposable
                 }
                 else
                 {
-                    // Streaming faulted, timed out, or produced nothing — fall
-                    // back to batch on the captured WAV. The audio tap is
+                    // Streaming faulted, timed out, produced nothing, or lacks the
+                    // language translation needs — fall back to batch on the
+                    // captured WAV. The audio tap is
                     // non-destructive so the WAV is complete regardless of
                     // streaming state.
-                    using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
+                    try
                     {
-                        result = await WaitUnlessCanceledAsync(
-                            ct =>
-                            {
-                                var transcription = plugin.TranscribeAsync(
-                                    wav,
-                                    languageSelection,
-                                    languageHints,
-                                    translate,
-                                    TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
-                                    ct
-                                );
-                                leaseScope.Transcription = transcription;
-                                return transcription;
-                            },
-                            cancelToken
+                        using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
+                        {
+                            result = await WaitUnlessCanceledAsync(
+                                ct =>
+                                {
+                                    var transcription = plugin.TranscribeAsync(
+                                        wav,
+                                        languageSelection,
+                                        languageHints,
+                                        translate,
+                                        TranscriptionPromptComposer.ForDictation(plugin, _dictionary.GetEnabledTerms()),
+                                        ct
+                                    );
+                                    leaseScope.Transcription = transcription;
+                                    return transcription;
+                                },
+                                cancelToken
+                            );
+                        }
+                    }
+                    catch (Exception ex) when (liveTextLacksLanguage && !cancelToken.IsCancellationRequested)
+                    {
+                        CaptureDiagnostic(ex, "dictation.transcribe", engineProviderId, engineModelId);
+                        _errorLog.AddEntry(
+                            $"Transcription failed via {plugin.ProviderDisplayName} ({engineModelId}): "
+                            + TraceTranscriptionFailure(ex, context, rawText, finalText, failurePrompt),
+                            ErrorCategory.Transcription
                         );
+                        result = null;
                     }
                     // Trim before the preview fallback and gates so they see the remaining text.
                     // Honor the aggressive short-clip setting like the two gates below.
@@ -2559,6 +2630,14 @@ public sealed partial class DictationOrchestrator : IDisposable
                             Trace.WriteLine("[Dictation] Stripped trailing Whisper hallucination segment.");
                         }
                         result = trimmedResult;
+                    }
+
+                    if (liveTextLacksLanguage
+                        && !SuppliesMissingLanguage(
+                            result, recordedDuration, _settings.Current.TranscribeShortQuietClipsAggressively))
+                    {
+                        Trace.WriteLine("[Dictation] The second transcription gave no usable text with a language; keeping the live text.");
+                        result = liveResult;
                     }
                 }
             }
@@ -2658,7 +2737,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             // ReSharper disable once ConvertIfStatementToSwitchStatement
             if (
                 !usedPreviewFallback
-                && result?.NoSpeechProbability is > 0.8f
+                && ReportsNoSpeech(result)
                 && !_settings.Current.TranscribeShortQuietClipsAggressively
             )
             {
@@ -2669,18 +2748,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                 return;
             }
 
-            // Whisper's stock silence artifacts ("Thank you.") slip past the no-speech gate above.
-            // Scope this to engines that report a no-speech probability — it's a Whisper-family
-            // signal, and applying it when the engine returns null (as many non-Whisper plugins do)
-            // would discard short real dictations like "you" or "bye" as hallucinations. Honor the
-            // aggressive short-clip setting too, exactly as the no-speech gate above does.
             if (!usedPreviewFallback
                 && !_settings.Current.TranscribeShortQuietClipsAggressively
-                && result?.NoSpeechProbability is not null
-                && WhisperHallucinationFilter.IsLikelyHallucination(
-                    rawText,
-                    recordedDuration,
-                    result.NoSpeechProbability))
+                && IsSilenceArtifact(result, rawText, recordedDuration))
             {
                 Trace.WriteLine(
                     $"[Dictation] Discarded likely Whisper hallucination ('{rawText}', {recordedDuration:0.00}s)."
@@ -2840,7 +2910,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     "millisecond"
                 );
             }
-            var commandResult = ParseVoiceCommands(context, pipelineResult.Text);
+            var commandResult = ReadVoiceCommands(pipelineResult);
             finalText = ApplyProfileStyleFormatting(context, commandResult.Text);
             var pressEnter = ProfileAutoEnterPolicy.ShouldPressEnter(
                 context.Profile?.AutoEnterMode ?? ProfileAutoEnterMode.SpokenCommand,
@@ -2990,6 +3060,13 @@ public sealed partial class DictationOrchestrator : IDisposable
                 {
                     insertion = InsertionResult.ActionUnavailable;
                 }
+                else if (actionPlugin is not null
+                    && pipelineResult.VoiceCommands is { } spokenCommands
+                    && string.IsNullOrWhiteSpace(spokenCommands.Text))
+                {
+                    // Only a command was said, so the action has nothing to work on.
+                    insertion = InsertionResult.NoText;
+                }
                 else if (actionPlugin is not null)
                 {
                     insertionOperation?.SetTag("insertion.kind", "action");
@@ -3117,7 +3194,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                         Localization.Loc.Instance.GetString("Overlay.TypedChars", finalText.Length),
                     InsertionResult.CopiedToClipboard when targetAppNotice is not null => targetAppNotice,
                     InsertionResult.CopiedToClipboard =>
-                        ClipboardFallbackMessage(targetApp ?? context.AppProcess),
+                        ClipboardFallbackMessage(
+                            targetApp ?? context.AppProcess, targetApp is null ? context.LockedFocusField : null),
                     InsertionResult.ActionHandled => Localization.Loc.Instance["ActionResult.Completed"],
                     InsertionResult.ActionFailed => Localization.Loc.Instance["ActionResult.Failed"],
                     InsertionResult.ActionUnavailable => Localization.Loc.Instance[promptActionUnavailable
@@ -4150,7 +4228,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             InsertionResult.Pasted or InsertionResult.Typed =>
                 Localization.Loc.Instance["Command.Done"],
             InsertionResult.CopiedToClipboard =>
-                ClipboardFallbackMessage(context.AppProcess),
+                ClipboardFallbackMessage(context.AppProcess, context.LockedFocusField),
             InsertionResult.MissingClipboardTool => ClipboardToolMissingMessage(),
             InsertionResult.MissingPasteTool => Localization.Loc.Instance.GetString(
                 "TextInsertion.FailedWithHint", _commands.GetSnapshot().PasteToolInstallHint),
@@ -4499,8 +4577,12 @@ public sealed partial class DictationOrchestrator : IDisposable
         return $"{label}\n{text}";
     }
 
-    private static VoiceCommandParseResult ParseVoiceCommands(RecordingContext context, string text) =>
-        VoiceCommandParser.Parse(text, context.Profile?.AutoEnterMode != ProfileAutoEnterMode.Never);
+    private static VoiceCommandParseResult ReadVoiceCommands(PostProcessingResult processed) =>
+        new(
+            VoiceCommandParser.TrimEdges(processed.Text),
+            processed.VoiceCommands?.AutoEnter == true,
+            processed.VoiceCommands?.CancelInsertion == true
+        );
 
     private string ApplyProfileStyleFormatting(RecordingContext context, string text)
     {
@@ -4539,16 +4621,72 @@ public sealed partial class DictationOrchestrator : IDisposable
     }
 
     private async Task<LockedFocusTarget?> CaptureLockedFieldAsync(
-        bool enabled,
+        AtSpiFocusTracking focusTracking,
         AtSpiElementRef? initialElement,
+        long connectionId,
         CancellationToken cancellationToken
     )
     {
-        if (!enabled)
+        var capturedAfterStart = false;
+        // ReSharper disable once ConvertIfStatementToSwitchStatement -- the second check also depends on initialElement.
+        if (focusTracking == AtSpiFocusTracking.Unavailable)
         {
             return null;
         }
 
+        // ReSharper disable once InvertIf -- inverting would duplicate the capture call below.
+        if (focusTracking == AtSpiFocusTracking.Lost
+            || (focusTracking == AtSpiFocusTracking.Pending && initialElement is null))
+        {
+            if (!_atSpiClient!.IsRunning)
+            {
+                _targetAppLearning.RetryListening();
+            }
+
+            // After a loss, focus can have moved before the service is back, so only a first start is waited for.
+            if (focusTracking == AtSpiFocusTracking.Pending)
+            {
+                focusTracking = await WaitForFocusTrackingAsync(cancellationToken);
+            }
+
+            if (focusTracking == AtSpiFocusTracking.Unavailable)
+            {
+                Trace.WriteLine("[Dictation] Focus lock skipped: no accessibility service.");
+                return null;
+            }
+
+            var currentConnection = _atSpiClient.ConnectionId;
+            if (focusTracking != AtSpiFocusTracking.Ready || (connectionId != 0 && connectionId != currentConnection))
+            {
+                Trace.WriteLine("[Dictation] Focus lock rejected: the accessibility service is not available.");
+                return LockedFocusTarget.ServiceUnavailable;
+            }
+
+            connectionId = currentConnection;
+            initialElement = _atSpiClient.CurrentFocusedElement;
+            capturedAfterStart = true;
+        }
+
+        return await CaptureKnownFieldAsync(initialElement, cancellationToken) is { } target
+            ? target with { ConnectionId = connectionId, CapturedAfterStart = capturedAfterStart }
+            : null;
+    }
+
+    private async Task<AtSpiFocusTracking> WaitForFocusTrackingAsync(CancellationToken cancellationToken)
+    {
+        while (_atSpiClient!.FocusTracking == AtSpiFocusTracking.Pending && !cancellationToken.IsCancellationRequested)
+        {
+            await Task.Delay(s_focusTrackingPollInterval, CancellationToken.None);
+        }
+
+        return _atSpiClient.FocusTracking;
+    }
+
+    private async Task<LockedFocusTarget?> CaptureKnownFieldAsync(
+        AtSpiElementRef? initialElement,
+        CancellationToken cancellationToken
+    )
+    {
         // Consent withdrawn is feature unavailable (lock off); a stopped client still fails closed.
         if (!_settings.Current.TargetAppCorrectionLearningEnabled)
         {
@@ -4630,14 +4768,26 @@ public sealed partial class DictationOrchestrator : IDisposable
     // A window-only lock needs a verifiable window; TextInsertionService re-checks it right before input.
     internal LockedFocusTarget? ResolveLockedFocusForDelivery(RecordingContext context)
     {
+        if (context.LockedFocusField is { WindowOnly: false, CapturedAfterStart: true, Element: not null } lateField
+            && !CanVerifyTargetWindow(context))
+        {
+            Trace.WriteLine("[Dictation] Focus lock rejected: can't tell whether the field is in the recording's window.");
+            return LockedFocusTarget.Refused with { ConnectionId = lateField.ConnectionId };
+        }
+
         if (context.LockedFocusField is not { WindowOnly: true } lockedFocus)
         {
             return context.LockedFocusField;
         }
 
         return CanVerifyTargetWindow(context)
-            ? lockedFocus with { IsWindowStillFocused = () => IsLockedWindowStillFocusedAsync(context) }
-            : LockedFocusTarget.Refused;
+            ? lockedFocus with
+            {
+                // The connection last: it can be replaced while the window check runs.
+                IsWindowStillFocused = async () => await IsLockedWindowStillFocusedAsync(context)
+                    && lockedFocus.ConnectionId == (_atSpiClient?.ConnectionId ?? 0),
+            }
+            : LockedFocusTarget.Refused with { ConnectionId = lockedFocus.ConnectionId };
     }
 
     // X11 compares the xdotool id itself, so an unreadable id fails closed; otherwise the compositor snapshot decides.
@@ -4659,12 +4809,18 @@ public sealed partial class DictationOrchestrator : IDisposable
     ///     (which names the terminal's Ctrl+Shift+V chord) only covers the cases
     ///     with no actionable diagnosis behind them.
     /// </summary>
-    private string ClipboardFallbackMessage(string? targetProcessName)
+    private string ClipboardFallbackMessage(string? targetProcessName, LockedFocusTarget? lockedFocus)
     {
         // One snapshot for both the terminal guard and the switch: a concurrent
         // insertion could change LastFailureReason between the two reads and
         // produce guidance that matches neither outcome.
         var failureReason = _textInsertion.LastFailureReason;
+        if (IsAccessibilityConnectionLost(lockedFocus)
+            && ResolveInsertionStrategy(targetProcessName) is not TextInsertionStrategy.CopyOnly)
+        {
+            return Localization.Loc.Instance["Dictation.LockedFieldServiceUnavailable"];
+        }
+
         if (
             TextInsertionService.IsTerminalApp(targetProcessName)
             && failureReason
@@ -4705,6 +4861,14 @@ public sealed partial class DictationOrchestrator : IDisposable
             _ => Localization.Loc.Instance["TextInsertion.ClipboardFallback"],
         };
     }
+
+    private bool IsAccessibilityConnectionLost(LockedFocusTarget? lockedFocus) =>
+        lockedFocus is not null
+        && _atSpiClient is not null
+        && _settings.Current.TargetAppCorrectionLearningEnabled
+        && (lockedFocus.IsServiceUnavailable
+            || !_atSpiClient.IsRunning
+            || (lockedFocus.ConnectionId != 0 && lockedFocus.ConnectionId != _atSpiClient.ConnectionId));
 
     private IActionPlugin? ResolveActionPlugin(PromptAction? promptAction)
     {
@@ -5165,10 +5329,20 @@ public sealed partial class DictationOrchestrator : IDisposable
     {
         // A locked field is restored through AT-SPI by TextInsertionService, which falls back to
         // the clipboard itself (with its own reason) when it can't be or none was captured.
-        // A window-only lock has no field to compare, so only the window check applies.
+        // A window-only lock has no field to compare and a late field may be in another window: check the window.
+        // ReSharper disable once InvertIf -- the locked case is the exception; the plain check stays last.
         if (context.LockedFocusField is { } lockedFocus)
         {
-            return !lockedFocus.WindowOnly || await IsCapturedWindowFocusedAsync(context).ConfigureAwait(false);
+            // Copied here, because for multiline terminal text a refused paste puts the old clipboard back.
+            // ReSharper disable once InvertIf -- guard clause.
+            if (IsAccessibilityConnectionLost(lockedFocus))
+            {
+                Trace.WriteLine("[Dictation] Auto paste fell back to clipboard: the accessibility service was lost.");
+                return false;
+            }
+
+            return lockedFocus is { WindowOnly: false, CapturedAfterStart: false }
+                   || await IsCapturedWindowFocusedAsync(context).ConfigureAwait(false);
         }
 
         return await IsCapturedWindowFocusedAsync(context).ConfigureAwait(false)
@@ -5187,7 +5361,9 @@ public sealed partial class DictationOrchestrator : IDisposable
             return true;
         }
 
-        if (_atSpiClient.CurrentFocusedElement == field)
+        // After a reconnect the same field has another connection id.
+        if (_atSpiClient.CurrentFocusedElement is { } focused
+            && focused with { ConnectionId = field.ConnectionId } == field)
         {
             return true;
         }
@@ -6510,7 +6686,10 @@ public sealed partial class DictationOrchestrator : IDisposable
                         _recordingAppTitle, _recordingAppUrl, null, profile, "", null, false,
                         null, null, selection, effectiveHints, CancellationToken.None);
                     var options = BuildPreCleanupOptions(context, language, selection.LanguageTag,
-                        effectiveHints, false, engine.SupportsTranslation, engine.ProviderId, engine.SelectedModelId);
+                        effectiveHints, false, engine.SupportsTranslation, engine.ProviderId, engine.SelectedModelId) with
+                    {
+                        VoiceCommandParser = CreateVoiceCommandParser(context, alreadyCorrected: true, skipVocabularyBooster: false),
+                    };
                     LiveCleanupDraft? newDraft = null;
                     newDraft = new LiveCleanupDraft(_cleanup, level, language, provider,
                         async (input, token) =>

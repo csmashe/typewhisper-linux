@@ -323,9 +323,52 @@ public sealed class DictationTextProcessingTests
         });
     }
 
-    private static async Task<DictationSessionResult> DictateAsync(OrchestratorCompositionFixture fixture, string transcript)
+    [Theory]
+    [InlineData("en_us", "en")]
+    [InlineData("en", "en-US")]
+    [Trait("Category", "Integration")]
+    public Task Dictation_InTheTargetLanguageIsInsertedAndKeepsItsRegionTag(string detected, string target)
     {
-        fixture.Plugin.EnqueueText(transcript);
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture();
+            fixture.Settings.Update(current => current with { TranslationTargetLanguage = target });
+            fixture.Llm.IsAvailable = false;
+
+            var dictated = await DictateAsync(fixture, "Hello world.", detected);
+
+            Assert.Equal("ready", dictated.Status);
+            var published = await BoundedTest.WaitAsync(fixture.TranscriptionPublished.Task);
+            Assert.Equal(["Hello world. "], fixture.InsertionPlatform.Typed);
+            Assert.Equal(detected, published.DetectedLanguage);
+            var record = Assert.Single(fixture.History.Records);
+            Assert.Equal(TranscriptionRecordStatus.Succeeded, record.Status);
+            Assert.Equal(detected, record.Language);
+        });
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task ProcessText_WithRegionalLanguageIsNotTranslatedIntoItself()
+    {
+        return BoundedTest.RunAsync(async () =>
+        {
+            await using var fixture = new OrchestratorCompositionFixture();
+            fixture.Settings.Update(current => current with { TranslationTargetLanguage = "en" });
+
+            var processed = await fixture.Orchestrator.ProcessTextAsync(
+                new TextProcessingRequest("Hello world.", Language: "en-US"));
+
+            Assert.Equal("Hello world.", processed.Text);
+            Assert.Equal("en-US", processed.Language);
+            Assert.Empty(processed.LlmCalls);
+        });
+    }
+
+    private static async Task<DictationSessionResult> DictateAsync(
+        OrchestratorCompositionFixture fixture, string transcript, string language = "en")
+    {
+        fixture.Plugin.EnqueueText(transcript, language);
         var sessionId = await BoundedTest.WaitAsync(fixture.Orchestrator.StartAsync());
         Assert.True(sessionId > 0);
         fixture.FeedNonSilentAudio();

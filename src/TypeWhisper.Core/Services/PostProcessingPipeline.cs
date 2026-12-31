@@ -9,7 +9,7 @@ namespace TypeWhisper.Core.Services;
 /// <summary>
 ///     Priority-based post-processing pipeline. Steps run in ascending priority order:
 ///     ShortUtterancePunctuation=40 (only when disabled),
-///     SpokenFormatting=50 (fallback) or SpokenCommands=50, SpokenPunctuation=60, NumberNormalization=100, Formatting=150,
+///     SpokenFormatting=50 (fallback) or SpokenCommands=50, SpokenPunctuation=60, NumberNormalization=100, VoiceCommands=110, Formatting=150,
 ///     Cleanup=250, LLM=300, Snippets=500, VocabularyBoosting=550, OutputVariant=575,
 ///     Dictionary=600, Translation=900, TranslatedOutputVariant=950.
 ///     Plugin post-processors insert at their own declared priority.
@@ -20,6 +20,8 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
     private const int SpokenCommandsPriority = 50;
     private const int SpokenPunctuationPriority = 60;
     private const int NumberNormalizationPriority = 100;
+    // After the steps that only tidy the spoken words, before any that can write new ones.
+    private const int VoiceCommandsPriority = 110;
     private const int FormattingPriority = 150;
     private const int CleanupPriority = 250;
     private const int LlmPriority = 300;
@@ -52,7 +54,8 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
             );
         }
 
-        var steps = BuildSteps(options);
+        VoiceCommandParseResult? voiceCommands = null;
+        var steps = BuildSteps(options, result => voiceCommands = result);
         var text = rawText;
         var stepResults = new List<PostProcessingStepResult>();
 
@@ -102,9 +105,15 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                 }
                 // Continue on current text so one failing step doesn't break the whole pipeline.
             }
+
+            // Nothing but a command was said, so there is nothing to clean up, answer or translate.
+            if (voiceCommands is not null && string.IsNullOrWhiteSpace(voiceCommands.Text))
+            {
+                break;
+            }
         }
 
-        return new PostProcessingResult { Text = text, Steps = stepResults };
+        return new PostProcessingResult { Text = text, VoiceCommands = voiceCommands, Steps = stepResults };
     }
 
     // A throwing observer must not be mistaken for a failed step (which would record the step twice).
@@ -160,7 +169,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
         int Priority,
         string Name,
         Func<string, CancellationToken, Task<string>> Execute
-        )> BuildSteps(PipelineOptions options)
+        )> BuildSteps(PipelineOptions options, Action<VoiceCommandParseResult> onVoiceCommands)
     {
         var steps = new List<(int, string, Func<string, CancellationToken, Task<string>>)>();
 
@@ -209,6 +218,22 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
             );
         }
 
+        if (options.VoiceCommandParser is { } voiceCommandParser)
+        {
+            steps.Add(
+                (
+                    VoiceCommandsPriority,
+                    PostProcessingStepNames.VoiceCommands,
+                    (text, _) =>
+                    {
+                        var result = voiceCommandParser(text);
+                        onVoiceCommands(result);
+                        return Task.FromResult(result.Text);
+                    }
+                )
+            );
+        }
+
         // Spoken numbers ("twenty three") become digits ("23") after spoken command/punctuation
         // handling and before app formatting. Runs deterministically instead of relying on the LLM.
         steps.Add(
@@ -249,7 +274,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                     (
                         processor.Priority,
                         $"{PostProcessingStepNames.PluginPrefix}{processor.Priority})",
-                        processor.ProcessAsync
+                        async (text, ct) => EdgeLineBreaks.DropAdded(text, await processor.ProcessAsync(text, ct))
                     )
                 );
             }
@@ -273,7 +298,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                             await options.StatusCallback("AI");
                         }
 
-                        return await options.LlmHandler(text, ct);
+                        return EdgeLineBreaks.DropAdded(text, await options.LlmHandler(text, ct));
                     }
                 )
             );
@@ -345,7 +370,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
                     async (text, ct) =>
                     {
                         var sourceLang = detectedLang ?? effectiveLang ?? "auto";
-                        if (string.Equals(sourceLang, targetLang, StringComparison.OrdinalIgnoreCase))
+                        if (TranslationLanguageCode.IsSame(sourceLang, targetLang))
                         {
                             return text;
                         }
@@ -357,7 +382,7 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
 
                         var result = await options.TranslationHandler(text, sourceLang, targetLang, ct);
                         translated = true;
-                        return result;
+                        return EdgeLineBreaks.DropAdded(text, result);
                     }
                 )
             );
@@ -412,10 +437,10 @@ public sealed partial class PostProcessingPipeline : IPostProcessingPipeline
     // often pads them with stray punctuation. These patterns absorb the command plus
     // surrounding spaces/punctuation while preserving preceding sentence punctuation
     // ("Club?\nShould"). "new paragraph" must come before "new line" so the longer phrase wins.
-    [GeneratedRegex(@"[ \t]*\bnew\s+paragraph\b[ \t]*[.,]?[ \t]*", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"[ \t]*\bnew\s+paragraph\b[ \t]*[.,;:!?]?[ \t]*", RegexOptions.IgnoreCase)]
     private static partial Regex NewParagraphRegex();
 
-    [GeneratedRegex(@"[ \t]*\b(?:new\s+line|newline)\b[ \t]*[.,]?[ \t]*", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"[ \t]*\b(?:new\s+line|newline)\b[ \t]*[.,;:!?]?[ \t]*", RegexOptions.IgnoreCase)]
     private static partial Regex NewLineRegex();
 
     // Only high-confidence spoken-punctuation phrases: "question mark" and

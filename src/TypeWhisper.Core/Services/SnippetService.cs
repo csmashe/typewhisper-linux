@@ -119,54 +119,26 @@ public sealed partial class SnippetService : ISnippetService
         bool recordUsage = true
     )
     {
-        var activeSnippets = _store.Current
-                .Where(s => s.IsEnabled && !string.IsNullOrEmpty(s.Trigger) && AppliesToProfile(s, profileId))
-                .OrderByDescending(s => s.Trigger.Length)
-                .ToList();
-        if (activeSnippets.Count == 0)
+        var triggers = FindTriggers(text, profileId);
+        if (triggers.Count == 0)
         {
             return text;
         }
 
-        // Match the original transcript so replacements never re-trigger; longer triggers claim spans first.
-        var textElementStarts = StringInfo.ParseCombiningCharacters(text);
-        var replacements = new List<(int Start, int End, string Text)>();
-        var occupied = new bool[text.Length];
+        // Expanded only for a match, because a placeholder can read the clipboard.
+        var expansions = new Dictionary<Snippet, string>();
         var usageIncrements = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var snippet in activeSnippets)
-        {
-            var comparison = snippet.CaseSensitive
-                ? StringComparison.Ordinal
-                : StringComparison.OrdinalIgnoreCase;
-            var matches = snippet.TriggerMode == SnippetTriggerMode.ExactPhrase
-                ? FindExactPhraseMatch(text, snippet.Trigger, comparison, occupied)
-                : FindStandaloneMatches(text, snippet.Trigger, comparison, textElementStarts, occupied);
-
-            string? expanded = null;
-            foreach (var (start, end) in matches)
-            {
-                // Lazy, so rejected matches never read the clipboard.
-                expanded ??= ExpandPlaceholders(snippet.Replacement, clipboardProvider);
-                occupied.AsSpan(start, end - start).Fill(true);
-                replacements.Add((start, end, expanded));
-            }
-
-            if (expanded is not null)
-            {
-                usageIncrements[snippet.Id] = usageIncrements.GetValueOrDefault(snippet.Id) + 1;
-            }
-        }
-
-        if (replacements.Count == 0)
-        {
-            return text;
-        }
-
         var result = new StringBuilder(text.Length);
         var copiedThrough = 0;
-        foreach (var (start, end, replacement) in replacements.OrderBy(r => r.Start))
+        foreach (var (snippet, start, end) in triggers.OrderBy(trigger => trigger.Start))
         {
-            result.Append(text, copiedThrough, start - copiedThrough).Append(replacement);
+            if (!expansions.TryGetValue(snippet, out var expanded))
+            {
+                usageIncrements[snippet.Id] = usageIncrements.GetValueOrDefault(snippet.Id) + 1;
+                expansions[snippet] = expanded = ExpandPlaceholders(snippet.Replacement, clipboardProvider);
+            }
+
+            result.Append(text, copiedThrough, start - copiedThrough).Append(expanded);
             copiedThrough = end;
         }
 
@@ -176,6 +148,43 @@ public sealed partial class SnippetService : ISnippetService
             IncrementUsageCounts(usageIncrements);
         }
         return result.ToString();
+    }
+
+    public bool IsTriggerAt(string text, int start, string? profileId = null) =>
+        FindTriggers(text, profileId).Exists(trigger => trigger.End > start);
+
+    private List<(Snippet Snippet, int Start, int End)> FindTriggers(string text, string? profileId)
+    {
+        var activeSnippets = _store.Current
+                .Where(s => s.IsEnabled && !string.IsNullOrEmpty(s.Trigger) && AppliesToProfile(s, profileId))
+                .OrderByDescending(s => s.Trigger.Length)
+                .ToList();
+        if (activeSnippets.Count == 0)
+        {
+            return [];
+        }
+
+        // Match the original transcript so replacements never re-trigger; longer triggers claim spans first.
+        var textElementStarts = StringInfo.ParseCombiningCharacters(text);
+        var triggers = new List<(Snippet Snippet, int Start, int End)>();
+        var occupied = new bool[text.Length];
+        foreach (var snippet in activeSnippets)
+        {
+            var comparison = snippet.CaseSensitive
+                ? StringComparison.Ordinal
+                : StringComparison.OrdinalIgnoreCase;
+            var matches = snippet.TriggerMode == SnippetTriggerMode.ExactPhrase
+                ? FindExactPhraseMatch(text, snippet.Trigger, comparison, occupied)
+                : FindStandaloneMatches(text, snippet.Trigger, comparison, textElementStarts, occupied);
+
+            foreach (var (start, end) in matches)
+            {
+                occupied.AsSpan(start, end - start).Fill(true);
+                triggers.Add((snippet, start, end));
+            }
+        }
+
+        return triggers;
     }
 
     /// <summary>

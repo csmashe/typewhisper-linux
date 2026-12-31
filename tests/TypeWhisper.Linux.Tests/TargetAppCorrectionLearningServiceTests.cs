@@ -1430,6 +1430,38 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         Assert.True(client.StopCalls >= 1);
     }
 
+    // A service that keeps crashing would otherwise be started again forever.
+    [Fact]
+    public async Task LostConnection_IsRetriedALimitedNumberOfTimes()
+    {
+        var client = new FakeAtSpiEventClient();
+        var settings = new FakeSettingsService(
+            AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+        );
+        using var service = CreateService(client, settings, timeProvider: new InstantTimers());
+        service.Initialize();
+        await service.LastListenTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, client.EnsureStartedCalls);
+
+        client.Available = false;
+        client.LoseConnection();
+        await WaitUntilAsync(() => client.EnsureStartedCalls == 6);
+        client.LoseConnection();
+        await Task.Delay(200);
+        Assert.Equal(6, client.EnsureStartedCalls);
+
+        client.Available = true;
+        service.RetryListening();
+        await service.LastListenTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(client.IsRunning);
+    }
+
+    private sealed class InstantTimers : TimeProvider
+    {
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            System.CreateTimer(callback, state, TimeSpan.Zero, period);
+    }
+
     [Fact]
     public async Task Arm_ThenEdit_ThenIdle_LearnsWithoutFocusOut()
     {
@@ -3087,10 +3119,12 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
             return gate.HoldAsync();
         }
 
-        public event Action? RunningChanged
+        public event Action? RunningChanged;
+
+        public void LoseConnection()
         {
-            add { }
-            remove { }
+            IsRunning = false;
+            RunningChanged?.Invoke();
         }
 
         public Func<AtSpiElementRef, bool?>? FocusProvider { get; init; }

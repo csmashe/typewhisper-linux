@@ -5,13 +5,15 @@
 // Public plugin-SDK surface. The per-item `disable once` directives below mark members
 // ReSharper/Qodana cannot see used from this project (they are consumed by external plugins/
 // the host). Per-item, not file-level, so a genuinely-unused member added later still surfaces.
+using TypeWhisper.PluginSDK.Helpers;
+
 namespace TypeWhisper.PluginSDK.Models;
 
 /// <summary>
 ///     Result of a transcription operation from a plugin engine.
 /// </summary>
 /// <param name="Text">The transcribed text.</param>
-/// <param name="DetectedLanguage">ISO language code detected in the audio, or null.</param>
+/// <param name="DetectedLanguage">ISO language code detected in the audio, or null. Known English language names become their code.</param>
 /// <param name="DurationSeconds">Duration of the audio in seconds.</param>
 // ReSharper disable once UnusedType.Global
 public sealed record PluginTranscriptionResult(
@@ -32,6 +34,13 @@ public sealed record PluginTranscriptionResult(
         : this(text, detectedLanguage, durationSeconds, null)
     {
     }
+
+    /// <summary>ISO language code detected in the audio, or null. Known English language names become their code.</summary>
+    public string? DetectedLanguage
+    {
+        get;
+        init => field = LanguageNames.ToCode(value);
+    } = LanguageNames.ToCode(DetectedLanguage);
 
     /// <summary>Word/sentence segments from verbose_json responses, or empty for plain json.</summary>
     // ReSharper disable once UnusedMember.Global

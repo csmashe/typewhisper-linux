@@ -2,6 +2,12 @@
 
 TypeWhisper does not collect telemetry or analytics by default.
 
+## Update check
+
+TypeWhisper asks GitHub once a day for the list of its releases, to tell you when a new version is out. If a check fails, it tries again after an hour. The request names the app ("TypeWhisper-Linux") and contains no ID, app version, language or other data about you. Like any HTTPS service, GitHub sees the connection's IP address.
+
+The daily check is on by default. Turn it off with About → "Check for new versions daily"; it stops immediately. After that, TypeWhisper contacts GitHub for updates only when you choose "Check for Updates".
+
 ## Optional crash and performance reports
 
 Crash and performance reporting is off by default. It is enabled only via Advanced → Data → "Send anonymous crash and performance reports". Reports are sent to a Sentry project owned by Excel on the Web. Sentry is a hosted service of Functional Software, Inc. d/b/a Sentry (sentry.io, US region), which receives and stores the reports on Excel on the Web's behalf.

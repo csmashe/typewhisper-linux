@@ -59,7 +59,7 @@ public sealed class GeneralSectionExamplesTests(UiSession ui)
                 Assert.Equal(Loc.Instance["General.CommandCopied"], vm.CliCopyStatusText);
                 Assert.Equal("", vm.CurlCopyStatusText);
 
-                window.CaptureRenderedFrame()?.Save(
+                window.SaveSnapshot(
                     Path.Join(UiEnvironment.SnapshotDir, "General-cli-examples-960.png"), PngBitmapEncoderOptions.Default);
             }
             finally

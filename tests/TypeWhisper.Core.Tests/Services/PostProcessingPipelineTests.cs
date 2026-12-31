@@ -570,6 +570,57 @@ public class PostProcessingPipelineTests
         Assert.Equal("hello", result.Text);
     }
 
+    [Theory]
+    [InlineData("en_us", null, "en")]
+    [InlineData("en-US", null, "en")]
+    [InlineData("en", null, "en-US")]
+    [InlineData("en", null, "EN")]
+    [InlineData(null, "en-US", "en")]
+    [InlineData("zh-TW", null, "zh")]
+    [InlineData("cmn-Hans-CN", null, "zh")]
+    public async Task ProcessAsync_Translation_SkippedWhenOnlyTheRegionDiffers(
+        string? detected, string? effective, string target)
+    {
+        var options = new PipelineOptions
+        {
+            EnglishOutputVariant = EnglishOutputVariant.UnitedStates,
+            DictionaryCorrector = text => text.Replace("color labs", "Colour Labs"),
+            TranslationHandler = (_, _, _, _) => throw new NotSupportedException("must not translate"),
+            TranslationTarget = target,
+            RequireTranslationSuccess = true,
+            DetectedLanguage = detected,
+            EffectiveSourceLanguage = effective,
+        };
+
+        var result = await _sut.ProcessAsync("the color labs", options);
+
+        // A second respelling would undo the dictionary's correction.
+        Assert.Equal("the Colour Labs", result.Text);
+    }
+
+    [Theory]
+    [InlineData("de_DE", "en-US")]
+    [InlineData("yue-Hant-HK", "zh")]
+    public async Task ProcessAsync_Translation_PassesOriginalTagsWhenLanguagesDiffer(string source, string target)
+    {
+        (string Source, string Target)? received = null;
+        var options = new PipelineOptions
+        {
+            TranslationHandler = (_, src, tgt, _) =>
+            {
+                received = (src, tgt);
+                return Task.FromResult("translated");
+            },
+            TranslationTarget = target,
+            DetectedLanguage = source,
+        };
+
+        var result = await _sut.ProcessAsync("original", options);
+
+        Assert.Equal("translated", result.Text);
+        Assert.Equal((source, target), received);
+    }
+
     [Fact]
     public async Task ProcessAsync_PriorityOrdering_PluginsBeforeLlm()
     {
@@ -1205,5 +1256,34 @@ public class PostProcessingPipelineTests
         Assert.Equal("hello!", result.Text);
         var step = Assert.Single(result.Steps, s => s.Name == "Plugin(10)");
         Assert.True(step.Succeeded);
+    }
+
+    [Theory]
+    [InlineData("hello", "\nHELLO\n", "HELLO")]
+    [InlineData("hello", "HELLO\r\n", "HELLO")]
+    [InlineData("hello\n", "HELLO\n", "HELLO\n")]
+    [InlineData("hello\n", "HELLO\n\n", "HELLO\n")]
+    [InlineData("hello\n", "HELLO", "HELLO")]
+    [InlineData("hello", "  HELLO ", "  HELLO ")]
+    [InlineData("hello", "one\ntwo", "one\ntwo")]
+    [InlineData("hello", "\n", "")]
+    [InlineData("umm\n", "\n", "\n")]
+    [InlineData("hello\r\n", "HELLO\n\n", "HELLO\r\n")]
+    [InlineData("\r\nhello", "\n\nHELLO", "\r\nHELLO")]
+    [InlineData("umm\r\n", "\n\n", "\r\n")]
+    [InlineData("hello\n", "HELLO\r\n", "HELLO\r\n")]
+    public async Task ProcessAsync_ExternalStep_CannotAddLineBreaksAtTheEdges(string input, string output, string expected)
+    {
+        PipelineOptions[] steps =
+        [
+            new() { LlmHandler = (_, _) => Task.FromResult(output) },
+            new() { TranslationHandler = (_, _, _, _) => Task.FromResult(output), TranslationTarget = "de" },
+            new() { PluginPostProcessors = [new PluginPostProcessor(400, (_, _) => Task.FromResult(output))] },
+        ];
+
+        foreach (var options in steps)
+        {
+            Assert.Equal(expected, (await new PostProcessingPipeline().ProcessAsync(input, options)).Text);
+        }
     }
 }

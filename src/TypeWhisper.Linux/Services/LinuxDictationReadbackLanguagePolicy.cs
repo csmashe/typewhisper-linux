@@ -1,4 +1,5 @@
 using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Models;
 
 namespace TypeWhisper.Linux.Services;
 
@@ -44,15 +45,10 @@ internal static class LinuxDictationReadbackLanguagePolicy
             Normalize(effectiveSourceLanguage) ?? Normalize(configuredSourceLanguage);
         var target = Normalize(translationTarget);
 
-        // Translation is a no-op when source == target, so it only establishes
+        // Translation is a no-op when both are the same language, so it only establishes
         // the target language when the two actually differ.
         var translationWouldTranslate =
-            target is not null
-            && !string.Equals(
-                sourceLanguage ?? "auto",
-                target,
-                StringComparison.OrdinalIgnoreCase
-            );
+            target is not null && !TranslationLanguageCode.IsSame(sourceLanguage, target);
 
         // Last language-changing step wins. Plugin priorities are unbounded,
         // so a plugin post-processor can run before or after built-in translation.

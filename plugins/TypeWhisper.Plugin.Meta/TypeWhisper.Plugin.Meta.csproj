@@ -13,6 +13,11 @@
         <!-- Shared daily list refresh, compiled into the plugin assembly. -->
         <Compile Include="..\Shared\Catalog\ModelCatalogAutoRefresh.cs"
                  Link="Shared\Catalog\ModelCatalogAutoRefresh.cs" />
+        <!-- The host's rule for joining transcript segments, so turns joined here read the same. -->
+        <Compile Include="..\..\src\TypeWhisper.Core\Services\TranscriptSegmentJoiner.cs"
+                 Link="Shared\Core\TranscriptSegmentJoiner.cs" />
+        <Compile Include="..\..\src\TypeWhisper.Core\Services\CjkText.cs"
+                 Link="Shared\Core\CjkText.cs" />
     </ItemGroup>
     <ItemGroup>
         <ProjectReference Include="..\..\src\TypeWhisper.PluginSDK\TypeWhisper.PluginSDK.csproj" />

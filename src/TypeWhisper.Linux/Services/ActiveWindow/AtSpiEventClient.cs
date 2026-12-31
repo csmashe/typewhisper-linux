@@ -300,6 +300,13 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     // back to 0 when a fresh connection starts. Ensures one reset per dead connection.
     private int _resetScheduled;
 
+    private long _connectionId;
+    private Task _startupFocusScan = Task.CompletedTask;
+
+    // Set once a bus accepted a connection or hung: from then on a stopped client means "lost", not "none here".
+    private volatile bool _serviceSeen;
+    private volatile bool _serviceMissing;
+
     public AtSpiEventClient(IErrorLogService errorLog)
     {
         _errorLog = errorLog;
@@ -423,6 +430,36 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         }
     }
 
+    public long ConnectionId => Interlocked.Read(ref _connectionId);
+
+    public AtSpiFocusTracking FocusTracking
+    {
+        get
+        {
+            if (_disposed || _serviceMissing)
+            {
+                return AtSpiFocusTracking.Unavailable;
+            }
+
+            if (!IsRunning)
+            {
+                return _serviceSeen ? AtSpiFocusTracking.Lost : AtSpiFocusTracking.Pending;
+            }
+
+            return Volatile.Read(ref _startupFocusScan).IsCompleted
+                ? AtSpiFocusTracking.Ready
+                : AtSpiFocusTracking.Pending;
+        }
+    }
+
+    // Null when stopped, or when the element was seen on an earlier connection.
+    private DBusConnection? ConnectionOf(AtSpiElementRef element)
+    {
+        // Read before the id, which changes before a new connection is published.
+        var conn = Volatile.Read(ref _connection);
+        return element.ConnectionId == 0 || element.ConnectionId == ConnectionId ? conn : null;
+    }
+
     public async Task<bool> EnsureStartedAsync()
     {
         // Fast path only — the authoritative check happens under the gate below.
@@ -452,6 +489,13 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             }
 
             var started = await TryStartAsync().ConfigureAwait(false);
+            // Only now, so that a first start still counts as pending.
+            if (ConnectionId != 0)
+            {
+                _serviceSeen = true;
+            }
+
+            _serviceMissing = !_serviceSeen;
 
             // TryStartAsync awaits, so Dispose may have swept past this brand-new connection while
             // it was being built. Test and publish together, or this overwrites its cleared state.
@@ -667,7 +711,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
     public async Task<string?> TryReadTextAsync(AtSpiElementRef element, int maxLength, Func<Task<bool>>? beforeGetText)
     {
-        var conn = _connection;
+        var conn = ConnectionOf(element);
         if (conn is null || !element.IsValid || maxLength <= 0)
         {
             return null;
@@ -729,7 +773,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         CancellationToken cancellationToken
     )
     {
-        var conn = _connection;
+        var conn = ConnectionOf(element);
         if (conn is null || !element.IsValid || contextLength <= 0)
         {
             return null;
@@ -811,7 +855,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
     public async Task<bool?> IsPasswordFieldAsync(AtSpiElementRef element)
     {
-        var conn = _connection;
+        var conn = ConnectionOf(element);
         if (conn is null || !element.IsValid)
         {
             // Cannot determine the role → indeterminate, not "safe". This is a privacy
@@ -843,7 +887,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
     private async Task<bool?> ReadStateAsync(AtSpiElementRef element, int bit)
     {
-        var conn = _connection;
+        var conn = ConnectionOf(element);
         if (conn is null || !element.IsValid)
         {
             return null;
@@ -862,7 +906,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
     public async Task<bool> TryGrabFocusAsync(AtSpiElementRef element)
     {
-        var conn = _connection;
+        var conn = ConnectionOf(element);
         if (conn is null || !element.IsValid)
         {
             return false;
@@ -895,7 +939,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
     public async Task<AtSpiScreenRect?> TryGetScreenExtentsAsync(AtSpiElementRef element)
     {
-        var conn = _connection;
+        var conn = ConnectionOf(element);
         if (conn is null || !element.IsValid)
         {
             return null;
@@ -1377,7 +1421,9 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
                 return raced;
             }
 
-            foreach (var element in found)
+            // A reset cancels ct under this lock, so the scan's connection is still the current one.
+            List<AtSpiElementRef> seeds = [.. found.Select(element => element with { ConnectionId = ConnectionId })];
+            foreach (var element in seeds)
             {
                 _recentFocused.Remove(element);
                 _recentFocused.Insert(0, element);
@@ -1388,8 +1434,8 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
                 _recentFocused.RemoveAt(RecentFocusCapacity);
             }
 
-            _currentFocused = found[^1];
-            return found[^1];
+            _currentFocused = seeds[^1];
+            return seeds[^1];
         }
     }
 
@@ -1540,7 +1586,8 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     {
         try
         {
-            var address = _busAddress ?? await ResolveA11yBusAddressAsync(LogOnce).ConfigureAwait(false);
+            var address = _busAddress
+                ?? await ResolveA11yBusAddressAsync(LogOnce, () => _serviceSeen = true).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(address))
             {
                 LogOnce("AT-SPI event client: a11y bus address unavailable.");
@@ -1549,7 +1596,10 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
             var conn = new DBusConnection(address);
             await conn.ConnectAsync().ConfigureAwait(false);
-            _connection = conn;
+            var connectionId = Interlocked.Increment(ref _connectionId);
+            // Before the observers exist, so that an error during the rest of the setup still schedules a reset.
+            Interlocked.Exchange(ref _resetScheduled, 0);
+            Volatile.Write(ref _connection, conn);
 
 #pragma warning disable CS0618 // Tmds 0.94 obsoleted this overload; it forwards to the Notification<T> one unchanged.
             _stateSubscription = await conn.AddMatchAsync(
@@ -1567,6 +1617,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
                 s_readSignal,
                 HandleStateChanged,
                 ObserverFlags.EmitOnConnectionFailed,
+                handlerState: connectionId,
                 emitOnCapturedContext: false
             ).ConfigureAwait(false);
 #pragma warning restore CS0618
@@ -1589,6 +1640,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
                 s_readNameOwnerChanged,
                 HandleRegistryOwnerChanged,
                 ObserverFlags.EmitOnConnectionFailed,
+                handlerState: connectionId,
                 emitOnCapturedContext: false
             ).ConfigureAwait(false);
 #pragma warning restore CS0618
@@ -1613,20 +1665,21 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
 
             await ReconcileTextChangedAsync().ConfigureAwait(false);
 
-            // Fresh connection: re-arm the one-reset-per-connection guard so a later
-            // disconnect of THIS connection schedules its own reconnect.
-            Interlocked.Exchange(ref _resetScheduled, 0);
-
             // The listener only observes focus changes from here on — AT-SPI replays
             // nothing — so the field the user is ALREADY in would stay unknown until they
             // refocus something. Seed it in the background; connecting must stay fast, and
             // a cold-start arm additionally awaits its own bootstrap if this hasn't landed.
-            _ = SeedStartupFocusAsync();
+            Volatile.Write(ref _startupFocusScan, SeedStartupFocusAsync());
 
             return true;
         }
         catch (Exception ex)
         {
+            if (ex is TimeoutException)
+            {
+                _serviceSeen = true;
+            }
+
             LogOnce($"AT-SPI event client start failed: {ex.Message}");
             // A connection may have been made before AddMatchAsync/RegisterEventAsync threw.
             // Tear down any partial state so we don't leak a live connection/match, and so the
@@ -1643,7 +1696,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         // acting on an empty AtSpiSignal.
         if (exception is not null)
         {
-            OnObserverError(exception);
+            OnObserverError(exception, handlerState);
             return;
         }
 
@@ -1652,7 +1705,10 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             return;
         }
 
-        var element = new AtSpiElementRef(signal.Sender, signal.Path);
+        var element = new AtSpiElementRef(signal.Sender, signal.Path)
+        {
+            ConnectionId = handlerState as long? ?? 0,
+        };
         if (!element.IsValid)
         {
             return;
@@ -1736,16 +1792,19 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             return;
         }
 
+        long connectionId;
         lock (_lifecycleLock)
         {
             if (!ReferenceEquals(_textConnection, connection) || _textChangedRefCount == 0 || _disposed)
             {
                 return;
             }
+
+            connectionId = ConnectionId;
         }
 
         var signal = notification.Value;
-        var element = new AtSpiElementRef(signal.Sender, signal.Path);
+        var element = new AtSpiElementRef(signal.Sender, signal.Path) { ConnectionId = connectionId };
         if (!element.IsValid)
         {
             return;
@@ -1770,7 +1829,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     {
         if (exception is not null)
         {
-            OnObserverError(exception);
+            OnObserverError(exception, handlerState);
             return;
         }
 
@@ -1816,10 +1875,12 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     // An observer exception is per-connection-fatal (bus daemon restart, socket closed).
     // Without a reset, _started stays true and EnsureStartedAsync returns the dead
     // connection forever — an a11y-bus restart would permanently kill the feature. Reset
-    // once; the next EnsureStartedAsync (next dictation arm) reconnects and re-registers.
-    private void OnObserverError(Exception exception)
+    // once; the next EnsureStartedAsync reconnects and re-registers. A late error from an earlier
+    // connection must not reset its replacement.
+    private void OnObserverError(Exception exception, object? connectionId)
     {
-        if (_disposed || Interlocked.Exchange(ref _resetScheduled, 1) == 1)
+        if (_disposed || (connectionId is long id && id != ConnectionId)
+            || Interlocked.Exchange(ref _resetScheduled, 1) == 1)
         {
             return;
         }
@@ -1841,7 +1902,7 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
     }
 
     // ReSharper disable once InconsistentNaming -- "a11y" is the standard accessibility numeronym mirroring org.a11y.Bus; ReSharper's PascalCase splitter mis-reads "11y".
-    internal static async Task<string?> ResolveA11yBusAddressAsync(Action<string> log)
+    internal static async Task<string?> ResolveA11yBusAddressAsync(Action<string> log, Action? onTimeout = null)
     {
         // Standard override honored by libatspi and Qt; takes precedence over the
         // org.a11y.Bus lookup (test rigs, nested/remote sessions).
@@ -1872,6 +1933,11 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
         }
         catch (Exception ex)
         {
+            if (ex is TimeoutException)
+            {
+                onTimeout?.Invoke();
+            }
+
             log($"AT-SPI GetAddress failed: {ex.Message}");
             return null;
         }

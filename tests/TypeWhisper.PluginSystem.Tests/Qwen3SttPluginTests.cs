@@ -190,7 +190,7 @@ public class Qwen3SttPluginTests
         );
 
         Assert.Equal("Use <b> tags and a language English prefix.", result.Text);
-        Assert.Equal("English", result.DetectedLanguage);
+        Assert.Equal("en", result.DetectedLanguage);
     }
 
     [Fact]
@@ -212,7 +212,7 @@ public class Qwen3SttPluginTests
         );
 
         Assert.Equal("Type pañol<asr_text> into the prompt.", result.Text);
-        Assert.Equal("English", result.DetectedLanguage);
+        Assert.Equal("en", result.DetectedLanguage);
     }
 
     [Theory]

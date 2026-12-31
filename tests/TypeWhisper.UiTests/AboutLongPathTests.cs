@@ -40,7 +40,7 @@ public sealed class AboutLongPathTests(UiSession ui)
                 MainWindowRenderTests.Settle();
                 paths[^1].BringIntoView();
                 MainWindowRenderTests.Settle();
-                window.CaptureRenderedFrame()?.Save(
+                window.SaveSnapshot(
                     Path.Join(UiEnvironment.SnapshotDir, "About-long-path-960x640.png"), PngBitmapEncoderOptions.Default);
 
                 return UiInspector.Inspect(window, new HashSet<string>())

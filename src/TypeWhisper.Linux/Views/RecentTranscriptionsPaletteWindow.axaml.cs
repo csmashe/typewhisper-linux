@@ -36,6 +36,9 @@ public partial class RecentTranscriptionsPaletteWindow : Window
         KeyDown += OnKeyDown;
     }
 
+    /// <summary>Gives the focus back to the original window; runs for a pick only, before the palette closes.</summary>
+    internal Func<Task>? ReturnFocusAsync { get; init; }
+
     public void RequestClose()
     {
         if (_isClosing)
@@ -121,6 +124,16 @@ public partial class RecentTranscriptionsPaletteWindow : Window
         }
 
         _isSelecting = true;
+        if (ReturnFocusAsync is not null)
+        {
+            await ReturnFocusAsync();
+            if (_isClosing)
+            {
+                // Escape came in the meantime.
+                return;
+            }
+        }
+
         RequestClose();
         await _closed.Task;
         _viewModel.Select(item);

@@ -77,11 +77,11 @@ public sealed class DictationOrchestratorSnippetDictionaryTests
     }
 
     [Theory]
-    [InlineData("Hello new line. Next item", "Hello \nNext item")]
-    [InlineData("First new line, second new line; third", "First \nsecond \nthird")]
-    [InlineData("Ends with new line.", "Ends with \n")]
+    [InlineData("Hello new line. Next item", "Hello \nNext item", "Hello \nNext item")]
+    [InlineData("First new line, second new line; third", "First \nsecond \nthird", "First \nsecond \nthird")]
+    [InlineData("Ends with new line.", "Ends with \n", "Ends with\n")]
     [Trait("Category", "Integration")]
-    public Task Dictation_LayoutCorrection_ConsumesTheCommandsPunctuation(string transcript, string expected)
+    public Task Dictation_LayoutCorrection_ConsumesTheCommandsPunctuation(string transcript, string corrected, string expected)
     {
         return BoundedTest.RunAsync(async () =>
         {
@@ -95,9 +95,8 @@ public sealed class DictationOrchestratorSnippetDictionaryTests
 
             Assert.Equal("ready", result.Status);
             Assert.True(StepChanged(pipeline, PostProcessingStepNames.Dictionary));
-            Assert.Equal(expected, pipeline.Result!.Text);
-            // The final-text policy trims delivery, which drops a trailing line break.
-            Assert.Equal(expected.Trim(), result.Text);
+            Assert.Equal(corrected, pipeline.Result!.Text);
+            Assert.Equal(expected, result.Text);
         });
     }
 

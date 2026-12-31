@@ -10,8 +10,10 @@ using TypeWhisper.Core.Models;
 using TypeWhisper.Linux;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
+using TypeWhisper.Linux.Services.Setup;
 using TypeWhisper.Linux.ViewModels;
 using TypeWhisper.Linux.ViewModels.Sections;
+using TypeWhisper.Linux.Views;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.Tests;
 using Xunit;
@@ -20,8 +22,8 @@ namespace TypeWhisper.UiTests;
 
 /// <summary>
 ///     Rows only render when there is something to list, so this seeds a profile, a history entry
-///     (on the Dashboard and in History) and a plugin with an expanded settings card, and checks
-///     every control a screen reader reaches.
+///     (on the Dashboard and in History), a dictionary entry and a plugin with an expanded settings
+///     card, and checks every control a screen reader reaches, also in the wizard and the palettes.
 ///     It also checks the opened profile editor for clipped text at every window size; clipping
 ///     elsewhere and stale text are left to <see cref="MainWindowRenderTests" />.
 /// </summary>
@@ -35,6 +37,14 @@ public sealed class SeededContentAccessibilityTests(UiSession ui)
     public async Task SeededRows_HaveReadableAccessibleNames(string language)
     {
         var findings = await ui.Session.Dispatch(() => Render(language), CancellationToken.None);
+
+        Assert.True(findings.Count == 0, string.Join("\n", findings.Distinct()));
+    }
+
+    [Fact]
+    public async Task WizardStepsAndPalettes_HaveReadableAccessibleNames()
+    {
+        var findings = await ui.Session.Dispatch(RenderWizardAndPalettes, CancellationToken.None);
 
         Assert.True(findings.Count == 0, string.Join("\n", findings.Distinct()));
     }
@@ -71,7 +81,7 @@ public sealed class SeededContentAccessibilityTests(UiSession ui)
                     Assert.Contains(window.GetVisualDescendants().OfType<ComboBox>(), combo =>
                         combo.IsEffectivelyVisible
                         && AutomationProperties.GetName(combo) == Loc.Instance["Profiles.Language"]);
-                    window.CaptureRenderedFrame()?.Save(
+                    window.SaveSnapshot(
                         Path.Join(UiEnvironment.SnapshotDir, $"ProfileEditor-{language}-{sizeName}.png"), PngBitmapEncoderOptions.Default);
                     findings.AddRange(UiInspector.Inspect(window, new HashSet<string>())
                         .Where(finding => finding.Kind == UiInspector.ClippedText)
@@ -112,7 +122,8 @@ public sealed class SeededContentAccessibilityTests(UiSession ui)
                 var findings = new List<string>();
                 var names = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var item in viewModel.NavItems.Where(item =>
-                             item.Content is DashboardSectionViewModel or ProfilesSectionViewModel or HistorySectionViewModel or PluginsSectionViewModel))
+                             item.Content is DashboardSectionViewModel or ProfilesSectionViewModel or HistorySectionViewModel
+                                 or DictionarySectionViewModel or PluginsSectionViewModel))
                 {
                     viewModel.SelectedItem = item;
                     MainWindowRenderTests.Settle();
@@ -123,15 +134,14 @@ public sealed class SeededContentAccessibilityTests(UiSession ui)
                     }
                     names.UnionWith(window.GetVisualDescendants().OfType<Control>()
                         .Select(AutomationProperties.GetName).OfType<string>());
-                    findings.AddRange(UiInspector.Inspect(window, new HashSet<string>())
-                        .Where(finding => finding.Kind is UiInspector.UnnamedControl or UiInspector.CodeLikeName)
-                        .Select(finding => $"{item.Content!.GetType().Name}: {finding.Kind} {finding.Control} {finding.Detail} at {finding.Location}"));
+                    findings.AddRange(NameFindings(window, item.Content!.GetType().Name));
                 }
                 // The seeded rows and the expanded settings card were actually rendered.
                 Assert.Contains("Email", names);
                 Assert.Contains(names, name => name.EndsWith("Hello world.", StringComparison.Ordinal));
                 Assert.Contains(Loc.Instance.GetString("Plugins.EnabledToggleName", "Settings Sample"), names);
                 Assert.Contains("Endpoint", names);
+                Assert.Contains(Loc.Instance["Dictionary.IncreasePriority"], names);
                 return findings;
             }
             finally
@@ -153,6 +163,68 @@ public sealed class SeededContentAccessibilityTests(UiSession ui)
         }
     }
 
+    private List<string> RenderWizardAndPalettes()
+    {
+        var findings = new List<string>();
+        try
+        {
+            SeedPlugin();
+            var viewModel = ActivatorUtilities.CreateInstance<WelcomeWizardViewModel>(ui.Services);
+            var setupItem = new SetupTaskRow(new CopyCommandTask());
+            setupItem.Apply(CopyCommandTask.s_state);
+            viewModel.SetupItems.Add(setupItem);
+            InspectWindow(new WelcomeWizard { DataContext = viewModel }, wizard =>
+            {
+                var steps = wizard.GetVisualDescendants().OfType<TabControl>().Single().ItemCount;
+                for (var step = 0; step < steps; step++)
+                {
+                    viewModel.StepIndex = step;
+                    MainWindowRenderTests.Settle();
+                    // The inspector only sees what is shown, so check the seeded rows are.
+                    switch (step)
+                    {
+                        case 1:
+                            Assert.Contains(wizard.GetVisualDescendants(), visual => visual is ToggleSwitch { IsEffectivelyVisible: true });
+                            break;
+                        case 3:
+                            Assert.Contains(wizard.GetVisualDescendants(), visual => visual is TextBox { IsEffectivelyVisible: true, Text: "sudo true" });
+                            break;
+                    }
+
+                    findings.AddRange(NameFindings(wizard, $"Wizard step {step + 1}"));
+                }
+            });
+
+            InspectWindow(new PromptPaletteWindow(), palette => findings.AddRange(NameFindings(palette, "Prompt palette")));
+            InspectWindow(new RecentTranscriptionsPaletteWindow(new RecentTranscriptionsPaletteViewModel([], _ => { })),
+                palette => findings.AddRange(NameFindings(palette, "Recent transcriptions palette")));
+            return findings;
+        }
+        finally
+        {
+            UnseedPlugin();
+        }
+    }
+
+    private static void InspectWindow(Window window, Action<Window> inspect)
+    {
+        window.Show();
+        try
+        {
+            MainWindowRenderTests.Settle();
+            inspect(window);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static IEnumerable<string> NameFindings(Window window, string where) =>
+        UiInspector.Inspect(window, new HashSet<string>())
+            .Where(finding => finding.Kind is UiInspector.UnnamedControl or UiInspector.CodeLikeName)
+            .Select(finding => $"{where}: {finding.Kind} {finding.Control} {finding.Detail} at {finding.Location}");
+
     private void Seed()
     {
         ui.Services.GetRequiredService<IProfileService>().AddProfile(new Profile
@@ -169,7 +241,17 @@ public sealed class SeededContentAccessibilityTests(UiSession ui)
             RawText = "hello world",
             FinalText = "Hello world.",
         });
+        ui.Services.GetRequiredService<IDictionaryService>().AddEntry(new DictionaryEntry
+        {
+            Id = EntryId,
+            EntryType = DictionaryEntryType.Term,
+            Original = "TypeWhisper",
+        });
+        SeedPlugin();
+    }
 
+    private void SeedPlugin()
+    {
         var plugin = new UiSettingsPlugin();
         var directory = Path.Join(UiEnvironment.Root, "plugins", UiSettingsPlugin.Id);
         Directory.CreateDirectory(directory);
@@ -194,6 +276,12 @@ public sealed class SeededContentAccessibilityTests(UiSession ui)
     {
         ui.Services.GetRequiredService<IProfileService>().DeleteProfile(ProfileId);
         ui.Services.GetRequiredService<IHistoryService>().DeleteRecord(RecordId);
+        ui.Services.GetRequiredService<IDictionaryService>().DeleteEntry(EntryId);
+        UnseedPlugin();
+    }
+
+    private void UnseedPlugin()
+    {
         PluginManagerTestAccess.SetLoadedPlugins(ui.Services.GetRequiredService<PluginManager>(), [], []);
         MainWindowRenderTests.Settle();
         // The Plugins page dropped the card, so the other render tests never see it.
@@ -217,4 +305,18 @@ public sealed class SeededContentAccessibilityTests(UiSession ui)
 
     private const string ProfileId = "ui-seeded-profile";
     private const string RecordId = "ui-seeded-record";
+    private const string EntryId = "ui-seeded-entry";
+
+    // A setup item with a command to copy, whatever is installed on the machine running the test.
+    private sealed class CopyCommandTask : ISetupTask
+    {
+        internal static readonly SetupTaskState s_state = new(SetupTaskStatusKind.NeedsAction, "Summary", CopyCommand: "sudo true");
+
+        public string Id => "ui-copy-command";
+        public string Title => "Paste helper";
+        public SetupTaskSeverity Severity => SetupTaskSeverity.Recommended;
+        public bool AppliesToThisMachine() => true;
+        public Task<SetupTaskState> EvaluateAsync(CancellationToken ct) => Task.FromResult(s_state);
+        public Task<SetupActionOutcome> RunActionAsync(CancellationToken ct) => throw new NotSupportedException();
+    }
 }

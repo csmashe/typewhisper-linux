@@ -123,10 +123,48 @@ public sealed class DictationOrchestratorTargetWindowTests
         var context = Context(null, s_editor with { Source = "xdotool" }) with
         {
             IsWaylandSession = true,
-            LockedFocusField = LockedFocusTarget.Window,
+            LockedFocusField = LockedFocusTarget.Window with { ConnectionId = 3 },
         };
 
-        Assert.Same(LockedFocusTarget.Refused, sut.ResolveLockedFocusForDelivery(context));
+        Assert.Equal(LockedFocusTarget.Refused with { ConnectionId = 3 }, sut.ResolveLockedFocusForDelivery(context));
+    }
+
+    [Theory]
+    [InlineData(true, "{aaa}", true)]
+    [InlineData(true, "{bbb}", false)]
+    [InlineData(true, null, false)]
+    [InlineData(false, null, true)]
+    public async Task IsTargetWindowStillFocused_FieldLockedAfterTheStart_ChecksTheWindow(
+        bool capturedAfterStart, string? currentId, bool expected)
+    {
+        var (sut, _) = Create(currentId is null ? null : s_editor with { WindowId = currentId });
+        var context = Context(null, s_editor) with
+        {
+            LockedFocusField = new LockedFocusTarget(s_field) { CapturedAfterStart = capturedAfterStart },
+        };
+
+        Assert.Equal(expected, await IsStillFocusedAsync(sut, context));
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, true)]
+    public void ResolveLockedFocusForDelivery_FieldLockedAfterTheStart_NeedsAKnownWindow(
+        bool capturedAfterStart, bool windowKnown, bool kept)
+    {
+        var (sut, _) = Create(s_editor);
+        var locked = new LockedFocusTarget(s_field) { ConnectionId = 3, CapturedAfterStart = capturedAfterStart };
+        var context = Context(null, windowKnown ? s_editor : null) with
+        {
+            IsWaylandSession = true,
+            LockedFocusField = locked,
+        };
+
+        Assert.Equal(
+            kept ? locked : LockedFocusTarget.Refused with { ConnectionId = 3 },
+            sut.ResolveLockedFocusForDelivery(context)
+        );
     }
 
     [Theory]
@@ -195,6 +233,18 @@ public sealed class DictationOrchestratorTargetWindowTests
         SetFocusedField(sut, s_field);
 
         Assert.True(await IsStillFocusedAsync(sut, Context(null, s_editor) with { TargetField = s_field }));
+    }
+
+    [Theory]
+    [InlineData("/field1", true)]
+    [InlineData("/field2", false)]
+    public async Task IsDeliveryTargetStillFocused_AfterAReconnect_ComparesTheField(string focusedPath, bool expected)
+    {
+        var (sut, _) = Create(s_editor);
+        SetFocusedField(sut, new AtSpiElementRef("app", focusedPath) { ConnectionId = 2 });
+
+        Assert.Equal(expected, await IsStillFocusedAsync(
+            sut, Context(null, s_editor) with { TargetField = s_field with { ConnectionId = 1 } }));
     }
 
     // Learning consent is off by default, so most users have no field to check: the window decides.
@@ -274,6 +324,7 @@ public sealed class DictationOrchestratorTargetWindowTests
     private static void SetFocusedField(DictationOrchestrator sut, AtSpiElementRef focused, bool learningConsent = true)
     {
         var client = new Mock<IAtSpiEventClient>(MockBehavior.Strict);
+        client.SetupGet(c => c.ConnectionId).Returns(0);
         client.SetupGet(c => c.IsRunning).Returns(true);
         client.SetupGet(c => c.CurrentFocusedElement).Returns(focused);
         var settings = new Mock<ISettingsService>();

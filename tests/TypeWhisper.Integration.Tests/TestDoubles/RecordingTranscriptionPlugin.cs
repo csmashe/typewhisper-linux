@@ -32,6 +32,9 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
     /// <summary>The session a stream opens; null keeps streaming unsupported, so it faults.</summary>
     internal ScriptedStreamingSession? StreamingSession { get; set; }
 
+    /// <summary>A test's own session, opened instead of <see cref="StreamingSession" />.</summary>
+    internal IStreamingSession? CustomStreamingSession { get; set; }
+
     /// <summary>Runs when a stream opens, before it takes the selected model.</summary>
     internal Func<Task>? BeforeStreamTakesModel { get; set; }
 
@@ -60,6 +63,10 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
     public bool SupportsStructuredDictionaryTerms { get; set; }
     public DictionaryTermsBudget? DictionaryTermsBudget { get; set; }
     internal bool? ReceivedTranslate { get; private set; }
+
+    /// <summary>The size of the last recording to transcribe, without its WAV header.</summary>
+    internal int ReceivedPcmBytes { get; private set; }
+
     public int TranscriptionCount => Volatile.Read(ref _transcriptionCount);
     public int LoadCount { get; private set; }
     public int UnloadCount { get; private set; }
@@ -124,6 +131,7 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
         _receivedLanguages.Enqueue(language);
         _receivedPrompts.Enqueue(prompt);
         ReceivedTranslate = translate;
+        ReceivedPcmBytes = wavAudio.Length - 44;
         _receivedTranslate.Enqueue(translate);
         Interlocked.Increment(ref _transcriptionCount);
         if (!_results.TryDequeue(out var result))
@@ -155,7 +163,7 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
     )
     {
         ct.ThrowIfCancellationRequested();
-        if (StreamingSession is not { } session)
+        if ((CustomStreamingSession ?? StreamingSession) is not { } session)
         {
             throw new NotSupportedException();
         }
@@ -178,8 +186,8 @@ internal sealed class RecordingTranscriptionPlugin : ITranscriptionEnginePlugin
     public void Dispose() { }
 }
 
-/// <summary>Answers the first audio chunk with one final segment and counts finalize requests.</summary>
-internal sealed class ScriptedStreamingSession(string finalText) : IStreamingSession
+/// <summary>Answers the first audio chunk with its final segments and counts finalize requests.</summary>
+internal sealed class ScriptedStreamingSession(params string[] finalTexts) : IStreamingSession
 {
     private readonly ConcurrentQueue<byte[]> _chunks = new();
     private int _finalizeCount;
@@ -188,6 +196,9 @@ internal sealed class ScriptedStreamingSession(string finalText) : IStreamingSes
     public event Action<StreamingTranscriptEvent>? TranscriptReceived;
 
     internal TaskCompletionSource FirstAudio { get; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    internal TaskCompletionSource Closed { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     internal int FinalizeCount => Volatile.Read(ref _finalizeCount);
@@ -205,7 +216,11 @@ internal sealed class ScriptedStreamingSession(string finalText) : IStreamingSes
             return Task.CompletedTask;
         }
 
-        TranscriptReceived?.Invoke(new StreamingTranscriptEvent(finalText, true));
+        foreach (var finalText in finalTexts)
+        {
+            TranscriptReceived?.Invoke(new StreamingTranscriptEvent(finalText, true));
+        }
+
         FirstAudio.TrySetResult();
         return Task.CompletedTask;
     }
@@ -219,6 +234,7 @@ internal sealed class ScriptedStreamingSession(string finalText) : IStreamingSes
     public ValueTask DisposeAsync()
     {
         Disposed = true;
+        Closed.TrySetResult();
         return ValueTask.CompletedTask;
     }
 }

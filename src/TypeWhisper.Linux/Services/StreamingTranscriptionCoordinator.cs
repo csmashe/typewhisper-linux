@@ -1,6 +1,6 @@
 using System.Diagnostics;
-using System.Text;
 using System.Threading.Channels;
+using TypeWhisper.Core.Services;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 
@@ -38,7 +38,7 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
     // Poll cadence for the grace-window debounce loop.
     private const int FinalizeGracePollMs = 25;
 
-    private readonly StringBuilder _finalSegments = new();
+    private string _finalText = "";
     private readonly HashSet<string> _finalLanguages = new(StringComparer.OrdinalIgnoreCase);
     private readonly TimeSpan _finalizeSenderTimeout;
     private readonly TimeSpan _finalizeSessionTimeout;
@@ -63,6 +63,9 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
 
     private bool _finalizing;
     private bool _finalSegmentWithoutLanguage;
+
+    // Each segment of an engine that labels speakers is one or more whole turns, which stay on their own lines.
+    private bool _segmentsAreSpeakerTurns;
 
     // Once a finalize deadline expires, DisposeAsync must not issue another
     // session FinalizeAsync: a sender that ignored cancellation may still be
@@ -136,7 +139,7 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
         {
             lock (_lock)
             {
-                return _finalSegments.Length > 0;
+                return _finalText.Length > 0;
             }
         }
     }
@@ -226,6 +229,9 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
         try
         {
             ThrowIfWithdrawn();
+            // Only engines with speaker labels on stream but refuse splitting. Read once: a later settings
+            // change does not reach the session.
+            _segmentsAreSpeakerTurns = !_plugin.SupportsHostSplitting;
             // Only dictations stream.
             IStreamingSession session;
             using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
@@ -590,14 +596,11 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
         return SnapshotFinalSegments();
     }
 
-    // StringBuilder is not thread-safe. OnTranscriptReceived appends under _lock,
-    // so reads must also take _lock — otherwise a concurrent final-segment append
-    // during the grace window can produce a torn or partial transcript.
     private string SnapshotFinalSegments()
     {
         lock (_lock)
         {
-            return _finalSegments.ToString().Trim();
+            return _finalText;
         }
     }
 
@@ -655,12 +658,10 @@ internal sealed class StreamingTranscriptionCoordinator : IAsyncDisposable
 
         lock (_lock)
         {
-            if (_finalSegments.Length > 0)
-            {
-                _finalSegments.Append('\n');
-            }
-
-            _finalSegments.Append(evt.Text.Trim());
+            var segment = evt.Text.Trim();
+            _finalText = _segmentsAreSpeakerTurns && _finalText.Length > 0
+                ? $"{_finalText}\n{segment}"
+                : TranscriptSegmentJoiner.Append(_finalText, segment);
             if (string.IsNullOrWhiteSpace(evt.DetectedLanguage))
             {
                 _finalSegmentWithoutLanguage = true;

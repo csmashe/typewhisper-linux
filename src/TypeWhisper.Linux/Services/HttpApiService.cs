@@ -2499,10 +2499,9 @@ public sealed partial class HttpApiService : IDisposable
         var finalText = processed.Text;
         string? untranslatedSegments = null;
         var sourceLanguage = result.DetectedLanguage ?? configuredLanguage ?? "en";
-        var outputLanguage = !string.IsNullOrWhiteSpace(opts.TargetLanguage)
-            && sourceLanguage != opts.TargetLanguage
-                ? opts.TargetLanguage
-                : result.DetectedLanguage;
+        var needsTranslation = !string.IsNullOrWhiteSpace(opts.TargetLanguage)
+            && !TranslationLanguageCode.IsSame(sourceLanguage, opts.TargetLanguage);
+        var outputLanguage = needsTranslation ? opts.TargetLanguage : result.DetectedLanguage;
         var responseSegments = result.Segments;
         var returnsSegments = opts.ResponseFormat is "verbose_json" or "srt" or "vtt";
         if (opts.ApplyCorrections && returnsSegments && result.Segments.Count > 0)
@@ -2539,9 +2538,9 @@ public sealed partial class HttpApiService : IDisposable
 
                 // The API translates after the pipeline, so respell the translated text here —
                 // but only when the translator actually ran: it returns the input untouched when
-                // source and target are equal, and that text already carries the dictionary's
-                // corrections, which a second respelling would override.
-                if (sourceLanguage != opts.TargetLanguage)
+                // source and target are the same language, and that text already carries the
+                // dictionary's corrections, which a second respelling would override.
+                if (needsTranslation)
                 {
                     finalText = EnglishOutputNormalizationService.NormalizeText(
                         finalText,

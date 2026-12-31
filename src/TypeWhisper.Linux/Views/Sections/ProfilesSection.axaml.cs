@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Microsoft.Extensions.DependencyInjection;
@@ -14,9 +16,21 @@ public partial class ProfilesSection : UserControl
     {
         InitializeComponent();
         AttachedToVisualTree += (_, _) =>
-            (DataContext as ProfilesSectionViewModel)?.ActivateLiveContext();
+        {
+            if (DataContext is not ProfilesSectionViewModel viewModel)
+                return;
+
+            viewModel.ActivateLiveContext();
+            viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        };
         DetachedFromVisualTree += (_, _) =>
-            (DataContext as ProfilesSectionViewModel)?.DeactivateLiveContext();
+        {
+            if (DataContext is not ProfilesSectionViewModel viewModel)
+                return;
+
+            viewModel.DeactivateLiveContext();
+            viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        };
     }
 
     // Re-poll providers for current models whenever the per-profile model
@@ -26,6 +40,26 @@ public partial class ProfilesSection : UserControl
         if (DataContext is ProfilesSectionViewModel viewModel)
         {
             _ = viewModel.RefreshProviderModelsAsync();
+        }
+    }
+
+    // The binding skips a value it has already sent, so it cannot put a refused selection back.
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (
+            e.PropertyName != nameof(ProfilesSectionViewModel.ListSelection)
+            || sender is not ProfilesSectionViewModel viewModel
+            || Equals(ProfileList.SelectedItem, viewModel.ListSelection)
+        )
+        {
+            return;
+        }
+
+        ProfileList.SetCurrentValue(SelectingItemsControl.SelectedItemProperty, viewModel.ListSelection);
+        // The next arrow key starts from the focused row, so the focus goes back with the selection.
+        if (ProfileList.IsKeyboardFocusWithin && viewModel.ListSelection is { } selected)
+        {
+            ProfileList.ContainerFromItem(selected)?.Focus();
         }
     }
 

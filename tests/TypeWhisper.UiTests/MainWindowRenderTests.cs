@@ -112,7 +112,7 @@ public sealed class MainWindowRenderTests(UiSession ui)
                             Settle();
                             var section = item.Content!.GetType().Name.Replace("SectionViewModel", "", StringComparison.Ordinal);
                             var variant = $"{section}-{language}-{themeName}-{sizeName}";
-                            window.CaptureRenderedFrame()?.Save(Path.Join(UiEnvironment.SnapshotDir, variant + ".png"), PngBitmapEncoderOptions.Default);
+                            window.SaveSnapshot(Path.Join(UiEnvironment.SnapshotDir, variant + ".png"), PngBitmapEncoderOptions.Default);
                             findings.AddRange(UiInspector.Inspect(window, knownKeys, foreignText)
                                 .Distinct()
                                 .Select(finding => new RenderedFinding(section, language, themeName, sizeName, finding)));

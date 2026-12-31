@@ -94,7 +94,7 @@ public sealed class ProfileSaveFeedbackTests(UiSession ui)
                         block.IsEffectivelyVisible && block.Text == Loc.Instance[key] && block.FindAncestorOfType<ScrollViewer>() is null);
                     Assert.DoesNotContain(reason.TextLayout.TextLines, line => line.HasCollapsed);
                     if (key is "Profiles.NameRequired" or "Profiles.HotkeyCollision")
-                        window.CaptureRenderedFrame()?.Save(Path.Join(UiEnvironment.SnapshotDir,
+                        window.SaveSnapshot(Path.Join(UiEnvironment.SnapshotDir,
                             $"{key}-{language}-{width}.png"), PngBitmapEncoderOptions.Default);
                     Assert.Equal(reason.Text, AutomationProperties.GetHelpText(save));
                     AssertVisible(reason);
