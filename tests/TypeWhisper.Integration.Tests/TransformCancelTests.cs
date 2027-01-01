@@ -161,6 +161,7 @@ public sealed class TransformCancelTests
         run.PressEscape();
 
         await UntilAsync(() => !run.Transforms.IsActive);
+        Assert.False(stage.TimedOut);
         AssertNothingDelivered(run);
         stage.Release();
     });

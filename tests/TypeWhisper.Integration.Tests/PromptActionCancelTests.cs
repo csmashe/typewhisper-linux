@@ -62,8 +62,63 @@ public sealed class PromptActionCancelTests
         await stage.Entered;
         run.PressEscape();
         await UntilAsync(() => !run.Prompts.IsActive);
+        Assert.False(stage.TimedOut);
         AssertNothingDelivered(run);
         stage.Release();
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task DictationWhoseMicrophoneIsClosed_DoesNotComeBeforeANewerAction() => RunAsync(async run =>
+    {
+        // Holds the dictation between the end of its recording and its transcription.
+        var window = new Stage();
+        run.Fixture.ActiveWindow!.Gate = window.HoldAsync();
+        run.Fixture.Plugin.EnqueueText("dictated");
+        await run.RecordDictationAsync();
+        await Task.Delay(350);
+        run.Press(Dictate);
+        await UntilAsync(() => !run.Fixture.Audio.IsRecording);
+        var ai = new Stage();
+        run.Ai.Hold(ai, obeys: true);
+        run.Press(Prompt);
+        await ai.Entered;
+
+        run.PressEscape();
+
+        await UntilAsync(() => !run.Prompts.IsActive);
+        window.Release();
+        await UntilAsync(() => run.Inserted.Count > 0);
+        Assert.Equal(["dictated"], run.Inserted.Select(text => text.Trim()));
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task HistoryRetryThatIgnoresTheCancel_LeavesTheNextPressToTheOlderAction() => RunAsync(async run =>
+    {
+        run.Fixture.Plugin.EnqueueFailure("failed");
+        await run.RecordDictationAsync();
+        await Task.Delay(350);
+        run.Press(Dictate);
+        await UntilAsync(() => !run.Fixture.Orchestrator.HasDictationInFlight && run.Fixture.History.Records.Count == 1);
+        var ai = new Stage();
+        run.Ai.Hold(ai, obeys: true);
+        run.Press(Prompt);
+        await ai.Entered;
+        var engine = new Stage();
+        run.EnqueueHeldText(engine, "late", obeys: false);
+        var retry = run.Fixture.Orchestrator.RetryFromHistoryAsync(run.Fixture.History.Records[0].Id);
+        await engine.Entered;
+
+        run.PressEscape();
+        Assert.True(run.Prompts.IsActive);
+        await Task.Delay(350);
+        run.PressEscape();
+
+        await UntilAsync(() => !run.Prompts.IsActive);
+        engine.Release();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => BoundedTest.WaitAsync(retry));
+        Assert.Empty(run.Inserted);
     });
 
     [Fact]

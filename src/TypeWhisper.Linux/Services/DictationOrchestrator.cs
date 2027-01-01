@@ -741,7 +741,7 @@ public sealed partial class DictationOrchestrator : IDisposable
     {
         lock (_recoveryLock)
         {
-            if (_recoveryCts is not null && !_cancellation.IsAnythingBeforeRetry)
+            if (_recoveryCts is { IsCancellationRequested: false } && !_cancellation.IsAnythingBeforeRetry)
             {
                 if (onlyNewer)
                 {
@@ -1654,6 +1654,10 @@ public sealed partial class DictationOrchestrator : IDisposable
             finally
             {
                 Interlocked.CompareExchange(ref _audioCaptureSession, null, captureSession);
+                if (_recordingDictation is { } stopped)
+                {
+                    _cancellation.EndRecording(stopped);
+                }
             }
 
             var recordingEnded = Stopwatch.GetTimestamp();
@@ -1693,10 +1697,6 @@ public sealed partial class DictationOrchestrator : IDisposable
             // newer recording.
             dictation = _recordingDictation;
             _recordingDictation = null;
-            if (dictation is not null)
-            {
-                _cancellation.EndRecording(dictation);
-            }
 
             // Advance the session counter so any late active-window snapshot
             // drops its writes rather than clobbering the next dictation's

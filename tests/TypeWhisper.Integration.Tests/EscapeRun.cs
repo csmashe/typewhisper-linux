@@ -33,7 +33,9 @@ internal sealed class Stage
     }
 
     /// <summary>Ends by itself, so a failed test leaves no blocked thread behind.</summary>
-    internal void Block() => _ = HoldAsync(CancellationToken.None).Wait(TimeSpan.FromSeconds(4));
+    internal void Block() => TimedOut = !HoldAsync(CancellationToken.None).Wait(TimeSpan.FromSeconds(4));
+
+    internal bool TimedOut { get; private set; }
 
     internal void Release() => _released.TrySetResult();
 }
