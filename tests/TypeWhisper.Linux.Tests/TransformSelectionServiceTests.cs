@@ -269,13 +269,17 @@ public sealed class TransformSelectionServiceTests
         Assert.Equal(0, platform.TypeCalls);
     }
 
-    [Fact]
-    public async Task CancelWhileTheTargetWindowSettles_StillStopsTheTyping()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancelBeforeTheFirstKey_StillStopsTheTyping(bool whileTheWindowSettles)
     {
         using var cancel = new CancellationTokenSource();
         var platform = new FakeTextInsertionPlatform
         {
-            Clipboard = "previous", WindowActivates = true, OnDelay = cancel.Cancel,
+            Clipboard = "previous", WindowActivates = true,
+            OnDelay = whileTheWindowSettles ? cancel.Cancel : null,
+            OnFocusProbe = whileTheWindowSettles ? null : cancel.Cancel,
         };
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -705,6 +709,16 @@ public sealed class TransformSelectionServiceTests
         {
             PasteCalls++;
             return Task.FromResult(false);
+        }
+
+        /// <summary>A Wayland backend looks up the focused window before it types.</summary>
+        public Action? OnFocusProbe { get; init; }
+
+        public Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly, Action? throwIfCanceled)
+        {
+            OnFocusProbe?.Invoke();
+            throwIfCanceled?.Invoke();
+            return TypeTextAsync(text);
         }
 
         public Task<bool> TypeTextAsync(string text)

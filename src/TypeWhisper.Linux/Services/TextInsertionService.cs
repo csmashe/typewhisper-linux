@@ -1375,8 +1375,7 @@ public sealed class TextInsertionService
                 if (polls == MaxModifierPolls)
                 {
                     LogInsertionFallback("Direct typing fell back to clipboard: a modifier key stayed held.");
-                    onDelivering?.Invoke();
-                    return await CopyUntypedTextAsync(text, typed);
+                    return await CopyUntypedTextAsync(text, typed, onDelivering);
                 }
 
                 await _platform.DelayAsync(s_modifierPollDelay);
@@ -1393,14 +1392,12 @@ public sealed class TextInsertionService
             {
                 LastFailureReason = InsertionFailureReason.FocusFailed;
                 LogInsertionFallback("Direct typing fell back to clipboard: focus left the target.");
-                onDelivering?.Invoke();
-                return await CopyUntypedTextAsync(text, typed);
+                return await CopyUntypedTextAsync(text, typed, onDelivering);
             }
 
             var end = targetStillFocused is null ? text.Length : TypingPieceEnd(text, typed);
             check = checkWhileTyping && end < text.Length ? IsStillTargetedAsync(targetStillFocused) : null;
-            onDelivering?.Invoke();
-            if (!await _platform.TypeTextAsync(text[typed..end], unicodeBackendsOnly))
+            if (!await _platform.TypeTextAsync(text[typed..end], unicodeBackendsOnly, onDelivering))
             {
                 var delivered = _platform.LastTypingDeliveredPartialText;
                 var focusLeft = (check is not null && !await check) || !await IsStillTargetedAsync(targetStillFocused);
@@ -1418,7 +1415,7 @@ public sealed class TextInsertionService
                 // Only copy the suffix when we know exactly where typing stopped.
                 LastTypingDeliveredPartialText = delivered;
                 return !delivered && (typed > 0 || focusLeft)
-                    ? await CopyUntypedTextAsync(text, typed)
+                    ? await CopyUntypedTextAsync(text, typed, onDelivering)
                     : InsertionResult.Failed;
             }
 
@@ -1443,7 +1440,7 @@ public sealed class TextInsertionService
     }
 
     // Only the rest, so that pasting it after the part already typed completes the dictation.
-    private async Task<InsertionResult> CopyUntypedTextAsync(string text, int typed)
+    private async Task<InsertionResult> CopyUntypedTextAsync(string text, int typed, Action? onDelivering)
     {
         LastTypingDeliveredPartialText = typed > 0;
         if (!_platform.IsClipboardSetAvailable)
@@ -1451,6 +1448,7 @@ public sealed class TextInsertionService
             return InsertionResult.MissingClipboardTool;
         }
 
+        onDelivering?.Invoke();
         return await _platform.SetClipboardTextAsync(text[typed..])
             ? InsertionResult.CopiedToClipboard
             : InsertionResult.Failed;
@@ -1747,8 +1745,11 @@ internal interface ITextInsertionPlatform
     /// <summary>
     ///     Runs <paramref name="throwIfCanceled" /> before each typing operation, so a throw leaves no key pressed.
     /// </summary>
-    Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly, Action? throwIfCanceled) =>
-        TypeTextAsync(text, unicodeBackendsOnly);
+    Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly, Action? throwIfCanceled)
+    {
+        throwIfCanceled?.Invoke();
+        return TypeTextAsync(text, unicodeBackendsOnly);
+    }
 
     /// <summary>
     ///     Synthesizes a copy. When <paramref name="useTerminalShortcut" /> is true,
