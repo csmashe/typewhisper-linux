@@ -18,6 +18,7 @@ public sealed class PromptPaletteService
     private readonly ActionPluginExecutionHost _actionPluginExecutionHost;
     private readonly DictationOrchestrator _dictation;
     private readonly PaletteTargetFocus _focus;
+    private readonly OverlayCoordinator _overlayCoordinator;
     private readonly PluginManager _pluginManager;
     private readonly PromptProcessingService _processing;
     private readonly IPromptActionService _promptActions;
@@ -34,8 +35,12 @@ public sealed class PromptPaletteService
     /// </summary>
     internal TimeSpan RequestDeadline { get; set; } = TimeSpan.FromMinutes(10);
 
+    /// <summary>Shows a message and returns once it is closed; settable for tests.</summary>
+    internal Func<string, Task> Warn { get; set; } = message => ShowWarningAsync("TypeWhisper", message);
+
     private bool _opening;
     private int _activeRuns;
+    private int _directRunning;
 
     public PromptPaletteService(
         IServiceProvider services,
@@ -46,7 +51,8 @@ public sealed class PromptPaletteService
         PluginManager pluginManager,
         ActiveWindowService activeWindow,
         ActionPluginExecutionHost actionPluginExecutionHost,
-        DictationOrchestrator dictation
+        DictationOrchestrator dictation,
+        OverlayCoordinator overlayCoordinator
     )
     {
         _services = services;
@@ -58,6 +64,7 @@ public sealed class PromptPaletteService
         _activeWindow = activeWindow;
         _actionPluginExecutionHost = actionPluginExecutionHost;
         _dictation = dictation;
+        _overlayCoordinator = overlayCoordinator;
         _focus = new PaletteTargetFocus(activeWindow);
     }
 
@@ -100,6 +107,14 @@ public sealed class PromptPaletteService
             return;
         }
 
+        // Before anything else, so that a second press can't send a second request.
+        if (Interlocked.Exchange(ref _directRunning, 1) == 1)
+        {
+            _dictation.TryPublishTransientFeedback(Loc.Instance["PromptPalette.StillRunning"], isError: false);
+            return;
+        }
+
+        using var run = new BackgroundRun(this, action, () => Volatile.Write(ref _directRunning, 0));
         var targetWindowId = _activeWindow.GetActiveWindowId();
         // xdotool can't see native Wayland windows, so only the compositor snapshot can tell
         // that focus moved to another window during the LLM call.
@@ -109,14 +124,22 @@ public sealed class PromptPaletteService
         try
         {
             var captured = await _textInsertion.CaptureSelectedTextAsync();
+            if (run.Token.IsCancellationRequested)
+            {
+                ReportCanceled(run);
+                return;
+            }
+
             if (string.IsNullOrWhiteSpace(captured))
             {
                 return;
             }
 
+            run.ShowProgress();
+
             // No palette window: streaming has no UI sink (null → no-op renders),
             // but the result still streams + falls back to batch before configured delivery.
-            await ExecuteActionAsync(action, captured, null, targetWindowId, targetWindow, memorySourceId);
+            await ExecuteActionAsync(action, captured, null, run, targetWindowId, targetWindow, memorySourceId);
         }
         finally
         {
@@ -167,13 +190,14 @@ public sealed class PromptPaletteService
             return;
         }
 
-        await ExecuteActionAsync(selectedAction, capturedText, window, targetWindowId, targetWindow, null);
+        await ExecuteActionAsync(selectedAction, capturedText, window, null, targetWindowId, targetWindow, null);
     }
 
     private async Task ExecuteActionAsync(
         PromptAction action,
         string capturedText,
         PromptPaletteWindow? window,
+        BackgroundRun? run,
         string? targetWindowId,
         ActiveWindowSnapshot? targetWindow,
         string? memorySourceId
@@ -182,27 +206,26 @@ public sealed class PromptPaletteService
         if (_processing.HasNoProviderForRequest(action.ProviderOverride))
         {
             await CloseWindowAsync(window);
-            await ShowWarningAsync(
-                "TypeWhisper",
-                NoProviderMessage
-            );
+            await WarnAfterAsync(run, NoProviderMessage);
             return;
         }
 
-        // userCts is tripped only by a genuine user abort (Escape/palette close).
+        // userToken is tripped only by a genuine user abort (Escape/palette close).
         // Kept separate from the request deadline so an abort ends silently, while a
         // timeout is reported.
-        using var userCts = new CancellationTokenSource();
+        using var windowCts = new CancellationTokenSource();
+        var userToken = run?.Token ?? windowCts.Token;
         if (window is not null)
         {
-            await Dispatcher.UIThread.InvokeAsync(() => window.AttachRunCancellation(userCts));
+            // ReSharper disable once AccessToDisposedClosure -- awaited.
+            await Dispatcher.UIThread.InvokeAsync(() => window.AttachRunCancellation(windowCts));
         }
 
         string result;
         var focusReturned = false;
         try
         {
-            result = await RunActionAsync(action, capturedText, window, memorySourceId, userCts.Token);
+            result = await RunActionAsync(action, capturedText, window, memorySourceId, userToken);
 
             // Only while the palette still has the focus: a user who moved on keeps the app they went to.
             if (window is not null && await Dispatcher.UIThread.InvokeAsync(() => window.IsActive))
@@ -212,26 +235,27 @@ public sealed class PromptPaletteService
             }
 
             // Don't paste a result the user aborted while it was being finalized.
-            userCts.Token.ThrowIfCancellationRequested();
+            userToken.ThrowIfCancellationRequested();
         }
         catch (Exception ex) when (
-            ClassifyCancellationOrigin(ex, userCts.Token, CancellationToken.None)
+            ClassifyCancellationOrigin(ex, userToken, CancellationToken.None)
             == PromptPaletteCancellationOrigin.UserCancellation
         )
         {
             // Genuine user abort — best effort, no insertion.
             await CloseWindowAsync(window);
+            ReportCanceled(run);
             return;
         }
         catch (Exception ex)
         {
             await CloseWindowAsync(window);
             Debug.WriteLine($"[PromptPalette] Prompt processing failed: {ex}");
-            await ShowWarningAsync("TypeWhisper", $"Prompt processing failed: {ex.Message}");
+            await WarnAfterAsync(run, $"Prompt processing failed: {ex.Message}");
             return;
         }
 
-        // Delivery phase. Closing the palette trips userCts (PromptPaletteWindow.OnClosed
+        // Delivery phase. Closing the palette trips windowCts (PromptPaletteWindow.OnClosed
         // cancels it unconditionally), so nothing below may consult it — a delivery
         // failure is never a user abort.
         try
@@ -244,38 +268,16 @@ public sealed class PromptPaletteService
             await RouteActionDeliveryAsync(
                 action.TargetActionPluginId,
                 actionPlugin,
-                () => InsertResultAsync(result, targetWindowId, targetWindow, focusReturned),
-                async resolvedActionPlugin =>
-                {
-                    // Unlinked: userCts is dead once the palette closed; the plugin's
-                    // only budget is this private deadline.
-                    using var execCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-                    try
-                    {
-                        await ExecuteActionPluginAsync(
-                            _actionPluginExecutionHost,
-                            resolvedActionPlugin,
-                            result,
-                            capturedText,
-                            _dictation.TryPublishActionFeedback,
-                            execCts.Token
-                        );
-                    }
-                    catch (Exception ex) when (
-                        ClassifyCancellationOrigin(ex, CancellationToken.None, execCts.Token)
-                        == PromptPaletteCancellationOrigin.PrivateDeadline
-                    )
-                    {
-                        // Private action deadline — bounded quiet exit.
-                    }
-                },
+                () => InsertResultAsync(result, run, targetWindowId, targetWindow, focusReturned),
+                resolvedActionPlugin => DeliverToActionPluginAsync(resolvedActionPlugin, action, result, capturedText, run),
                 async targetActionPluginId =>
                 {
                     Debug.WriteLine(
                         $"[PromptPalette] Configured action plugin '{targetActionPluginId}' is unavailable."
                     );
-                    await ShowWarningAsync(
-                        "TypeWhisper",
+                    await ReportLostResultAsync(
+                        run,
+                        result,
                         Loc.Instance.GetString(
                             "PromptPalette.ActionPluginUnavailable",
                             targetActionPluginId
@@ -284,15 +286,82 @@ public sealed class PromptPaletteService
                 }
             );
         }
+        catch (OperationCanceledException) when (run?.Token.IsCancellationRequested == true)
+        {
+            ReportCanceled(run);
+        }
         catch (Exception ex)
         {
             Debug.WriteLine($"[PromptPalette] Prompt processing failed: {ex}");
-            await ShowWarningAsync("TypeWhisper", $"Prompt processing failed: {ex.Message}");
+            await WarnAfterAsync(run, $"Prompt processing failed: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    ///     The palette window is closed by now, so Escape reaches the plugin the same way for every
+    ///     prompt action. An answer the plugin didn't take stays available.
+    /// </summary>
+    private async Task DeliverToActionPluginAsync(
+        IActionPlugin actionPlugin, PromptAction action, string result, string capturedText, BackgroundRun? directRun)
+    {
+        using var ownRun = directRun is null ? new BackgroundRun(this, action) : null;
+        var run = directRun ?? ownRun!;
+        run.Commit();
+        run.ShowProgress();
+        ActionPluginExecutionResult outcome;
+        try
+        {
+            outcome = await ExecuteActionPluginAsync(
+                _actionPluginExecutionHost,
+                actionPlugin,
+                result,
+                capturedText,
+                PublishActionResult,
+                new CancellableAction(_dictation.Cancellation, run.Job)
+            );
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[PromptPalette] Action plugin failed: {ex}");
+            await ReportLostResultAsync(run, result, $"Prompt processing failed: {ex.Message}");
+            return;
+        }
+
+        if (outcome.IsCanceled)
+        {
+            KeepResult(result);
+        }
+        else if (!outcome.Success)
+        {
+            await ReportLostResultAsync(run, result, outcome.Message);
+        }
+    }
+
+    // A failure gets a message window instead, which also says how to get the answer.
+    private bool PublishActionResult(ActionPluginExecutionResult outcome) =>
+        (outcome.Success || outcome.IsCanceled) && _dictation.TryPublishActionFeedback(outcome);
+
+    private void ReportCanceled(BackgroundRun? run)
+    {
+        if (run is null)
+        {
+            return;
+        }
+
+        run.Dispose();
+        _dictation.TryPublishTransientFeedback(Loc.Instance["Overlay.Canceled"], isError: false);
+    }
+
+    /// <summary>Ends the run first, so that Escape and the shortcut are free while the message is open.</summary>
+    private Task WarnAfterAsync(BackgroundRun? run, string message)
+    {
+        run?.Dispose();
+        return Warn(message);
     }
 
     private async Task InsertResultAsync(
         string result,
+        BackgroundRun? run,
         string? targetWindowId,
         ActiveWindowSnapshot? targetWindow,
         bool focusReturned
@@ -327,6 +396,8 @@ public sealed class PromptPaletteService
             );
         }
 
+        // From here on Escape does nothing: stopping halfway could leave part of the text.
+        run?.Commit();
         var left = !focused;
         InsertionResult insertion;
         if (focused)
@@ -353,24 +424,25 @@ public sealed class PromptPaletteService
         if (insertion is InsertionResult.Failed or InsertionResult.MissingClipboardTool or InsertionResult.MissingPasteTool)
         {
             await ReportLostResultAsync(
+                run,
                 result,
-                left ? "PromptPalette.FocusChangedNotCopied" : "RecentTranscriptions.InsertionFailed"
+                Loc.Instance[left ? "PromptPalette.FocusChangedNotCopied" : "RecentTranscriptions.InsertionFailed"]
             );
         }
         else if (left && insertion is InsertionResult.CopiedToClipboard)
         {
-            await ShowWarningAsync("TypeWhisper", Loc.Instance["PromptPalette.FocusChangedCopied"]);
+            await WarnAfterAsync(run, Loc.Instance["PromptPalette.FocusChangedCopied"]);
         }
     }
 
     // Kept in memory like a dictation, so "Copy last transcription" still finds the answer.
-    private Task ReportLostResultAsync(string result, string messageKey)
-    {
+    private void KeepResult(string result) =>
         _recentTranscriptions.RecordTranscription(Guid.NewGuid().ToString(), result, DateTime.UtcNow, null, null);
-        return ShowWarningAsync(
-            "TypeWhisper",
-            $"{Loc.Instance[messageKey]}\n\n{Loc.Instance["PromptPalette.ResultKept"]}"
-        );
+
+    private Task ReportLostResultAsync(BackgroundRun? run, string result, string message)
+    {
+        KeepResult(result);
+        return WarnAfterAsync(run, $"{message}\n\n{Loc.Instance["PromptPalette.ResultKept"]}");
     }
 
     private static async Task<ActiveWindowSnapshot?> CaptureWindowSnapshotAsync(
@@ -456,7 +528,7 @@ public sealed class PromptPaletteService
         string processedText,
         string capturedText,
         Func<ActionPluginExecutionResult, bool> publishFeedback,
-        CancellationToken cancellationToken
+        CancellableAction? action
     )
     {
         var result = await executionHost.ExecuteAsync(
@@ -464,7 +536,7 @@ public sealed class PromptPaletteService
             processedText,
             new ActionContext(null, null, null, null, capturedText),
             null,
-            cancellationToken
+            action
         );
 
         // Discarded: the publisher declines while a live dictation owns the overlay,
@@ -495,13 +567,17 @@ public sealed class PromptPaletteService
         try
         {
             var outcome = await DictationOrchestrator.RunPromptActionStreamWithFallbackAsync(
-                _processing.ProcessStreamingAsync(action, capturedText, ct: requestToken,
-                    retryBudget: retryBudget, memorySourceId: memorySourceId),
+                DictationOrchestrator.ReadUnlessCanceledAsync(
+                    ct => _processing.ProcessStreamingAsync(action, capturedText, ct: ct,
+                        retryBudget: retryBudget, memorySourceId: memorySourceId),
+                    requestToken),
                 () =>
                 {
                     RestartDeadline();
-                    return _processing.ProcessAsync(action, capturedText, ct: requestToken,
-                        retryBudget: retryBudget, memorySourceId: memorySourceId);
+                    return DictationOrchestrator.WaitUnlessCanceledAsync(
+                        ct => _processing.ProcessAsync(action, capturedText, ct: ct,
+                            retryBudget: retryBudget, memorySourceId: memorySourceId),
+                        requestToken);
                 },
                 // Called at ~30 Hz while text arrives.
                 accumulated =>
@@ -591,6 +667,51 @@ public sealed class PromptPaletteService
             var dialog = new MessageDialogWindow { Topmost = true };
             await dialog.ShowMessageAsync(title, message);
         });
+    }
+
+    /// <summary>A prompt action while it has no window of its own: Escape reaches it and the overlay shows it.</summary>
+    private sealed class BackgroundRun(PromptPaletteService owner, PromptAction action, Action? onEnded = null) : IDisposable
+    {
+        private readonly DictationCancellationTracker _cancellation = owner._dictation.Cancellation;
+        private int _ended;
+        private OverlayPresentationToken? _overlayToken;
+
+        internal CancellableJob Job { get; } = owner._dictation.Cancellation.BeginJob();
+        internal CancellationToken Token => Job.Token;
+
+        internal void ShowProgress()
+        {
+            _overlayToken ??= owner._overlayCoordinator.Acquire(OverlayRequester.PromptAction);
+            owner._overlayCoordinator.Show(_overlayToken, new DictationOverlayState
+            {
+                IsOverlayVisible = true,
+                StatusText = Loc.Instance.GetString("Overlay.RunningPromptAction", action.Name),
+            });
+        }
+
+        internal void Commit()
+        {
+            if (!_cancellation.TryCommit(Job))
+            {
+                throw new OperationCanceledException(Token);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _ended, 1) == 1)
+            {
+                return;
+            }
+
+            _cancellation.End(Job);
+            if (_overlayToken is not null)
+            {
+                owner._overlayCoordinator.Release(_overlayToken);
+            }
+
+            onEnded?.Invoke();
+        }
     }
 }
 

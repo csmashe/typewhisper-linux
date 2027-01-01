@@ -193,7 +193,7 @@ public sealed partial class DictationOrchestrator
     ///     The provider gets a token of its own, cancelled after the wait has ended: a cancel callback
     ///     that blocks in the provider would otherwise hold up everything else on the shared token.
     /// </remarks>
-    private static async Task<T> WaitUnlessCanceledAsync<T>(
+    internal static async Task<T> WaitUnlessCanceledAsync<T>(
         Func<CancellationToken, Task<T>> start, CancellationToken token, Func<T, ValueTask>? dropLate = null)
     {
         token.ThrowIfCancellationRequested();
@@ -247,7 +247,7 @@ public sealed partial class DictationOrchestrator
         }
     }
 
-    private static async Task CancelProviderAsync(CancellationTokenSource provider)
+    internal static async Task CancelProviderAsync(CancellationTokenSource provider)
     {
         try
         {
@@ -260,7 +260,7 @@ public sealed partial class DictationOrchestrator
     }
 
     /// <inheritdoc cref="WaitUnlessCanceledAsync{T}" />
-    private static async IAsyncEnumerable<string> ReadUnlessCanceledAsync(
+    internal static async IAsyncEnumerable<string> ReadUnlessCanceledAsync(
         Func<CancellationToken, IAsyncEnumerable<string>> start, [EnumeratorCancellation] CancellationToken token)
     {
         var provider = new CancellationTokenSource();
@@ -312,7 +312,7 @@ public sealed partial class DictationOrchestrator
     ///     Releases the engine after transcription. An engine that ignores the cancel is still using
     ///     its model, so it keeps the lease until it returns.
     /// </summary>
-    private sealed class TranscriptionLeaseScope(ModelManagerService.TranscriptionLease lease) : IAsyncDisposable
+    internal sealed class TranscriptionLeaseScope(ModelManagerService.TranscriptionLease lease) : IAsyncDisposable
     {
         internal Task? Transcription { get; set; }
 

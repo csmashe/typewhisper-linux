@@ -10,6 +10,9 @@ public enum OverlayRequester
     Dictation,
     Transform,
 
+    /// <summary>A prompt action without a palette window. Shown only while nothing else needs the overlay.</summary>
+    PromptAction,
+
     /// <summary>
     ///     Ancillary system toasts (e.g. detection-failure feedback) that never own workflow
     ///     UI; their feedback always ranks transient and waits behind active work.
@@ -20,6 +23,7 @@ public enum OverlayRequester
 public enum OverlayPriority
 {
     None,
+    Background,
     TransientFeedback,
     TerminalFeedback,
     Processing,
@@ -374,9 +378,14 @@ public sealed class OverlayCoordinator
                 : OverlayPriority.TransientFeedback;
         }
 
-        return state.IsOverlayVisible
-            ? OverlayPriority.Processing
-            : OverlayPriority.None;
+        if (!state.IsOverlayVisible)
+        {
+            return OverlayPriority.None;
+        }
+
+        return slot.Token.Requester is OverlayRequester.PromptAction
+            ? OverlayPriority.Background
+            : OverlayPriority.Processing;
     }
 
     private Presentation? ReevaluateLocked(OverlayPresentationToken? forceToken = null)

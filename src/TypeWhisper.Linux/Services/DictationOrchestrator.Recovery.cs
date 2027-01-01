@@ -393,7 +393,7 @@ public sealed partial class DictationOrchestrator
     }
 
     /// <summary>Sanitized failure text for display; blank exception messages fall back to a localized string.</summary>
-    private static string SanitizeForDisplay(string? message, params string?[] secrets) =>
+    internal static string SanitizeForDisplay(string? message, params string?[] secrets) =>
         FailureMessageSanitizer.Sanitize(message, secrets) ?? Loc.Instance["Common.UnknownError"];
 
     /// <summary>

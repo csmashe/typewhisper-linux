@@ -46,6 +46,24 @@ public sealed class OverlayCoordinatorTests
     }
 
     [Fact]
+    public void PromptAction_IsShownOnlyWhileNothingElseNeedsTheOverlay()
+    {
+        var sut = CreateCoordinator();
+        var prompt = sut.Acquire(OverlayRequester.PromptAction);
+        Assert.True(sut.Show(prompt, Processing("prompt")));
+        Assert.Equal("prompt", sut.PresentedState.StatusText);
+
+        var dictation = sut.Acquire(OverlayRequester.Dictation);
+        Assert.True(sut.Show(dictation, Processing("dictation")));
+        Assert.Equal("dictation", sut.PresentedState.StatusText);
+        Assert.True(sut.Show(dictation, new DictationOverlayState { ShowFeedback = true, FeedbackText = "typed" }));
+        Assert.Equal("typed", sut.PresentedState.FeedbackText);
+
+        Assert.True(sut.Release(dictation));
+        Assert.Equal("prompt", sut.PresentedState.StatusText);
+    }
+
+    [Fact]
     public void Recording_BeatsProcessingAndFallsBackWhenRecordingReleases()
     {
         var sut = CreateCoordinator();

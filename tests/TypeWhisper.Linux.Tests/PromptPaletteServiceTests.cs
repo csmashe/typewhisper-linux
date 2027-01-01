@@ -181,7 +181,7 @@ public sealed class PromptPaletteServiceTests
                 presented = value;
                 return true;
             },
-            CancellationToken.None
+            action: null
         );
 
         Assert.False(result.Success);
@@ -208,7 +208,7 @@ public sealed class PromptPaletteServiceTests
                 presented = value;
                 return true;
             },
-            CancellationToken.None
+            action: null
         );
 
         Assert.True(result.Success);
@@ -237,7 +237,7 @@ public sealed class PromptPaletteServiceTests
                 offered.Add(value);
                 return false;
             },
-            CancellationToken.None
+            action: null
         );
 
         Assert.Same(result, Assert.Single(offered));
