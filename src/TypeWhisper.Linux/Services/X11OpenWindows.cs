@@ -26,6 +26,8 @@ internal static partial class X11OpenWindows
 
     private static readonly Lazy<Task> s_unmapping = new(StartThread);
 
+    internal static ICollection<WindowBase> Visible => s_windows.Keys;
+
     /// <summary>Call before the first window opens.</summary>
     public static void Register() =>
         // Changes before the window is mapped.

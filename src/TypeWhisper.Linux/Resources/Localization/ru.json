@@ -1160,7 +1160,7 @@
   "Profiles.ContextMatchAnyHint": "Применять при совпадении правила приложения или правила URL. Используйте, если один профиль должен охватывать оба контекста.",
   "Profiles.ContextMatchMode": "Сопоставление приложения и сайта",
   "Profiles.DeleteTitle": "Удалить профиль",
-  "Profiles.DeleteMessage": "Удалить выбранный профиль?",
+  "Profiles.DeleteMessage": "Удалить профиль «{0}»?",
   "Profiles.DiscardTitle": "Отменить несохранённые изменения?",
   "Profiles.DiscardMessage": "Изменения в профиле «{0}» не сохранены. Если их отменить, они будут потеряны.",
   "Profiles.DiscardConfirm": "Отменить изменения",

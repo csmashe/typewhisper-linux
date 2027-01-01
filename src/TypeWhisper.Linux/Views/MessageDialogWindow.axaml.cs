@@ -1,42 +1,60 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Controls.Platform;
 using Avalonia.Interactivity;
+using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 
 namespace TypeWhisper.Linux.Views;
 
 public partial class MessageDialogWindow : Window
 {
+    private readonly TaskCompletionSource<bool> _closed = new();
     private bool _result;
 
     public MessageDialogWindow()
     {
         InitializeComponent();
+        Closed += (_, _) => _closed.TrySetResult(_result);
     }
 
-    public async Task ShowMessageAsync(string title, string message)
+    /// <summary>
+    ///     The main window while it is on screen. Avalonia refuses a hidden owner, and a dialog of a
+    ///     minimised one stays invisible.
+    /// </summary>
+    /// <remarks>
+    ///     In the tray the window is off the taskbar at once; X11 reports the minimised state later.
+    /// </remarks>
+    internal static Window? AvailableOwner =>
+        Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime
+        {
+            MainWindow: { IsVisible: true, ShowInTaskbar: true, WindowState: not WindowState.Minimized } owner,
+        }
+            ? owner
+            : null;
+
+    public Task ShowMessageAsync(string title, string message)
     {
+        // Repeated failures while the main window is away must not pile up.
+        if (AvailableOwner is null && X11OpenWindows.Visible.OfType<MessageDialogWindow>().FirstOrDefault(open =>
+                open is { Owner: null, CancelButton.IsVisible: false }
+                && open.Title == title && open.MessageTextBlock.Text == message) is { } same)
+        {
+            Close();
+            return same._closed.Task;
+        }
+
         ConfigureButtons(false);
         Title = title;
         TitleTextBlock.Text = title;
         MessageTextBlock.Text = message;
 
-        if (
-            Application.Current?.ApplicationLifetime
-            is IClassicDesktopStyleApplicationLifetime { MainWindow: { } owner })
-        {
-            await ShowDialog(owner);
-        }
-        else
-        {
-            Show();
-        }
+        return OpenAsync();
     }
 
     /// <summary>
-    ///     Shows a confirm/cancel dialog and returns whether the user confirmed. With no main
-    ///     window to own it, the dialog opens non-modally and false returns at once, not a cancel.
+    ///     Shows a confirm/cancel dialog and returns whether the user confirmed.
     /// </summary>
     /// <param name="title">The dialog title.</param>
     /// <param name="message">The question to confirm.</param>
@@ -46,7 +64,7 @@ public partial class MessageDialogWindow : Window
     ///     When set, a checkbox with this text that must be checked before the confirm button is
     ///     enabled; Cancel then has the focus.
     /// </param>
-    public async Task<bool> ShowConfirmationAsync(
+    public Task<bool> ShowConfirmationAsync(
         string title,
         string message,
         string? confirmText = null,
@@ -71,19 +89,56 @@ public partial class MessageDialogWindow : Window
         TitleTextBlock.Text = title;
         MessageTextBlock.Text = message;
 
-        if (
-            Application.Current?.ApplicationLifetime
-            is IClassicDesktopStyleApplicationLifetime { MainWindow: { } owner })
+        return OpenAsync();
+    }
+
+    /// <summary>
+    ///     Avalonia hides a dialog with its owner and ends it with the default answer. Stay open instead.
+    /// </summary>
+    public override void Hide()
+    {
+        if (Owner is not Window owner)
         {
-            var result = await ShowDialog<bool>(owner);
-            return result;
+            base.Hide();
+            return;
         }
 
-        // No owning window available (e.g. called during startup). Fall back to
-        // a non-modal Show(); the dialog will be independent and we return false
-        // since we can't await a result.
+        Owner = null;
+        StandAlone();
+        owner.Opened += OnOwnerReturned;
+        Closed += (_, _) => owner.Opened -= OnOwnerReturned;
+    }
+
+    // Blocks the window again, so that what was asked about cannot change before the answer.
+    private void OnOwnerReturned(object? sender, EventArgs e)
+    {
+        var owner = (Window)sender!;
+        owner.Opened -= OnOwnerReturned;
+        if (IsVisible)
+        {
+            Owner = owner;
+        }
+    }
+
+    private Task<bool> OpenAsync()
+    {
+        if (AvailableOwner is { } owner)
+        {
+            return ShowDialog<bool>(owner);
+        }
+
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        StandAlone();
         Show();
-        return false;
+        return _closed.Task;
+    }
+
+    private void StandAlone()
+    {
+        Topmost = true;
+        ShowInTaskbar = true;
+        // Tiling compositors float dialogs; without an owner only this hint marks it as one.
+        X11Properties.SetNetWmWindowType(this, X11NetWmWindowType.Dialog);
     }
 
     private void OkButton_OnClick(object? sender, RoutedEventArgs e)

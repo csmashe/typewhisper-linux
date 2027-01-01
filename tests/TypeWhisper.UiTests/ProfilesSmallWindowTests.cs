@@ -108,7 +108,7 @@ public sealed class ProfilesSmallWindowTests(UiSession ui)
             finally
             {
                 window.Close();
-                profiles.DeleteSelectedProfileCommand.Execute(null);
+                profiles.DeleteProfileCommand.Execute(profiles.SelectedProfile);
                 Loc.Instance.CurrentLanguage = originalLanguage;
             }
         }, CancellationToken.None);
@@ -314,7 +314,7 @@ public sealed class ProfilesSmallWindowTests(UiSession ui)
             finally
             {
                 window.Close();
-                profiles.DeleteSelectedProfileCommand.Execute(null);
+                profiles.DeleteProfileCommand.Execute(profiles.SelectedProfile);
             }
         }, CancellationToken.None);
     }

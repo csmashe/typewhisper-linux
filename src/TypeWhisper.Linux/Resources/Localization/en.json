@@ -1160,7 +1160,7 @@
   "Profiles.ContextMatchAnyHint": "Apply when either an app rule or a URL rule matches. Use this when one profile should cover both contexts.",
   "Profiles.ContextMatchMode": "App and website matching",
   "Profiles.DeleteTitle": "Delete profile",
-  "Profiles.DeleteMessage": "Delete the selected profile?",
+  "Profiles.DeleteMessage": "Delete the profile “{0}”?",
   "Profiles.DiscardTitle": "Discard unsaved changes?",
   "Profiles.DiscardMessage": "Your changes to “{0}” have not been saved. If you discard them, they are lost.",
   "Profiles.DiscardConfirm": "Discard",

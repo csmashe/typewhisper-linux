@@ -175,7 +175,7 @@ public sealed class ProfileUnsavedChangesTests(UiSession ui)
                 break;
             case "deleted":
                 page.Edit("Key B edited");
-                editor.DeleteSelectedProfileCommand.Execute(null);
+                editor.DeleteProfileCommand.Execute(editor.SelectedProfile);
                 break;
             case "toggled": page.ClickSwitch("Key B"); break;
         }

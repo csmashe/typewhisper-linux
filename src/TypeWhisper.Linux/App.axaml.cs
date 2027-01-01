@@ -111,16 +111,26 @@ public class App : Application
     internal static MessageDialogWindow ShowUnreadableFile(string path, string? uiLanguage)
     {
         InitializeLanguage(uiLanguage);
-        var dialog = new MessageDialogWindow
-        {
-            ShowInTaskbar = true, WindowStartupLocation = WindowStartupLocation.CenterScreen,
-        };
+        var dialog = new MessageDialogWindow();
         dialog.Opened += (_, _) => LinuxStartupNotification.NotifyComplete();
         _ = dialog.ShowMessageAsync(
             Loc.Instance["Startup.FileUnreadableTitle"],
             Loc.Instance.GetString("Startup.FileUnreadable", path)
         );
         return dialog;
+    }
+
+    // Posted: with --minimized, a later Opened handler first puts the window in the tray.
+    internal static void ShowMessageOnceOpened(Window main, string title, string message)
+    {
+        main.Opened += OnFirstOpen;
+        return;
+
+        void OnFirstOpen(object? sender, EventArgs e)
+        {
+            main.Opened -= OnFirstOpen;
+            Dispatcher.UIThread.Post(() => _ = new MessageDialogWindow().ShowMessageAsync(title, message));
+        }
     }
 
     public override void OnFrameworkInitializationCompleted()
@@ -243,44 +253,25 @@ public class App : Application
             BootTrace.Stage("MainWindow constructed");
             if (secretMigrationWarning is not null)
             {
-                var warningShown = false;
-                main.Opened += async (_, _) =>
-                {
-                    if (warningShown)
-                    {
-                        return;
-                    }
-
-                    warningShown = true;
-                    var dialog = new MessageDialogWindow();
-                    await dialog.ShowMessageAsync(
-                        Loc.Instance["Security.SecretMigrationWarningTitle"],
-                        secretMigrationWarning
-                    );
-                };
+                ShowMessageOnceOpened(
+                    main,
+                    Loc.Instance["Security.SecretMigrationWarningTitle"],
+                    secretMigrationWarning
+                );
             }
 
             if (services.GetRequiredService<LocalDataResetService>().TakeIncompleteReport() is { } resetReport)
             {
-                var resetReportShown = false;
-                main.Opened += async (_, _) =>
-                {
-                    if (resetReportShown)
-                    {
-                        return;
-                    }
-
-                    resetReportShown = true;
-                    await new MessageDialogWindow().ShowMessageAsync(
-                        Loc.Instance["About.ResetIncompleteTitle"],
-                        Loc.Instance.GetString(
-                            "About.ResetIncomplete",
-                            resetReport.RemainingCount,
-                            TypeWhisperEnvironment.BasePath,
-                            string.Join("\n", resetReport.Remaining)
-                        )
-                    );
-                };
+                ShowMessageOnceOpened(
+                    main,
+                    Loc.Instance["About.ResetIncompleteTitle"],
+                    Loc.Instance.GetString(
+                        "About.ResetIncomplete",
+                        resetReport.RemainingCount,
+                        TypeWhisperEnvironment.BasePath,
+                        string.Join("\n", resetReport.Remaining)
+                    )
+                );
             }
 
             main.Opened += (_, _) =>
@@ -1212,8 +1203,6 @@ public class App : Application
             return;
         }
 
-        // The wait may outlast the window: a hidden owner cannot host the dialog.
-        ShowMainWindow(window);
         await new MessageDialogWindow().ShowMessageAsync(
             Loc.Instance["Plugins.PageNotFoundTitle"],
             Loc.Instance.GetString("Plugins.PageNotFound", page.PluginId ?? "")

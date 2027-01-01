@@ -1,5 +1,3 @@
-using Avalonia;
-using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -169,9 +167,7 @@ public partial class MainWindowViewModel : ObservableObject
         var wizard = _services.GetRequiredService<WelcomeWizard>();
         wizard.DataContext = _services.GetRequiredService<WelcomeWizardViewModel>();
 
-        if (
-            Application.Current?.ApplicationLifetime
-            is IClassicDesktopStyleApplicationLifetime { MainWindow: { } owner })
+        if (MessageDialogWindow.AvailableOwner is { } owner)
         {
             wizard.ShowDialog(owner);
         }

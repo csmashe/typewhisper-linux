@@ -1160,7 +1160,7 @@
   "Profiles.ContextMatchAnyHint": "Aplicar cuando coincida una regla de aplicación o una regla de URL. Úsalo cuando un perfil deba cubrir ambos contextos.",
   "Profiles.ContextMatchMode": "Coincidencia de aplicación y sitio web",
   "Profiles.DeleteTitle": "Eliminar perfil",
-  "Profiles.DeleteMessage": "¿Quieres eliminar el perfil seleccionado?",
+  "Profiles.DeleteMessage": "¿Quieres eliminar el perfil «{0}»?",
   "Profiles.DiscardTitle": "¿Descartar los cambios sin guardar?",
   "Profiles.DiscardMessage": "Tus cambios en «{0}» no se han guardado. Si los descartas, se perderán.",
   "Profiles.DiscardConfirm": "Descartar",

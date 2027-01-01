@@ -498,7 +498,10 @@ public partial class DictationSectionViewModel : ObservableObject
         AccessibilityBridgeActivated && _settings.Current.AccessibilityBridgeEnabledByApp;
 
     public bool CanDeleteSelectedModel =>
-        SelectedModel is { } selected && _models.CanDeleteModel(selected.ModelId) && !_models.IsDownloading(selected.ModelId);
+        SelectedModel is { } selected && CanDelete(selected);
+
+    private bool CanDelete(DictationModelOption model) =>
+        _models.CanDeleteModel(model.ModelId) && !_models.IsDownloading(model.ModelId);
 
     // The loader-path fix only applies when the system CUDA libraries exist on disk but
     // aren't currently loadable. Once they are loadable (HasCudaRuntimeLibraries) there is
@@ -918,9 +921,9 @@ public partial class DictationSectionViewModel : ObservableObject
         PreviewLevel = 0;
     }
 
-    public Task<string?> DeleteSelectedModelAsync() =>
-        SelectedModel is { } selected && CanDeleteSelectedModel
-            ? DeleteModelFilesAsync(selected.ModelId, selected.DisplayLabel)
+    public Task<string?> DeleteModelAsync(DictationModelOption model) =>
+        CanDelete(model)
+            ? DeleteModelFilesAsync(model.ModelId, model.DisplayLabel)
             : Task.FromResult<string?>(null);
 
     private async Task<string?> DeleteModelFilesAsync(string modelId, string label)
