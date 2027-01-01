@@ -117,8 +117,14 @@ public sealed partial class DictationOrchestrator
                 usedPreviewFallback,
                 recordUsageNow ? applyCorrections : text =>
                 {
-                    usageOnDelivery?.Add(() => applyCorrections(text));
-                    return _dictionary.PreviewCorrections(text);
+                    if (usageOnDelivery is null)
+                        return _dictionary.PreviewCorrections(text);
+
+                    // The count is saved late, but learning needs the trace as soon as the text is inserted.
+                    usageOnDelivery.Add(() => _dictionary.ApplyCorrections(text));
+                    return _settings.Current.TargetAppCorrectionLearningEnabled
+                        ? _dictionary.PreviewCorrections(text, context.CorrectionTrace = new DictionaryCorrectionTrace())
+                        : _dictionary.PreviewCorrections(text);
                 }
             ),
             VoiceCommandParser = CreateVoiceCommandParser(context, usedPreviewFallback, skipVocabularyBooster),

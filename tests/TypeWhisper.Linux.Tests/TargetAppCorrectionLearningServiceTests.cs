@@ -255,7 +255,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         using var service = CreateService(client, enabled: true);
 
         var arm = service.ArmAsync("new dictation");
-        Assert.Equal(1, client.PokeCalls);
+        Assert.True(SpinWait.SpinUntil(() => client.PokeCalls == 1, TimeSpan.FromSeconds(5)));
         Assert.False(arm.IsCompleted);
         client.RaiseFocus(s_field);
         poke.SetResult();
@@ -483,7 +483,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         };
         using var service = CreateService(client, enabled: true, frames);
         var arm = service.ArmAsync("new dictation");
-        Assert.Equal(1, client.PokeCalls);
+        Assert.True(SpinWait.SpinUntil(() => client.PokeCalls == 1, TimeSpan.FromSeconds(5)));
         frames.FocusedHandle = currentHandle;
         poke.SetResult();
         await arm.WaitAsync(TimeSpan.FromSeconds(5));
@@ -507,6 +507,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         service.Initialize();
         await service.LastListenTask!.WaitAsync(TimeSpan.FromSeconds(5));
         var arm = service.ArmAsync("new dictation");
+        Assert.True(SpinWait.SpinUntil(() => client.PokeCalls > 0, TimeSpan.FromSeconds(5)));
         Assert.False(arm.IsCompleted);
 
         settings.Save(settings.Current with { TargetAppCorrectionLearningEnabled = false });

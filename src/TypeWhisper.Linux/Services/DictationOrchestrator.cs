@@ -1825,7 +1825,7 @@ public sealed partial class DictationOrchestrator : IDisposable
 
                     if (captureStopFault is not null)
                     {
-                        _insertionOrder.Release(recordingContext.SessionId);
+                        FinishInsertion(recordingContext);
                         _models.PluginManager.EventBus.Publish(
                             new RecordingStoppedEvent { DurationSeconds = 0 }
                         );
@@ -1882,7 +1882,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     if (shortSpeechDecision != LinuxShortSpeechDecision.Transcribe)
                     {
                         // Nothing to insert, and nothing below waits for the provider to close its stream.
-                        _insertionOrder.Release(recordingContext.SessionId);
+                        FinishInsertion(recordingContext);
                     }
 
                     // Transcribe intentionally falls through to the normal transcription path below.
@@ -2028,7 +2028,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 // padding, capture persistence, the RecordingCaptured event), or a
                 // rethrow from its `await using` lease disposal. Either way the session must
                 // not stay "in_progress" forever (audit §2 H1).
-                _insertionOrder.Release(recordingContext.SessionId);
+                FinishInsertion(recordingContext);
                 CaptureDiagnostic(ex, "dictation.post-stop",
                     recordingContext.StreamingProviderId, recordingContext.StreamingModelId);
                 var safeMessage = SanitizeForDisplay(ex.Message, recordingContext.StreamingFinalText, recordingContext.RecoveredPartialPreview);
@@ -2500,7 +2500,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         }
         catch (Exception ex)
         {
-            _insertionOrder.Release(context.SessionId);
+            FinishInsertion(context);
             CaptureDiagnostic(ex, "dictation.model-load", modelId: effectiveModelId);
             var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
                 ex.Message, _models.ActiveTranscriptionPlugin?.ProviderId ?? "unknown", effectiveModelId);
@@ -2697,22 +2697,25 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
             catch (Exception ex)
             {
-                _insertionOrder.Release(context.SessionId);
-                transcribeOperation?.Finish(DiagnosticsOutcome.Failed);
-                CaptureDiagnostic(ex, "dictation.transcribe", engineProviderId, engineModelId);
-                var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
-                    LanguageSelectionUiMessage.From(ex), engineProviderId, engineModelId);
-                var userMessage = SanitizeForDisplay(LanguageSelectionUiMessage.From(ex), rawText, finalText, failurePrompt, context.StreamingFinalText, context.RecoveredPartialPreview);
                 var diagnosticMessage = TraceTranscriptionFailure(ex, context, rawText, finalText, failurePrompt);
-                _errorLog.AddEntry(
-                    $"Transcription failed via {plugin.ProviderDisplayName} ({engineModelId}): {diagnosticMessage}",
-                    ErrorCategory.Transcription
-                );
+                // Queued before the slot is free, so the next dictation's events come after it.
                 _models.PluginManager.EventBus.Publish(
                     new TranscriptionFailedEvent
                     {
                         ErrorMessage = diagnosticMessage, ModelId = engineModelId, AppName = context.AppTitle,
                     }
+                );
+                FinishInsertion(context);
+                // The next dictation needs the engine, and History can be slow.
+                await leaseScope.DisposeAsync();
+                transcribeOperation?.Finish(DiagnosticsOutcome.Failed);
+                CaptureDiagnostic(ex, "dictation.transcribe", engineProviderId, engineModelId);
+                var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
+                    LanguageSelectionUiMessage.From(ex), engineProviderId, engineModelId);
+                var userMessage = SanitizeForDisplay(LanguageSelectionUiMessage.From(ex), rawText, finalText, failurePrompt, context.StreamingFinalText, context.RecoveredPartialPreview);
+                _errorLog.AddEntry(
+                    $"Transcription failed via {plugin.ProviderDisplayName} ({engineModelId}): {diagnosticMessage}",
+                    ErrorCategory.Transcription
                 );
                 var failureMessage = Localization.Loc.Instance.GetString("Overlay.TranscriptionFailedWithReason", userMessage);
                 ReportStatus(context, failureMessage);
@@ -2845,6 +2848,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 // trip.
                 _insertionOrder.Release(context.SessionId);
                 var outcome = await RunSpokenCommandAsync(spokenCommand, context, cancelToken);
+                FinishInsertion(context);
                 // A spoken command is still a dictation the user issued: always record
                 // statistics, and add a history entry only when history saving is enabled
                 // (with the LLM request/response captured on context.Capture) so it appears
@@ -3132,8 +3136,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                 {
                     _telemetry.Finish(context.SessionId, "canceled");
                     Trace.WriteLine("[Dictation] Insertion suppressed: session locked or inactive.");
-                    _insertionOrder.Release(context.SessionId);
+                    FinishInsertion(context);
                     KeepUndeliveredText(wavPath);
+                    RecordUsage(usageOnDelivery);
                     ReportCanceled(context);
                     return;
                 }
@@ -3237,6 +3242,31 @@ public sealed partial class DictationOrchestrator : IDisposable
                         )
                     );
                 }
+
+                // Both before the slot is free, so they follow the order of the insertions. Neither waits for anything.
+                if (
+                    insertion
+                    is InsertionResult.Pasted
+                    or InsertionResult.Typed
+                    or InsertionResult.CopiedToClipboard
+                )
+                {
+                    _models.PluginManager.EventBus.Publish(
+                        new TextInsertedEvent { Text = insertionText, AppName = targetApp ?? context.AppTitle }
+                    );
+                }
+
+                if (targetApp is null && ShouldArmTargetAppLearning(insertion, actionPlugin, insertionText))
+                {
+                    // Fire-and-forget: arm a bounded tracking window on the field that just
+                    // received the text, so a follow-up type-over is learned silently. Mirrors
+                    // the memory-extraction hook below — never blocks the dictation path.
+                    // ReSharper disable once MethodSupportsCancellation -- background arm; not tied to the dictation token.
+                    FireAndLog(
+                        () => _targetAppLearning.ArmAsync(insertionText, context.CorrectionTrace),
+                        "target-app correction learning"
+                    );
+                }
             }
             catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
             {
@@ -3250,7 +3280,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
             catch (Exception ex)
             {
-                _insertionOrder.Release(context.SessionId);
+                FinishInsertion(context);
                 CaptureDiagnostic(ex, "dictation.insert", engineProviderId, engineModelId);
                 // Insertion/action failures must NOT republish the dictation
                 // as a transcription failure — TranscriptionCompletedEvent has
@@ -3268,9 +3298,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
             finally
             {
-                _insertionOrder.Release(context.SessionId);
-                // Writes to disk, so only now.
-                RecordUsage(usageOnDelivery);
+                FinishInsertion(context);
             }
 
             insertionOperation?.SetTag("insertion.result", insertion.ToString());
@@ -3330,30 +3358,6 @@ public sealed partial class DictationOrchestrator : IDisposable
                 {
                     ShowFeedback(context, completionMessage, isError, isCanceled);
                 }
-
-                if (
-                    insertion
-                    is InsertionResult.Pasted
-                    or InsertionResult.Typed
-                    or InsertionResult.CopiedToClipboard
-                )
-                {
-                    _models.PluginManager.EventBus.Publish(
-                        new TextInsertedEvent { Text = insertionText, AppName = targetApp ?? context.AppTitle }
-                    );
-                }
-
-                if (targetApp is null && ShouldArmTargetAppLearning(insertion, actionPlugin, insertionText))
-                {
-                    // Fire-and-forget: arm a bounded tracking window on the field that just
-                    // received the text, so a follow-up type-over is learned silently. Mirrors
-                    // the memory-extraction hook below — never blocks the dictation path.
-                    // ReSharper disable once MethodSupportsCancellation -- background arm; not tied to the dictation token.
-                    FireAndLog(
-                        () => _targetAppLearning.ArmAsync(insertionText, context.CorrectionTrace),
-                        "target-app correction learning"
-                    );
-                }
             }
 
             var transcriptionId = Guid.NewGuid().ToString();
@@ -3395,6 +3399,9 @@ public sealed partial class DictationOrchestrator : IDisposable
                 }
             }
 
+            // Writes to disk, so after everything whose order a slow write could turn round.
+            RecordUsage(usageOnDelivery);
+
             // Always record statistics and add a history entry only when history saving
             // is enabled, last so stats reflect the just-completed capture
             // (and any memory-extraction provenance recorded above).
@@ -3433,22 +3440,23 @@ public sealed partial class DictationOrchestrator : IDisposable
         }
         catch (Exception ex) when (!transcriptionCompletedPublished)
         {
-            _insertionOrder.Release(context.SessionId);
-            CaptureDiagnostic(ex, "dictation.post-process", engineProviderId, engineModelId);
-            _telemetry.Finish(context.SessionId, "failed");
-            var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, rawText ?? "", TranscriptionRecordStatus.ProcessingFailed,
-                ex.Message, engineProviderId, engineModelId, failurePrompt);
             // Failures before TranscriptionCompletedEvent fires (post-processing,
             // voice-command parsing) surface as transcription failures.
             var safeMessage = SanitizeForDisplay(ex.Message, rawText, finalText, failurePrompt,
                 context.StreamingFinalText, context.RecoveredPartialPreview);
-            Trace.WriteLine($"[Dictation] Post-transcription processing failed: {ex.GetType().Name}: {safeMessage}\n{ex.StackTrace}");
+            // Queued before the slot is free, so the next dictation's events come after it.
             _models.PluginManager.EventBus.Publish(
                 new TranscriptionFailedEvent
                 {
                     ErrorMessage = safeMessage, ModelId = engineModelId, AppName = context.AppTitle,
                 }
             );
+            FinishInsertion(context);
+            CaptureDiagnostic(ex, "dictation.post-process", engineProviderId, engineModelId);
+            _telemetry.Finish(context.SessionId, "failed");
+            var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, rawText ?? "", TranscriptionRecordStatus.ProcessingFailed,
+                ex.Message, engineProviderId, engineModelId, failurePrompt);
+            Trace.WriteLine($"[Dictation] Post-transcription processing failed: {ex.GetType().Name}: {safeMessage}\n{ex.StackTrace}");
             ReportStatus(context, Localization.Loc.Instance.GetString("Overlay.TranscriptionFailedWithReason", safeMessage));
             TryPublishSessionSpeechFeedback(
                 context,
@@ -3466,7 +3474,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         }
         catch (Exception ex)
         {
-            _insertionOrder.Release(context.SessionId);
+            FinishInsertion(context);
             CaptureDiagnostic(ex, "dictation.bookkeeping", engineProviderId, engineModelId);
             _telemetry.Finish(context.SessionId, "failed");
             // Something after TranscriptionCompletedEvent threw (e.g. history

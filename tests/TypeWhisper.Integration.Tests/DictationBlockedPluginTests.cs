@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services;
+using TypeWhisper.Linux.Services.ActiveWindow;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.PluginSDK;
@@ -162,6 +163,102 @@ public sealed class DictationBlockedPluginTests
         await BoundedTest.WaitAsync(next.Stop);
         Assert.False(first.Stop.IsCompleted);
         Assert.Equal(["fixed ", "next "], run.Fixture.InsertionPlatform.Typed);
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task OlderDictationBusyAfterItsInsertion_DoesNotComeBackAsInserting() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        run.Fixture.Settings.Update(settings => settings with
+        {
+            MemoryEnabled = true, CaptureLlmProvenance = true, PreviewBubbleAutoHideMilliseconds = 300,
+            DefaultLlmProvider = "plugin:integration.scripted-llm:scripted-llm-model",
+        });
+        using var blocker = new Blocker();
+        AddPlugin(run.Fixture.PluginManager, new BlockingMemory(blocker));
+        run.Fixture.Llm.EnqueueStream("- The user wants meeting notes as a list");
+        var older = await run.DictateAsync("I always want my meeting notes as a short list with bullet points.");
+        await BoundedTest.WaitAsync(blocker.Entered.Task);
+
+        await BoundedTest.WaitAsync((await run.DictateAsync("next")).Stop);
+        var shown = run.Statuses.Count;
+        await Task.Delay(800);
+
+        Assert.False(older.Stop.IsCompleted);
+        Assert.Equal(shown, run.Statuses.Count);
+        Assert.Equal("idle", run.Fixture.Orchestrator.CurrentStateLabel);
+        Assert.Equal("idle", run.Fixture.Orchestrator.StateLabelAfterCancel);
+        Assert.False(run.Fixture.Provider.GetRequiredService<OverlayCoordinator>().PresentedState.IsOverlayVisible);
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task SlowUsageCount_ChangesNeitherTheOrderOfEventsNorTheTextLearningWatches() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        using var blocker = new Blocker();
+        var fixture = run.Fixture;
+        var learning = fixture.Provider.GetRequiredService<TargetAppCorrectionLearningService>();
+        fixture.AtSpi.IsRunning = true;
+        fixture.AtSpi.CurrentFocusedElement = new AtSpiElementRef("app", "/field");
+        fixture.AtSpi.FieldText = "older right newer right ";
+        fixture.Settings.Update(settings => settings with { TargetAppCorrectionLearningEnabled = true });
+        var dictionary = fixture.Provider.GetRequiredService<IDictionaryService>();
+        dictionary.AddEntry(new DictionaryEntry
+        {
+            Id = "rule", EntryType = DictionaryEntryType.Correction, Original = "wrong", Replacement = "right",
+        });
+        dictionary.UsageChanged += blocker.Block;
+        var inserted = new ConcurrentQueue<string>();
+        using var subscription = fixture.EventBus.Subscribe<TextInsertedEvent>(text =>
+        {
+            inserted.Enqueue(text.Text);
+            return Task.CompletedTask;
+        });
+
+        var older = await run.DictateAsync("older wrong");
+        await BoundedTest.WaitAsync(blocker.Entered.Task);
+        await BoundedTest.WaitAsync((await run.DictateAsync("newer wrong")).Stop);
+        blocker.Dispose();
+        await BoundedTest.WaitAsync(older.Stop);
+        await Task.Delay(300);
+
+        Assert.Equal(["older right ", "newer right "], inserted);
+        Assert.Equal("newer right ", learning.WatchedText);
+        Assert.Equal(2, Assert.Single(dictionary.Entries, entry => entry.Id == "rule").UsageCount);
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task SlowHistoryOfAFailedDictation_KeepsItsEventBeforeTheNextOnes() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        using var blocker = new Blocker();
+        var events = new ConcurrentQueue<string>();
+        using var failed = run.Fixture.EventBus.Subscribe<TranscriptionFailedEvent>(_ => Add("failed"));
+        using var completed = run.Fixture.EventBus.Subscribe<TranscriptionCompletedEvent>(text => Add(text.Text));
+        run.Fixture.History.RecordsChanged += blocker.Block;
+
+        run.Fixture.Plugin.EnqueueFailure("engine down");
+        Assert.True(await run.Fixture.Orchestrator.StartAsync("plain") > 0);
+        run.Fixture.FeedNonSilentAudio();
+        var first = run.Fixture.Orchestrator.StopAsync();
+        await BoundedTest.WaitAsync(blocker.Entered.Task);
+        var next = await run.DictateAsync("next");
+        Assert.True(SpinWait.SpinUntil(() => run.Fixture.InsertionPlatform.Typed.Count == 1, TimeSpan.FromSeconds(5)));
+        blocker.Dispose();
+        await BoundedTest.WaitAsync(Task.WhenAll(first, next.Stop));
+        Assert.True(SpinWait.SpinUntil(() => events.Count == 2, TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(["failed", "next"], events);
+        return;
+
+        Task Add(string text)
+        {
+            events.Enqueue(text);
+            return Task.CompletedTask;
+        }
     });
 
     private static void AddPlugin(PluginManager manager, ITypeWhisperPlugin plugin)

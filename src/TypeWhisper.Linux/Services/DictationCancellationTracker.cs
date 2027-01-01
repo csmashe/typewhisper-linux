@@ -26,6 +26,9 @@ internal sealed class CancellableDictation
     /// <summary>Set once the text is finished but an earlier dictation still has to be inserted first.</summary>
     internal bool IsWaitingForTurn { get; set; }
 
+    /// <summary>Set once the text is delivered or never will be. What follows, such as History, doesn't count as running.</summary>
+    internal bool IsDelivered { get; set; }
+
     /// <summary>
     ///     Set while an action plugin works on the committed text. Its own source, because cancelling the
     ///     action must not turn the delivered dictation into a cancelled one.
@@ -142,6 +145,14 @@ internal sealed class DictationCancellationTracker(Action<bool> setShortcutEnabl
         }
     }
 
+    internal void MarkDelivered(CancellableDictation dictation)
+    {
+        lock (_lock)
+        {
+            dictation.IsDelivered = true;
+        }
+    }
+
     /// <summary>True while a stopped dictation still works on its text or waits for its turn.</summary>
     internal bool IsAnyProcessing
     {
@@ -155,13 +166,13 @@ internal sealed class DictationCancellationTracker(Action<bool> setShortcutEnabl
         }
     }
 
-    /// <summary>The newest dictation, cancellable or already delivering, that was not cancelled.</summary>
+    /// <summary>The newest dictation, cancellable or already delivering, that was not cancelled and is not delivered.</summary>
     internal CancellableDictation? NewestRunning()
     {
         lock (_lock)
         {
             return _dictations.FindLast(dictation =>
-                !dictation.Source.IsCancellationRequested
+                dictation is { IsDelivered: false, Source.IsCancellationRequested: false }
                 && dictation.RunningAction is not { IsCancellationRequested: true });
         }
     }

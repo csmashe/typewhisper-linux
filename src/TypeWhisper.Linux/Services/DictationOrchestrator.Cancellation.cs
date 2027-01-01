@@ -26,6 +26,17 @@ public sealed partial class DictationOrchestrator
     private void CommitWithoutInsertion(RecordingContext context)
     {
         CommitOutcome(context);
+        FinishInsertion(context);
+    }
+
+    /// <summary>The text is delivered or never will be: the next dictation can go ahead.</summary>
+    private void FinishInsertion(RecordingContext context)
+    {
+        if (context.Dictation is { } dictation)
+        {
+            _cancellation.MarkDelivered(dictation);
+        }
+
         _insertionOrder.Release(context.SessionId);
     }
 
