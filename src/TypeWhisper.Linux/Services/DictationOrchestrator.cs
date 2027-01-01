@@ -743,8 +743,15 @@ public sealed partial class DictationOrchestrator : IDisposable
         {
             if (_recoveryCts is not null && !_cancellation.IsAnythingBeforeRetry)
             {
-                target = onlyNewer ? DictationCancelTarget.None : DictationCancelTarget.HistoryRetry;
-                return onlyNewer ? Task.CompletedTask : CancelRecoveryAndDrainAsync();
+                if (onlyNewer)
+                {
+                    target = DictationCancelTarget.None;
+                    return Task.CompletedTask;
+                }
+
+                _cancellation.MarkRetryCanceled();
+                target = DictationCancelTarget.HistoryRetry;
+                return CancelRecoveryAndDrainAsync();
             }
         }
 

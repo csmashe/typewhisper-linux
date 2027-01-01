@@ -57,16 +57,103 @@ public sealed class TransformCancelTests
         Assert.Empty(run.Messages);
     });
 
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData(Transform)]
+    [InlineData(Prompt)]
+    public Task Escape_WhileAnotherInsertionIsUnderWay_StopsTheWaitingOne(int key) => RunAsync(async run =>
+    {
+        var ai = new Stage();
+        if (key == Transform)
+        {
+            await ReachAsync(run, "ai", ai, obeys: true);
+        }
+        else
+        {
+            run.Ai.Hold(ai, obeys: true);
+            run.Press(Prompt);
+            await ai.Entered;
+        }
+
+        var other = new Stage();
+        run.Fixture.InsertionPlatform.OnTyping = _ => other.Block();
+        var inserting = Task.Run(() => run.Fixture.Provider.GetRequiredService<TextInsertionService>()
+            .InsertTextAsync("other", targetProcessName: "codex"));
+        await other.Entered;
+        ai.Release();
+        // Long enough to get to the insertion, which has to wait now.
+        await Task.Delay(300);
+        Assert.True(run.Hotkey.IsCancelShortcutEnabled);
+
+        run.PressEscape();
+
+        await UntilAsync(() => run is { Transforms.IsActive: false, Prompts.IsActive: false });
+        Assert.Equal(Canceled, run.Overlay.FeedbackText);
+        other.Release();
+        await BoundedTest.WaitAsync(inserting);
+        Assert.Equal(["other"], run.Inserted);
+        Assert.NotEqual("REWRITTEN", run.Fixture.InsertionPlatform.Clipboard);
+        Assert.Empty(run.Messages);
+    });
+
     [Fact]
     [Trait("Category", "Integration")]
-    public Task EngineThatBlocksItsThread_DoesNotHoldUpTheCancel() => RunAsync(async run =>
+    public Task TransformStartedDuringADictation_LeavesEscapeToTheRecording() => RunAsync(async run =>
+    {
+        await run.RecordDictationAsync();
+        var stage = new Stage();
+        await ReachAsync(run, "starting", stage, obeys: true);
+
+        run.PressEscape();
+
+        await UntilAsync(() => !run.Fixture.Audio.IsRecording && !run.Fixture.Orchestrator.HasDictationInFlight);
+        Assert.Empty(run.Inserted);
+        stage.Release();
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task Escape_BeforeTheSelectionIsRead_SendsNoCopy() => RunAsync(async run =>
+    {
+        var copies = 0;
+        run.OnCopy = () => copies++;
+        foreach (var key in new[] { Transform, Prompt })
+        {
+            var window = new Stage();
+            run.Fixture.ActiveWindow!.Gate = window.HoldAsync();
+            run.Press(key);
+            await UntilAsync(() => run.Hotkey.IsCancelShortcutEnabled);
+            run.PressEscape();
+            window.Release();
+            await UntilAsync(() => run is { Transforms.IsActive: false, Prompts.IsActive: false }
+                && !run.Hotkey.IsCancelShortcutEnabled && run.Overlay.FeedbackText == Canceled);
+            await Task.Delay(350);
+        }
+
+        Assert.Equal(0, copies);
+    });
+
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData("engine")]
+    [InlineData("ai")]
+    public Task ServiceThatBlocksItsThread_DoesNotHoldUpTheCancel(string service) => RunAsync(async run =>
     {
         var stage = new Stage();
-        run.Fixture.Plugin.EnqueueResult(_ =>
+        if (service == "ai")
         {
-            stage.Block();
-            return Task.FromResult(new PluginTranscriptionResult("late", "en", 1));
-        });
+            run.Ai.HoldBlocking(stage);
+            run.Fixture.Plugin.EnqueueText("make it concise");
+        }
+        else
+        {
+            run.Fixture.Plugin.EnqueueResult(_ =>
+            {
+                stage.Block();
+                return Task.FromResult(new PluginTranscriptionResult("late", "en", 1));
+            });
+        }
+
         await run.RecordTransformAsync();
         run.Press(Transform);
         await stage.Entered;

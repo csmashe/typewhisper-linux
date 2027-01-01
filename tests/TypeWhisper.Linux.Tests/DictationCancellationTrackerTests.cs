@@ -117,7 +117,9 @@ public sealed class DictationCancellationTrackerTests
         var tracker = new DictationCancellationTracker(_ => { });
         var older = tracker.BeginJob();
         var recording = tracker.Begin();
-        var newer = tracker.BeginJob();
+        recording.SessionId = 1;
+        // Still starting, so it has no microphone yet.
+        var newer = tracker.BeginJob(isRecording: true);
 
         Assert.Same(recording, tracker.TryCancelNewest(out _));
         Assert.Same(newer, tracker.TryCancelNewest(out _));
@@ -142,6 +144,11 @@ public sealed class DictationCancellationTrackerTests
 
         var startedSince = tracker.BeginJob();
         Assert.Same(startedSince, tracker.TryCancelNewest(out _, onlyNewer: true));
+
+        tracker.SetRetryRunning(true);
+        tracker.MarkRetryCanceled();
+        tracker.SetRetryRunning(false);
+        Assert.Null(tracker.TryCancelNewest(out _, onlyNewer: true));
         Assert.Same(older, tracker.TryCancelNewest(out _));
     }
 
@@ -159,6 +166,7 @@ public sealed class DictationCancellationTrackerTests
         Assert.False(tracker.IsAnythingBeforeRetry);
 
         older.IsRecording = true;
+        older.IsMicrophoneOpen = true;
         Assert.True(tracker.IsAnythingBeforeRetry);
     }
 

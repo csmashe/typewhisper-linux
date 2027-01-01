@@ -270,7 +270,8 @@ public sealed partial class DictationOrchestrator
         {
             while (true)
             {
-                next = enumerator.MoveNextAsync().AsTask();
+                // Off this thread, because a provider can also block before its first await.
+                next = Task.Run(() => enumerator.MoveNextAsync().AsTask(), CancellationToken.None);
                 if (!await next.WaitAsync(token).ConfigureAwait(false))
                     yield break;
 

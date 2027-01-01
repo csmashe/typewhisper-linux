@@ -56,7 +56,10 @@ public sealed record TextInsertionRequest(
     TextInsertionStrategy Strategy = TextInsertionStrategy.Auto,
     LockedFocusTarget? LockedFocusTarget = null,
     // Rechecked right before the keystrokes, before each paste retry and before Enter.
-    Func<Task<bool>>? TargetStillFocused = null
+    Func<Task<bool>>? TargetStillFocused = null,
+    // Runs once no other insertion is under way, before anything is copied or typed. May throw to give up.
+    Action? OnDelivering = null,
+    CancellationToken CancelWaiting = default
 );
 
 /// <summary>
@@ -365,11 +368,13 @@ public sealed class TextInsertionService
         var queued = !await _insertionGate.WaitAsync(0);
         if (queued)
         {
-            await _insertionGate.WaitAsync();
+            await _insertionGate.WaitAsync(request.CancelWaiting);
         }
 
         try
         {
+            request.OnDelivering?.Invoke();
+
             // The caller verified focus before queueing. With neither a window id to re-activate nor a focus
             // check before the keystrokes, focus may have moved while this waited, so only copy the text.
             // ReSharper disable once InvertIf -- inverting would duplicate the single insertion call below.

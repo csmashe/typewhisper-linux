@@ -54,6 +54,20 @@ public sealed class PromptActionCancelTests
 
     [Fact]
     [Trait("Category", "Integration")]
+    public Task AiThatBlocksItsThread_DoesNotHoldUpTheCancel() => RunAsync(async run =>
+    {
+        var stage = new Stage();
+        run.Ai.HoldBlocking(stage);
+        run.Press(Prompt);
+        await stage.Entered;
+        run.PressEscape();
+        await UntilAsync(() => !run.Prompts.IsActive);
+        AssertNothingDelivered(run);
+        stage.Release();
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public Task SecondPress_SendsNoSecondRequest() => RunAsync(async run =>
     {
         var stage = new Stage();

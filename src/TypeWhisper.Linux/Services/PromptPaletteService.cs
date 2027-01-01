@@ -123,6 +123,12 @@ public sealed class PromptPaletteService
         Interlocked.Increment(ref _activeRuns);
         try
         {
+            if (run.Token.IsCancellationRequested)
+            {
+                ReportCanceled(run);
+                return;
+            }
+
             var captured = await _textInsertion.CaptureSelectedTextAsync();
             if (run.Token.IsCancellationRequested)
             {
@@ -396,8 +402,7 @@ public sealed class PromptPaletteService
             );
         }
 
-        // From here on Escape does nothing: stopping halfway could leave part of the text.
-        run?.Commit();
+        var cancelWaiting = run?.Token ?? CancellationToken.None;
         var left = !focused;
         InsertionResult insertion;
         if (focused)
@@ -407,13 +412,16 @@ public sealed class PromptPaletteService
                 new TextInsertionRequest(
                     result,
                     TargetWindowId: targetWindowId,
-                    TargetStillFocused: check is null ? null : async () => !(left = !await check())
+                    TargetStillFocused: check is null ? null : async () => !(left = !await check()),
+                    OnDelivering: () => run?.Commit(),
+                    CancelWaiting: cancelWaiting
                 )
             );
         }
         else
         {
-            insertion = await _textInsertion.InsertTextAsync(result, autoPaste: false);
+            insertion = await _textInsertion.InsertTextAsync(new TextInsertionRequest(
+                result, AutoPaste: false, OnDelivering: () => run?.Commit(), CancelWaiting: cancelWaiting));
         }
 
         if (left)
@@ -575,8 +583,8 @@ public sealed class PromptPaletteService
                 {
                     RestartDeadline();
                     return DictationOrchestrator.WaitUnlessCanceledAsync(
-                        ct => _processing.ProcessAsync(action, capturedText, ct: ct,
-                            retryBudget: retryBudget, memorySourceId: memorySourceId),
+                        ct => Task.Run(() => _processing.ProcessAsync(action, capturedText, ct: ct,
+                            retryBudget: retryBudget, memorySourceId: memorySourceId), CancellationToken.None),
                         requestToken);
                 },
                 // Called at ~30 Hz while text arrives.
@@ -689,6 +697,7 @@ public sealed class PromptPaletteService
             });
         }
 
+        /// <summary>From here on Escape reaches only an action plugin: stopping halfway could leave part of the text.</summary>
         internal void Commit()
         {
             if (!_cancellation.TryCommit(Job))

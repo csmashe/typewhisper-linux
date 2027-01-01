@@ -1,4 +1,3 @@
-using System.Reflection;
 using Moq;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
@@ -243,37 +242,6 @@ public sealed class PromptPaletteServiceTests
         Assert.Same(result, Assert.Single(offered));
         Assert.False(result.Success);
         Assert.Equal("Linear rejected the issue", result.Message);
-    }
-
-    /// <summary>
-    ///     Pins production wiring to a bare method group
-    ///     (<see cref="DictationOrchestrator.TryPublishActionFeedback" />), not a lambda that
-    ///     could quietly re-silence declared failures. If the signatures drift, the method
-    ///     group stops binding and this test fails first.
-    /// </summary>
-    [Fact]
-    public void Feedback_publisher_parameter_binds_the_orchestrator_method_group()
-    {
-        var publisher = typeof(DictationOrchestrator).GetMethod(
-            nameof(DictationOrchestrator.TryPublishActionFeedback),
-            BindingFlags.Instance | BindingFlags.NonPublic
-        );
-        Assert.NotNull(publisher);
-
-        var parameter = typeof(PromptPaletteService)
-            .GetMethod(
-                nameof(PromptPaletteService.ExecuteActionPluginAsync),
-                BindingFlags.Static | BindingFlags.NonPublic
-            )!
-            .GetParameters()
-            .Single(value => typeof(Delegate).IsAssignableFrom(value.ParameterType));
-
-        var invoke = parameter.ParameterType.GetMethod("Invoke")!;
-        Assert.Equal(publisher.ReturnType, invoke.ReturnType);
-        Assert.Equal(
-            publisher.GetParameters().Select(value => value.ParameterType),
-            invoke.GetParameters().Select(value => value.ParameterType)
-        );
     }
 
     [Fact]

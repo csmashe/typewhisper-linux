@@ -212,6 +212,13 @@ internal sealed class EscapeRun : IAsyncDisposable
         public bool IsAvailable => true;
         public IReadOnlyList<PluginModelInfo> SupportedModels { get; } = [new("m", "M")];
 
+        /// <summary>Blocks the calling thread before it returns a task.</summary>
+        internal void HoldBlocking(Stage stage) => Answer = _ =>
+        {
+            stage.Block();
+            return Task.FromResult("REWRITTEN");
+        };
+
         internal void Hold(Stage stage, bool obeys) => Answer = async ct =>
         {
             await stage.HoldAsync(obeys ? ct : CancellationToken.None);

@@ -23,6 +23,9 @@ internal class CancellableJob
     /// <summary>True from the start request until the microphone has stopped.</summary>
     internal bool IsRecording { get; set; }
 
+    /// <summary>Until then a start can still find the microphone taken by another job's recording.</summary>
+    internal virtual bool IsMicrophoneOpen { get; set; }
+
     /// <summary>Runs after a cancel, outside the tracker's lock.</summary>
     internal Func<Task>? OnCanceled { get; init; }
 
@@ -45,6 +48,8 @@ internal sealed class CancellableDictation : CancellableJob
 {
     /// <summary>Set when the microphone opens. Until then the dictation counts as the newest.</summary>
     internal int SessionId { get; set; } = int.MaxValue;
+
+    internal override bool IsMicrophoneOpen => SessionId < int.MaxValue;
 
     /// <summary>Set once the text is finished but an earlier dictation still has to be inserted first.</summary>
     internal bool IsWaitingForTurn { get; set; }
@@ -139,8 +144,17 @@ internal sealed class DictationCancellationTracker(Action<bool> setShortcutEnabl
         {
             lock (_lock)
             {
-                return NewestCancellableLocked() is { } newest && (newest.IsRecording || newest.Order > _retryOrder);
+                return NewestCancellableLocked() is { } newest && (IsLive(newest) || newest.Order > _retryOrder);
             }
+        }
+    }
+
+    /// <summary>A retry is cancelled by its owner; what was started before it counts as older from then on.</summary>
+    internal void MarkRetryCanceled()
+    {
+        lock (_lock)
+        {
+            _lastCanceledOrder = _retryOrder;
         }
     }
 
@@ -271,8 +285,9 @@ internal sealed class DictationCancellationTracker(Action<bool> setShortcutEnabl
     }
 
     private CancellableJob? NewestCancellableLocked() =>
-        _jobs.FindLast(job => job is { IsCancellable: true, IsRecording: true })
-        ?? _jobs.FindLast(job => job.IsCancellable);
+        _jobs.FindLast(job => job.IsCancellable && IsLive(job)) ?? _jobs.FindLast(job => job.IsCancellable);
+
+    private static bool IsLive(CancellableJob job) => job is { IsRecording: true, IsMicrophoneOpen: true };
 
     private Task CancelLocked(CancellableJob job)
     {

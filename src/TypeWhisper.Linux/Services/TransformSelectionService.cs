@@ -187,12 +187,14 @@ public sealed class TransformSelectionService
     // Test seam: lets the terminal-aware copy-shortcut decision be tested without constructing the full service. See audit §3 M5.
     internal static async Task<TransformSelectionCapture> CaptureSelectionForTransformAsync(
         TextInsertionService textInsertion,
-        IActiveWindowService activeWindow
+        IActiveWindowService activeWindow,
+        CancellationToken cancelToken = default
     )
     {
         var targetSnapshot = await activeWindow.GetActiveWindowSnapshotAsync(
             CancellationToken.None
         );
+        cancelToken.ThrowIfCancellationRequested();
         var selectedText = await textInsertion.CaptureSelectedTextAsync(
             TextInsertionService.IsTerminalApp(targetSnapshot?.ProcessName)
         );
@@ -276,7 +278,9 @@ public sealed class TransformSelectionService
         TextInsertionService textInsertion,
         string transformed,
         ActiveWindowSnapshot targetSnapshot,
-        bool isWaylandSession
+        bool isWaylandSession,
+        Action? onDelivering = null,
+        CancellationToken cancelWaiting = default
     )
     {
         var targetWindowId = !isWaylandSession
@@ -287,20 +291,25 @@ public sealed class TransformSelectionService
                              )
             ? targetSnapshot.WindowId
             : null;
-        return textInsertion.InsertTextAsync(
+        return textInsertion.InsertTextAsync(new TextInsertionRequest(
             transformed,
             true,
             targetWindowId,
             targetSnapshot.ProcessName,
-            targetSnapshot.Title
-        );
+            targetSnapshot.Title,
+            OnDelivering: onDelivering,
+            CancelWaiting: cancelWaiting
+        ));
     }
 
     // Test seam: delivers an aborted transform clipboard-only so it can never paste into the now-focused window. See audit §3 M6.
     internal static Task<InsertionResult> DeliverAbortedTransformAsync(
         TextInsertionService textInsertion,
-        string transformed
-    ) => textInsertion.InsertTextAsync(transformed, autoPaste: false);
+        string transformed,
+        Action? onDelivering = null,
+        CancellationToken cancelWaiting = default
+    ) => textInsertion.InsertTextAsync(new TextInsertionRequest(
+        transformed, AutoPaste: false, OnDelivering: onDelivering, CancelWaiting: cancelWaiting));
 
     public event EventHandler<DictationOverlayState>? OverlayStateChanged;
 
@@ -333,7 +342,8 @@ public sealed class TransformSelectionService
             return;
         }
 
-        var (selectedText, targetSnapshot) = await CaptureSelectionForTransformAsync(_textInsertion, _activeWindow);
+        var (selectedText, targetSnapshot) = await CaptureSelectionForTransformAsync(
+            _textInsertion, _activeWindow, run.Token);
         run.Token.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(selectedText))
         {
@@ -362,6 +372,7 @@ public sealed class TransformSelectionService
         run.SelectedText = selectedText;
         run.TargetSnapshot = targetSnapshot;
         run.CaptureSession = captureSession;
+        run.Job.IsMicrophoneOpen = true;
         PublishOverlay(run, state =>
             state with
             {
@@ -503,11 +514,11 @@ public sealed class TransformSelectionService
             var prompt = BuildTransformPrompt(run.SelectedText, command);
             processingCts.CancelAfter(RequestDeadline);
             var transformed = await DictationOrchestrator.WaitUnlessCanceledAsync(
-                ct => _promptProcessing.ProcessSystemPromptAsync(
+                ct => Task.Run(() => _promptProcessing.ProcessSystemPromptAsync(
                     prompt,
                     run.SelectedText,
                     ct: ct
-                ),
+                ), CancellationToken.None),
                 processingCts.Token
             );
             if (string.IsNullOrWhiteSpace(transformed))
@@ -523,8 +534,6 @@ public sealed class TransformSelectionService
                 run.SelectedText,
                 processingCts.Token
             );
-            // From here on Escape does nothing: stopping halfway could leave part of the text.
-            Commit(run);
             if (replacementTarget is null)
             {
                 await AbortReplacementAsync(run, transformed);
@@ -536,7 +545,9 @@ public sealed class TransformSelectionService
                 _textInsertion,
                 transformed,
                 replacementTarget,
-                _commands.IsWaylandSession
+                _commands.IsWaylandSession,
+                () => Commit(run),
+                run.Token
             );
 
             switch (insertion)
@@ -582,7 +593,8 @@ public sealed class TransformSelectionService
 
     private async Task AbortReplacementAsync(TransformRun run, string transformed)
     {
-        var insertion = await DeliverAbortedTransformAsync(_textInsertion, transformed);
+        var insertion = await DeliverAbortedTransformAsync(
+            _textInsertion, transformed, () => Commit(run), run.Token);
         var message = insertion switch
         {
             InsertionResult.CopiedToClipboard =>
@@ -596,6 +608,7 @@ public sealed class TransformSelectionService
         await ShowWarningAsync(run, message);
     }
 
+    /// <summary>From here on Escape does nothing: stopping halfway could leave part of the text.</summary>
     private void Commit(TransformRun run)
     {
         if (!_cancellation.TryCommit(run.Job))
