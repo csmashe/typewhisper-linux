@@ -261,6 +261,9 @@ public sealed class SpeechFeedbackService : IDisposable
     private long _playbackVersion;
     private StartupFeedbackReservation? _startupFeedbackReservation;
 
+    // Test seam: ends once the last launch has called the provider or dropped its request.
+    internal Task? LastLaunchTask { get; private set; }
+
     // ReSharper disable once UnusedMember.Global -- resolved by DI (AddSingleton<SpeechFeedbackService>); the analyzer cannot see the reflection-driven construction.
     public SpeechFeedbackService(
         ISettingsService settings,
@@ -431,8 +434,6 @@ public sealed class SpeechFeedbackService : IDisposable
 
     public IManualReadback? StartReadBack(string text, string? language)
     {
-        // A provider's SpeakAsync prefix can run synchronously for a while, so
-        // ownership is claimed here to keep the handle live and the launch goes to the pool.
         var pending = BeginPlayback(
             new TtsSpeakRequest(text, language, TtsPurpose.ManualReadback),
             requireEnabled: false
@@ -443,7 +444,7 @@ public sealed class SpeechFeedbackService : IDisposable
         }
 
         var captured = pending.Value;
-        _ = Task.Run(() => LaunchPlayback(captured));
+        LaunchPlayback(captured);
         return new ManualReadback(this, captured.Playback);
     }
 
@@ -725,11 +726,19 @@ public sealed class SpeechFeedbackService : IDisposable
         return new PendingPlayback(request, playbackRequest, supersededRequest);
     }
 
-    private void LaunchPlayback(PendingPlayback pending)
+    // Both calls below cross the host trust boundary (plugin cancellation callbacks / Stop(),
+    // and the provider's synchronous SpeakAsync prefix). A plugin that blocks there must not
+    // hold up the caller, which can be a dictation others wait for. Dedicated thread for the
+    // same reason as LaunchCancelAndStop.
+    private void LaunchPlayback(PendingPlayback pending) => LastLaunchTask = Task.Factory.StartNew(
+        () => RunPlayback(pending),
+        CancellationToken.None,
+        TaskCreationOptions.LongRunning,
+        TaskScheduler.Default
+    );
+
+    private void RunPlayback(PendingPlayback pending)
     {
-        // Both calls cross the host trust boundary (plugin cancellation
-        // callbacks / Stop(), and the provider's synchronous SpeakAsync prefix),
-        // so this must never run under the orchestrator's session lock.
         if (pending.Superseded is { } superseded)
         {
             superseded.CancelAndStop();
@@ -801,6 +810,19 @@ public sealed class SpeechFeedbackService : IDisposable
             cancellationToken = playbackRequest.Cancellation.Token;
         }
         catch (ObjectDisposedException)
+        {
+            ClearPending(playbackRequest);
+            return;
+        }
+
+        // Replaced or stopped before the launch got its thread: say nothing into a microphone opened since.
+        bool isCurrent;
+        lock (_lock)
+        {
+            isCurrent = ReferenceEquals(_playbackRequest, playbackRequest);
+        }
+
+        if (!isCurrent || cancellationToken.IsCancellationRequested)
         {
             ClearPending(playbackRequest);
             return;

@@ -42,35 +42,52 @@ public sealed partial class MemoryService
         _pluginManager = pluginManager;
     }
 
-    public async Task ExtractAndStoreAsync(
+    /// <summary>
+    ///     Checks whether <paramref name="text" /> is to be extracted and starts the pause before the next
+    ///     extraction. Calls no plugin, so a dictation can claim it in its turn and the earlier text wins.
+    /// </summary>
+    public bool TryClaimExtraction(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Length < MinTextLength
+            || DateTime.UtcNow - _lastExtraction < s_cooldown
+            || _pluginManager.GetPlugins<IMemoryStoragePlugin>().Count == 0)
+        {
+            return false;
+        }
+
+        _lastExtraction = DateTime.UtcNow;
+        return true;
+    }
+
+    /// <summary>
+    ///     Extracts from a text that <see cref="TryClaimExtraction" /> accepted. Off the caller's thread,
+    ///     because a plugin that blocks must not hold up the dictation.
+    /// </summary>
+    public Task ExtractAndStoreAsync(
         string text,
         ILlmProviderRole llm,
         string model,
         LlmCallCapture? capture = null,
         CancellationToken ct = default
+    ) => Task.Run(() => ExtractCoreAsync(text, llm, model, capture, ct), CancellationToken.None);
+
+    private async Task ExtractCoreAsync(
+        string text,
+        ILlmProviderRole llm,
+        string model,
+        LlmCallCapture? capture,
+        CancellationToken ct
     )
     {
-        if (string.IsNullOrWhiteSpace(text) || text.Length < MinTextLength)
-        {
-            return;
-        }
-
-        if (DateTime.UtcNow - _lastExtraction < s_cooldown)
-        {
-            return;
-        }
-
         var plugins = _pluginManager.GetPlugins<IMemoryStoragePlugin>();
-        var memoryPlugin = plugins.Count > 0 ? plugins[0] : null;
-        if (memoryPlugin is null)
+        if (plugins.Count == 0)
         {
             return;
         }
 
+        var memoryPlugin = plugins[0];
         try
         {
-            _lastExtraction = DateTime.UtcNow;
-
             // Record before the call so a mid-request fault is still captured.
             var provenance = RecordProvenance(capture, llm, model, text);
 

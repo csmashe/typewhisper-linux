@@ -910,9 +910,8 @@ public sealed class SpeechFeedbackServiceTests
 
         Assert.Single(provider.Requests);
         sut.ReadBack("manual readback after hung announcement");
-        Assert.Equal(2, provider.Requests.Length);
-
         var readBackCall = await provider.NextRequestAsync();
+        Assert.Equal(2, provider.Requests.Length);
         Assert.Equal("manual readback after hung announcement", readBackCall.Request.Text);
         Assert.Equal(TtsPurpose.ManualReadback, readBackCall.Request.Purpose);
 
@@ -1105,6 +1104,7 @@ public sealed class SpeechFeedbackServiceTests
         var provider = new ControlledTtsProvider(session);
         var sut = new SpeechFeedbackService(settings.Object, manager, provider);
         sut.AnnounceError("playing");
+        await session.HandlerAttached.Task.WaitAsync(s_testGuard);
 
         try
         {
@@ -1157,7 +1157,7 @@ public sealed class SpeechFeedbackServiceTests
     }
 
     [Fact]
-    public void BeginAnnounce_registers_only_and_defers_provider_calls_until_launch()
+    public async Task BeginAnnounce_registers_only_and_defers_provider_calls_until_launch()
     {
         var settings = TestPluginManagerFactory.CreateSettings(
             new AppSettings { SpokenFeedbackEnabled = true }
@@ -1169,6 +1169,7 @@ public sealed class SpeechFeedbackServiceTests
         using var sut = new SpeechFeedbackService(settings.Object, manager, provider);
 
         sut.AnnounceError("first");
+        await firstSession.HandlerAttached.Task.WaitAsync(s_testGuard);
         Assert.Single(provider.Requests);
 
         // Begin must not cross the provider trust boundary: no SpeakAsync call
@@ -1181,6 +1182,7 @@ public sealed class SpeechFeedbackServiceTests
         Assert.Equal(0, firstSession.StopCount);
 
         launch();
+        await secondSession.HandlerAttached.Task.WaitAsync(s_testGuard);
 
         Assert.Equal(2, provider.Requests.Length);
         Assert.True(firstSession.StopCount >= 1);
@@ -1212,7 +1214,7 @@ public sealed class SpeechFeedbackServiceTests
     }
 
     [Fact]
-    public async Task Begun_but_unlaunched_request_is_captured_and_stopped_by_a_reservation()
+    public async Task Begun_but_unlaunched_request_never_speaks_once_a_reservation_took_over()
     {
         var settings = TestPluginManagerFactory.CreateSettings(
             new AppSettings { SpokenFeedbackEnabled = true }
@@ -1229,14 +1231,10 @@ public sealed class SpeechFeedbackServiceTests
         using var reservation = sut.ReserveStartupFeedback();
         launch();
 
-        // The reservation detached the registered request, so SpeakAsync's
-        // acceptance check discards the session instead of letting it own the
-        // slot — the late launch cannot speak over the startup lane.
-        var call = await provider.NextRequestAsync();
-        var session = new ControlledPlaybackSession();
-        call.Return(session);
-        await session.StopCalled.Task.WaitAsync(s_testGuard);
-        Assert.True(session.StopCount >= 1);
+        // Before the prior playback is stopped, so only the detached request can keep the launch quiet.
+        await sut.LastLaunchTask!.WaitAsync(s_testGuard);
+        Assert.Empty(provider.Requests);
+        await reservation.StopPriorPlaybackAsync().WaitAsync(s_testGuard);
     }
 
     [Fact]
@@ -1307,22 +1305,20 @@ public sealed class SpeechFeedbackServiceTests
         var reservation = await reserveTask.WaitAsync(s_testGuard);
         await ordinaryStart.WaitAsync(s_testGuard);
         var stop = reservation.StopPriorPlaybackAsync();
-        await provider.CancellationCallbackEntered.Task.WaitAsync(s_testGuard);
-
         Assert.Equal([(1, true)], allocations.ToArray());
-        var providerCall = await provider.NextRequestAsync();
-        Assert.True(providerCall.CancellationToken.IsCancellationRequested);
 
         sut.AnnounceError("reserved loser");
         Assert.Equal([(1, true)], allocations.ToArray());
-        Assert.Single(provider.Requests);
-
-        var lateSession = new ControlledPlaybackSession();
-        providerCall.Return(lateSession);
-        await lateSession.StopCalled.Task.WaitAsync(s_testGuard);
-        reservation.Dispose();
-        lateSession.Complete();
         await stop.WaitAsync(s_testGuard);
+        reservation.Dispose();
+
+        // The winner may have reached the provider before the reservation, but then with a cancelled call.
+        Assert.True(provider.Requests.Length <= 1);
+        if (provider.Requests.Length == 1)
+        {
+            var providerCall = await provider.NextRequestAsync();
+            Assert.True(providerCall.CancellationToken.IsCancellationRequested);
+        }
     }
 
     [Fact]

@@ -254,6 +254,8 @@ public class SupertonicTtsPluginTests
             Assert.NotNull(announce);
             announce();
 
+            // The plugin is called on a thread of its own.
+            Assert.True(SpinWait.SpinUntil(() => log.Entries.Count > 0, s_coordinationTimeout));
             Assert.Equal($"{plugin.PluginId}: {message}", Assert.Single(log.Entries).Message);
             var handle = feedback.StartReadBack(text, null);
             Assert.NotNull(handle);

@@ -2746,7 +2746,10 @@ public sealed partial class HttpApiService : IDisposable
         // A search lists ranked full-text matches first; see HistorySearchService. Offset paging over a search is
         // best-effort: the ranking shifts while the index catches up, even with History unchanged, so pages can
         // repeat or skip an entry.
-        var records = (string.IsNullOrWhiteSpace(query) ? matches : _historySearch?.Search(matches, query) ?? matches)
+        // Without a search the newest comes first, also when an older dictation was saved later.
+        var records = (string.IsNullOrWhiteSpace(query)
+                ? [.. matches.OrderByDescending(record => record.Timestamp)]
+                : _historySearch?.Search(matches, query) ?? matches)
             .Where(record => record.Status == TranscriptionRecordStatus.Succeeded)
             .ToArray();
 

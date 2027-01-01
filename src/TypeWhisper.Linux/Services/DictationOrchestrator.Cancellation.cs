@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using TypeWhisper.Core.Models;
 using TypeWhisper.Linux.Services.Localization;
 
 namespace TypeWhisper.Linux.Services;
@@ -19,6 +20,24 @@ public sealed partial class DictationOrchestrator
     {
         if (!TryCommitOutcome(context))
             throw new OperationCanceledException(context.CancelToken);
+    }
+
+    /// <summary>Nothing will be inserted, so the next dictation need not wait for the messages and History.</summary>
+    private void CommitWithoutInsertion(RecordingContext context)
+    {
+        CommitOutcome(context);
+        FinishInsertion(context);
+    }
+
+    /// <summary>The text is delivered or never will be: the next dictation can go ahead.</summary>
+    private void FinishInsertion(RecordingContext context)
+    {
+        if (context.Dictation is { } dictation)
+        {
+            _cancellation.MarkDelivered(dictation);
+        }
+
+        _insertionOrder.Release(context.SessionId);
     }
 
     private static void RecordUsage(List<Action> usageOnDelivery)
@@ -43,12 +62,32 @@ public sealed partial class DictationOrchestrator
         if (TryReturnOverlayToOlderDictation(context))
         {
             StatusMessage?.Invoke(this, message);
+            RestoreRunningStatus();
             return;
         }
 
         ReportStatus(context, message);
         ShowFeedback(context, message, false, true);
     }
+
+    // A wait or an action can last minutes, and the dictation reports nothing more until it is over.
+    private void RestoreRunningStatus()
+    {
+        // Under the lock for the same reason as the waiting message itself.
+        lock (_recordingSessionLock)
+        {
+            var running = _cancellation.NewestRunning();
+            if (running is ({ IsActionRunning: true } or { IsWaitingForTurn: true, IsCommitted: false })
+                && IsSessionStillOwningOverlayLocked(running.SessionId))
+                StatusMessage?.Invoke(this, Loc.Instance[RunningStatusKey(running)]);
+        }
+    }
+
+    private static string RunningStatusKey(CancellableDictation dictation) =>
+        dictation.IsActionRunning ? "Overlay.ProcessingPromptAction"
+        : dictation.IsCommitted ? "Overlay.Inserting"
+        : dictation.IsWaitingForTurn ? "Overlay.WaitingForPreviousDictation"
+        : "Overlay.Processing";
 
     /// <summary>
     ///     Shows the older dictation that is still running, if any, in place of the cancelled one, so
@@ -84,14 +123,29 @@ public sealed partial class DictationOrchestrator
                 NotificationIconName = null,
                 FeedbackDurationMilliseconds = null,
                 IsRecording = false,
-                StatusText = Loc.Instance[older.IsCommitted ? "Overlay.Inserting" : "Overlay.Processing"],
-                Phase = older.IsCommitted ? DictationOverlayPhase.Injecting : DictationOverlayPhase.Transcribing,
+                StatusText = Loc.Instance[RunningStatusKey(older)],
+                Phase = older is { IsCommitted: true, IsActionRunning: false } ? DictationOverlayPhase.Injecting : DictationOverlayPhase.Transcribing,
                 PartialText = null,
                 LlmResponseText = null,
                 SessionStartedAtUtc = null,
             });
             return true;
         }
+    }
+
+    /// <summary>
+    ///     Gives the overlay back to an older dictation that still runs, once the result of the newer one
+    ///     has been on screen for its time. A cancelled one has done so already.
+    /// </summary>
+    private async Task ReturnOverlayAfterFeedbackAsync(RecordingContext ended)
+    {
+        if (ended.CancelToken.IsCancellationRequested || _cancellation.NewestRunning() is null)
+            return;
+
+        await Task.Delay(AppSettings.NormalizePreviewBubbleAutoHideMilliseconds(
+            _settings.Current.PreviewBubbleAutoHideMilliseconds)).ConfigureAwait(false);
+        if (TryReturnOverlayToOlderDictation(ended))
+            RestoreRunningStatus();
     }
 
     // The token the dictation was handed, if any; its own one died with the next start.
