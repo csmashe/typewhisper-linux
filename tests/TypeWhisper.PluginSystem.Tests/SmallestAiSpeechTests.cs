@@ -13,19 +13,14 @@ namespace TypeWhisper.PluginSystem.Tests;
 
 public partial class SmallestAiPluginTests
 {
-    private const string StandardVoices = """
+    private const string Voices = """
         { "voices": [
-            { "voiceId": "magnus", "displayName": "Magnus", "tags": { "language": ["english"] } },
+            { "voiceId": "magnus", "displayName": "Magnus", "tags": { "language": ["english", "german"] } },
             { "voiceId": "devansh", "displayName": "Devansh", "tags": { "language": ["hindi", "english"] } },
+            { "voiceId": "ben", "displayName": "Ben", "tags": { "language": ["German"] } },
+            { "voiceId": "mila", "displayName": "Mila", "tags": {} },
             { "voiceId": " ", "displayName": "Blank" },
             "not-an-object"
-        ] }
-        """;
-
-    private const string ProVoices = """
-        { "voices": [
-            { "voiceId": "ben", "displayName": "Ben", "tags": { "language": ["German"] } },
-            { "voiceId": "magnus", "displayName": "Magnus", "tags": {} }
         ] }
         """;
 
@@ -50,7 +45,7 @@ public partial class SmallestAiPluginTests
         Assert.Same(playback.Session, session);
         Assert.Equal("Hallo Welt", sent!.Value.GetProperty("text").GetString());
         Assert.Equal("magnus", sent.Value.GetProperty("voice_id").GetString());
-        Assert.Equal("lightning_v3.1", sent.Value.GetProperty("model").GetString());
+        Assert.Equal("lightning_v3.1_pro", sent.Value.GetProperty("model").GetString());
         Assert.Equal("wav", sent.Value.GetProperty("output_format").GetString());
         Assert.Equal(24_000, sent.Value.GetProperty("sample_rate").GetInt32());
         Assert.Equal(1, sent.Value.GetProperty("speed").GetDouble());
@@ -64,13 +59,13 @@ public partial class SmallestAiPluginTests
     }
 
     [Fact]
-    public async Task SpeakAsync_SendsSelectedProVoiceWithItsModelSpeedAndProOnlyLanguage()
+    public async Task SpeakAsync_SendsTheSelectedVoiceAndSpeedAndOnlyALanguageTheVoiceSpeaks()
     {
         var bodies = new List<JsonElement>();
         var handler = new CapturingHandler((request, body) =>
         {
             if (request.Method == HttpMethod.Get)
-                return JsonResponse(request.RequestUri!.AbsolutePath.Contains("-pro") ? ProVoices : StandardVoices);
+                return JsonResponse(Voices);
 
             bodies.Add(JsonDocument.Parse(body!).RootElement.Clone());
             return WavResponse(Wav([1, 0]));
@@ -78,30 +73,34 @@ public partial class SmallestAiPluginTests
         var (sut, _, _) = await CreateSpeakingPluginAsync(handler);
         Assert.True((await sut.RefreshVoicesAsync(CancellationToken.None)).IsSuccess);
 
-        sut.SelectVoice("lightning_v3.1_pro:ben");
+        sut.SelectVoice("lightning_v3.1_pro:devansh");
         await sut.SetSettingValueAsync("speechSpeed", "1.5");
-        await sut.SpeakAsync(new TtsSpeakRequest("こんにちは", "ja"), CancellationToken.None);
-        sut.SelectVoice("lightning_v3.1:magnus");
+        await sut.SpeakAsync(new TtsSpeakRequest("Hello", "en-US"), CancellationToken.None);
         await sut.SpeakAsync(new TtsSpeakRequest("こんにちは", "ja"), CancellationToken.None);
 
-        Assert.Equal("ben", bodies[0].GetProperty("voice_id").GetString());
-        Assert.Equal("lightning_v3.1_pro", bodies[0].GetProperty("model").GetString());
-        Assert.Equal(1.5, bodies[0].GetProperty("speed").GetDouble());
-        Assert.Equal("ja", bodies[0].GetProperty("language").GetString());
-        // Standard voices don't speak Japanese; the API detects instead of reading it as English.
-        Assert.Equal("lightning_v3.1", bodies[1].GetProperty("model").GetString());
-        Assert.Equal("auto", bodies[1].GetProperty("language").GetString());
+        Assert.All(bodies, body =>
+        {
+            Assert.Equal("devansh", body.GetProperty("voice_id").GetString());
+            Assert.Equal("lightning_v3.1_pro", body.GetProperty("model").GetString());
+            Assert.Equal(1.5, body.GetProperty("speed").GetDouble());
+        });
+        // Devansh isn't trained on Japanese; the API detects instead of reading it as English.
+        Assert.Equal(["en", "auto"], bodies.Select(body => body.GetProperty("language").GetString()));
     }
 
     [Theory]
-    [InlineData(null, "lightning_v3.1", "auto")]
-    [InlineData("auto", "lightning_v3.1", "auto")]
-    [InlineData("pt_BR", "lightning_v3.1", "pt")]
-    [InlineData("zh-Hans", "lightning_v3.1", "auto")]
-    [InlineData("zh-Hans", "lightning_v3.1_pro", "zh")]
-    [InlineData("xx", "lightning_v3.1_pro", "auto")]
-    public void SpeechLanguage_SendsOnlyCodesTheVoiceModelSupports(string? language, string model, string expected) =>
-        Assert.Equal(expected, SmallestAiPlugin.SpeechLanguage(language, model));
+    [InlineData(null, "en pt", "auto")]
+    [InlineData("auto", "en pt", "auto")]
+    [InlineData("pt_BR", "en pt", "pt")]
+    [InlineData("zh-Hans", "en zh", "zh")]
+    [InlineData("zh-Hans", "en pt", "auto")]
+    [InlineData("en", "", "auto")]
+    // Saved by an older version, which kept only the first language.
+    [InlineData("en", null, "en")]
+    [InlineData("pt", null, "auto")]
+    public void SpeechLanguage_SendsOnlyCodesTheVoiceSpeaks(string? language, string? voiceLanguages, string expected) =>
+        Assert.Equal(expected, SmallestAiPlugin.SpeechLanguage(
+            language, new SmallestAiVoice("v", "V", "lightning_v3.1_pro", "en", voiceLanguages)));
 
     [Fact]
     public async Task SpeakAsync_RejectsOverlongTextWithoutARequest()
@@ -272,7 +271,7 @@ public partial class SmallestAiPluginTests
     }
 
     [Fact]
-    public async Task RefreshVoicesAsync_LoadsBothPoolsPairedWithTheirModelsAndPersistsThem()
+    public async Task RefreshVoicesAsync_LoadsEachProVoiceOnceAndPersistsThem()
     {
         var paths = new List<string>();
         var handler = new CapturingHandler((request, _) =>
@@ -280,16 +279,16 @@ public partial class SmallestAiPluginTests
             Assert.Equal(HttpMethod.Get, request.Method);
             Assert.Equal("Bearer smallest-key", request.Headers.Authorization?.ToString());
             paths.Add(request.RequestUri!.AbsolutePath);
-            return JsonResponse(request.RequestUri.AbsolutePath.Contains("-pro") ? ProVoices : StandardVoices);
+            return JsonResponse(Voices);
         });
         var (sut, _, host) = await CreateSpeakingPluginAsync(handler);
 
         var result = await sut.RefreshVoicesAsync(CancellationToken.None);
 
         Assert.True(result.IsSuccess);
-        Assert.Equal(["/waves/v1/lightning-v3.1/get_voices", "/waves/v1/lightning-v3.1-pro/get_voices"], paths);
+        Assert.Equal(["/waves/v1/lightning-v3.1-pro/get_voices"], paths);
         Assert.Equal(
-            ["lightning_v3.1_pro:ben", "lightning_v3.1:devansh", "lightning_v3.1:magnus", "lightning_v3.1_pro:magnus"],
+            ["lightning_v3.1_pro:ben", "lightning_v3.1_pro:devansh", "lightning_v3.1_pro:magnus", "lightning_v3.1_pro:mila"],
             sut.AvailableVoices.Select(v => v.Id).ToArray());
         Assert.Equal("Ben · Lightning Pro", sut.AvailableVoices[0].DisplayName);
         Assert.Equal("de", sut.AvailableVoices[0].LocaleIdentifier);
@@ -307,19 +306,17 @@ public partial class SmallestAiPluginTests
     }
 
     [Fact]
-    public async Task RefreshVoicesAsync_KeepsThePreviousCatalogWhenAPoolFails()
+    public async Task RefreshVoicesAsync_KeepsThePreviousCatalogWhenTheRequestFails()
     {
-        var failPro = false;
-        var handler = new CapturingHandler((request, _) =>
-            request.RequestUri!.AbsolutePath.Contains("-pro")
-                // ReSharper disable once AccessToModifiedClosure -- the test flips failPro between refreshes on purpose.
-                ? failPro ? JsonResponse("""{ "error": "down" }""", HttpStatusCode.InternalServerError) : JsonResponse(ProVoices)
-                : JsonResponse(StandardVoices));
+        var fail = false;
+        var handler = new CapturingHandler((_, _) =>
+            // ReSharper disable once AccessToModifiedClosure -- the test flips fail between refreshes on purpose.
+            fail ? JsonResponse("""{ "error": "down" }""", HttpStatusCode.InternalServerError) : JsonResponse(Voices));
         var (sut, _, _) = await CreateSpeakingPluginAsync(handler);
         Assert.True((await sut.RefreshVoicesAsync(CancellationToken.None)).IsSuccess);
         sut.SelectVoice("lightning_v3.1_pro:ben");
 
-        failPro = true;
+        fail = true;
         var result = await sut.RefreshVoicesAsync(CancellationToken.None);
 
         Assert.False(result.IsSuccess);
@@ -338,19 +335,18 @@ public partial class SmallestAiPluginTests
         var result = await sut.RefreshVoicesAsync(CancellationToken.None);
 
         Assert.False(result.IsSuccess);
-        Assert.Equal("lightning_v3.1:magnus", Assert.Single(sut.AvailableVoices).Id);
+        Assert.Equal("lightning_v3.1_pro:magnus", Assert.Single(sut.AvailableVoices).Id);
     }
 
     [Fact]
     public async Task RefreshVoicesAsync_DiscardsVoicesWhenTheKeyChangesMidRefresh()
     {
         SmallestAiPlugin? sut = null;
-        var handler = new CapturingHandler((request, _) =>
+        var handler = new CapturingHandler((_, _) =>
         {
-            if (request.RequestUri!.AbsolutePath.Contains("-pro"))
-                // ReSharper disable once AccessToModifiedClosure -- sut is assigned before the handler first runs.
-                sut!.SetApiKeyAsync("other-key").GetAwaiter().GetResult();
-            return JsonResponse(request.RequestUri.AbsolutePath.Contains("-pro") ? ProVoices : StandardVoices);
+            // ReSharper disable once AccessToModifiedClosure -- sut is assigned before the handler first runs.
+            sut!.SetApiKeyAsync("other-key").GetAwaiter().GetResult();
+            return JsonResponse(Voices);
         });
         (sut, _, _) = await CreateSpeakingPluginAsync(handler);
 
@@ -364,22 +360,20 @@ public partial class SmallestAiPluginTests
     [Fact]
     public async Task SelectVoice_StoresOnlyCatalogVoicesAndFallsBackWhenARefreshDropsTheSelection()
     {
-        var pro = ProVoices;
-        var handler = new CapturingHandler((request, _) =>
-            // ReSharper disable once AccessToModifiedClosure -- the test swaps the Pro catalog between refreshes on purpose.
-            JsonResponse(request.RequestUri!.AbsolutePath.Contains("-pro") ? pro : StandardVoices));
-        var (sut, _, _) = await CreateSpeakingPluginAsync(handler);
+        var voices = Voices;
+        // ReSharper disable once AccessToModifiedClosure -- the test swaps the catalog between refreshes on purpose.
+        var (sut, _, _) = await CreateSpeakingPluginAsync(new CapturingHandler((_, _) => JsonResponse(voices)));
         await sut.RefreshVoicesAsync(CancellationToken.None);
 
-        sut.SelectVoice("lightning_v3.1:unknown");
+        sut.SelectVoice("lightning_v3.1_pro:unknown");
         Assert.Null(sut.SelectedVoiceId);
 
         sut.SelectVoice("lightning_v3.1_pro:ben");
-        pro = """{ "voices": [] }""";
+        voices = """{ "voices": [{ "voiceId": "magnus", "displayName": "Magnus" }] }""";
         await sut.RefreshVoicesAsync(CancellationToken.None);
 
         Assert.Null(sut.SelectedVoiceId);
-        Assert.StartsWith("Magnus · Lightning;", sut.SettingsSummary);
+        Assert.StartsWith("Magnus · Lightning Pro;", sut.SettingsSummary);
     }
 
     [Fact]
@@ -389,7 +383,7 @@ public partial class SmallestAiPluginTests
         var handler = new CapturingHandler((request, body) =>
         {
             if (request.Method == HttpMethod.Get)
-                return JsonResponse(request.RequestUri!.AbsolutePath.Contains("-pro") ? ProVoices : StandardVoices);
+                return JsonResponse(Voices);
 
             var sent = JsonDocument.Parse(body!).RootElement;
             models.Add($"{sent.GetProperty("model").GetString()}:{sent.GetProperty("voice_id").GetString()}");
@@ -401,15 +395,13 @@ public partial class SmallestAiPluginTests
 
         await sut.SpeakAsync(new TtsSpeakRequest("Hello"), CancellationToken.None);
 
-        Assert.Equal(["lightning_v3.1:magnus"], models);
+        Assert.Equal(["lightning_v3.1_pro:magnus"], models);
     }
 
     [Fact]
     public async Task SetApiKeyAsync_KeepsThePublicVoicesAndTheSelection()
     {
-        var handler = new CapturingHandler((request, _) =>
-            JsonResponse(request.RequestUri!.AbsolutePath.Contains("-pro") ? ProVoices : StandardVoices));
-        var (sut, _, host) = await CreateSpeakingPluginAsync(handler);
+        var (sut, _, host) = await CreateSpeakingPluginAsync(new CapturingHandler((_, _) => JsonResponse(Voices)));
         await sut.RefreshVoicesAsync(CancellationToken.None);
         sut.SelectVoice("lightning_v3.1_pro:ben");
         var notifications = host.NotifyCapabilitiesChangedCount;

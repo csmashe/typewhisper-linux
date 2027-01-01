@@ -9,10 +9,9 @@ public sealed class SmallestAiVoiceRefreshTests
 {
     private const string VoicesSetting = "speechVoices";
     private const string DateSetting = "speechVoicesFetchedAtUtc";
-    private const string StandardList = "api.smallest.ai/waves/v1/lightning-v3.1/get_voices key-a";
-    private const string ProList = "api.smallest.ai/waves/v1/lightning-v3.1-pro/get_voices key-a";
-    private const string Magnus = "lightning_v3.1:magnus";
-    private const string OldPro = "lightning_v3.1_pro:old";
+    private const string VoiceList = "api.smallest.ai/waves/v1/lightning-v3.1-pro/get_voices key-a";
+    private const string Magnus = "lightning_v3.1_pro:magnus";
+    private const string Old = "lightning_v3.1_pro:old";
     private static readonly DateTimeOffset s_start = new(2026, 12, 22, 9, 0, 0, TimeSpan.Zero);
 
     [Fact]
@@ -26,23 +25,66 @@ public sealed class SmallestAiVoiceRefreshTests
     [InlineData(null)]
     [InlineData(24)]
     [InlineData(-1)]
-    public async Task Activation_WithStaleVoices_ReloadsBothPoolsAndKeepsTheSavedVoice(int? hoursAgo)
+    public async Task Activation_WithStaleVoices_ReloadsThemAndKeepsTheSavedVoice(int? hoursAgo)
     {
         var host = HostWithVoices(hoursAgo is { } hours ? s_start - TimeSpan.FromHours(hours) : null);
-        host.SetSetting("speechVoice", OldPro);
-        var handler = new ListHandler(request => Task.FromResult(Voices(IsPro(request) ? "new" : "magnus")));
+        host.SetSetting("speechVoice", Old);
+        var handler = new ListHandler(_ => Task.FromResult(Voices("magnus", "new")));
         using var sut = CreatePlugin(handler, new SteppingClock(s_start));
 
         await sut.ActivateAsync(host);
         await sut.VoiceRefreshTask;
 
-        Assert.Equal([StandardList, ProList], handler.Requests);
+        Assert.Equal([VoiceList], handler.Requests);
         Assert.Equal([Magnus, "lightning_v3.1_pro:new"], Ids(sut));
         Assert.Equal(s_start, host.GetSetting<DateTimeOffset?>(DateSetting));
         Assert.Null(sut.SelectedVoiceId);
-        Assert.StartsWith("magnus · Lightning;", sut.SettingsSummary);
-        Assert.Equal(OldPro, host.GetSetting<string>("speechVoice"));
+        Assert.StartsWith("magnus · Lightning Pro;", sut.SettingsSummary);
+        Assert.Equal(Old, host.GetSetting<string>("speechVoice"));
         Assert.Equal(1, host.CapabilityChanges);
+    }
+
+    // Older versions saved a list with the retired Lightning voices beside the same voices in Lightning Pro.
+    [Fact]
+    public async Task Activation_WithARetiredSelectionAndList_UsesTheSameVoicesInPro()
+    {
+        var host = HostWithVoices(s_start);
+        host.SetSetting(VoicesSetting, new[]
+        {
+            new SmallestAiVoice("devansh", "Devansh", "lightning_v3.1", "en"),
+            new SmallestAiVoice("devansh", "Devansh", "lightning_v3.1_pro", "en"),
+            new SmallestAiVoice("magnus", "Magnus", "lightning_v3.1", "en"),
+        });
+        host.SetSetting("speechVoice", "lightning_v3.1:devansh");
+        using var sut = CreatePlugin(new ListHandler(_ => Task.FromResult(Voices("new"))), new SteppingClock(s_start));
+
+        await sut.ActivateAsync(host);
+
+        Assert.Equal(["lightning_v3.1_pro:devansh", Magnus], Ids(sut));
+        Assert.Equal("lightning_v3.1_pro:devansh", sut.SelectedVoiceId);
+    }
+
+    [Fact]
+    public async Task Activation_BeforeAnyListLoaded_KeepsARetiredSelectionUntilItLoads()
+    {
+        var host = new RefreshTestHost { Secrets = { ["api-key"] = "key-a" } };
+        host.SetSetting("speechVoice", "lightning_v3.1:devansh");
+        var clock = new SteppingClock(s_start);
+        var offline = true;
+        using var sut = CreatePlugin(new ListHandler(_ => Task.FromResult(
+            // ReSharper disable once AccessToModifiedClosure -- the test reconnects between refreshes on purpose.
+            offline ? throw new HttpRequestException("offline") : Voices("magnus", "devansh"))), clock);
+
+        await sut.ActivateAsync(host);
+        await sut.VoiceRefreshTask;
+        Assert.Equal([Magnus], Ids(sut));
+        Assert.Null(sut.SelectedVoiceId);
+
+        offline = false;
+        clock.Advance(TimeSpan.FromHours(1));
+        await sut.VoiceRefreshTask;
+
+        Assert.Equal("lightning_v3.1_pro:devansh", sut.SelectedVoiceId);
     }
 
     [Fact]
@@ -59,24 +101,24 @@ public sealed class SmallestAiVoiceRefreshTests
 
     [Theory]
     [InlineData("failed")]
-    [InlineData("empty pool")]
-    public async Task FailedRefreshOrEmptyPool_KeepsTheVoicesAndTheHourlyCheckRetries(string problem)
+    [InlineData("empty list")]
+    public async Task FailedRefreshOrEmptyList_KeepsTheVoicesAndTheHourlyCheckRetries(string problem)
     {
         var clock = new SteppingClock(s_start);
         var host = HostWithVoices(null);
-        host.SetSetting("speechVoice", OldPro);
+        host.SetSetting("speechVoice", Old);
         var broken = true;
-        using var sut = CreatePlugin(new ListHandler(request => Task.FromResult(
+        using var sut = CreatePlugin(new ListHandler(_ => Task.FromResult(
             // ReSharper disable once AccessToModifiedClosure -- the test repairs the provider between refreshes on purpose.
-            !broken || !IsPro(request) ? Voices(IsPro(request) ? "old" : "magnus")
+            !broken ? Voices("magnus", "old")
             : problem == "failed" ? Json("secret response body", HttpStatusCode.ServiceUnavailable)
             : Json("""{"voices":[]}"""))), clock);
 
         await sut.ActivateAsync(host);
         await sut.VoiceRefreshTask;
 
-        Assert.Equal([Magnus, OldPro], Ids(sut));
-        Assert.Equal(OldPro, sut.SelectedVoiceId);
+        Assert.Equal([Magnus, Old], Ids(sut));
+        Assert.Equal(Old, sut.SelectedVoiceId);
         Assert.Null(sut.VoicesFetchedAt);
         Assert.Contains(host.Logs, line => line.StartsWith("Smallest AI voice list refresh failed", StringComparison.Ordinal));
         Assert.DoesNotContain(host.Logs, line => line.Contains("secret response body", StringComparison.Ordinal));
@@ -91,11 +133,11 @@ public sealed class SmallestAiVoiceRefreshTests
     }
 
     [Fact]
-    public async Task EmptyPoolOnTheFirstLoad_IsNotSavedAsTodaysList()
+    public async Task EmptyListOnTheFirstLoad_IsNotSavedAsTodaysList()
     {
         var host = new RefreshTestHost { Secrets = { ["api-key"] = "key-a" } };
         using var sut = CreatePlugin(
-            new ListHandler(request => Task.FromResult(IsPro(request) ? Json("""{"voices":[]}""") : Voices("new"))),
+            new ListHandler(_ => Task.FromResult(Json("""{"voices":[]}"""))),
             new SteppingClock(s_start));
 
         await sut.ActivateAsync(host);
@@ -111,7 +153,7 @@ public sealed class SmallestAiVoiceRefreshTests
         var host = HostWithVoices(null);
         host.FailingSettingKey = DateSetting;
         using var sut = CreatePlugin(
-            new ListHandler(request => Task.FromResult(Voices(IsPro(request) ? "new" : "magnus"))), new SteppingClock(s_start));
+            new ListHandler(_ => Task.FromResult(Voices("magnus", "new"))), new SteppingClock(s_start));
 
         await sut.ActivateAsync(host);
         await sut.VoiceRefreshTask;
@@ -122,12 +164,12 @@ public sealed class SmallestAiVoiceRefreshTests
 
     [Theory]
     [InlineData(true, 0)]
-    [InlineData(false, 2)]
+    [InlineData(false, 1)]
     public async Task KeyChange_ReloadsOnlyStaleVoices(bool fresh, int requests)
     {
         var host = HostWithVoices(fresh ? s_start : null);
         host.Secrets.Clear();
-        var handler = new ListHandler(request => Task.FromResult(Voices(IsPro(request) ? "old" : "magnus")));
+        var handler = new ListHandler(_ => Task.FromResult(Voices("magnus", "old")));
         using var sut = CreatePlugin(handler, new SteppingClock(s_start));
         await sut.ActivateAsync(host);
         Assert.Empty(handler.Requests);
@@ -136,7 +178,7 @@ public sealed class SmallestAiVoiceRefreshTests
         await sut.VoiceRefreshTask;
 
         Assert.Equal(requests, handler.Requests.Length);
-        Assert.Equal([Magnus, OldPro], Ids(sut));
+        Assert.Equal([Magnus, Old], Ids(sut));
     }
 
     [Theory]
@@ -149,17 +191,14 @@ public sealed class SmallestAiVoiceRefreshTests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var first = 1;
         var host = HostWithVoices(null);
-        using var sut = CreatePlugin(new ListHandler(async request =>
+        using var sut = CreatePlugin(new ListHandler(async _ =>
         {
-            if (!IsPro(request))
-                return Voices(Volatile.Read(ref first) == 1 ? "late" : "manual");
-            // The background refresh is held at its last request, so only the save can drop its result.
             if (Interlocked.Exchange(ref first, 0) == 0)
-                return Voices("old");
+                return Voices("manual");
 
             entered.SetResult();
             await release.Task;
-            return Voices("old");
+            return Voices("late");
         }), new SteppingClock(s_start));
 
         await sut.ActivateAsync(host);
@@ -182,7 +221,7 @@ public sealed class SmallestAiVoiceRefreshTests
         await late;
 
         var saved = host.GetSetting<SmallestAiVoice[]>(VoicesSetting)!.Select(voice => voice.Id);
-        Assert.Equal([change == "manual" ? "manual" : "magnus", "old"], saved);
+        Assert.Equal(change == "manual" ? ["manual"] : ["magnus", "old"], saved);
     }
 
     private static SmallestAiPlugin CreatePlugin(HttpMessageHandler handler, SteppingClock clock) =>
@@ -193,19 +232,17 @@ public sealed class SmallestAiVoiceRefreshTests
         var host = new RefreshTestHost { Secrets = { ["api-key"] = "key-a" } };
         host.SetSetting(VoicesSetting, new[]
         {
-            new SmallestAiVoice("magnus", "magnus", "lightning_v3.1", null),
+            new SmallestAiVoice("magnus", "magnus", "lightning_v3.1_pro", null),
             new SmallestAiVoice("old", "old", "lightning_v3.1_pro", null),
         });
         host.SetSetting(DateSetting, fetchedAt);
         return host;
     }
 
-    private static bool IsPro(HttpRequestMessage request) => request.RequestUri!.AbsolutePath.Contains("-pro", StringComparison.Ordinal);
-
     private static string[] Ids(SmallestAiPlugin plugin) => plugin.AvailableVoices.Select(voice => voice.Id).ToArray();
 
-    private static HttpResponseMessage Voices(string id) =>
-        Json($$"""{"voices":[{"voiceId":"{{id}}","displayName":"{{id}}"}]}""");
+    private static HttpResponseMessage Voices(params string[] ids) =>
+        Json($$"""{"voices":[{{string.Join(',', ids.Select(id => $$"""{"voiceId":"{{id}}","displayName":"{{id}}"}"""))}}]}""");
 
     private static HttpResponseMessage Json(string body, HttpStatusCode status = HttpStatusCode.OK) =>
         new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };

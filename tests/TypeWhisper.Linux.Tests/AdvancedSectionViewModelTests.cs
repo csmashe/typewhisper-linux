@@ -542,6 +542,16 @@ public sealed class AdvancedSectionViewModelTests
     }
 
     [Fact]
+    public async Task VoicePickerShowsThePluginsVoiceWhenTheSavedOneIsNoLongerOffered()
+    {
+        using var harness = await TestHarness.CreateAsync(configuredVoice: "retired:voice");
+
+        Assert.Equal("before-voice", harness.ViewModel.SelectedSpokenFeedbackVoiceOption?.Id);
+        Assert.Equal(0, harness.Plugin.SelectVoiceCallCount);
+        Assert.Equal("retired:voice", harness.Settings.Object.Current.SpokenFeedbackVoiceId);
+    }
+
+    [Fact]
     public async Task ProgrammaticVoiceFallback_DoesNotSelectOrSave_UserVoiceEditDoes()
     {
         using var harness = await TestHarness.CreateAsync();

@@ -723,12 +723,15 @@ public partial class AdvancedSectionViewModel : ObservableObject
                 && !SpeechFeedbackService.IsDefaultVoiceOptionId(_configuredSpokenFeedbackVoiceId)
                     ? _configuredSpokenFeedbackVoiceId
                     : _speechFeedback.GetSelectedVoiceId(SelectedSpokenFeedbackProviderId);
-            var selectedVoiceId = SpokenFeedbackVoices.Any(voice =>
-                voice.Id == preferredVoiceId
-            )
-                ? preferredVoiceId
-                : SpeechFeedbackService.DefaultVoiceOptionId;
-            SelectedSpokenFeedbackVoiceId = selectedVoiceId;
+            // A provider can replace a saved voice it no longer offers; show the one it will use.
+            string?[] candidates =
+            [
+                preferredVoiceId,
+                _speechFeedback.GetSelectedVoiceId(SelectedSpokenFeedbackProviderId),
+            ];
+            SelectedSpokenFeedbackVoiceId =
+                candidates.FirstOrDefault(id => SpokenFeedbackVoices.Any(voice => voice.Id == id))
+                ?? SpeechFeedbackService.DefaultVoiceOptionId;
             OnPropertyChanged(nameof(SelectedSpokenFeedbackVoiceOption));
         });
     }
