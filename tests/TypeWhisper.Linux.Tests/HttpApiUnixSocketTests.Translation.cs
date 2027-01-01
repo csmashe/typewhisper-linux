@@ -306,7 +306,7 @@ public sealed partial class HttpApiUnixSocketTests
 
     [Theory]
     [InlineData("<html>login</html>")]
-    [InlineData("\n <!doctype html>")]
+    [InlineData("\uFEFF\n <!doctype html>")]
     [InlineData("")]
     public async Task AnswerThatIsNoModelIsRefusedAndNotKept(string body)
     {
@@ -324,7 +324,37 @@ public sealed partial class HttpApiUnixSocketTests
 
             AssertFailure(answer, HttpStatusCode.ServiceUnavailable, "model_download_failed");
             Assert.Equal(request, downloads);
+            Assert.Empty(scenario.ModelFiles);
         }
+    }
+
+    [Fact]
+    public async Task LoginPageSavedEarlierIsDownloadedAgain()
+    {
+        using var scenario = new TranslationScenario { DefaultLlm = null, Reported = "de" };
+        var model = TranslationModelInfo.FindModel("de", "en")!;
+        foreach (var file in model.Files)
+            scenario.SaveModelFile(Path.Join(model.SubDirectory, file.FileName), "<html>login</html>");
+        scenario.Download = () => new HttpResponseMessage(HttpStatusCode.NotFound);
+
+        using var answer = await scenario.PostAsync([]);
+
+        AssertFailure(answer, HttpStatusCode.ServiceUnavailable, "model_download_failed");
+        Assert.Contains("HTTP 404", answer.Text("error"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnusableModelFolderIsAFailedDownload(bool exists)
+    {
+        using var scenario = new TranslationScenario { DefaultLlm = null, Reported = "de" };
+        using var blocked = scenario.BlockModelFolder(exists);
+
+        using var answer = await scenario.PostAsync([]);
+
+        AssertFailure(answer, HttpStatusCode.ServiceUnavailable, "model_download_failed");
+        Assert.Contains("missing or not writable", answer.Text("error"));
     }
 
     [Theory]
@@ -416,6 +446,34 @@ public sealed partial class HttpApiUnixSocketTests
         public string? DefaultLlm { get; init; } = "plugin:stub:m";
 
         public Func<HttpResponseMessage> Download { get; set; } = () => throw new HttpRequestException("no network in tests");
+
+        public IEnumerable<string> ModelFiles => Directory.EnumerateFiles(_models, "*", SearchOption.AllDirectories);
+
+        public void SaveModelFile(string relativePath, string content)
+        {
+            var path = Path.Join(_models, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, content);
+        }
+
+        /// <summary>Makes the model folder read-only, or removes it, until disposed.</summary>
+        public IDisposable BlockModelFolder(bool keep)
+        {
+            if (keep)
+                File.SetUnixFileMode(_models, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            else
+                Directory.Delete(_models);
+            return new Unblock(_models);
+        }
+
+        private sealed class Unblock(string folder) : IDisposable
+        {
+            public void Dispose()
+            {
+                Directory.CreateDirectory(folder);
+                File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+        }
 
         public async Task<ApiAnswer> PostAsync(Dictionary<string, object?> payload, bool fromBrowser = false)
         {

@@ -1633,7 +1633,8 @@ public sealed partial class HttpApiService : IDisposable
                 "The model download failed: the connection to the server failed or was interrupted.",
             TimeoutException or OperationCanceledException { InnerException: TimeoutException } =>
                 "The model download failed: the server stopped responding.",
-            UnauthorizedAccessException => "The model download failed: the model folder is not writable.",
+            UnauthorizedAccessException or LocalModelStorageUnavailableException =>
+                "The model download failed: the model folder is missing or not writable.",
             OperationCanceledException => "The model download was stopped before it finished.",
             InvalidDataException =>
                 "The model download failed: the downloaded files did not pass verification. Please retry the download.",

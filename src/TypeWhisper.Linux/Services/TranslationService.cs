@@ -365,9 +365,10 @@ public sealed class TranslationService : ITranslationService, IDisposable
                     $"No translation model for {sourceLang} -> {targetLang}."
                 );
 
-            var modelDir = ResolveModelDirectory(modelInfo, TypeWhisperEnvironment.ModelsPath);
+            string modelDir;
             try
             {
+                modelDir = ResolveModelDirectory(modelInfo, TypeWhisperEnvironment.ModelsPath);
                 Directory.CreateDirectory(modelDir);
                 await DownloadMissingFilesAsync(modelInfo, modelDir, ct);
             }
@@ -425,7 +426,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         do
         {
             first = file.ReadByte();
-        } while (first is ' ' or '\t' or '\r' or '\n');
+        } while (first is ' ' or '\t' or '\r' or '\n' or 0xEF or 0xBB or 0xBF); // The last three are a UTF-8 BOM.
 
         return first is not (-1 or '<');
     }
@@ -470,6 +471,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
 
             if (!HasModelFile(tempPath))
             {
+                File.Delete(tempPath);
                 throw new InvalidDataException($"The server did not send the model file {file.FileName}.");
             }
 
