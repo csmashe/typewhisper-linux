@@ -192,17 +192,22 @@ public sealed class DictationBlockedPluginTests
         Assert.False(run.Fixture.Provider.GetRequiredService<OverlayCoordinator>().PresentedState.IsOverlayVisible);
     });
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Integration")]
-    public Task SlowUsageCount_ChangesNeitherTheOrderOfEventsNorTheTextLearningWatches() => BoundedTest.RunAsync(async () =>
+    public Task SlowUsageCount_ChangesNeitherTheOrderOfEventsNorTheTextLearningWatches(bool newerIsTooLong) =>
+        BoundedTest.RunAsync(async () =>
     {
+        // Learning leaves long texts alone, and then watches nothing rather than the one before.
+        var newer = newerIsTooLong ? new string('x', 2100) + " wrong" : "newer wrong";
         await using var run = new DictationRun();
         using var blocker = new Blocker();
         var fixture = run.Fixture;
         var learning = fixture.Provider.GetRequiredService<TargetAppCorrectionLearningService>();
         fixture.AtSpi.IsRunning = true;
         fixture.AtSpi.CurrentFocusedElement = new AtSpiElementRef("app", "/field");
-        fixture.AtSpi.FieldText = "older right newer right ";
+        fixture.AtSpi.FieldText = $"older right {newer.Replace("wrong", "right")} ";
         fixture.Settings.Update(settings => settings with { TargetAppCorrectionLearningEnabled = true });
         var dictionary = fixture.Provider.GetRequiredService<IDictionaryService>();
         dictionary.AddEntry(new DictionaryEntry
@@ -219,13 +224,17 @@ public sealed class DictationBlockedPluginTests
 
         var older = await run.DictateAsync("older wrong");
         await BoundedTest.WaitAsync(blocker.Entered.Task);
-        await BoundedTest.WaitAsync((await run.DictateAsync("newer wrong")).Stop);
+        var expected = newer.Replace("wrong", "right") + " ";
+        await BoundedTest.WaitAsync((await run.DictateAsync(newer)).Stop);
         blocker.Dispose();
         await BoundedTest.WaitAsync(older.Stop);
+        Assert.True(SpinWait.SpinUntil(() => inserted.Count == 2, TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => learning.WatchedText == (newerIsTooLong ? null : expected), TimeSpan.FromSeconds(5)));
+        // A late start of the older watch would show by now.
         await Task.Delay(300);
 
-        Assert.Equal(["older right ", "newer right "], inserted);
-        Assert.Equal("newer right ", learning.WatchedText);
+        Assert.Equal(["older right ", expected], inserted);
+        Assert.Equal(newerIsTooLong ? null : expected, learning.WatchedText);
         Assert.Equal(2, Assert.Single(dictionary.Entries, entry => entry.Id == "rule").UsageCount);
     });
 
@@ -238,6 +247,8 @@ public sealed class DictationBlockedPluginTests
         var events = new ConcurrentQueue<string>();
         using var failed = run.Fixture.EventBus.Subscribe<TranscriptionFailedEvent>(_ => Add("failed"));
         using var completed = run.Fixture.EventBus.Subscribe<TranscriptionCompletedEvent>(text => Add(text.Text));
+        var messages = new ConcurrentQueue<string>();
+        run.Fixture.Orchestrator.StatusMessage += (_, message) => messages.Enqueue(message);
         run.Fixture.History.RecordsChanged += blocker.Block;
 
         run.Fixture.Plugin.EnqueueFailure("engine down");
@@ -245,6 +256,7 @@ public sealed class DictationBlockedPluginTests
         run.Fixture.FeedNonSilentAudio();
         var first = run.Fixture.Orchestrator.StopAsync();
         await BoundedTest.WaitAsync(blocker.Entered.Task);
+        Assert.True(SpinWait.SpinUntil(() => events.Count == 1, TimeSpan.FromSeconds(5)));
         var next = await run.DictateAsync("next");
         Assert.True(SpinWait.SpinUntil(() => run.Fixture.InsertionPlatform.Typed.Count == 1, TimeSpan.FromSeconds(5)));
         blocker.Dispose();
@@ -252,6 +264,7 @@ public sealed class DictationBlockedPluginTests
         Assert.True(SpinWait.SpinUntil(() => events.Count == 2, TimeSpan.FromSeconds(5)));
 
         Assert.Equal(["failed", "next"], events);
+        Assert.Equal(Loc.Instance.GetString("Overlay.TypedChars", 4), messages.Last());
         return;
 
         Task Add(string text)

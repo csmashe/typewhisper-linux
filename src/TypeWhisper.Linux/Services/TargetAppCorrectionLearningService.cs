@@ -308,6 +308,13 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         return Task.Run(() => ArmCoreAsync(insertedText, trace, armSequence));
     }
 
+    /// <summary>Ends the watch, and any start still under way, after an insertion that isn't watched itself.</summary>
+    public Task StopWatchingAsync()
+    {
+        var armSequence = Interlocked.Increment(ref _armEntrySequence);
+        return Task.Run(() => DisarmIfCurrent(armSequence));
+    }
+
     private async Task ArmCoreAsync(string insertedText, DictionaryCorrectionTrace? trace, int armSequence)
     {
         if (!await _client.EnsureStartedAsync().ConfigureAwait(false))

@@ -2463,11 +2463,11 @@ public sealed partial class DictationOrchestrator : IDisposable
         {
             CommitWithoutInsertion(context);
             Trace.WriteLine($"[Dictation] Transcription refused for model '{effectiveModelId}': {rejection}");
+            ReportStatus(context, rejection);
+            ShowFeedback(context, rejection, true);
             var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
                 rejection, disabled?.Name ?? _models.GetTranscriptionPlugin(effectiveModelId)?.ProviderId ?? "unknown",
                 disabled?.Model ?? effectiveModelId);
-            ReportStatus(context, rejection);
-            ShowFeedback(context, rejection, true);
             if (!savedToHistory)
             {
                 ShowHistorySaveFailure(context);
@@ -2500,21 +2500,22 @@ public sealed partial class DictationOrchestrator : IDisposable
         }
         catch (Exception ex)
         {
-            FinishInsertion(context);
-            CaptureDiagnostic(ex, "dictation.model-load", modelId: effectiveModelId);
-            var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
-                ex.Message, _models.ActiveTranscriptionPlugin?.ProviderId ?? "unknown", effectiveModelId);
             var safeMessage = SanitizeForDisplay(ex.Message, rawText, finalText, failurePrompt,
                 context.StreamingFinalText, context.RecoveredPartialPreview);
+            // Before the slot is free, so it can't replace the status of the next dictation.
+            ReportStatus(context, Localization.Loc.Instance.GetString("Overlay.ModelLoadFailedWithReason", safeMessage));
+            FinishInsertion(context);
+            CaptureDiagnostic(ex, "dictation.model-load", modelId: effectiveModelId);
             Trace.WriteLine(
                 $"[Dictation] Failed to load effective model '{effectiveModelId}': {ex.GetType().Name}: {safeMessage}\n{ex.StackTrace}"
             );
+            ShowFeedback(context, Localization.Loc.Instance["Overlay.ModelLoadFailed"], true);
             _errorLog.AddEntry(
                 $"Transcription model '{effectiveModelId}' failed to load: {safeMessage}",
                 ErrorCategory.Transcription
             );
-            ReportStatus(context, Localization.Loc.Instance.GetString("Overlay.ModelLoadFailedWithReason", safeMessage));
-            ShowFeedback(context, Localization.Loc.Instance["Overlay.ModelLoadFailed"], true);
+            var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
+                ex.Message, _models.ActiveTranscriptionPlugin?.ProviderId ?? "unknown", effectiveModelId);
             if (!savedToHistory)
             {
                 ShowHistorySaveFailure(context);
@@ -2698,7 +2699,10 @@ public sealed partial class DictationOrchestrator : IDisposable
             catch (Exception ex)
             {
                 var diagnosticMessage = TraceTranscriptionFailure(ex, context, rawText, finalText, failurePrompt);
-                // Queued before the slot is free, so the next dictation's events come after it.
+                var userMessage = SanitizeForDisplay(LanguageSelectionUiMessage.From(ex), rawText, finalText, failurePrompt, context.StreamingFinalText, context.RecoveredPartialPreview);
+                var failureMessage = Localization.Loc.Instance.GetString("Overlay.TranscriptionFailedWithReason", userMessage);
+                // Both before the slot is free, so the next dictation's status and events come after them.
+                ReportStatus(context, failureMessage);
                 _models.PluginManager.EventBus.Publish(
                     new TranscriptionFailedEvent
                     {
@@ -2710,20 +2714,17 @@ public sealed partial class DictationOrchestrator : IDisposable
                 await leaseScope.DisposeAsync();
                 transcribeOperation?.Finish(DiagnosticsOutcome.Failed);
                 CaptureDiagnostic(ex, "dictation.transcribe", engineProviderId, engineModelId);
-                var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
-                    LanguageSelectionUiMessage.From(ex), engineProviderId, engineModelId);
-                var userMessage = SanitizeForDisplay(LanguageSelectionUiMessage.From(ex), rawText, finalText, failurePrompt, context.StreamingFinalText, context.RecoveredPartialPreview);
-                _errorLog.AddEntry(
-                    $"Transcription failed via {plugin.ProviderDisplayName} ({engineModelId}): {diagnosticMessage}",
-                    ErrorCategory.Transcription
-                );
-                var failureMessage = Localization.Loc.Instance.GetString("Overlay.TranscriptionFailedWithReason", userMessage);
-                ReportStatus(context, failureMessage);
                 TryPublishSessionSpeechFeedback(
                     context,
                     () => _speechFeedback.BeginAnnounceError(userMessage)
                 );
                 ShowFeedback(context, failureMessage, true);
+                _errorLog.AddEntry(
+                    $"Transcription failed via {plugin.ProviderDisplayName} ({engineModelId}): {diagnosticMessage}",
+                    ErrorCategory.Transcription
+                );
+                var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
+                    LanguageSelectionUiMessage.From(ex), engineProviderId, engineModelId);
                 if (!savedToHistory)
                 {
                     ShowHistorySaveFailure(context);
@@ -3267,6 +3268,11 @@ public sealed partial class DictationOrchestrator : IDisposable
                         "target-app correction learning"
                     );
                 }
+                else if (insertion is InsertionResult.Pasted or InsertionResult.Typed)
+                {
+                    // Nothing to learn from this text, and the one before it is no longer the last.
+                    FireAndLog(_targetAppLearning.StopWatchingAsync, "target-app correction learning");
+                }
             }
             catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
             {
@@ -3375,21 +3381,14 @@ public sealed partial class DictationOrchestrator : IDisposable
             // active, run it (awaited) before writing history so its request is
             // recorded on the entry; otherwise keep it fire-and-forget so the
             // common path isn't delayed by the extraction round-trip.
+            Task? memoryBeforeHistory = null;
             if (_settings.Current.MemoryEnabled && !insertionThrew
                 && _promptProcessing.TryResolveDefaultProvider() is var (memoryLlm, memoryModel))
             {
                 if (context is { Capture: not null, PersistLlmCalls: true })
                 {
-                    try
-                    {
-                        // ReSharper disable once MethodSupportsCancellation -- best-effort memory extraction; awaited only to record its provenance before history, deliberately not tied to the recording's cancellation token (mirrors the fire-and-forget sibling below).
-                        await _memory.ExtractAndStoreAsync(finalText, memoryLlm, memoryModel, context.Capture);
-                    }
-                    catch (Exception ex)
-                    {
-                        // Extraction is best-effort; never let it fail the dictation.
-                        Trace.WriteLine($"[Dictation] memory extraction failed: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message, rawText, finalText, failurePrompt, context.StreamingFinalText, context.RecoveredPartialPreview)}");
-                    }
+                    // ReSharper disable once MethodSupportsCancellation -- best-effort memory extraction; awaited only to record its provenance before history, deliberately not tied to the recording's cancellation token (mirrors the fire-and-forget sibling below).
+                    memoryBeforeHistory = Task.Run(() => _memory.ExtractAndStoreAsync(finalText, memoryLlm, memoryModel, context.Capture));
                 }
                 else
                 {
@@ -3401,6 +3400,19 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             // Writes to disk, so after everything whose order a slow write could turn round.
             RecordUsage(usageOnDelivery);
+
+            if (memoryBeforeHistory is not null)
+            {
+                try
+                {
+                    await memoryBeforeHistory;
+                }
+                catch (Exception ex)
+                {
+                    // Extraction is best-effort; never let it fail the dictation.
+                    Trace.WriteLine($"[Dictation] memory extraction failed: {ex.GetType().Name}: {FailureMessageSanitizer.Sanitize(ex.Message, rawText, finalText, failurePrompt, context.StreamingFinalText, context.RecoveredPartialPreview)}");
+                }
+            }
 
             // Always record statistics and add a history entry only when history saving
             // is enabled, last so stats reflect the just-completed capture
@@ -3444,7 +3456,8 @@ public sealed partial class DictationOrchestrator : IDisposable
             // voice-command parsing) surface as transcription failures.
             var safeMessage = SanitizeForDisplay(ex.Message, rawText, finalText, failurePrompt,
                 context.StreamingFinalText, context.RecoveredPartialPreview);
-            // Queued before the slot is free, so the next dictation's events come after it.
+            // Both before the slot is free, so the next dictation's status and events come after them.
+            ReportStatus(context, Localization.Loc.Instance.GetString("Overlay.TranscriptionFailedWithReason", safeMessage));
             _models.PluginManager.EventBus.Publish(
                 new TranscriptionFailedEvent
                 {
@@ -3454,10 +3467,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             FinishInsertion(context);
             CaptureDiagnostic(ex, "dictation.post-process", engineProviderId, engineModelId);
             _telemetry.Finish(context.SessionId, "failed");
-            var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, rawText ?? "", TranscriptionRecordStatus.ProcessingFailed,
-                ex.Message, engineProviderId, engineModelId, failurePrompt);
             Trace.WriteLine($"[Dictation] Post-transcription processing failed: {ex.GetType().Name}: {safeMessage}\n{ex.StackTrace}");
-            ReportStatus(context, Localization.Loc.Instance.GetString("Overlay.TranscriptionFailedWithReason", safeMessage));
             TryPublishSessionSpeechFeedback(
                 context,
                 () => _speechFeedback.BeginAnnounceError(safeMessage)
@@ -3466,6 +3476,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 ? safeMessage
                 : Localization.Loc.Instance["Overlay.TranscriptionFailed"];
             ShowFeedback(context, feedbackText, true);
+            var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, rawText ?? "", TranscriptionRecordStatus.ProcessingFailed,
+                ex.Message, engineProviderId, engineModelId, failurePrompt);
             if (!savedToHistory)
             {
                 ShowHistorySaveFailure(context);
