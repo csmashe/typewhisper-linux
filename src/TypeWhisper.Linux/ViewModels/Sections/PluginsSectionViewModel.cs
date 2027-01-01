@@ -567,8 +567,7 @@ public partial class PluginsSectionViewModel : ObservableObject
         var result = PluginToggleResult.Failed;
         try
         {
-            // A plugin may do synchronous work before returning its activation task.
-            result = await Task.Run(() => enable
+            result = await (enable
                 ? _pluginManager.EnablePluginAsync(row.Id)
                 : _pluginManager.DisablePluginAsync(row.Id));
         }
@@ -592,9 +591,10 @@ public partial class PluginsSectionViewModel : ObservableObject
 
     private static string? ToggleMessageKey(PluginToggleResult result, bool enable, bool actual)
     {
-        if (result == PluginToggleResult.NotSaved)
-            return UnsavedToggleKey;
         if (actual == enable)
+            return result == PluginToggleResult.NotSaved ? UnsavedToggleKey : null;
+        // Switched again elsewhere, such as in the setup wizard.
+        if (result is PluginToggleResult.Success or PluginToggleResult.NotSaved or PluginToggleResult.Superseded)
             return null;
         if (!enable)
             return "Plugins.DisableFailed";
