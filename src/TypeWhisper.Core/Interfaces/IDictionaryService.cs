@@ -49,8 +49,11 @@ public interface IDictionaryService
     /// </summary>
     string PreviewCorrections(string text);
 
+    /// <summary>Like <see cref="PreviewCorrections(string)" />, and records the rules it applied.</summary>
+    string PreviewCorrections(string text, DictionaryCorrectionTrace trace) => PreviewCorrections(text);
+
     /// <summary>
-    ///     Like <see cref="PreviewCorrections" /> for the segments of one transcription, which share
+    ///     Like <see cref="PreviewCorrections(string)" /> for the segments of one transcription, which share
     ///     one time budget. A rule that times out is skipped for the remaining segments.
     /// </summary>
     IReadOnlyList<string> PreviewSegmentCorrections(IReadOnlyList<string> segments);

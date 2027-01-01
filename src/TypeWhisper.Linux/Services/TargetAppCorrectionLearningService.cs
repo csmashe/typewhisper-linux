@@ -114,6 +114,18 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
 
     private ArmedState? _armed;
 
+    /// <summary>The inserted text whose corrections are being watched for, for tests.</summary>
+    internal string? WatchedText
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _armed?.InsertedText;
+            }
+        }
+    }
+
     // The state a final commit took from _armed; its text changes count until that commit ends.
     // Guarded by _gate.
     private ArmedState? _finalizing;
@@ -280,24 +292,31 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
     ///     when the feature is disabled, AT-SPI is unavailable, the focused element is a
     ///     password field, or its text can't be read.
     /// </summary>
-    public async Task ArmAsync(string insertedText, DictionaryCorrectionTrace? trace = null)
+    public Task ArmAsync(string insertedText, DictionaryCorrectionTrace? trace = null)
     {
-        if (IsOptedOut())
+        if (IsOptedOut() || string.IsNullOrWhiteSpace(insertedText))
         {
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(insertedText))
-        {
-            return;
+            return Task.CompletedTask;
         }
 
         // Arms are fire-and-forget and can complete out of order: a slow arm from an older
         // dictation (retry delays, slow role/text reads) must neither install its stale
         // state over a newer dictation's nor disarm the newer session on its failure paths.
         // Only the most recently entered arm may touch the armed state.
+        // The caller sets that order, so everything after this runs off its thread.
         var armSequence = Interlocked.Increment(ref _armEntrySequence);
+        return Task.Run(() => ArmCoreAsync(insertedText, trace, armSequence));
+    }
 
+    /// <summary>Ends the watch, and any start still under way, after an insertion that isn't watched itself.</summary>
+    public Task StopWatchingAsync()
+    {
+        var armSequence = Interlocked.Increment(ref _armEntrySequence);
+        return Task.Run(() => DisarmIfCurrent(armSequence));
+    }
+
+    private async Task ArmCoreAsync(string insertedText, DictionaryCorrectionTrace? trace, int armSequence)
+    {
         if (!await _client.EnsureStartedAsync().ConfigureAwait(false))
         {
             LogSkipOnce("AT-SPI unavailable; target-app correction learning inactive.");

@@ -3519,6 +3519,26 @@ public sealed class HttpApiUnixSocketTests
         Assert.Equal(damaged, json.RootElement.TryGetProperty("warning", out _));
     }
 
+    [Fact]
+    public async Task HistoryListing_PutsTheNewestFirst_AlsoWhenAnOlderOneWasSavedLater()
+    {
+        var now = DateTime.UtcNow;
+        var history = new Mock<IHistoryService>();
+        history.Setup(service => service.SearchWithStatus("")).Returns((
+        [
+            new TranscriptionRecord { Id = "older", Timestamp = now.AddSeconds(-5), RawText = "older", FinalText = "older" },
+            new TranscriptionRecord { Id = "newer", Timestamp = now, RawText = "newer", FinalText = "newer" },
+        ], null));
+        using var fixture = new ApiFixture(history: history);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+
+        using var json = JsonDocument.Parse(await client.GetStringAsync("/v1/history"));
+
+        Assert.Equal(["newer", "older"],
+            json.RootElement.GetProperty("records").EnumerateArray().Select(record => record.GetProperty("id").GetString()));
+    }
+
     [Theory]
     [InlineData("/v1/history", 1)]
     [InlineData("/v1/history?q=final", 1)]

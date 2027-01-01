@@ -49,6 +49,48 @@ public sealed class DictationCancellationTrackerTests
     }
 
     [Fact]
+    public void Cancel_ReachesADeliveringDictationOnlyWhileItsActionRuns()
+    {
+        var changes = new List<bool>();
+        var tracker = new DictationCancellationTracker(changes.Add);
+        var acting = tracker.Begin();
+        tracker.TryCommit(acting);
+        Assert.Null(tracker.TryCancelNewest(out _));
+
+        var action = tracker.BeginAction(acting);
+        var waiting = tracker.Begin();
+        Assert.Same(waiting, tracker.TryCancelNewest(out _));
+        Assert.False(action.IsCancellationRequested);
+        Assert.Same(acting, tracker.TryCancelNewest(out _));
+        Assert.True(action.IsCancellationRequested);
+        Assert.False(acting.Token.IsCancellationRequested);
+        Assert.Null(tracker.NewestRunning());
+        Assert.True(tracker.EndAction(acting));
+
+        tracker.BeginAction(acting);
+        Assert.False(tracker.EndAction(acting));
+        Assert.Null(tracker.TryCancelNewest(out _));
+        Assert.Equal([true, false, true, false, true, false], changes);
+    }
+
+    [Fact]
+    public void DeliveredDictation_NeitherRunsNorCanBeCancelled_EvenIfItNeverCommitted()
+    {
+        var changes = new List<bool>();
+        var tracker = new DictationCancellationTracker(changes.Add);
+        var failed = tracker.Begin();
+        failed.SessionId = 1;
+        Assert.True(tracker.IsAnyProcessing);
+
+        tracker.MarkDelivered(failed);
+
+        Assert.False(tracker.IsAnyProcessing);
+        Assert.Null(tracker.NewestRunning());
+        Assert.Null(tracker.TryCancelNewest(out _));
+        Assert.Equal([true, false], changes);
+    }
+
+    [Fact]
     public void Shortcut_IsOnlyArmedWhileSomethingCanBeCancelled()
     {
         var changes = new List<bool>();

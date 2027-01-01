@@ -21,23 +21,9 @@ namespace TypeWhisper.Linux.Services;
 /// </summary>
 internal sealed class DictationInsertionOrderGate
 {
-    private static readonly TimeSpan s_defaultMaxWait = TimeSpan.FromMinutes(2);
-
     private readonly Lock _lock = new();
     private readonly SortedSet<int> _pending = [];
     private readonly Dictionary<int, TaskCompletionSource> _waiters = new();
-    private readonly TimeSpan _maxWait;
-
-    internal DictationInsertionOrderGate()
-        : this(s_defaultMaxWait)
-    {
-    }
-
-    /// <summary>Test-only hook so the defensive backstop timeout can be exercised quickly.</summary>
-    internal DictationInsertionOrderGate(TimeSpan maxWait)
-    {
-        _maxWait = maxWait;
-    }
 
     internal void Reserve(int sessionId)
     {
@@ -50,12 +36,10 @@ internal sealed class DictationInsertionOrderGate
     /// <summary>
     ///     Waits until every reserved session with a smaller id has released its slot.
     ///     Returns immediately if <paramref name="sessionId" /> is already the oldest
-    ///     reservation (or nothing is reserved). The real correctness guarantee is that
-    ///     <see cref="Release" /> is always eventually called for every reservation
-    ///     (from a guaranteed terminal path); the <c>maxWait</c> backstop below only
-    ///     protects against a future bug that forgets to release, and fails OPEN
-    ///     (lets insertion proceed out of order) rather than hanging the pipeline.
-    ///     A real cancellation of <paramref name="cancellationToken" /> instead
+    ///     reservation (or nothing is reserved). There is no time limit: an earlier session
+    ///     may legitimately need minutes, and inserting ahead of it would reverse the order.
+    ///     The wait ends because every reservation is released from a guaranteed terminal path.
+    ///     A cancellation of <paramref name="cancellationToken" />
     ///     completes the wait as canceled, so the caller's existing
     ///     <c>OperationCanceledException</c> handling short-circuits before ever
     ///     attempting the insertion.
@@ -71,7 +55,7 @@ internal sealed class DictationInsertionOrderGate
         {
             // An unreserved (or already-released) session has nothing to wait behind: no
             // predecessor's Release would ever target its waiter, so registering one would
-            // stall it until the backstop instead of returning now.
+            // stall it forever instead of returning now.
             if (!_pending.Contains(sessionId) || _pending.Min == sessionId)
             {
                 return;
@@ -81,8 +65,6 @@ internal sealed class DictationInsertionOrderGate
             _waiters[sessionId] = tcs;
         }
 
-        using var timeoutCts = new CancellationTokenSource(_maxWait);
-        await using var timeoutReg = timeoutCts.Token.Register(() => tcs.TrySetResult());
         await using var cancelReg = cancellationToken.Register(() =>
             tcs.TrySetCanceled(cancellationToken)
         );
@@ -112,7 +94,7 @@ internal sealed class DictationInsertionOrderGate
             }
 
             // Clean up sessionId's own waiter entry too, in case its wait already
-            // resolved via the timeout/cancel path above instead of being unblocked
+            // resolved via the cancel path above instead of being unblocked
             // by a predecessor's Release.
             _waiters.Remove(sessionId);
 

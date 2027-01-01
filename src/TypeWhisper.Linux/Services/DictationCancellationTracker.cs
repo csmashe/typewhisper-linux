@@ -20,10 +20,25 @@ internal sealed class CancellableDictation
 
     internal CancellationToken Token => Source.Token;
 
-    /// <summary>Set once delivery begins. From then on the dictation can't be cancelled.</summary>
+    /// <summary>Set once delivery begins. From then on only a running action plugin can be cancelled.</summary>
     internal bool IsCommitted { get; set; }
 
-    internal bool IsCancellable => !IsCommitted && !Source.IsCancellationRequested;
+    /// <summary>Set once the text is finished but an earlier dictation still has to be inserted first.</summary>
+    internal bool IsWaitingForTurn { get; set; }
+
+    /// <summary>Set once the text is delivered or never will be. What follows, such as History, doesn't count as running.</summary>
+    internal bool IsDelivered { get; set; }
+
+    /// <summary>
+    ///     Set while an action plugin works on the committed text. Its own source, because cancelling the
+    ///     action must not turn the delivered dictation into a cancelled one.
+    /// </summary>
+    internal CancellationTokenSource? RunningAction { get; set; }
+
+    internal bool IsActionRunning => RunningAction is { IsCancellationRequested: false };
+
+    internal bool IsCancellable =>
+        !IsDelivered && (IsActionRunning || (!IsCommitted && !Source.IsCancellationRequested));
 }
 
 /// <summary>
@@ -105,19 +120,69 @@ internal sealed class DictationCancellationTracker(Action<bool> setShortcutEnabl
         }
     }
 
-    /// <summary>The newest dictation, cancellable or already delivering, that was not cancelled.</summary>
+    /// <summary>Lets a cancel reach the action plugin of a committed dictation until <see cref="EndAction" />.</summary>
+    internal CancellationToken BeginAction(CancellableDictation dictation)
+    {
+        lock (_lock)
+        {
+            // Never disposed, like the dictation's own source.
+            dictation.RunningAction = new CancellationTokenSource();
+            UpdateShortcutLocked();
+            return dictation.RunningAction.Token;
+        }
+    }
+
+    /// <summary>Returns whether the action was cancelled.</summary>
+    internal bool EndAction(CancellableDictation dictation)
+    {
+        lock (_lock)
+        {
+            var canceled = !dictation.IsActionRunning;
+            // A cancelled one stays marked, so the dictation doesn't count as running while it ends.
+            if (!canceled)
+                dictation.RunningAction = null;
+            UpdateShortcutLocked();
+            return canceled;
+        }
+    }
+
+    internal void MarkDelivered(CancellableDictation dictation)
+    {
+        lock (_lock)
+        {
+            dictation.IsDelivered = true;
+            UpdateShortcutLocked();
+        }
+    }
+
+    /// <summary>True while a stopped dictation still works on its text or waits for its turn.</summary>
+    internal bool IsAnyProcessing
+    {
+        get
+        {
+            lock (_lock)
+            {
+                // Without a session it is still starting.
+                return _dictations.Exists(dictation => dictation is { IsCancellable: true, SessionId: < int.MaxValue });
+            }
+        }
+    }
+
+    /// <summary>The newest dictation, cancellable or already delivering, that was not cancelled and is not delivered.</summary>
     internal CancellableDictation? NewestRunning()
     {
         lock (_lock)
         {
-            return _dictations.FindLast(dictation => !dictation.Source.IsCancellationRequested);
+            return _dictations.FindLast(dictation =>
+                dictation is { IsDelivered: false, Source.IsCancellationRequested: false }
+                && dictation.RunningAction is not { IsCancellationRequested: true });
         }
     }
 
     private Task CancelLocked(CancellableDictation dictation)
     {
         // CancelAsync runs the callbacks elsewhere, so a provider that blocks in one can't hold this up.
-        var callbacks = dictation.Source.CancelAsync();
+        var callbacks = (dictation.RunningAction ?? dictation.Source).CancelAsync();
         UpdateShortcutLocked();
         return callbacks;
     }
