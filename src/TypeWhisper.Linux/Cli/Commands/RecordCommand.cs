@@ -33,6 +33,7 @@ internal static class RecordCommand
         if (!ControlSocketClient.TrySendJson(path, request, out var responseJson, out var error))
         {
             // No socket file and transport failure look identical to a script caller, so collapse to exit 2.
+            error ??= SocketPathResolver.DescribeTooLongPath(path);
             Console.Error.WriteLine(
                 error is null ? "typewhisper: not running" : $"typewhisper: {error}"
             );
