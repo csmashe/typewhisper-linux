@@ -124,7 +124,8 @@ internal sealed class GuiInstance : IDisposable
     // The owner may run with another XDG_RUNTIME_DIR, or have moved the profile that held its socket.
     private string ReadOwnerSocketPath()
     {
-        Span<byte> path = stackalloc byte[256];
+        // PATH_MAX. Paths too long for a socket are published too, so a launch can name their folder.
+        Span<byte> path = stackalloc byte[4096];
         path = path[..RandomAccess.Read(_handle, path, 1)];
         var end = path.IndexOf((byte)0);
         return end > 0 ? Encoding.UTF8.GetString(path[..end]) : _socketPath;

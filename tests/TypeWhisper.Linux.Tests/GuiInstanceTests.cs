@@ -133,12 +133,13 @@ public sealed class GuiInstanceTests : IDisposable
     }
 
     [Theory]
-    [InlineData("")]
-    [InlineData("--page history")]
-    [InlineData("--minimized")]
-    public async Task RunningInstanceWithATooLongSocketPathIsExplained(string command)
+    [InlineData("", 100)]
+    [InlineData("--page history", 100)]
+    [InlineData("--minimized", 100)]
+    [InlineData("", 3900)]
+    public async Task RunningInstanceWithATooLongSocketPathIsExplained(string command, int folderNameLength)
     {
-        var folder = Path.Join(_directory, new string('x', 100));
+        var folder = Path.Join("/nonexistent", new string('x', folderNameLength));
         using var owner = new GuiInstance(Path.Join(folder, "typewhisper", "control.sock"), _directory);
         Assert.Null(owner.ForwardOrStart(CommandLineParser.Parse([]), _deadline.Token));
         owner.SetAccepting(true);

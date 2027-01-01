@@ -314,6 +314,26 @@ public sealed class DictationLocalModelCardsTests
     }
 
     [Fact]
+    public async Task DeleteModel_DeletesTheNamedModelAfterItWasRenamed()
+    {
+        var local = new DownloadableEngine { TranscriptionModels = [new PluginModelInfo("small-v1", "Small")] };
+        local.Downloaded.Add("small-v1");
+        using var context = new CardsTestContext(FormerSmall, local);
+        var named = context.Sut.SelectedModel!;
+        local.Downloaded.Remove("small-v1");
+        local.Downloaded.Add("small");
+        local.TranscriptionModels = [new PluginModelInfo("small", "Small") { FormerIds = ["small-v1"] }];
+        RefreshModelList();
+        Assert.Equal(context.Card("small").ModelId, context.Sut.SelectedModel?.ModelId);
+
+        await context.OnUiAsync(() => context.Sut.DeleteModelAsync(named));
+
+        Assert.Empty(local.Downloaded);
+        Assert.Null(context.Settings.Object.Current.SelectedModelId);
+        Assert.Null(context.Sut.SelectedModel);
+    }
+
+    [Fact]
     public async Task Download_OfTheSelectedModel_AlsoLoadsIt()
     {
         var local = new DownloadableEngine { DownloadGate = new TaskCompletionSource() };
@@ -388,6 +408,15 @@ public sealed class DictationLocalModelCardsTests
         Assert.Equal(FormerSmall, context.Sut.SelectedModel?.ModelId);
 
         local.TranscriptionModels = [new PluginModelInfo("small", "Small") { FormerIds = ["small-v1"] }];
+        RefreshModelList();
+
+        Assert.Equal(context.Card("small").ModelId, context.Sut.SelectedModel?.ModelId);
+        Assert.True(context.Card("small").IsActive);
+    }
+
+    // A language change rebuilds the model list.
+    private static void RefreshModelList()
+    {
         var language = Loc.Instance.CurrentLanguage;
         try
         {
@@ -397,9 +426,6 @@ public sealed class DictationLocalModelCardsTests
         {
             Loc.Instance.CurrentLanguage = language;
         }
-
-        Assert.Equal(context.Card("small").ModelId, context.Sut.SelectedModel?.ModelId);
-        Assert.True(context.Card("small").IsActive);
     }
 
     [Fact]
