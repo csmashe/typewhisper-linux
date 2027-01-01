@@ -27,9 +27,12 @@ internal static class BoundedTest
         {
             await run.WaitAsync(s_testTimeout).ConfigureAwait(false);
         }
-        catch (TimeoutException)
+        catch (Exception ex)
         {
-            Abandon(run);
+            if (ex is TimeoutException)
+                Abandon(run);
+            // Paid once by the test that failed, so work that only ends late doesn't fail the tests after it.
+            await Task.WhenAny(Task.WhenAll(s_abandoned.Select(static task => Task.WhenAny(task))), Task.Delay(s_testTimeout)).ConfigureAwait(false);
             throw;
         }
     }
@@ -62,6 +65,15 @@ internal static class BoundedTest
 
     private static void Abandon(Task task)
     {
+        // A signal that never came is no work and may never complete, so it must not count as running.
+        // Only a TaskCompletionSource's task is a plain Task or Task<T> that waits for its activation.
+        var type = task.GetType();
+        if (task.Status == TaskStatus.WaitingForActivation
+            && (type == typeof(Task) || (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Task<>))))
+        {
+            return;
+        }
+
         // Recording an already-finished task costs nothing, because the guard counts only
         // work that is still live. That is what keeps an inner timeout surfacing through
         // an outer wait — where the body has already unwound — from poisoning the run.

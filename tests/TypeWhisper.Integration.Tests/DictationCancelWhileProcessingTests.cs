@@ -384,7 +384,7 @@ public sealed class DictationCancelWhileProcessingTests
     public Task CancellingTwoOfThree_LeavesTheOldestToShowItsResult() => BoundedTest.RunAsync(async () =>
     {
         await using var fixture = new OrchestratorCompositionFixture();
-        var (entered, release) = EnqueueSlowText(fixture, "oldest");
+        var (entered, release) = EnqueueSlowText(fixture, "oldest", endsByItself: false);
         var (oldest, oldestStop) = await DictateAsync(fixture);
         await BoundedTest.WaitAsync(entered);
         var (middle, middleStop) = await DictateAsync(fixture);
@@ -736,7 +736,7 @@ public sealed class DictationCancelWhileProcessingTests
         fixture.Provider.GetRequiredService<HotkeyService>();
 
     private static (Task Entered, TaskCompletionSource Release) EnqueueSlowText(
-        OrchestratorCompositionFixture fixture, string text)
+        OrchestratorCompositionFixture fixture, string text, bool endsByItself = true)
     {
         var entered = NewSignal();
         var release = NewSignal();
@@ -744,7 +744,7 @@ public sealed class DictationCancelWhileProcessingTests
         {
             entered.TrySetResult();
             // Ends by itself so a cancel that is not honored shows up as inserted text, not as a hang.
-            await Task.WhenAny(release.Task, Task.Delay(TimeSpan.FromSeconds(2), ct));
+            await Task.WhenAny(release.Task, Task.Delay(endsByItself ? TimeSpan.FromSeconds(2) : Timeout.InfiniteTimeSpan, ct));
             ct.ThrowIfCancellationRequested();
             return new PluginTranscriptionResult(text, "en", 1);
         });

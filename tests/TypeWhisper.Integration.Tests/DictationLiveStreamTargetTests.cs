@@ -159,7 +159,7 @@ public sealed class DictationLiveStreamTargetTests
             await using var fixture = await CreateAsync(loaded: s_defaultModel);
             AddOtherEngine(fixture, streams: true);
             AddProfile(fixture, s_appProfile);
-            HoldWindow(fixture);
+            HoldWindow(fixture, appGivesUp: true);
             fixture.Plugin.EnqueueText("Default text.");
 
             Assert.Equal("Default text.", (await DictateAsync(fixture)).Text);
@@ -272,7 +272,7 @@ public sealed class DictationLiveStreamTargetTests
 
             AddProfile(fixture, s_appProfile);
             fixture.FeedNonSilentAudio();
-            await Task.Delay(100);
+            await BoundedTest.WaitAsync(fixture.Plugin.StreamingSession.Closed.Task);
 
             Assert.Equal(32_000, fixture.Plugin.StreamingSession.ReceivedAudio.Length);
             window.SetResult();
@@ -470,15 +470,15 @@ public sealed class DictationLiveStreamTargetTests
             connected.SetResult();
             try
             {
-                await BoundedTest.WaitAsync(Task.WhenAny(session.FirstAudio.Task, session.Closed.Task));
+                // Not through BoundedTest, which would count this pair of signals as work still running.
+                await Task.WhenAny(session.FirstAudio.Task, session.Closed.Task).WaitAsync(BoundedTest.s_innerTimeout);
             }
             finally
             {
                 goOn.Set();
+                await BoundedTest.WaitAsync(cancel);
+                await BoundedTest.WaitAsync(start);
             }
-
-            await BoundedTest.WaitAsync(cancel);
-            await BoundedTest.WaitAsync(start);
 
             Assert.Empty(session.ReceivedAudio);
             Assert.Equal(0, session.FinalizeCount);
@@ -508,13 +508,20 @@ public sealed class DictationLiveStreamTargetTests
 
             // The stop waits for the window, so a connect can still complete during it.
             var stop = StopAsync(fixture, sessionId);
-            if (connects)
+            try
             {
-                connected.SetResult();
-                await BoundedTest.WaitAsync(fixture.Plugin.StreamingSession!.FirstAudio.Task);
+                if (connects)
+                {
+                    connected.SetResult();
+                    await BoundedTest.WaitAsync(fixture.Plugin.StreamingSession!.FirstAudio.Task);
+                }
+            }
+            finally
+            {
+                window.SetResult();
+                await Task.WhenAny(stop);
             }
 
-            window.SetResult();
             var result = await stop;
 
             // Without a connection the whole recording, plus 0.3 s of silence, is transcribed after the stop.
@@ -533,7 +540,7 @@ public sealed class DictationLiveStreamTargetTests
             fixture.Settings.Update(current => current with { OnlineAsrBatchLiveTranscriptionEnabled = true });
             AddOtherEngine(fixture, streams: false);
             AddProfile(fixture, s_appProfile);
-            HoldWindow(fixture);
+            HoldWindow(fixture, appGivesUp: true);
             fixture.Plugin.EnqueueText("Final text.");
             var sessionId = await BoundedTest.WaitAsync(fixture.Orchestrator.StartAsync());
 
@@ -548,8 +555,15 @@ public sealed class DictationLiveStreamTargetTests
             Assert.Equal("Final text.", (await StopAsync(fixture, sessionId)).Text);
         });
 
-    private static TaskCompletionSource HoldWindow(OrchestratorCompositionFixture fixture)
+    /// <summary>Holds the window until the returned source completes, or until the app gives up on it.</summary>
+    private static TaskCompletionSource HoldWindow(OrchestratorCompositionFixture fixture, bool appGivesUp = false)
     {
+        if (!appGivesUp)
+        {
+            fixture.ActiveWindow!.GateOutlastsLimit = true;
+            fixture.Orchestrator.WindowReadLimit = Timeout.InfiniteTimeSpan;
+        }
+
         var window = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         fixture.ActiveWindow!.Gate = window.Task;
         return window;

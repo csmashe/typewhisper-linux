@@ -11,10 +11,8 @@ namespace TypeWhisper.Linux.Tests;
 /// </summary>
 public sealed class DataFolderTests : IDisposable
 {
-    private readonly string _root = Path.Join(
-        Path.GetTempPath(),
-        "tw-data-folder-" + Guid.NewGuid().ToString("N")
-    );
+    // Short, because a socket path is limited to 108 bytes.
+    private readonly string _root = Directory.CreateTempSubdirectory("tw-").FullName;
 
     private string Home => Path.Join(_root, "home");
     private string WorkingDirectory => Path.Join(_root, "work");

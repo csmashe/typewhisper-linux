@@ -18,7 +18,7 @@ internal static class Program
         {
             "pressure" => await PressureAsync(int.Parse(args[1])),
             "read-stdin" => await ReadStdinAsync(),
-            "flood" => await FloodAsync(int.Parse(args[1])),
+            "flood" => await FloodAsync(int.Parse(args[1]), args.ElementAtOrDefault(2)),
             "wait" => await WaitAsync(args[1]),
             "spawn-child" => await SpawnChildAsync(args[1]),
             "delay-exit" => await DelayExitAsync(int.Parse(args[1]), int.Parse(args[2])),
@@ -69,8 +69,10 @@ internal static class Program
         return 0;
     }
 
-    private static async Task<int> FloodAsync(int bytes)
+    private static async Task<int> FloodAsync(int bytes, string? startedPath)
     {
+        if (startedPath is not null)
+            await File.WriteAllTextAsync(startedPath, "");
         var stdout = Enumerable.Repeat((byte)'o', bytes).ToArray();
         var stderr = Enumerable.Repeat((byte)'e', bytes).ToArray();
         await Task.WhenAll(

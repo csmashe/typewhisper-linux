@@ -125,6 +125,9 @@ public sealed partial class DictationOrchestrator : IDisposable
     // A slow accessibility provider must not hold up the paste; past this the plain trailing space is used.
     private static readonly TimeSpan s_insertionContextReadLimit = TimeSpan.FromMilliseconds(500);
 
+    /// <summary>How long a starting dictation waits to learn which window it is for. Tests change it.</summary>
+    internal TimeSpan WindowReadLimit { get; set; } = TimeSpan.FromMilliseconds(500);
+
     private static readonly TimeSpan s_focusTrackingPollInterval = TimeSpan.FromMilliseconds(20);
 
     private readonly ActiveWindowService _activeWindow;
@@ -1180,9 +1183,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     matchedProfile = startupForcedMatch.Profile;
                 }
 
-                using var initialCts = new CancellationTokenSource(
-                    TimeSpan.FromMilliseconds(500)
-                );
+                using var initialCts = new CancellationTokenSource(WindowReadLimit);
                 var lockedFieldTask = CaptureLockedFieldAsync(
                     focusTracking,
                     initialFocusedElement,

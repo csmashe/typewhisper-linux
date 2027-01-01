@@ -7,6 +7,7 @@ using Avalonia.Threading;
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Linux.Services;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.Linux.Views;
 using TypeWhisper.Linux.Views.Sections;
@@ -28,7 +29,7 @@ public sealed class RecorderSaveAsTests(UiSession ui)
         var directory = Directory.CreateDirectory(Path.Join(UiEnvironment.Root, $"recorder-{Guid.NewGuid():N}")).FullName;
         var chosen = Path.Join(directory, "mine.wav");
         await File.WriteAllTextAsync(chosen, Original);
-        using var audio = new AudioRecordingService(_ => { }, () => 0, () => { });
+        using var audio = new AudioRecordingService(_ => { }, () => 0, () => { }, postToUiThread: _ => { });
         var missing = Path.Join(directory, "missing");
         using var recorder = new RecorderService(audio, ui.Services.GetRequiredService<ISettingsService>(), missing);
         Assert.True(await recorder.StartAsync());
@@ -60,7 +61,12 @@ public sealed class RecorderSaveAsTests(UiSession ui)
 
                 question.FindControl<Button>(answer)!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 var answered = Stopwatch.StartNew();
-                PumpUntil(() => replaced ? !page.IsUnsaved : answered.ElapsedMilliseconds > 200);
+                // The recorder already stops being unsaved when saving starts.
+                var saved = Loc.Instance.GetString("Recorder.StatusSavedTo", chosen);
+                PumpUntil(() => replaced
+                    ? recorder.State == RecorderState.Ready && page.StatusText == saved
+                    : answered.ElapsedMilliseconds > 200);
+                Assert.Equal(replaced, page.StatusText == saved);
                 Assert.Equal(replaced, !page.IsUnsaved);
                 Assert.Equal(replaced, File.ReadAllText(chosen) != Original);
             }
@@ -76,11 +82,11 @@ public sealed class RecorderSaveAsTests(UiSession ui)
     private static void PumpUntil(Func<bool> condition)
     {
         var elapsed = Stopwatch.StartNew();
-        while (!condition() && elapsed.Elapsed < TimeSpan.FromSeconds(10))
+        do
         {
             Dispatcher.UIThread.RunJobs();
             Thread.Sleep(1);
-        }
+        } while (!condition() && elapsed.Elapsed < TimeSpan.FromSeconds(10));
     }
 
     public class SaveDialog : DispatchProxy

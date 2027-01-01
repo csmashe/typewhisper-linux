@@ -748,19 +748,38 @@ public sealed class ProcessRunnerTests
     [Fact]
     public async Task RunOneShotAsync_drains_both_streams_in_discard_mode()
     {
-        var result = await new ProcessRunner().RunOneShotAsync(
-            ChildCommand("flood", (1024 * 1024).ToString()),
-            new ProcessOneShotOptions(
-                Timeout: TimeSpan.FromSeconds(5),
-                StandardOutput: ProcessCaptureMode.Discard,
-                StandardError: ProcessCaptureMode.Discard
-            )
-        );
+        var pidFile = NewPidFile();
+        using var cts = new CancellationTokenSource();
+        try
+        {
+            var run = new ProcessRunner().RunOneShotAsync(
+                ChildCommand("flood", (1024 * 1024).ToString(), pidFile),
+                new ProcessOneShotOptions(
+                    StandardOutput: ProcessCaptureMode.Discard,
+                    StandardError: ProcessCaptureMode.Discard
+                ),
+                cts.Token
+            );
+            // The child first has to start, which can take long on a busy computer.
+            var guard = Stopwatch.StartNew();
+            while (!File.Exists(pidFile) && !run.IsCompleted && guard.Elapsed < TimeSpan.FromSeconds(30))
+                await Task.Delay(20);
+            Assert.True(File.Exists(pidFile));
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
 
-        Assert.True(result.Succeeded);
-        Assert.Empty(result.StandardOutput);
-        Assert.Empty(result.StandardError);
-        Assert.Equal(ProcessOutputStatus.Complete, result.OutputStatus);
+            var result = await run;
+
+            Assert.True(result.Succeeded);
+            Assert.Empty(result.StandardOutput);
+            Assert.Empty(result.StandardError);
+            Assert.Equal(ProcessOutputStatus.Complete, result.OutputStatus);
+        }
+        finally
+        {
+            // ReSharper disable once MethodHasAsyncOverload -- synchronous cancellation is the intended cleanup here.
+            cts.Cancel();
+            File.Delete(pidFile);
+        }
     }
 
     [Fact]

@@ -273,7 +273,8 @@ public sealed class CohereTranscribePluginTests : IDisposable
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var connections = 0;
-        var serving = ServeHealthAsync(listener, () => Interlocked.Increment(ref connections));
+        using var stopping = new CancellationTokenSource();
+        var serving = ServeHealthAsync(listener, () => Interlocked.Increment(ref connections), stopping.Token);
         var checks = 0;
         // ReSharper disable once ShortLivedHttpClient -- the test needs a client on the handler under test.
         using var http = new HttpClient(CrispAsrServer.CreateHandler(() => Interlocked.Increment(ref checks) > 0));
@@ -287,6 +288,7 @@ public sealed class CohereTranscribePluginTests : IDisposable
         // The server answers with keep-alive, so a pooled connection would skip the second check.
         Assert.Equal(2, checks);
         Assert.Equal(2, connections);
+        await stopping.CancelAsync();
         listener.Stop();
         await serving;
     }
@@ -1031,7 +1033,7 @@ public sealed class CohereTranscribePluginTests : IDisposable
     }
 
     /// <summary>Answers every request with 200 and keeps the connection open, until the listener stops.</summary>
-    private static async Task ServeHealthAsync(TcpListener listener, Action onConnection)
+    private static async Task ServeHealthAsync(TcpListener listener, Action onConnection, CancellationToken stopping)
     {
         var clients = new List<TcpClient>();
         try
@@ -1044,9 +1046,10 @@ public sealed class CohereTranscribePluginTests : IDisposable
                 _ = AnswerAsync(client.GetStream());
             }
         }
-        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException
+                                   || (ex is InvalidOperationException && stopping.IsCancellationRequested))
         {
-            // The listener stopped.
+            // The listener stopped, either during an accept or, with InvalidOperationException, before the next one.
         }
         finally
         {
@@ -1267,6 +1270,7 @@ public sealed class CohereTranscribePluginTests : IDisposable
     {
         private readonly TcpListener _listener;
         private readonly Task _serving;
+        private readonly CancellationTokenSource _stopping = new();
         private readonly TaskCompletionSource<ProcessExitOutcome> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public FakeSession(ProcessCommand command)
@@ -1274,7 +1278,7 @@ public sealed class CohereTranscribePluginTests : IDisposable
             var port = int.Parse(command.Arguments[command.Arguments.ToList().IndexOf("--port") + 1]);
             _listener = new TcpListener(IPAddress.Loopback, port);
             _listener.Start();
-            _serving = ServeHealthAsync(_listener, () => { });
+            _serving = ServeHealthAsync(_listener, () => { }, _stopping.Token);
         }
 
         public Channel<ProcessOutputLine> Output { get; } = Channel.CreateUnbounded<ProcessOutputLine>();
@@ -1287,6 +1291,7 @@ public sealed class CohereTranscribePluginTests : IDisposable
         public int ReleasePort()
         {
             var port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _stopping.Cancel();
             _listener.Stop();
             _serving.Wait(TimeSpan.FromSeconds(10));
             return port;
@@ -1313,6 +1318,7 @@ public sealed class CohereTranscribePluginTests : IDisposable
 
         public void Terminate()
         {
+            _stopping.Cancel();
             _listener.Stop();
             _exit.TrySetResult(new ProcessExitOutcome(ProcessExitReason.Terminated, null));
         }

@@ -103,7 +103,10 @@ public sealed class WatchFolderServiceTests : IDisposable
         File.WriteAllBytes(path, original);
         var fingerprint = CreateTestFingerprint(path);
         var mode = File.GetUnixFileMode(path);
-        await using var service = new WatchFolderService(Path.Join(_tempDir, "data"));
+        await using var service = new WatchFolderService(Path.Join(_tempDir, "data"))
+        {
+            QuietTime = TimeSpan.FromMilliseconds(100),
+        };
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var rescan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -257,7 +260,10 @@ public sealed class WatchFolderServiceTests : IDisposable
                 if (Path.GetFileName(target) == "watch-folder-history.json" && ++writes == 1)
                     throw new IOException("history temporarily unavailable");
                 AtomicFileWrite.WriteAllText(target, contents);
-            });
+            })
+        {
+            QuietTime = TimeSpan.FromMilliseconds(100),
+        };
         var firstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         service.FileProcessed += (_, item) =>
