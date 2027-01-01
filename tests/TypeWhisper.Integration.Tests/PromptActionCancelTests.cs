@@ -93,7 +93,8 @@ public sealed class PromptActionCancelTests
         await UntilAsync(() => !run.Prompts.IsActive);
         Assert.False(stopped.TimedOut);
         stopped.Release();
-        await UntilAsync(() => run.Inserted.Count > 0);
+        // Its History entry comes after the text and would land in the next test.
+        await UntilAsync(() => !run.Fixture.Orchestrator.HasDictationInFlight);
         Assert.Equal(["dictated"], run.Inserted.Select(text => text.Trim()));
     });
 
