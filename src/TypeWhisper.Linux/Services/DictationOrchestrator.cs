@@ -630,7 +630,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         _stopHandler = (_, _) => FireAndLog(StopAsync, nameof(StopAsync));
         _discardHandler = (_, _) =>
             FireAndLog(AbortForSessionLossAsync, nameof(AbortForSessionLossAsync));
-        _cancelHandler = (_, _) => FireAndLog(CancelAsync, nameof(CancelAsync));
+        _cancelHandler = (_, _) => FireAndLog(CancelByKeyAsync, nameof(CancelByKeyAsync));
         _hookFailedHandler = (_, message) =>
         {
             Trace.WriteLine($"[Dictation] Hotkey hook unavailable: {message}");
@@ -708,31 +708,68 @@ public sealed partial class DictationOrchestrator : IDisposable
     ///     dictation keeps its text in History. Once its text is being delivered only an action
     ///     plugin that is still working on it can be cancelled.
     /// </summary>
+    /// <remarks>
+    ///     Also the one place that routes Escape and <c>typewhisper record cancel</c> to a transform
+    ///     or a prompt action, which register in <see cref="Cancellation" />.
+    /// </remarks>
     public Task CancelAsync()
     {
         return RequestCancel(out _);
     }
 
+    private static readonly TimeSpan s_doublePressWindow = TimeSpan.FromMilliseconds(300);
+    private long _lastKeyCancel;
+
+    /// <summary>The second press of a quick double press must not stop an older job as well.</summary>
+    internal Task CancelByKeyAsync()
+    {
+        var last = Volatile.Read(ref _lastKeyCancel);
+        var canceling = RequestCancel(
+            out var target, onlyNewer: last != 0 && Stopwatch.GetElapsedTime(last) < s_doublePressWindow);
+        if (target is not DictationCancelTarget.None)
+        {
+            Volatile.Write(ref _lastKeyCancel, Stopwatch.GetTimestamp());
+        }
+
+        return canceling;
+    }
+
+    /// <summary>Every job that Escape can stop registers here.</summary>
+    internal DictationCancellationTracker Cancellation => _cancellation;
+
     /// <summary>
     ///     Decides at once what is cancelled; the returned task completes when the cancelled
     ///     recording or History retry has been torn down.
     /// </summary>
-    internal Task RequestCancel(out DictationCancelTarget target)
+    internal Task RequestCancel(out DictationCancelTarget target, bool onlyNewer = false)
     {
         lock (_recoveryLock)
         {
-            if (_recoveryCts is not null)
+            if (_recoveryCts is { IsCancellationRequested: false } && !_cancellation.IsAnythingBeforeRetry)
             {
+                if (onlyNewer && !_cancellation.IsRetryNewerThanLastCanceled)
+                {
+                    target = DictationCancelTarget.None;
+                    return Task.CompletedTask;
+                }
+
+                _cancellation.MarkRetryCanceled();
                 target = DictationCancelTarget.HistoryRetry;
                 return CancelRecoveryAndDrainAsync();
             }
         }
 
-        var dictation = _cancellation.TryCancelNewest(out var callbacks);
-        if (dictation is null)
+        var job = _cancellation.TryCancelNewest(out var callbacks, onlyNewer);
+        if (job is null)
         {
             target = DictationCancelTarget.None;
             return Task.CompletedTask;
+        }
+
+        if (job is not CancellableDictation dictation)
+        {
+            target = job.IsRecording ? DictationCancelTarget.Recording : DictationCancelTarget.Processing;
+            return callbacks;
         }
 
         if (!ReferenceEquals(dictation, _recordingDictation))
@@ -1489,6 +1526,9 @@ public sealed partial class DictationOrchestrator : IDisposable
     /// </summary>
     public async Task AbortForSessionLossAsync()
     {
+        // First, because what follows can wait for seconds while a transform keeps the microphone open.
+        await _cancellation.TryCancelOtherRecording().ConfigureAwait(false);
+
         // Cancel spoken commands first: the session can lock after StopAsync already stopped capture
         // and released its gate, in which case the stop below is a no-op but a command could still
         // type into the lock screen. Other text is held back by the lock check before insertion.
@@ -1618,6 +1658,10 @@ public sealed partial class DictationOrchestrator : IDisposable
             finally
             {
                 Interlocked.CompareExchange(ref _audioCaptureSession, null, captureSession);
+                if (_recordingDictation is { } stopped)
+                {
+                    _cancellation.EndRecording(stopped);
+                }
             }
 
             var recordingEnded = Stopwatch.GetTimestamp();
@@ -3824,7 +3868,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     return null;
                 }
 
-                var selectedText = await _textInsertion.CaptureSelectedTextAsync(targetIsTerminal);
+                var selectedText = await _textInsertion.CaptureSelectedTextAsync(targetIsTerminal, cancelToken);
                 if (string.IsNullOrWhiteSpace(selectedText))
                 {
                     // Transform intent with nothing selected has nowhere to land — hint and stop. A
@@ -3856,7 +3900,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     CanVerifyTargetWindow(context)
                     && await IsVerifiedTargetFocusedAsync(context).ConfigureAwait(false)
                     && string.Equals(
-                        await _textInsertion.CaptureSelectedTextAsync(targetIsTerminal).ConfigureAwait(false),
+                        await _textInsertion.CaptureSelectedTextAsync(targetIsTerminal, cancelToken).ConfigureAwait(false),
                         selectedText,
                         StringComparison.Ordinal
                     );
@@ -5949,7 +5993,7 @@ public sealed partial class DictationOrchestrator : IDisposable
 
             ShowFeedback(
                 result.Message,
-                !result.Success,
+                result is { Success: false, IsCanceled: false },
                 playSound: false,
                 actionResult: result
             );

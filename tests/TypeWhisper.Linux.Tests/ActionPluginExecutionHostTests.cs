@@ -45,7 +45,7 @@ public sealed class ActionPluginExecutionHostTests
             "issue body",
             new ActionContext("Editor", "editor", null, "en", "raw"),
             "Editor",
-            CancellationToken.None
+            action: null
         );
         var actionEvent = await completed.Task.WaitAsync(TimeSpan.FromSeconds(2));
 

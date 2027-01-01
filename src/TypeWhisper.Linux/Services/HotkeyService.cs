@@ -199,8 +199,8 @@ public sealed class HotkeyService : IDisposable
     public bool? ActiveBackendIsGlobalScope => _backend?.IsGlobalScope;
 
     /// <summary>
-    ///     Gates the Escape cancel shortcut. Only true while a dictation is active
-    ///     (recording or transcription in flight) — outside that window Escape
+    ///     Gates the Escape cancel shortcut. Only true while a dictation, transform or prompt
+    ///     action can be cancelled — outside that window Escape
     ///     passes through to the foreground app so we don't shadow modal dialogs,
     ///     vim, etc.
     /// </summary>

@@ -3783,6 +3783,31 @@ public sealed class TextInsertionServiceTests
         Assert.Equal(3, platform.CopyAttemptCount);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task CaptureSelectedTextAsync_canceled_sends_no_further_copy_and_restores_clipboard(int copiesBefore)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var platform = new FakeTextInsertionPlatform { Clipboard = "previous", SelectionText = null };
+        if (copiesBefore == 0)
+        {
+            await cancellation.CancelAsync();
+        }
+
+        // ReSharper disable once AccessToDisposedClosure -- only runs inside the awaited capture.
+        platform.OnDelay = _ => cancellation.Cancel();
+        var sut = new TextInsertionService(platform);
+
+        var captured = await sut.CaptureSelectedTextAsync(cancellation: cancellation.Token);
+
+        Assert.Equal("", captured);
+        Assert.Equal(copiesBefore, platform.CopyAttemptCount);
+        // The sentinel and the restore; untouched when canceled before.
+        Assert.Equal(copiesBefore * 2, platform.SetClipboardCount);
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
     [Fact]
     public async Task CaptureSelectedTextAsync_returns_empty_when_copy_never_lands()
     {
@@ -5537,6 +5562,26 @@ public sealed class TextInsertionServiceTests
 
         Assert.False(await platform.TypeTextAsync("hello"));
         Assert.Equal(InsertionFailureReason.SessionLocked, platform.LastFailureReason);
+        Assert.Empty(runner.Invocations);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4194308)]
+    public async Task WtypeTarget_CancelDuringProbeSendsNoCopyWithEitherInputBackend(int focus)
+    {
+        var runner = new FakeProcessRunner();
+        using var cancellation = new CancellationTokenSource();
+        var platform = new LinuxTextInsertionPlatform(
+            SnapshotFor("Wayland", false, true, "labwc", true, true), runner,
+            readXInputFocus: () =>
+            {
+                // ReSharper disable once AccessToDisposedClosure -- only runs inside the awaited copy.
+                cancellation.Cancel();
+                return Task.FromResult<uint?>((uint)focus);
+            });
+
+        Assert.False(await platform.SendCopyAsync(false, cancellation.Token));
         Assert.Empty(runner.Invocations);
     }
 
