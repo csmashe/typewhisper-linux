@@ -80,7 +80,7 @@ public partial class SmallestAiPluginTests
         Assert.Equal("pulse", sut.SelectedModelId);
         Assert.Equal(["pulse"], sut.TranscriptionModels.Select(m => m.Id).ToArray());
         var voice = Assert.Single(sut.AvailableVoices);
-        Assert.Equal("lightning_v3.1:magnus", voice.Id);
+        Assert.Equal("lightning_v3.1_pro:magnus", voice.Id);
         Assert.Null(sut.SelectedVoiceId);
     }
 

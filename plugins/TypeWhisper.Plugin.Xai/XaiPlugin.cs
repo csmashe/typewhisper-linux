@@ -66,6 +66,7 @@ public sealed class XaiPlugin
     ];
 
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _textClient;
     private readonly ModelCatalogAutoRefresh _catalogRefresh;
     private readonly Lock _catalogLock = new();
     // Bumped on key change or deactivation so an in-flight refresh cannot commit.
@@ -80,14 +81,19 @@ public sealed class XaiPlugin
     private bool _streamResponses = true;
 
     public XaiPlugin()
-        : this(CreateHttpClient(), refreshCatalogsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
+        : this(
+            CreateHttpClient(),
+            refreshCatalogsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess,
+            textClient: NoRedirectHttp.CreateTextClient())
     {
     }
 
     // Tests keep the background refresh off unless they opt in, so they never reach xAI.
-    internal XaiPlugin(HttpClient httpClient, bool refreshCatalogsAutomatically = false, TimeProvider? clock = null)
+    internal XaiPlugin(
+        HttpClient httpClient, bool refreshCatalogsAutomatically = false, TimeProvider? clock = null, HttpClient? textClient = null)
     {
         _httpClient = httpClient;
+        _textClient = textClient ?? httpClient;
         _catalogRefresh = new ModelCatalogAutoRefresh(refreshCatalogsAutomatically, clock);
     }
 
@@ -267,7 +273,7 @@ public sealed class XaiPlugin
         var modelId = string.IsNullOrWhiteSpace(model)
             ? SelectedLlmModelId
             : model;
-        var client = new XaiResponsesClient(_httpClient, BaseUrl, ApiKey!);
+        var client = new XaiResponsesClient(_textClient, BaseUrl, ApiKey!);
         return await client.ProcessAsync(systemPrompt, userText, modelId, ct);
     }
 
@@ -291,7 +297,7 @@ public sealed class XaiPlugin
         var modelId = string.IsNullOrWhiteSpace(model)
             ? SelectedLlmModelId
             : model;
-        var client = new XaiResponsesClient(_httpClient, BaseUrl, ApiKey!);
+        var client = new XaiResponsesClient(_textClient, BaseUrl, ApiKey!);
         var source = client.ProcessStreamingAsync(systemPrompt, userText, modelId, ct);
         await foreach (var delta in source)
             yield return delta;
@@ -836,6 +842,7 @@ public sealed class XaiPlugin
     {
         _catalogRefresh.Dispose();
         _httpClient.Dispose();
+        _textClient.Dispose();
     }
 
     // IPluginSettingsProvider

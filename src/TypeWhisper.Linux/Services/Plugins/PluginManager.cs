@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
@@ -19,6 +18,8 @@ public enum PluginToggleResult
     Timeout,
     FileAccess,
     NotSaved,
+    /// <summary>Not carried out, because the user switched again or the app is quitting.</summary>
+    Superseded,
 }
 
 /// <summary>
@@ -39,7 +40,8 @@ public sealed class PluginManager : IDisposable
     // A successful deactivation is visible to capability listeners before the
     // saved switch changes. Keep it distinct from a plugin that failed to start.
     private readonly HashSet<string> _deactivatedPlugins = [];
-    private readonly ConcurrentDictionary<string, Task<PluginToggleResult>> _activationTasks = new();
+    // Plugins with switches that run or wait. Guarded by _lock.
+    private readonly Dictionary<string, PluginSwitch> _switches = [];
     private readonly IActiveWindowService _activeWindow;
 
     private readonly List<LoadedPlugin> _allPlugins = [];
@@ -70,6 +72,7 @@ public sealed class PluginManager : IDisposable
     private bool _isRefreshingModels;
     private DateTime _lastModelRefresh = DateTime.MinValue;
     private volatile bool _startupPassActive;
+    private volatile bool _quitting;
 
     private List<ILlmProviderRole> _llmProviders = [];
     private List<IPostProcessorPlugin> _postProcessors = [];
@@ -243,13 +246,39 @@ public sealed class PluginManager : IDisposable
 
     public PluginEventBus EventBus { get; }
 
-    public void Dispose()
+    /// <summary>Starts no more switches, and saves the ones that have not finished yet.</summary>
+    internal void StopSwitching()
     {
-        List<LoadedPlugin> plugins;
-        HashSet<string> activated;
+        List<KeyValuePair<string, PluginSwitch>> unsaved;
         lock (_lock)
         {
-            plugins = [.. _allPlugins];
+            if (_quitting)
+            {
+                return;
+            }
+
+            _quitting = true;
+            unsaved = [.. _switches.Where(entry => entry.Value.ByUser)];
+        }
+
+        foreach (var (pluginId, pluginSwitch) in unsaved)
+        {
+            PersistEnabledState(pluginId, pluginSwitch.On, pluginSwitch);
+        }
+    }
+
+    public void Dispose()
+    {
+        StopSwitching();
+
+        List<LoadedPlugin> plugins;
+        HashSet<string> activated;
+        Dictionary<string, (PluginSwitch Switch, Task Last)> switching;
+        lock (_lock)
+        {
+            switching = _switches.ToDictionary(entry => entry.Key, entry => (entry.Value, (Task)entry.Value.Last));
+            // Last, so that one that hangs leaves the others their time, and finishes during it if it can.
+            plugins = [.. _allPlugins.OrderBy(p => switching.ContainsKey(p.Manifest.Id))];
             activated = [.. _activatedPlugins];
         }
 
@@ -258,21 +287,27 @@ public sealed class PluginManager : IDisposable
 
         foreach (var plugin in plugins)
         {
+            var remaining = _pluginShutdownTimeout - shutdownBudget.Elapsed;
+            if (remaining < s_minimumPluginShutdownGrace)
+            {
+                remaining = s_minimumPluginShutdownGrace;
+            }
+
             // Dispose is synchronous and can't be canceled. A hostile plugin can strand this
             // worker past the deadline; bounded shutdown accepts that leaked thread.
             var shutdownTask = Task.Factory.StartNew(
-                () => ShutdownPlugin(plugin, activated.Contains(plugin.Manifest.Id)),
+                () => ShutdownPlugin(
+                    plugin,
+                    activated.Contains(plugin.Manifest.Id),
+                    switching.TryGetValue(plugin.Manifest.Id, out var running) ? running : null,
+                    remaining
+                ),
                 CancellationToken.None,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default
             );
 
-            var remaining = _pluginShutdownTimeout - shutdownBudget.Elapsed;
-            AwaitPluginShutdown(
-                shutdownTask,
-                plugin.Manifest.Id,
-                remaining > s_minimumPluginShutdownGrace ? remaining : s_minimumPluginShutdownGrace
-            );
+            AwaitPluginShutdown(shutdownTask, plugin.Manifest.Id, remaining);
 
             try
             {
@@ -334,8 +369,43 @@ public sealed class PluginManager : IDisposable
         }
     }
 
-    private void ShutdownPlugin(LoadedPlugin plugin, bool deactivate)
+    private void ShutdownPlugin(
+        LoadedPlugin plugin,
+        bool deactivate,
+        (PluginSwitch Switch, Task Last)? switching,
+        TimeSpan limit
+    )
     {
+        if (switching is var (pluginSwitch, last))
+        {
+            // An active plugin is being switched off. One still switching on is disposed just
+            // before the limit, since nothing else stops its work.
+            var wait = deactivate ? limit : limit - s_minimumPluginShutdownGrace / 2;
+            if (Task.WhenAny(last, Task.Delay(wait)).GetAwaiter().GetResult() == last)
+            {
+                // A plugin that failed to switch off is not asked a second time.
+                deactivate = IsEnabled(plugin.Manifest.Id) && !pluginSwitch.TurningOff;
+            }
+            else if (deactivate)
+            {
+                RetirePluginProcesses(plugin.Manifest.Id);
+                ObserveLateDeactivationThenDispose(last, plugin);
+                return;
+            }
+            else
+            {
+                lock (_lock)
+                {
+                    deactivate = _activatedPlugins.Contains(plugin.Manifest.Id);
+                    if (!deactivate)
+                    {
+                        // Tells the activation, if it still finishes, that it came too late.
+                        _allPlugins.Remove(plugin);
+                    }
+                }
+            }
+        }
+
         try
         {
             if (deactivate)
@@ -544,7 +614,7 @@ public sealed class PluginManager : IDisposable
 
                 if (isEnabled)
                 {
-                    await ActivateSharedAsync(plugin, atStartup: true);
+                    await ActivateAtStartupAsync(plugin.Manifest.Id);
                 }
             }
         }
@@ -563,43 +633,113 @@ public sealed class PluginManager : IDisposable
     {
         lock (_lock)
         {
-            return _activatedPlugins.Contains(pluginId) || _activationTasks.ContainsKey(pluginId);
+            return _activatedPlugins.Contains(pluginId)
+                || _switches.TryGetValue(pluginId, out var pluginSwitch) && pluginSwitch.On;
         }
     }
 
-    // The startup pass and an Enable from Settings share one activation. Claim before activating:
-    // GetOrAdd stores a factory's task only once it returns, so a second caller would start another.
-    private async Task<PluginToggleResult> ActivateSharedAsync(LoadedPlugin plugin, bool atStartup = false)
+    private async Task ActivateAtStartupAsync(string pluginId)
     {
-        var pluginId = plugin.Manifest.Id;
-        var claim = new TaskCompletionSource<PluginToggleResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var activation = _activationTasks.GetOrAdd(pluginId, claim.Task);
-        if (activation == claim.Task)
+        Task activation;
+        lock (_lock)
         {
-            bool alreadyActive;
-            lock (_lock)
+            if (!_switches.TryGetValue(pluginId, out var pluginSwitch))
             {
-                // An activation that finished and released its claim after the caller's own check.
-                alreadyActive = _activatedPlugins.Contains(pluginId);
+                activation = QueueSwitch(pluginId, true, byUser: false, async _ =>
+                    // The user may have switched it off since the pass read the setting.
+                    GetPlugin(pluginId) is { } plugin && !IsEnabled(pluginId)
+                        && _settings.Current.PluginEnabledState.GetValueOrDefault(pluginId, IsEnabledByDefault(plugin))
+                        ? await ActivatePluginAsync(plugin, atStartup: true)
+                        : PluginToggleResult.Success);
             }
-
-            try
+            else if (pluginSwitch.On && !_activatedPlugins.Contains(pluginId))
             {
-                claim.SetResult(alreadyActive ? PluginToggleResult.Success : await ActivatePluginAsync(plugin, atStartup));
+                activation = pluginSwitch.Last;
             }
-            catch (Exception ex)
+            else
             {
-                claim.SetException(ex);
+                return;
             }
         }
 
-        try
+        await activation.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+    }
+
+    private sealed class PluginSwitch
+    {
+        public Task<PluginToggleResult> Last { get; set; } = Task.FromResult(PluginToggleResult.Success);
+        public int Unfinished { get; set; }
+        public int Request { get; set; }
+        public bool ByUser { get; set; }
+
+        // What the last request wants. Volatile: saving reads it without _lock.
+        public volatile bool On;
+
+        // Whether the switch that ran last was an "off".
+        public volatile bool TurningOff;
+    }
+
+    // Runs the switches of one plugin one after another, without the caller's context: quitting
+    // blocks the UI thread while it waits for them. A null state only waits for its turn.
+    private Task<PluginToggleResult> QueueSwitch(
+        string pluginId,
+        bool? on,
+        bool byUser,
+        Func<PluginSwitch, Task<PluginToggleResult>> run
+    )
+    {
+        lock (_lock)
         {
-            return await activation;
-        }
-        finally
-        {
-            _activationTasks.TryRemove(new KeyValuePair<string, Task<PluginToggleResult>>(pluginId, activation));
+            if (_quitting)
+            {
+                return Task.FromResult(PluginToggleResult.Superseded);
+            }
+
+            if (!_switches.TryGetValue(pluginId, out var pluginSwitch))
+            {
+                _switches[pluginId] = pluginSwitch = new PluginSwitch();
+            }
+
+            pluginSwitch.Unfinished++;
+            if (on is { } state)
+            {
+                pluginSwitch.Request++;
+                pluginSwitch.On = state;
+                pluginSwitch.ByUser = byUser;
+            }
+
+            var request = pluginSwitch.Request;
+            var previous = pluginSwitch.Last;
+            pluginSwitch.Last = Task.Run(RunInTurnAsync);
+            return pluginSwitch.Last;
+
+            async Task<PluginToggleResult> RunInTurnAsync()
+            {
+                await ((Task)previous).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                try
+                {
+                    lock (_lock)
+                    {
+                        if (_quitting || (on is not null && request != pluginSwitch.Request))
+                        {
+                            return PluginToggleResult.Superseded;
+                        }
+                    }
+
+                    return await run(pluginSwitch);
+                }
+                finally
+                {
+                    lock (_lock)
+                    {
+                        // Quitting still needs to know how a switch ended.
+                        if (--pluginSwitch.Unfinished == 0 && !_quitting)
+                        {
+                            _switches.Remove(pluginId);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -619,39 +759,31 @@ public sealed class PluginManager : IDisposable
         return plugin.Metadata.NetworkAccess == PluginNetworkAccess.Local;
     }
 
-    public async Task<PluginToggleResult> EnablePluginAsync(string pluginId)
-    {
-        var plugin = GetPlugin(pluginId);
-        if (plugin is null)
-            return PluginToggleResult.Failed;
+    public Task<PluginToggleResult> EnablePluginAsync(string pluginId) => SwitchPluginAsync(pluginId, true);
 
-        if (IsEnabled(pluginId))
-            return PersistEnabledState(pluginId, true);
+    public Task<PluginToggleResult> DisablePluginAsync(string pluginId) => SwitchPluginAsync(pluginId, false);
 
-        var result = await ActivateSharedAsync(plugin);
-        if (result != PluginToggleResult.Success)
-            return result;
+    // The last request decides the state that is reached and saved.
+    private Task<PluginToggleResult> SwitchPluginAsync(string pluginId, bool on) =>
+        GetPlugin(pluginId) is null
+            ? Task.FromResult(PluginToggleResult.Failed)
+            : QueueSwitch(pluginId, on, byUser: true, async pluginSwitch =>
+            {
+                if (GetPlugin(pluginId) is not { } plugin)
+                    return PluginToggleResult.Failed;
 
-        RebuildCapabilityIndices();
-        return PersistEnabledState(pluginId, true);
-    }
+                if (IsEnabled(pluginId) != on)
+                {
+                    pluginSwitch.TurningOff = !on;
+                    var result = on ? await ActivatePluginAsync(plugin) : await DeactivatePluginAsync(plugin);
+                    if (result != PluginToggleResult.Success)
+                        return result;
 
-    public async Task<PluginToggleResult> DisablePluginAsync(string pluginId)
-    {
-        var plugin = GetPlugin(pluginId);
-        if (plugin is null)
-            return PluginToggleResult.Failed;
+                    RebuildCapabilityIndices();
+                }
 
-        if (!IsEnabled(pluginId))
-            return PersistEnabledState(pluginId, false);
-
-        var result = await DeactivatePluginAsync(plugin);
-        if (result != PluginToggleResult.Success)
-            return result;
-
-        RebuildCapabilityIndices();
-        return PersistEnabledState(pluginId, false);
-    }
+                return PersistEnabledState(pluginId, on, pluginSwitch);
+            });
 
     public bool IsEnabled(string pluginId)
     {
@@ -745,6 +877,18 @@ public sealed class PluginManager : IDisposable
             return false;
         }
 
+        // Waits for a switch of the old plugin.
+        var loaded = false;
+        await QueueSwitch(plugin.Manifest.Id, null, byUser: false, async pluginSwitch =>
+        {
+            loaded = await ReplacePluginAsync(plugin, activate, pluginSwitch);
+            return loaded ? PluginToggleResult.Success : PluginToggleResult.Failed;
+        });
+        return loaded;
+    }
+
+    private async Task<bool> ReplacePluginAsync(LoadedPlugin plugin, bool activate, PluginSwitch pluginSwitch)
+    {
         // Unload any existing plugin with the same Id to avoid leaking host services or load context.
         bool hasExisting;
         lock (_lock)
@@ -770,7 +914,7 @@ public sealed class PluginManager : IDisposable
                 return false;
             }
 
-            PersistEnabledState(plugin.Manifest.Id, true);
+            PersistEnabledState(plugin.Manifest.Id, true, pluginSwitch);
         }
 
         RebuildCapabilityIndices();
@@ -905,6 +1049,13 @@ public sealed class PluginManager : IDisposable
 
             lock (_lock)
             {
+                // Quitting gave up on this activation and disposed the plugin.
+                if (!_allPlugins.Contains(plugin))
+                {
+                    processScope.Retire();
+                    return PluginToggleResult.Superseded;
+                }
+
                 _hostServices[plugin.Manifest.Id] = hostServices;
                 _activatedPlugins.Add(plugin.Manifest.Id);
                 _deactivatedPlugins.Remove(plugin.Manifest.Id);
@@ -1058,6 +1209,12 @@ public sealed class PluginManager : IDisposable
 
     private void RebuildCapabilityIndices()
     {
+        // Listeners may be gone, and nothing uses the plugins any more.
+        if (_quitting)
+        {
+            return;
+        }
+
         lock (_lock)
         {
             var activeLoaded = _allPlugins
@@ -1317,7 +1474,7 @@ public sealed class PluginManager : IDisposable
         }
     }
 
-    private PluginToggleResult PersistEnabledState(string pluginId, bool enabled)
+    private PluginToggleResult PersistEnabledState(string pluginId, bool enabled, PluginSwitch pluginSwitch)
     {
         try
         {
@@ -1326,7 +1483,8 @@ public sealed class PluginManager : IDisposable
                 {
                     PluginEnabledState = new Dictionary<string, bool>(current.PluginEnabledState)
                     {
-                        [pluginId] = enabled,
+                        // When quitting, a switch that still waits must not be lost to an earlier one.
+                        [pluginId] = _quitting && pluginSwitch.ByUser ? pluginSwitch.On : enabled,
                     },
                 }
             );

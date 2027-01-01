@@ -652,7 +652,7 @@ public sealed class HistorySectionViewModelTests : IDisposable
             FailureMessage = "failure containing raw",
         };
         var owner = CreateViewModel(CreateHistoryService(), CreateDictionaryService(),
-            retry: canRetry ? (_, _) => Task.FromResult(record) : null);
+            retry: canRetry ? (_, _, _) => Task.FromResult(record) : null);
         var row = new HistoryRecordRow(record, owner);
         Assert.Equal(visible, row.ShowRetry);
         Assert.Equal(status != TranscriptionRecordStatus.Succeeded, row.HasFailure);
@@ -683,7 +683,7 @@ public sealed class HistorySectionViewModelTests : IDisposable
         var record = CreateRecord("private raw text") with { Status = TranscriptionRecordStatus.ProcessingFailed };
         var completion = new TaskCompletionSource<TranscriptionRecord>();
         var owner = CreateViewModel(CreateHistoryService(), CreateDictionaryService(),
-            retry: (_, _) => completion.Task);
+            retry: (_, _, _) => completion.Task);
         var row = new HistoryRecordRow(record, owner);
         var retry = row.RetryCommand.ExecuteAsync(null);
         Assert.True(row.IsRetrying);
@@ -1433,7 +1433,7 @@ public sealed class HistorySectionViewModelTests : IDisposable
         SettingsService? settings = null,
         TimeZoneInfo? timeZone = null,
         Func<DateTime>? utcNow = null,
-        Func<string, CancellationToken, Task<TranscriptionRecord>>? retry = null,
+        Func<string, Action<string>, CancellationToken, Task<TranscriptionRecord>>? retry = null,
         SpeechFeedbackService? speech = null,
         Action<Action>? postToUi = null,
         HistorySearchService? search = null

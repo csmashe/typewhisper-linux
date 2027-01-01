@@ -49,7 +49,7 @@ public partial class DictationSection : UserControl
             return;
         }
 
-        await ConfirmAndDeleteModelAsync(selected.DisplayLabel, viewModel.DeleteSelectedModelAsync);
+        await ConfirmAndDeleteModelAsync(selected.DisplayLabel, () => viewModel.DeleteModelAsync(selected));
     }
 
     // ReSharper disable once AsyncVoidEventHandlerMethod -- Avalonia UI event handler; void return is mandated by the RoutedEventHandler/EventHandler delegate signature.

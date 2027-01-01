@@ -17,6 +17,7 @@ internal static class StatusCommand
 
         if (!ControlSocketClient.TrySendJson(path, request, out var responseJson, out var error))
         {
+            error ??= SocketPathResolver.DescribeTooLongPath(path);
             Console.Error.WriteLine(
                 error is null ? "typewhisper: not running" : $"typewhisper: {error}"
             );

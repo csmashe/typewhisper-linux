@@ -76,6 +76,37 @@ public sealed class HistoryRetentionConfirmationTests(UiSession ui)
         });
 
     [Fact]
+    public async Task SettingChangedSinceTheQuestion_IsKept() =>
+        await OnAdvancedPage(page =>
+        {
+            page.PickFromList(stepsUp: 3);
+            page.Window.Hide();
+            page.Settings.Update(current => current with
+            {
+                HistoryRetentionMode = HistoryRetentionMode.Duration,
+                HistoryRetentionMinutes = 3650 * Day,
+            });
+
+            page.Answer("OkButton");
+
+            page.AssertStored(HistoryRetentionMode.Duration, entries: 10);
+            Assert.Equal(3650 * Day, page.Settings.Current.HistoryRetentionMinutes);
+        });
+
+    [Fact]
+    public async Task GoingBackToTheStoredChoice_CancelsTheQuestion() =>
+        await OnAdvancedPage(page =>
+        {
+            var stored = page.Combo.SelectedItem;
+            page.PickFromList(stepsUp: 3);
+            page.Combo.SelectedItem = stored;
+
+            page.Answer("OkButton");
+
+            page.AssertStored(HistoryRetentionMode.Forever, entries: 10);
+        });
+
+    [Fact]
     public async Task ShorterTimeThatDeletesNothing_IsSavedWithoutAsking() =>
         await OnAdvancedPage(page =>
         {

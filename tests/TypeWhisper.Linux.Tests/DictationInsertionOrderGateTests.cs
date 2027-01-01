@@ -1,3 +1,4 @@
+using System.Reflection;
 using TypeWhisper.Linux.Services;
 using Xunit;
 
@@ -137,20 +138,27 @@ public sealed class DictationInsertionOrderGateTests
     }
 
     [Fact]
-    public async Task WaitForTurnAsync_FailsOpen_WhenMaximumWaitExpires()
+    public async Task WaitForTurnAsync_KeepsWaiting_HoweverLongThePredecessorTakes()
     {
-        // Long enough that the backstop cannot fire before the not-yet-completed assertion
-        // below, still far under s_testTimeout so the fail-open path is what ends the wait.
-        var gate = new DictationInsertionOrderGate(TimeSpan.FromMilliseconds(500));
+        var gate = new DictationInsertionOrderGate();
+        // The gate once let a successor pass after a time limit. Any limit it gets again is
+        // shortened here, so the test needs no real minutes to notice it.
+        foreach (var limit in typeof(DictationInsertionOrderGate)
+                     .GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+                     .Where(field => field.FieldType == typeof(TimeSpan)))
+        {
+            limit.SetValue(gate, TimeSpan.FromMilliseconds(50));
+        }
         gate.Reserve(1);
         gate.Reserve(2);
 
         var successorWait = gate.WaitForTurnAsync(2, CancellationToken.None);
+        await Task.Delay(300);
 
         Assert.False(successorWait.IsCompleted);
 
+        gate.Release(1);
         await successorWait.WaitAsync(s_testTimeout);
-        Assert.True(successorWait.IsCompletedSuccessfully);
     }
 
     [Fact]
@@ -167,7 +175,7 @@ public sealed class DictationInsertionOrderGateTests
     public void WaitForTurnAsync_CompletesImmediately_WhenSessionWasNeverReserved()
     {
         // No predecessor Release would ever target an unreserved session's waiter, so it must
-        // not queue behind session 1 and sit until the fail-open backstop.
+        // not queue behind session 1 and wait forever.
         var gate = new DictationInsertionOrderGate();
         gate.Reserve(1);
 

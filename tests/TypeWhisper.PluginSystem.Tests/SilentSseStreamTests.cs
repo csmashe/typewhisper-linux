@@ -439,6 +439,30 @@ public sealed class SilentSseStreamTests
         Assert.Null(service.Clock.Timer);
     }
 
+    [Fact]
+    public async Task OpenAiCompatible_ItsOwnTimeoutIsNotSentAgain()
+    {
+        using var service = new Service(Timeout.InfiniteTimeSpan);
+        using var plugin = new OpenAiCompatiblePlugin(service.Client);
+        plugin.SetBaseUrl("http://localhost:7777");
+        typeof(OpenAiCompatiblePlugin)
+            .GetField("_llmRequestTimeoutSeconds", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(plugin, 1);
+
+        // ReSharper disable AccessToDisposedClosure -- the run is awaited before the plugin is disposed.
+        var run = DictationOrchestrator.RunPromptActionStreamWithFallbackAsync(
+            LlmRequestRetryPolicy.ExecuteStreamingAsync(
+                ct => plugin.ProcessStreamingAsync("system", "user", "model", ct), CancellationToken.None),
+            () => plugin.ProcessAsync("system", "user", "model", CancellationToken.None),
+            _ => { },
+            CancellationToken.None);
+        // ReSharper restore AccessToDisposedClosure
+
+        var error = await Assert.ThrowsAsync<TimeoutException>(() => run.WaitAsync(TimeSpan.FromSeconds(30)));
+        // Only the plugin's own timeout has a cause, the guard above has none.
+        Assert.IsAssignableFrom<OperationCanceledException>(error.InnerException);
+        Assert.Equal(1, service.Requests);
+    }
+
     [Theory]
     [InlineData("_httpClient")]
     [InlineData("_loopbackHttpClient")]

@@ -159,6 +159,38 @@ public sealed class NonStreamedRequestFallbackTests
         });
     }
 
+    // OpenAI Compatible reports its own limit as a TimeoutException.
+    [Theory]
+    [InlineData("prompt action")]
+    [InlineData("spoken command")]
+    [InlineData("prompt palette")]
+    [Trait("Category", "Integration")]
+    public Task TimedOutStreamBeforeAnyText_IsNotSentAgain(string caller)
+    {
+        return RunWithFixtureAsync(async (fixture, provider) =>
+        {
+            provider.Failure = CreateFailure("timeout");
+
+            switch (caller)
+            {
+                case "prompt action":
+                    await Assert.ThrowsAnyAsync<InvalidOperationException>(() => RunPromptActionAsync(fixture));
+                    break;
+                case "spoken command":
+                    Assert.Equal("failed", (await RunSpokenCommandAsync(fixture)).Status);
+                    break;
+                default:
+                    await Assert.ThrowsAsync<TimeoutException>(() =>
+                        fixture.Provider.GetRequiredService<PromptPaletteService>()
+                            .RunActionAsync(s_action, "hello", null, null, CancellationToken.None));
+                    break;
+            }
+
+            Assert.Equal(1, provider.StreamCalls);
+            Assert.Equal(0, provider.BatchCalls);
+        });
+    }
+
     [Fact]
     [Trait("Category", "Integration")]
     public Task PromptActionAndPalette_RequestThatWasNotStreamedAndYieldedNothing_IsSentOnce()

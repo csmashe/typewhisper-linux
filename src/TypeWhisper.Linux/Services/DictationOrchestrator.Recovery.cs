@@ -79,7 +79,11 @@ public sealed partial class DictationOrchestrator
             ActiveAppProcessName = context.AppProcess,
             ProfileName = context.Profile?.Name,
             AudioDurationSeconds = duration,
-            ReportFailure = message => reportedFailure = message,
+            ReportFailure = message =>
+            {
+                reportedFailure = message;
+                context.ReportedFailures.Enqueue(message);
+            },
         };
 
         var promptAction = ResolvePromptAction(context);
@@ -117,8 +121,14 @@ public sealed partial class DictationOrchestrator
                 usedPreviewFallback,
                 recordUsageNow ? applyCorrections : text =>
                 {
-                    usageOnDelivery?.Add(() => applyCorrections(text));
-                    return _dictionary.PreviewCorrections(text);
+                    if (usageOnDelivery is null)
+                        return _dictionary.PreviewCorrections(text);
+
+                    // The count is saved late, but learning needs the trace as soon as the text is inserted.
+                    usageOnDelivery.Add(() => _dictionary.ApplyCorrections(text));
+                    return _settings.Current.TargetAppCorrectionLearningEnabled
+                        ? _dictionary.PreviewCorrections(text, context.CorrectionTrace = new DictionaryCorrectionTrace())
+                        : _dictionary.PreviewCorrections(text);
                 }
             ),
             VoiceCommandParser = CreateVoiceCommandParser(context, usedPreviewFallback, skipVocabularyBooster),
@@ -347,6 +357,15 @@ public sealed partial class DictationOrchestrator
         }
     }
 
+    /// <summary>What plugins reported while the text was kept, for the user; null when nothing was.</summary>
+    private static string? ReportedFailureNotice(RecordingContext context, params string?[] dictatedTexts) =>
+        context.ReportedFailures.IsEmpty
+            ? null
+            // Redacting a short dictation, such as "script", would garble the message.
+            : FailureMessageSanitizer.Sanitize(string.Join(' ', context.ReportedFailures),
+                    [.. dictatedTexts.Where(text => text?.Length >= 24)])
+                ?? Loc.Instance["Overlay.TextStepFailed"];
+
     // Added to the result already on screen, which can tell the user where the text went.
     private void ShowHistorySaveFailure(RecordingContext context)
     {
@@ -395,9 +414,11 @@ public sealed partial class DictationOrchestrator
     ///     replaces that record in place with the result. The recovered text is copied to the
     ///     clipboard rather than pasted, so it can never land in whatever the user is typing in now.
     ///     Throws when the capture or the record is gone, when nothing usable comes back, or when
-    ///     a dictation or another retry is already running.
+    ///     a dictation or another retry is already running. <paramref name="showNotice" /> gets what
+    ///     plugins reported when the retry itself succeeded.
     /// </summary>
-    public async Task<TranscriptionRecord> RetryFromHistoryAsync(string recordId, CancellationToken ct = default)
+    public async Task<TranscriptionRecord> RetryFromHistoryAsync(
+        string recordId, CancellationToken ct = default, Action<string>? showNotice = null)
     {
         CancellationTokenSource recoveryCts;
         TaskCompletionSource completion;
@@ -578,9 +599,11 @@ public sealed partial class DictationOrchestrator
                 throw new InvalidOperationException(message);
             }
 
-            return _history.TryReplaceRecord(record)
-                ? record
-                : throw new InvalidOperationException(Loc.Instance["History.RetryRecordMissing"]);
+            if (!_history.TryReplaceRecord(record))
+                throw new InvalidOperationException(Loc.Instance["History.RetryRecordMissing"]);
+            if (ReportedFailureNotice(context, rawText, finalText) is { } failureNotice)
+                showNotice?.Invoke(failureNotice);
+            return record;
         }
         finally
         {

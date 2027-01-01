@@ -566,7 +566,7 @@ public sealed class FireworksPluginTests
         {
             await Task.Delay(Timeout.Infinite, ct);
             return Json("{}");
-        }))) { ModelDiscoveryDeadline = TimeSpan.FromMilliseconds(50) };
+        }))) { KeyCheckDeadline = TimeSpan.FromMilliseconds(50) };
         using var sut = plugin;
         await sut.ActivateAsync(host);
 

@@ -25,5 +25,5 @@
   "Settings.ApiKeyNotConfigured": "APIキーが設定されていません",
   "Settings.NotConfiguredApiKeyRequired": "プラグインが設定されていません。APIキーが必要です。",
   "Manifest.Name": "OpenRouter",
-  "Manifest.Description": "OpenRouter経由で、OpenAI、Anthropic、Meta、GoogleなどのLLMと音声認識モデルを利用できます。モデルの料金とアカウント残高を表示します。APIキーが必要です。"
+  "Manifest.Description": "OpenRouter経由で、OpenAI、Anthropic、Meta、GoogleなどのLLMと音声認識モデルを利用できます。利用上限のあるAPIキーでは、残りの利用可能額を表示します。APIキーが必要です。"
 }

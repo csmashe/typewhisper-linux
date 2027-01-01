@@ -68,7 +68,7 @@ public sealed partial class VoxtralPlugin
 
         var modelId = ResolveTextModelId(model);
         return await OpenAiChatHelper.SendChatCompletionAsync(
-            _httpClient,
+            _textClient,
             BaseUrl,
             ApiKey!,
             modelId,
@@ -99,7 +99,7 @@ public sealed partial class VoxtralPlugin
 
         var modelId = ResolveTextModelId(model);
         var source = OpenAiChatHelper.SendChatCompletionStreamingAsync(
-            _httpClient,
+            _textClient,
             BaseUrl,
             ApiKey!,
             modelId,

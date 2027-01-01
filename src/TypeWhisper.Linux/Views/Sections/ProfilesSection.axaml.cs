@@ -98,10 +98,7 @@ public partial class ProfilesSection : UserControl
     // ReSharper disable once AsyncVoidEventHandlerMethod -- Avalonia UI event handler; void return is mandated by the RoutedEventHandler/EventHandler delegate signature.
     private async void OnDeleteProfile(object? sender, RoutedEventArgs e)
     {
-        if (
-            DataContext is not ProfilesSectionViewModel viewModel
-            || !viewModel.DeleteSelectedProfileCommand.CanExecute(null)
-        )
+        if (DataContext is not ProfilesSectionViewModel { SelectedProfile: { } profile } viewModel)
         {
             return;
         }
@@ -115,13 +112,13 @@ public partial class ProfilesSection : UserControl
                 var dialog = new MessageDialogWindow();
                 var confirmed = await dialog.ShowConfirmationAsync(
                     Loc.Instance["Profiles.DeleteTitle"],
-                    Loc.Instance["Profiles.DeleteMessage"],
+                    Loc.Instance.GetString("Profiles.DeleteMessage", profile.Name),
                     Loc.Instance["Common.Delete"]
                 );
 
                 if (confirmed)
                 {
-                    viewModel.DeleteSelectedProfileCommand.Execute(null);
+                    viewModel.DeleteProfileCommand.Execute(profile);
                 }
             }
         );

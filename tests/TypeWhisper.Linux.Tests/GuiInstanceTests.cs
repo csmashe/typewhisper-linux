@@ -133,6 +133,34 @@ public sealed class GuiInstanceTests : IDisposable
     }
 
     [Theory]
+    [InlineData("", 100)]
+    [InlineData("--page history", 100)]
+    [InlineData("--minimized", 100)]
+    [InlineData("", 3900)]
+    public async Task RunningInstanceWithATooLongSocketPathIsExplained(string command, int folderNameLength)
+    {
+        var folder = Path.Join("/nonexistent", new string('x', folderNameLength));
+        using var owner = new GuiInstance(Path.Join(folder, "typewhisper", "control.sock"), _directory);
+        Assert.Null(owner.ForwardOrStart(CommandLineParser.Parse([]), _deadline.Token));
+        owner.SetAccepting(true);
+        using var launch = new GuiInstance(SocketPath, _directory);
+
+        var originalError = Console.Error;
+        await using var error = new StringWriter();
+        Console.SetError(error);
+        try
+        {
+            Assert.Equal(1, await LaunchAsync(launch, command));
+        }
+        finally
+        {
+            Console.SetError(originalError);
+        }
+
+        Assert.Contains($"{folder} (XDG_RUNTIME_DIR)", error.ToString());
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData("--page history")]
     public async Task ShutdownDuringHandoffDoesNotSwallowTheLaunch(string command)

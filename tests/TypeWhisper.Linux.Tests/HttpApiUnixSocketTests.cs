@@ -1118,6 +1118,109 @@ public sealed class HttpApiUnixSocketTests
         AssertSegments(json.RootElement, "Hello", "World");
     }
 
+    [Theory]
+    [InlineData("json", "plugin:chosen:second", HttpStatusCode.OK)]
+    [InlineData("verbose_json", "plugin:chosen:second", HttpStatusCode.OK)]
+    [InlineData("srt", "plugin:chosen:second", HttpStatusCode.OK)]
+    [InlineData("vtt", "plugin:chosen:second", HttpStatusCode.OK)]
+    [InlineData("json", "plugin:chosen:retired", HttpStatusCode.NotImplemented)]
+    [InlineData("srt", "plugin:chosen:retired", HttpStatusCode.NotImplemented)]
+    public async Task FileTranslationUsesOnlyTheDefaultLlm(string format, string defaultLlm, HttpStatusCode expected)
+    {
+        var models = new List<string>();
+        var first = new Mock<ILlmProviderRole>(MockBehavior.Strict);
+        first.SetupGet(provider => provider.PluginId).Returns("first");
+        first.SetupGet(provider => provider.IsAvailable).Returns(true);
+        var chosen = new Mock<ILlmProviderRole> { CallBase = true };
+        chosen.SetupGet(provider => provider.PluginId).Returns("chosen");
+        chosen.SetupGet(provider => provider.ProviderName).Returns("Chosen");
+        chosen.SetupGet(provider => provider.IsAvailable).Returns(true);
+        chosen.SetupGet(provider => provider.SupportedModels)
+            .Returns([new PluginModelInfo("default", "Default"), new PluginModelInfo("second", "Second")]);
+        chosen.Setup(provider => provider.ProcessAsync(
+                It.IsAny<string>(), It.IsAny<string>(), Moq.Capture.In(models), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string _, string text, string _, CancellationToken _) =>
+                text.StartsWith('[') ? text.Replace("Hello", "Hallo") : "Hallo Welt");
+        using var plugins = TestPluginManagerFactory.Create(llmProviders: [first.Object, chosen.Object]);
+        var settings = TestPluginManagerFactory.CreateSettings(new AppSettings { DefaultLlmProvider = defaultLlm }).Object;
+        using var translation = new TranslationService(plugins, settings,
+            new PromptProcessingService(plugins, settings, new MemoryService(plugins)));
+        using var fixture = CreateSegmentFixture(translation);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, format, "de");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Equal(expected, response.StatusCode);
+        if (expected == HttpStatusCode.OK)
+        {
+            Assert.Contains("Hallo", body);
+            Assert.All(models, model => Assert.Equal("second", model));
+            Assert.NotEmpty(models);
+        }
+        else
+        {
+            Assert.Contains("retired", body);
+            Assert.Empty(models);
+        }
+    }
+
+    [Fact]
+    public async Task EnglishFromATranslatingEngineIsNotTranslatedAgain()
+    {
+        using var plugins = TestPluginManagerFactory.Create();
+        var settings = TestPluginManagerFactory.CreateSettings(
+            new AppSettings { DefaultLlmProvider = "plugin:missing:model" }).Object;
+        using var translation = new TranslationService(plugins, settings);
+        using var fixture = CreateSegmentFixture(translation, detectedLanguage: "de", translates: true);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, "verbose_json", "en", task: "translate");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("Hello World", json.RootElement.GetProperty("text").GetString());
+        Assert.Equal("en", json.RootElement.GetProperty("language").GetString());
+        AssertSegments(json.RootElement, "Hello", "World");
+    }
+
+    [Theory]
+    [InlineData("srt", "en")]
+    [InlineData("vtt", "en-GB")]
+    [InlineData("verbose_json", "en")]
+    [InlineData("srt", null)]
+    public async Task SegmentsFromATranslatingEngineGetTheChosenSpelling(string format, string? target)
+    {
+        var dictionary = new Mock<IDictionaryService>();
+        dictionary.Setup(service => service.PreviewSegmentCorrections(It.IsAny<IReadOnlyList<string>>()))
+            .Returns((IReadOnlyList<string> texts) =>
+                texts.Select(text => text.Replace("Acme", "Acme Color")).ToList());
+        using var plugins = TestPluginManagerFactory.Create();
+        using var translation = new TranslationService(plugins);
+        using var fixture = CreateSegmentFixture(
+            translation,
+            [new PluginTranscriptionSegment("The color", 0, 1), new PluginTranscriptionSegment("of Acme", 1, 2)],
+            dictionary: dictionary,
+            detectedLanguage: "de",
+            translates: true);
+        fixture.Settings.Object.Update(current =>
+            current with { EnglishOutputVariant = EnglishOutputVariant.UnitedKingdom });
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, format, target, applyCorrections: true, task: "translate");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("The colour", body);
+        Assert.Contains("of Acme Color", body);
+    }
+
     [Fact]
     public async Task RegionalSourceWithoutATranslationModelIsStillAnError()
     {
@@ -1953,7 +2056,8 @@ public sealed class HttpApiUnixSocketTests
         IReadOnlyList<PluginTranscriptionSegment>? segments = null,
         Mock<IPostProcessingPipeline>? pipeline = null,
         Mock<IDictionaryService>? dictionary = null,
-        string detectedLanguage = "en")
+        string detectedLanguage = "en",
+        bool translates = false)
     {
         if (dictionary is null)
         {
@@ -1967,7 +2071,8 @@ public sealed class HttpApiUnixSocketTests
                 "Hello World", It.IsAny<PipelineOptions>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new PostProcessingResult { Text = "Hello World" });
         return new ApiFixture(
-            transcriptionEngine: new SegmentedTranscriptionEngine(segments, detectedLanguage: detectedLanguage),
+            transcriptionEngine: new SegmentedTranscriptionEngine(
+                segments, detectedLanguage: detectedLanguage, translates: translates),
             dictionary: dictionary.Object,
             pipeline: pipeline.Object,
             translation: translation,
@@ -1975,7 +2080,7 @@ public sealed class HttpApiUnixSocketTests
                 ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
     }
 
-    private static StringContent CreateSegmentRequest(ApiFixture fixture, string format, string? target, bool? applyCorrections = null)
+    private static StringContent CreateSegmentRequest(ApiFixture fixture, string format, string? target, bool? applyCorrections = null, string? task = null)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -1985,6 +2090,8 @@ public sealed class HttpApiUnixSocketTests
         };
         if (applyCorrections.HasValue)
             payload["apply_corrections"] = applyCorrections.Value;
+        if (task is not null)
+            payload["task"] = task;
         return new StringContent(
             JsonSerializer.Serialize(payload),
             Encoding.UTF8,
@@ -2009,7 +2116,8 @@ public sealed class HttpApiUnixSocketTests
         IReadOnlyList<PluginTranscriptionSegment>? segments = null,
         IReadOnlyList<VocabularyTokenTiming>? timings = null,
         bool parakeet = false,
-        string detectedLanguage = "en"
+        string detectedLanguage = "en",
+        bool translates = false
     ) : ITranscriptionEngineRole
     {
         public string PluginId => "test-segments";
@@ -2018,7 +2126,7 @@ public sealed class HttpApiUnixSocketTests
         public bool IsConfigured => true;
         public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new(SelectedModelId, "Test")];
         public string SelectedModelId => parakeet ? "parakeet-tdt-0.6b" : "test";
-        public bool SupportsTranslation => false;
+        public bool SupportsTranslation => translates;
 
         public void SelectModel(string modelId) { }
         public Task<PluginTranscriptionResult> TranscribeAsync(
@@ -3518,6 +3626,26 @@ public sealed class HttpApiUnixSocketTests
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.Equal(0, json.RootElement.GetProperty("total").GetInt32());
         Assert.Equal(damaged, json.RootElement.TryGetProperty("warning", out _));
+    }
+
+    [Fact]
+    public async Task HistoryListing_PutsTheNewestFirst_AlsoWhenAnOlderOneWasSavedLater()
+    {
+        var now = DateTime.UtcNow;
+        var history = new Mock<IHistoryService>();
+        history.Setup(service => service.SearchWithStatus("")).Returns((
+        [
+            new TranscriptionRecord { Id = "older", Timestamp = now.AddSeconds(-5), RawText = "older", FinalText = "older" },
+            new TranscriptionRecord { Id = "newer", Timestamp = now, RawText = "newer", FinalText = "newer" },
+        ], null));
+        using var fixture = new ApiFixture(history: history);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+
+        using var json = JsonDocument.Parse(await client.GetStringAsync("/v1/history"));
+
+        Assert.Equal(["newer", "older"],
+            json.RootElement.GetProperty("records").EnumerateArray().Select(record => record.GetProperty("id").GetString()));
     }
 
     [Theory]

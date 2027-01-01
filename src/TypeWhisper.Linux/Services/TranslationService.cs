@@ -37,13 +37,22 @@ public sealed class TranslationService : ITranslationService, IDisposable
 
     private readonly PluginManager _pluginManager;
     private readonly ISettingsService? _settings;
+    private readonly PromptProcessingService? _prompts;
     private bool _disposed;
 
-    public TranslationService(PluginManager pluginManager, ISettingsService? settings = null)
+    public TranslationService(
+        PluginManager pluginManager,
+        ISettingsService? settings = null,
+        PromptProcessingService? prompts = null
+    )
     {
         RegisterOnnxRuntimeResolver();
         _pluginManager = pluginManager;
         _settings = settings;
+        // With settings but no resolver, the Default LLM must still count.
+        _prompts = prompts ?? (settings is null
+            ? null
+            : new PromptProcessingService(pluginManager, settings, new MemoryService(pluginManager)));
     }
 
     public void Dispose()
@@ -66,8 +75,23 @@ public sealed class TranslationService : ITranslationService, IDisposable
         _disposed = true;
     }
 
-    public bool NeedsSourceLanguage(string targetLang) =>
-        GetConfiguredTranslationProvider() is null && !TranslationModelInfo.NeedsLlmProvider(targetLang);
+    public bool NeedsSourceLanguage(string targetLang)
+    {
+        if (TranslationModelInfo.NeedsLlmProvider(targetLang))
+        {
+            return false;
+        }
+
+        try
+        {
+            return ResolveProvider(reportProviderProblems: false) is null;
+        }
+        catch (Exception)
+        {
+            // Translation will fail with the same error and keep the text; a source language would not help.
+            return false;
+        }
+    }
 
     public async Task<string> TranslateAsync(
         string text,
@@ -82,8 +106,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
             return text;
         }
 
-        var llmProvider = GetConfiguredTranslationProvider();
-        if (llmProvider is null)
+        if (ResolveProvider() is not var (llmProvider, model))
         {
             ThrowIfLlmRequired(targetLang);
             // Local Marian ONNX inference never leaves the machine, so there is no
@@ -92,7 +115,6 @@ public sealed class TranslationService : ITranslationService, IDisposable
                 ?? throw new UnusableTranslationException(sourceLang, targetLang);
         }
 
-        var model = llmProvider.SupportedModels[0].Id;
         var userText = $"Translate from {sourceLang} to {targetLang}:\n\n{text}";
         var provenance = RecordProvenance(capture, llmProvider, model, userText, TranslationSystemPrompt);
         var started = Stopwatch.GetTimestamp();
@@ -111,15 +133,13 @@ public sealed class TranslationService : ITranslationService, IDisposable
         CancellationToken ct = default
     )
     {
-        if (TranslationLanguageCode.IsSame(sourceLang, targetLang) || texts.Count == 0)
+        if (TranslationLanguageCode.IsSame(sourceLang, targetLang) || texts.All(string.IsNullOrWhiteSpace))
         {
             return texts;
         }
 
-        var provider = GetConfiguredTranslationProvider();
-        if (provider is not null)
+        if (ResolveProvider() is var (provider, model))
         {
-            var model = provider.SupportedModels[0].Id;
             var prompt = string.Format(SegmentTranslationSystemPrompt, targetLang);
             return await SegmentTranslationBatches.TranslateAsync(
                 texts,
@@ -157,10 +177,12 @@ public sealed class TranslationService : ITranslationService, IDisposable
         }
     }
 
-    private ILlmProviderRole? GetConfiguredTranslationProvider()
-    {
-        return _pluginManager.LlmProviders.FirstOrDefault(provider => provider.IsAvailable);
-    }
+    // Null means the local model translates. A broken Default LLM throws instead, so the text
+    // never goes to a service the user did not choose.
+    private (ILlmProviderRole Provider, string ModelId)? ResolveProvider(bool reportProviderProblems = true) =>
+        _prompts is null
+            ? PromptProcessingService.FirstAvailableProvider(_pluginManager)
+            : _prompts.ResolveDefaultProvider(reportProviderProblems);
 
     // Mirrors PromptProcessingService.RecordProvenance for the translation call:
     // records what is sent to the provider and returns the entry so the caller can

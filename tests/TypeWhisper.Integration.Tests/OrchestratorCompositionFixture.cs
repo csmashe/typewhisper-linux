@@ -148,7 +148,7 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         Llm = new ScriptedLlmProvider();
         PluginManager = Provider.GetRequiredService<PluginManager>();
         InjectTranscriptionEngine(PluginManager, Plugin);
-        InjectLlmProvider(PluginManager, Llm);
+        InjectLlmProviders(PluginManager, Llm);
 
         EventBus = Provider.GetRequiredService<PluginEventBus>();
         RecordingStarted = new TaskCompletionSource<RecordingStartedEvent>(
@@ -269,6 +269,10 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
     internal void AddTranscriptionEngine(ITranscriptionEngineRole plugin) =>
         InjectTranscriptionEngine(PluginManager, Plugin, plugin);
 
+    /// <summary>Offers these LLMs, in this order, instead of <see cref="Llm" />.</summary>
+    internal void ReplaceLlmProviders(params ILlmProviderRole[] providers) =>
+        InjectLlmProviders(PluginManager, providers);
+
     internal void FeedNonSilentAudio()
     {
         Audio.ProcessAudioBufferForTest(Enumerable.Repeat(0.2f, 16_000).ToArray());
@@ -344,13 +348,13 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
         field.SetValue(pluginManager, new List<ITranscriptionEngineRole>(plugins));
     }
 
-    private static void InjectLlmProvider(PluginManager pluginManager, ILlmProviderRole provider)
+    private static void InjectLlmProviders(PluginManager pluginManager, params ILlmProviderRole[] providers)
     {
         var field = typeof(PluginManager).GetField(
             "_llmProviders",
             BindingFlags.Instance | BindingFlags.NonPublic
         ) ?? throw new MissingFieldException(typeof(PluginManager).FullName, "_llmProviders");
-        field.SetValue(pluginManager, new List<ILlmProviderRole> { provider });
+        field.SetValue(pluginManager, providers.ToList());
     }
 }
 
@@ -360,9 +364,11 @@ internal sealed class RecordingUsageStatistics : IUsageStatisticsService
     public IReadOnlyList<UsageStatisticsDaySnapshot> Days => [];
     public bool HasAnyStatistics => Records.Count > 0;
     public event Action? StatisticsChanged;
+    internal Action<TranscriptionRecord>? OnRecorded { get; set; }
     public void RecordTranscription(TranscriptionRecord record)
     {
         Records.Add(record);
+        OnRecorded?.Invoke(record);
         StatisticsChanged?.Invoke();
     }
     public void BackfillFromHistoryIfNeeded(IEnumerable<TranscriptionRecord> records) { }

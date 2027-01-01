@@ -29,24 +29,23 @@ public sealed class DictationCancellationOriginTests
     }
 
     [Fact]
-    public async Task PromptAction_PrivateTimeout_RetriesBatchExactlyOnce()
+    public async Task PromptAction_PrivateTimeout_DoesNotRetryBatch()
     {
         var batchCalls = 0;
 
-        var result = await DictationOrchestrator.RunPromptActionStreamWithFallbackAsync(
-            FaultingStream(new TimeoutException("provider deadline")),
-            () =>
-            {
-                batchCalls++;
-                return Task.FromResult("batch result");
-            },
-            _ => { },
-            CancellationToken.None
-        );
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            DictationOrchestrator.RunPromptActionStreamWithFallbackAsync(
+                FaultingStream(new TimeoutException("provider deadline")),
+                () =>
+                {
+                    batchCalls++;
+                    return Task.FromResult("batch result");
+                },
+                _ => { },
+                CancellationToken.None
+            ));
 
-        Assert.Equal("batch result", result.Text);
-        Assert.True(result.StreamFaulted);
-        Assert.Equal(1, batchCalls);
+        Assert.Equal(0, batchCalls);
     }
 
     [Fact]
@@ -153,23 +152,23 @@ public sealed class DictationCancellationOriginTests
     }
 
     [Fact]
-    public async Task SpokenCommand_PrivateTimeoutBeforeTyping_RetriesBatch()
+    public async Task SpokenCommand_PrivateTimeoutBeforeTyping_DoesNotRetryBatch()
     {
         var batchCalls = 0;
 
-        var faulted = await DictationOrchestrator.RecoverSpokenCommandStreamFaultAsync(
-            new TimeoutException("provider deadline"),
-            typedAnything: false,
-            () =>
-            {
-                batchCalls++;
-                return Task.FromResult(true);
-            },
-            CancellationToken.None
-        );
+        await Assert.ThrowsAsync<TimeoutException>(() =>
+            DictationOrchestrator.RecoverSpokenCommandStreamFaultAsync(
+                new TimeoutException("provider deadline"),
+                typedAnything: false,
+                () =>
+                {
+                    batchCalls++;
+                    return Task.FromResult(true);
+                },
+                CancellationToken.None
+            ));
 
-        Assert.False(faulted);
-        Assert.Equal(1, batchCalls);
+        Assert.Equal(0, batchCalls);
     }
 
     [Theory]

@@ -401,7 +401,12 @@ internal static class TranscriptCoverage
                 if (digits.Length == 2 && digits[0] == '0')
                     result.Add($"OH {English(number, " ")}");
                 if (number is > 0 and < 10_000)
-                    result.Add(Chinese((int)number));
+                {
+                    result.Add(Chinese((int)number, oneBeforeTen: false));
+                    // 110 is usually written with a one before the ten, 10 never.
+                    if (number > 100 && number / 10 % 10 == 1)
+                        result.Add(Chinese((int)number, oneBeforeTen: true));
+                }
             }
 
             result.Add(string.Join(' ', digits.Select(digit => char.IsAsciiDigit(digit) ? s_small[digit - '0'] : digit.ToString())));
@@ -424,7 +429,7 @@ internal static class TranscriptCoverage
                 : $"{s_tens[number / 10]} {s_small[number % 10]}";
         }
 
-        private static string Chinese(int number)
+        private static string Chinese(int number, bool oneBeforeTen)
         {
             var result = new List<string>();
             foreach (var (size, name) in ((int, string)[])[(1000, "千"), (100, "百"), (10, "十"), (1, "")])
@@ -438,8 +443,7 @@ internal static class TranscriptCoverage
                     continue;
                 }
 
-                // Ten is written without a one.
-                if (digit > 1 || size != 10)
+                if (digit > 1 || size != 10 || oneBeforeTen)
                     result.Add("一二三四五六七八九"[digit - 1].ToString());
                 if (name.Length > 0)
                     result.Add(name);

@@ -56,6 +56,7 @@ public sealed partial class OpenRouterPlugin
     };
 
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _textClient;
     private readonly TimeSpan _catalogDeadline;
     private readonly Lock _catalogLock = new();
     private readonly ModelCatalogAutoRefresh _catalogRefresh;
@@ -118,7 +119,8 @@ public sealed partial class OpenRouterPlugin
     public OpenRouterPlugin()
         : this(
             NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120)),
-            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
+            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess,
+            textClient: NoRedirectHttp.CreateTextClient())
     {
     }
 
@@ -127,9 +129,11 @@ public sealed partial class OpenRouterPlugin
         HttpClient httpClient,
         TimeSpan? catalogDeadline = null,
         bool refreshModelsAutomatically = false,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        HttpClient? textClient = null)
     {
         _httpClient = httpClient;
+        _textClient = textClient ?? httpClient;
         _catalogRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
         _catalogDeadline = catalogDeadline ?? TimeSpan.FromSeconds(20);
     }
@@ -316,7 +320,7 @@ public sealed partial class OpenRouterPlugin
 
         IAsyncEnumerable<string> Stream(int maxTokens) =>
             OpenAiChatHelper.SendChatCompletionStreamingAsync(
-                _httpClient, BaseUrl, apiKey, modelId, systemPrompt, userText,
+                _textClient, BaseUrl, apiKey, modelId, systemPrompt, userText,
                 options with { MaxOutputTokens = maxTokens }, ct);
     }
 
@@ -817,6 +821,7 @@ public sealed partial class OpenRouterPlugin
     {
         _catalogRefresh.Dispose();
         _httpClient.Dispose();
+        _textClient.Dispose();
     }
 
     // Network paths
@@ -849,7 +854,7 @@ public sealed partial class OpenRouterPlugin
 
         Task<string> Send(int maxTokens) =>
             OpenAiChatHelper.SendChatCompletionAsync(
-                _httpClient, BaseUrl, apiKey, model, systemPrompt, userText,
+                _textClient, BaseUrl, apiKey, model, systemPrompt, userText,
                 options with { MaxOutputTokens = maxTokens }, ct);
     }
 
@@ -1028,9 +1033,9 @@ public sealed partial class OpenRouterPlugin
         if (removeSpeakerMarkers)
             text = FishAudioSpeakerMarkers.Remove(text);
 
-        var duration = Seconds(root, "duration")
-            ?? (root.TryGetProperty("usage", out var usage) ? Seconds(usage, "seconds") : null)
-            ?? 0;
+        var duration = Seconds(root, "duration") is > 0 and var reported
+            ? reported
+            : (root.TryGetProperty("usage", out var usage) ? Seconds(usage, "seconds") : null) ?? 0;
 
         var segments = ParseSegments(root, removeSpeakerMarkers);
         List<VocabularyTokenTiming> timings = [];
@@ -1043,7 +1048,7 @@ public sealed partial class OpenRouterPlugin
                 segments = [];
 
             // Words that were asked for come first: some models send one segment for the whole recording.
-            var lengthSeconds = Math.Max(duration, segments.Count > 0 ? segments.Max(segment => segment.End) : 0);
+            var lengthSeconds = duration > 0 || segments.Count == 0 ? duration : segments.Max(segment => segment.End);
             (var cues, timings) = OpenRouterWords.Read(root, text, lengthSeconds, removeSpeakerMarkers);
             if (cues.Count > 0 && (preferWords || segments.Count == 0))
                 segments = cues;
@@ -1198,10 +1203,13 @@ public sealed partial class OpenRouterPlugin
             host.SetSetting(UserSelectedLlmModelSettingName, true);
     }
 
+    // Only OpenRouter's Batch API serves these; every request this plugin sends for one is refused.
+    private static bool IsBatchOnly(string modelId) => modelId.EndsWith(":batch", StringComparison.OrdinalIgnoreCase);
+
     private static List<OpenRouterFetchedModel> NormalizeFetchedModels(IEnumerable<OpenRouterFetchedModel> models)
     {
         var distinct = models
-            .Where(model => !string.IsNullOrWhiteSpace(model.Id))
+            .Where(model => !string.IsNullOrWhiteSpace(model.Id) && !IsBatchOnly(model.Id))
             .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
             .ToList();
         var normalized = distinct
@@ -1221,7 +1229,7 @@ public sealed partial class OpenRouterPlugin
 
     private static List<OpenRouterFetchedModel> NormalizeFetchedTranscriptionModels(IEnumerable<OpenRouterFetchedModel> models) =>
         models
-            .Where(model => !string.IsNullOrWhiteSpace(model.Id))
+            .Where(model => !string.IsNullOrWhiteSpace(model.Id) && !IsBatchOnly(model.Id))
             .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
             .OrderBy(model => model.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();

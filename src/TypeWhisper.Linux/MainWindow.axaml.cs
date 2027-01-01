@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using TypeWhisper.Linux.ViewModels;
 
@@ -15,5 +16,15 @@ public partial class MainWindow : Window
         : this()
     {
         DataContext = viewModel;
+    }
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        // The window manager can restore the window from the tray without the app's own show path.
+        if (change.Property == WindowStateProperty && change.GetOldValue<WindowState>() == WindowState.Minimized)
+        {
+            ShowInTaskbar = true;
+        }
     }
 }

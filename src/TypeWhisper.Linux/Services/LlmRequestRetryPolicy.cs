@@ -101,8 +101,8 @@ internal static class LlmRequestRetryPolicy
     ///     Whether the app gave up waiting. The service may still finish the answer and bill it, so
     ///     the request is never repeated. A 408 comes from the server and doesn't count.
     /// </summary>
-    internal static bool IsClientTimeout([NotNullWhen(true)] Exception? failure) => failure is PluginRequestException
-        { FailureKind: PluginRequestFailureKind.Timeout, HttpStatusCode: null };
+    internal static bool IsClientTimeout([NotNullWhen(true)] Exception? failure) => failure is TimeoutException
+        or PluginRequestException { FailureKind: PluginRequestFailureKind.Timeout, HttpStatusCode: null };
 
     private static PluginRequestException NotTransient(PluginRequestException failure) =>
         new(failure.Message, failure.FailureKind, failure.HttpStatusCode, failure.RetryAfter,
