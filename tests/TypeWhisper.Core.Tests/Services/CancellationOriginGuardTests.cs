@@ -85,7 +85,7 @@ public partial class CancellationOriginGuardTests
         new(
             "TransformSelectionService processing block",
             "src/TypeWhisper.Linux/Services/TransformSelectionService.cs",
-            "private async Task StopAndTransformAsync()",
+            "private async Task StopAndTransformAsync(TransformRun run)",
             "private async Task AbortReplacementAsync"
         ),
     ];
