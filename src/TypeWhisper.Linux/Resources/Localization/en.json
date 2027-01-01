@@ -975,6 +975,8 @@
   "Overlay.DictationCanceled": "Dictation canceled.",
   "Overlay.Done": "Done.",
   "Overlay.EnterSuppressed": "Enter not sent: focus moved off the dictation's field.",
+  "Overlay.EnterNotPressed": "Enter not pressed: {0}",
+  "Overlay.TextStepFailed": "A text processing step failed.",
   "Overlay.TargetAppNotOpen": "{0} isn't open, so nothing was inserted. The text is on the clipboard.",
   "Overlay.TargetAppUnsupported": "This desktop can't bring {0} to the front, so nothing was inserted. The text is on the clipboard.",
   "Overlay.TargetAppActivationFailed": "{0} didn't come to the front, so nothing was inserted. The text is on the clipboard.",

@@ -975,6 +975,8 @@
   "Overlay.DictationCanceled": "音声入力をキャンセルしました。",
   "Overlay.Done": "完了しました。",
   "Overlay.EnterSuppressed": "Enterキーは送信されませんでした。音声入力先のフィールドからフォーカスが外れました。",
+  "Overlay.EnterNotPressed": "Enterキーは押されませんでした：{0}",
+  "Overlay.TextStepFailed": "テキスト処理の一部が失敗しました。",
   "Overlay.TargetAppNotOpen": "{0} が開いていないため、何も挿入しませんでした。テキストはクリップボードにあります。",
   "Overlay.TargetAppUnsupported": "このデスクトップでは {0} を前面に出せないため、何も挿入しませんでした。テキストはクリップボードにあります。",
   "Overlay.TargetAppActivationFailed": "{0} が前面に来なかったため、何も挿入しませんでした。テキストはクリップボードにあります。",

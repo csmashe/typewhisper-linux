@@ -975,6 +975,8 @@
   "Overlay.DictationCanceled": "Диктовка отменена.",
   "Overlay.Done": "Готово.",
   "Overlay.EnterSuppressed": "Enter не отправлен: фокус ушёл с поля диктовки.",
+  "Overlay.EnterNotPressed": "Enter не нажат: {0}",
+  "Overlay.TextStepFailed": "Не удалось выполнить один из этапов обработки текста.",
   "Overlay.TargetAppNotOpen": "{0} не открыто, поэтому ничего не вставлено. Текст в буфере обмена.",
   "Overlay.TargetAppUnsupported": "Это рабочее окружение не может вывести {0} на передний план, поэтому ничего не вставлено. Текст в буфере обмена.",
   "Overlay.TargetAppActivationFailed": "{0} не вышло на передний план, поэтому ничего не вставлено. Текст в буфере обмена.",
