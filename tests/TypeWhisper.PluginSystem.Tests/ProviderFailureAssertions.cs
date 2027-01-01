@@ -33,9 +33,14 @@ internal static class ProviderFailureAssertions
         {
             using var client = new HttpClient(new FailureHandler(status));
             using var plugin = new T();
-            var field = typeof(T).GetField("_httpClient", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            ((HttpClient)field.GetValue(plugin)!).Dispose();
-            field.SetValue(plugin, client);
+            // Every client, or the test would reach the real provider.
+            foreach (var field in typeof(T).GetFields(BindingFlags.Instance | BindingFlags.NonPublic)
+                .Where(field => field.FieldType == typeof(HttpClient)))
+            {
+                ((HttpClient)field.GetValue(plugin)!).Dispose();
+                field.SetValue(plugin, client);
+            }
+
             var host = new Mock<IPluginHostServices>();
             host.Setup(h => h.LoadSecretAsync(It.IsAny<string>())).ReturnsAsync(status == 0 ? null : "test-secret-key");
             // Cloudflare refuses a malformed account ID before any request.

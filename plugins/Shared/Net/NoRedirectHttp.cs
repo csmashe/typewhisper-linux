@@ -10,10 +10,23 @@ namespace TypeWhisper.Plugins.Shared.Net;
 /// </summary>
 internal static class NoRedirectHttp
 {
+    // The whole answer has to arrive within this, and a thinking model can work for minutes before it starts.
+    internal static readonly TimeSpan s_textTimeout = TimeSpan.FromMinutes(5);
+
     internal static HttpClient CreateClient(TimeSpan timeout) => new(CreateHandler()) { Timeout = timeout };
+
+    internal static HttpClient CreateTextClient() => new(CreateTextHandler()) { Timeout = s_textTimeout };
 
     internal static HttpMessageHandler CreateHandler() =>
         new RefusingHandler(new HttpClientHandler { AllowAutoRedirect = false });
+
+    /// <summary>Gives up on an unreachable server long before <see cref="s_textTimeout" />.</summary>
+    internal static HttpMessageHandler CreateTextHandler() =>
+        new RefusingHandler(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            ConnectTimeout = TimeSpan.FromSeconds(15),
+        });
 
     /// <summary>For opening live connections, each on a connection of its own like <c>ClientWebSocket</c> does by default.</summary>
     internal static HttpMessageInvoker CreateHandshakeInvoker() =>

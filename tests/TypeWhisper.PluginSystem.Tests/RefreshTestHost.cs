@@ -59,6 +59,7 @@ internal sealed class RefreshTestHost : IPluginHostServices
     public string? ActiveAppProcessName => null;
     public string? ActiveAppName => null;
     public IPluginEventBus EventBus { get; } = new NoEventBus();
+    public IPluginPcmPlaybackService PcmPlayback { get; init; } = UnavailablePluginPcmPlaybackService.Instance;
     public IReadOnlyList<string> AvailableProfileNames => [];
     public ConcurrentQueue<string> Logs { get; } = [];
     public void Log(PluginLogLevel level, string message) => Logs.Enqueue(message);

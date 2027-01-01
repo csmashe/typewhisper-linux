@@ -63,6 +63,7 @@ public sealed class OpenAiPlugin
         new() { PropertyNameCaseInsensitive = true };
 
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _textClient;
     private readonly Func<string, IOpenAiOAuthCallbackServer> _oauthServerFactory;
     private readonly IWebSocketTransportFactory? _transportFactory;
     private readonly Lock _catalogCredentialLock = new();
@@ -143,17 +144,21 @@ public sealed class OpenAiPlugin
     ];
 
     public OpenAiPlugin()
-        : this(CreateHttpClient(), refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
+        : this(
+            CreateHttpClient(),
+            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess,
+            textClient: NoRedirectHttp.CreateTextClient())
     {
     }
 
     // Tests keep the background refresh off unless they opt in, so they never reach OpenAI.
     internal OpenAiPlugin(HttpClient httpClient, IWebSocketTransportFactory? transportFactory = null,
         Func<string, IOpenAiOAuthCallbackServer>? oauthServerFactory = null,
-        bool refreshModelsAutomatically = false, TimeProvider? clock = null)
+        bool refreshModelsAutomatically = false, TimeProvider? clock = null, HttpClient? textClient = null)
     {
         _modelRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
         _httpClient = httpClient;
+        _textClient = textClient ?? httpClient;
         _transportFactory = transportFactory;
         _clock = clock ?? TimeProvider.System;
         _oauthServerFactory = oauthServerFactory ?? (state => new OpenAiLoopbackOAuthServer(state));
@@ -483,7 +488,7 @@ public sealed class OpenAiPlugin
         {
             var credentials = await ValidOAuthCredentialsAsync(ct);
             var client = new OpenAiChatGptClient(
-                _httpClient,
+                _textClient,
                 credentials.AccessToken!,
                 Loc
             );
@@ -501,7 +506,7 @@ public sealed class OpenAiPlugin
         // ReSharper disable once InvertIf -- subjective nesting-style suggestion; kept as-is.
         if (UsesResponsesApi(modelId))
         {
-            var client = new OpenAiResponsesClient(_httpClient, BaseUrl, ApiKey!);
+            var client = new OpenAiResponsesClient(_textClient, BaseUrl, ApiKey!);
             return await client.ProcessAsync(
                 systemPrompt,
                 userText,
@@ -511,7 +516,7 @@ public sealed class OpenAiPlugin
         }
 
         return await OpenAiChatHelper.SendChatCompletionAsync(
-            _httpClient,
+            _textClient,
             BaseUrl,
             ApiKey!,
             modelId,
@@ -560,7 +565,7 @@ public sealed class OpenAiPlugin
             throw new PluginRequestException(Loc.L("Settings.ApiKeyNotConfigured"), PluginRequestFailureKind.Configuration);
 
         var source = OpenAiChatHelper.SendChatCompletionStreamingAsync(
-            _httpClient,
+            _textClient,
             BaseUrl,
             ApiKey!,
             modelId,
@@ -1382,6 +1387,7 @@ public sealed class OpenAiPlugin
     {
         _modelRefresh.Dispose();
         _httpClient.Dispose();
+        _textClient.Dispose();
     }
 
     // Models past their shutdown date are left out, including from a cached catalog: one saved before the
