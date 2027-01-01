@@ -71,7 +71,9 @@ internal static class HttpApiDocumentation
         local-file JSON accepts both and treats the hints as advisory alongside the explicit language.</td></tr>
         <tr><td>language_hint(s)</td><td>Repeat language_hint in multipart; use comma-separated x-language-hints for raw audio or a language_hints JSON array.</td></tr>
         <tr><td>task</td><td>transcribe (default) or translate.</td></tr>
-        <tr><td>target_language</td><td>Translate the resulting text and, when requested, segments to this language.</td></tr>
+        <tr><td>target_language</td><td>Translate the resulting text and, when requested, segments to this language.
+        If the spoken language is unknown, this returns 422 (<code>source_language_unknown</code>): send <code>language</code>, or use a speech model
+        that reports the language. Several languages in the settings or hints do not name one.</td></tr>
         <tr><td>response_format</td><td>json (default), verbose_json, text, srt, or vtt.</td></tr>
         <tr><td>prompt</td><td>Optional context for the transcription engine.</td></tr>
         <tr><td>engine</td><td>Request-scoped engine override.</td></tr>
@@ -104,14 +106,18 @@ internal static class HttpApiDocumentation
         without downloading it first, unloading an inactive model and deleting a loaded model.</td></tr>
         <tr><td>413</td><td>Request body exceeds the upload or JSON limit.</td></tr>
         <tr><td>422</td><td>Subtitle output requires valid segment timestamps, or the local-file path is missing, not a regular file,
-        unreadable, or not decodable (one answer for all, after the model and option checks).</td></tr>
+        unreadable, or not decodable (one answer for all, after the model and option checks). With <code>target_language</code>: the spoken language
+        is unknown (<code>source_language_unknown</code>), or the local model gave no usable translation (<code>translation_failed</code>).</td></tr>
         <tr><td>429</td><td>Too many requests are running; nothing is queued, so retry after the Retry-After seconds.
         Uploads, transcription, model and text work, requests with a JSON body, and unknown routes share {{MAX_WORK}} places.
         Three other groups have {{MAX_SHORT}} places each: stopping dictation or the recorder; /docs and requests without a valid token; everything else.</td></tr>
         <tr><td>500</td><td>Unexpected server error.</td></tr>
-        <tr><td>501</td><td>Requested target language is unavailable or unsupported (<code>target_language</code>).</td></tr>
-        <tr><td>502</td><td>Translation did not preserve segment count, or the transcription provider rejected the request or its credentials.</td></tr>
-        <tr><td>503</td><td>Service, model, download, audio conversion, or the transcription provider is unavailable.</td></tr>
+        <tr><td>501</td><td>Requested target language cannot be reached from the spoken language, or is Japanese without an AI provider
+        (<code>translation_unsupported_language</code>).</td></tr>
+        <tr><td>502</td><td>Translation did not preserve the segments (<code>translation_mismatch</code>), or the speech or AI provider rejected the
+        credentials (<code>provider_authentication_failed</code>) or the request (<code>provider_rejected_request</code>), or gave no usable answer (<code>provider_failed</code>).</td></tr>
+        <tr><td>503</td><td>Service, model, download (<code>model_download_failed</code>), audio conversion, or the speech or AI provider is unavailable
+        (<code>provider_unavailable</code>, <code>provider_rate_limited</code>, <code>provider_not_configured</code>). Has a Retry-After header in seconds if the provider sent one.</td></tr>
         </tbody></table>
         </body></html>
         """;

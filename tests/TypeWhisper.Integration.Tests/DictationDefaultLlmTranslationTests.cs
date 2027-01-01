@@ -1,3 +1,7 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Sockets;
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
@@ -118,6 +122,78 @@ public sealed class DictationDefaultLlmTranslationTests
         Assert.Empty(_chosen.Models);
     });
 
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("  ", false)]
+    [InlineData("\"\"", false)]
+    [InlineData("", true)]
+    [Trait("Category", "Integration")]
+    public Task EmptyTranslation_KeepsTheDictationForARetry(string answer, bool afterPrompt) => BoundedTest.RunAsync(async () =>
+    {
+        await using var fixture = CreateFixture(ChosenModel);
+        if (afterPrompt) AddPromptProfile(fixture);
+        _chosen.Translation = answer;
+        var requests = afterPrompt ? 2 : 1;
+
+        var result = await DictateAsync(fixture, afterPrompt ? "profile" : null);
+
+        Assert.Equal("failed", result.Status);
+        Assert.Equal(EmptyAnswer, result.Message);
+        Assert.Empty(fixture.InsertionPlatform.Typed);
+        Assert.Equal(requests, _chosen.Models.Count);
+        var record = Assert.Single(fixture.History.Records);
+        Assert.Equal(TranscriptionRecordStatus.ProcessingFailed, record.Status);
+        Assert.Equal("hello there", record.RawText);
+
+        _chosen.Translation = "hallo";
+        fixture.Plugin.EnqueueText("hello there", "en");
+        await fixture.Orchestrator.RetryFromHistoryAsync(record.Id);
+
+        Assert.Equal("hallo", Assert.Single(fixture.History.Records).FinalText);
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Integration")]
+    public Task EmptyTranslation_FailsTextProcessing(bool afterPrompt) => BoundedTest.RunAsync(async () =>
+    {
+        await using var fixture = CreateFixture(ChosenModel);
+        if (afterPrompt) AddPromptProfile(fixture);
+        _chosen.Translation = " ";
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        fixture.Settings.Update(current => current with
+        {
+            ApiServerEnabled = true, ApiServerBearerToken = "integration-token", ApiServerPort = port,
+        });
+        var api = fixture.Provider.GetRequiredService<HttpApiService>();
+        await BoundedTest.WaitAsync(Task.Run(api.ApplySettings));
+        using var client = new HttpClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "integration-token");
+
+        using var response = await BoundedTest.WaitAsync(client.PostAsJsonAsync(
+            $"http://127.0.0.1:{port}/v1/text/process",
+            new { text = "hello there", profile_id = afterPrompt ? "profile" : null }));
+
+        Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+        var body = await response.Content.ReadFromJsonAsync<Dictionary<string, string>>();
+        Assert.Equal("provider_failed", body!["reason"]);
+        Assert.Equal(EmptyAnswer, body["error"]);
+    });
+
+    private string EmptyAnswer => Loc.Instance.GetString("Translation.EmptyAnswer", _chosen.ProviderName);
+
+    private static void AddPromptProfile(OrchestratorCompositionFixture fixture)
+    {
+        fixture.Provider.GetRequiredService<IPromptActionService>().AddAction(
+            new PromptAction { Id = "prompt", Name = "Prompt", SystemPrompt = "Return the text." });
+        fixture.Provider.GetRequiredService<IProfileService>().AddProfile(
+            new Profile { Id = "profile", Name = "Profile", PromptActionId = "prompt", TranslationTarget = "de" });
+    }
+
     private void AssertRefusedAndKept(OrchestratorCompositionFixture fixture, DictationSessionResult result, string text)
     {
         var problem = Loc.Instance.GetString("Prompts.SelectedProviderUnavailable", _chosen.ProviderName);
@@ -164,11 +240,14 @@ public sealed class DictationDefaultLlmTranslationTests
         public IReadOnlyList<PluginModelInfo> SupportedModels { get; } =
             [new("default", "Default"), new("second", "Second")];
         internal List<string> Models { get; } = [];
+        internal string Translation { get; set; } = $"translated by {id}";
 
         public Task<string> ProcessAsync(string systemPrompt, string userText, string model, CancellationToken ct)
         {
             Models.Add(model);
-            return Task.FromResult($"translated by {id}");
+            return Task.FromResult(userText.StartsWith("Translate from", StringComparison.Ordinal)
+                ? Translation
+                : "prompted");
         }
     }
 

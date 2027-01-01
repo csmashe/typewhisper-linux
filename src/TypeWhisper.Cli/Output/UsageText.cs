@@ -45,7 +45,9 @@ internal static class UsageText
               --language <code>         Source language (e.g. en, de)
               --language-hint <code>    Repeatable language hint for auto-detection
               --task <task>             transcribe (default) or translate
-              --translate-to <code>     Target language for translation
+              --translate-to <code>     Target language for translation.
+                                        Needs --language if the speech model does not
+                                        report the spoken language
               --response-format <fmt>   json (default), verbose_json, text, srt, vtt
               --prompt <text>           Prompt/context passed to the engine
               --engine <id>             Override the engine for this request

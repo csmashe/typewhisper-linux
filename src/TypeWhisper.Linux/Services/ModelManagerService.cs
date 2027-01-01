@@ -86,6 +86,9 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
     public static bool IsDownloadFailure(Exception exception) =>
         exception is ModelDownloadCanceledException || s_downloadFailures.TryGetValue(exception, out _);
 
+    internal static void MarkDownloadFailure(Exception exception) =>
+        s_downloadFailures.AddOrUpdate(exception, exception);
+
     // Why the last download of a model's GPU files failed. Its load then uses the CPU and says so.
     private readonly ConcurrentDictionary<string, AccelerationDownloadFailure> _accelerationDownloadFailures = new();
 
@@ -623,7 +626,7 @@ public sealed class ModelManagerService : INotifyPropertyChanged, IDisposable
             {
                 // Includes an OperationCanceledException nobody requested: per the SDK
                 // cancellation-origin contract that is a dependency fault and records Failed.
-                s_downloadFailures.AddOrUpdate(ex, ex);
+                MarkDownloadFailure(ex);
                 outcome = new ModelFileOperationOutcome(false, ex);
                 SetStatus(modelId, ModelStatus.Failed(ex.Message));
                 throw;

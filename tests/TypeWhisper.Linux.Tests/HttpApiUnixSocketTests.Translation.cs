@@ -1,0 +1,425 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using Moq;
+using TypeWhisper.Core.Interfaces;
+using TypeWhisper.Core.Models;
+using TypeWhisper.Core.Services;
+using TypeWhisper.Linux.Services;
+using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.PluginSDK.Processes;
+using TypeWhisper.Tests;
+using Xunit;
+
+namespace TypeWhisper.Linux.Tests;
+
+/// <summary>What <c>target_language</c> answers when the language is unknown or the translation fails.</summary>
+public sealed partial class HttpApiUnixSocketTests
+{
+    private const string TranslatedSegments = """[{"id":0,"text":"Good day"},{"id":1,"text":"everyone"}]""";
+
+    [Theory]
+    [CombinatorialFormats(null, "")]
+    public async Task UnknownSpokenLanguageIsRefused(string format, string? reported)
+    {
+        using var scenario = new TranslationScenario { Reported = reported };
+
+        using var answer = await scenario.PostAsync(new() { ["response_format"] = format });
+
+        AssertUnknownLanguage(answer);
+        Assert.Empty(scenario.Llm.Requests);
+    }
+
+    [Theory]
+    // settings, request language, request hints, engine reports, expected source (null = refused)
+    [InlineData("de", null, null, null, "de")]
+    [InlineData("de", null, null, " ", "de")]
+    [InlineData("de", null, null, "fr", "fr")]
+    [InlineData("de,en", null, null, null, null)]
+    [InlineData("de,en", null, null, "", null)]
+    [InlineData("de,en", null, null, "de", "de")]
+    [InlineData("de,en", "de", null, null, "de")]
+    [InlineData("de,de-AT", null, null, null, "de")]
+    [InlineData("de,xx", null, null, null, "de")]
+    [InlineData("de", "auto", null, null, null)]
+    [InlineData("", "de", null, null, "de")]
+    [InlineData("", "de", "de,en", null, "de")]
+    [InlineData("", null, "de", null, null)]
+    [InlineData("", null, "de,en", null, null)]
+    [InlineData("de", null, "en", null, null)]
+    [InlineData("", null, null, "auto", null)]
+    public async Task SpokenLanguageComesFromTheEngineTheRequestOrOneSetting(
+        string saved, string? language, string? hints, string? reported, string? expected)
+    {
+        foreach (var supportsHints in new[] { true, false })
+        {
+            using var scenario = new TranslationScenario(saved.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                Reported = reported, Engine = { SupportsLanguageHints = supportsHints, SupportedLanguages = ["de", "en", "fr"] },
+            };
+
+            using var answer = await scenario.PostAsync(new()
+            {
+                ["language"] = language, ["language_hints"] = hints?.Split(','), ["target_language"] = "es",
+            });
+
+            if (expected is null)
+            {
+                AssertUnknownLanguage(answer);
+                Assert.Empty(scenario.Llm.Requests);
+                continue;
+            }
+
+            Assert.Equal(HttpStatusCode.OK, answer.Status);
+            Assert.StartsWith($"Translate from {expected} to es:", Assert.Single(scenario.Llm.Requests));
+        }
+    }
+
+    [Fact]
+    public async Task SpokenLanguageThatIsTheTargetNeedsNoTranslation()
+    {
+        using var scenario = new TranslationScenario("de");
+
+        using var answer = await scenario.PostAsync(new() { ["target_language"] = "de-DE" });
+
+        Assert.Equal(HttpStatusCode.OK, answer.Status);
+        Assert.Equal("Guten Tag zusammen", answer.Text("text"));
+        Assert.Empty(scenario.Llm.Requests);
+    }
+
+    [Fact]
+    public async Task TranslatingEngineNeedsNoSpokenLanguage()
+    {
+        using var scenario = new TranslationScenario { Engine = { SupportsTranslation = true } };
+
+        using var answer = await scenario.PostAsync(new() { ["task"] = "translate", ["target_language"] = "es" });
+
+        Assert.Equal(HttpStatusCode.OK, answer.Status);
+        Assert.StartsWith("Translate from en to es:", Assert.Single(scenario.Llm.Requests));
+    }
+
+    [Theory]
+    [InlineData(null, "Guten Tag zusammen")]
+    [InlineData("en", "")]
+    public async Task UnknownLanguageIsNoErrorWithNothingToTranslate(string? target, string spoken)
+    {
+        using var scenario = new TranslationScenario { Engine = { Text = spoken } };
+
+        using var answer = await scenario.PostAsync(new() { ["target_language"] = target });
+
+        Assert.Equal(HttpStatusCode.OK, answer.Status);
+        Assert.Equal(spoken, answer.Text("text"));
+    }
+
+    [Theory]
+    // No AI provider: only local models could translate.
+    [InlineData(null, "qaa", "en", null, HttpStatusCode.NotImplemented, "translation_unsupported_language")]
+    [InlineData(null, "de", "ja", null, HttpStatusCode.NotImplemented, "translation_unsupported_language")]
+    [InlineData(null, null, "ja", "translate", HttpStatusCode.NotImplemented, "translation_unsupported_language")]
+    [InlineData("plugin:gone:m", null, "en", null, HttpStatusCode.ServiceUnavailable, "provider_not_configured")]
+    [InlineData("plugin:stub:retired", "de", "en", null, HttpStatusCode.ServiceUnavailable, "provider_not_configured")]
+    [InlineData("plugin:gone:m", null, "de", "translate", HttpStatusCode.ServiceUnavailable, "provider_not_configured")]
+    public async Task CertainFailureIsReportedBeforeTheUpload(
+        string? defaultLlm, string? language, string target, string? task, HttpStatusCode status, string reason)
+    {
+        using var scenario = new TranslationScenario("de")
+        {
+            Engine = { SupportsTranslation = true }, DefaultLlm = defaultLlm, Reported = "de",
+        };
+
+        using var answer = await scenario.PostAsync(new()
+        {
+            ["language"] = language, ["target_language"] = target, ["task"] = task,
+        });
+
+        AssertFailure(answer, status, reason);
+        Assert.Equal(0, scenario.Engine.Calls);
+    }
+
+    [Theory]
+    [InlineData("de", null)]
+    [InlineData("", "de")]
+    public async Task BrokenDefaultLlmDoesNotStopSpeechInTheTargetLanguage(string saved, string? language)
+    {
+        using var scenario = new TranslationScenario(saved.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            DefaultLlm = "plugin:gone:m",
+        };
+
+        using var answer = await scenario.PostAsync(new() { ["language"] = language, ["target_language"] = "de" });
+
+        Assert.Equal(HttpStatusCode.OK, answer.Status);
+        Assert.Equal(1, scenario.Engine.Calls);
+    }
+
+    [Theory]
+    [InlineData("qaa", "en")]
+    [InlineData("de", "ja")]
+    public async Task LanguageReportedAfterTheUploadCanBeUnsupportedToo(string reported, string target)
+    {
+        using var scenario = new TranslationScenario { DefaultLlm = null, Reported = reported };
+
+        using var answer = await scenario.PostAsync(new() { ["target_language"] = target });
+
+        AssertFailure(answer, HttpStatusCode.NotImplemented, "translation_unsupported_language");
+    }
+
+    public static TheoryData<Exception, HttpStatusCode, string> AiFailures => new()
+    {
+        { Failure(PluginRequestFailureKind.Network), HttpStatusCode.ServiceUnavailable, "provider_unavailable" },
+        { Failure(PluginRequestFailureKind.ServerError, 500), HttpStatusCode.ServiceUnavailable, "provider_unavailable" },
+        { Failure(PluginRequestFailureKind.Timeout), HttpStatusCode.ServiceUnavailable, "provider_unavailable" },
+        { Failure(PluginRequestFailureKind.Authentication, 401), HttpStatusCode.BadGateway, "provider_authentication_failed" },
+        { Failure(PluginRequestFailureKind.Permission, 403), HttpStatusCode.BadGateway, "provider_authentication_failed" },
+        { Failure(PluginRequestFailureKind.InvalidRequest, 402), HttpStatusCode.BadGateway, "provider_rejected_request" },
+        { Failure(PluginRequestFailureKind.RequestTooLarge, 413), HttpStatusCode.BadGateway, "provider_rejected_request" },
+        { Failure(PluginRequestFailureKind.RateLimit, 429), HttpStatusCode.ServiceUnavailable, "provider_rate_limited" },
+        { Failure(PluginRequestFailureKind.OutputTruncated), HttpStatusCode.BadGateway, "provider_failed" },
+        { Failure(PluginRequestFailureKind.OutputIncomplete), HttpStatusCode.BadGateway, "provider_failed" },
+        { Failure(PluginRequestFailureKind.EmptyResponse), HttpStatusCode.BadGateway, "provider_failed" },
+        { Failure(PluginRequestFailureKind.Configuration), HttpStatusCode.ServiceUnavailable, "provider_not_configured" },
+        { new TimeoutException("raw"), HttpStatusCode.ServiceUnavailable, "provider_unavailable" },
+        { new TaskCanceledException("raw", new TimeoutException()), HttpStatusCode.ServiceUnavailable, "provider_unavailable" },
+        { new HttpRequestException("raw"), HttpStatusCode.ServiceUnavailable, "provider_unavailable" },
+        { new JsonException("raw"), HttpStatusCode.BadGateway, "provider_failed" },
+        { new InvalidOperationException("raw"), HttpStatusCode.BadGateway, "provider_failed" },
+    };
+
+    [Theory]
+    [MemberData(nameof(AiFailures))]
+    public async Task AiFailureAnswersLikeASpeechFailure(Exception failure, HttpStatusCode status, string reason)
+    {
+        foreach (var format in new[] { "json", "srt" })
+        {
+            using var scenario = new TranslationScenario { Reported = "de", Llm = { Answer = _ => throw failure } };
+
+            using var answer = await scenario.PostAsync(new() { ["response_format"] = format });
+
+            AssertFailure(answer, status, reason);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RetryAfterIsPassedOnAndReadableForBrowsers(bool speech)
+    {
+        var busy = new PluginRequestException(
+            "busy", PluginRequestFailureKind.RateLimit, 429, retryAfter: TimeSpan.FromSeconds(119.2));
+        using var scenario = new TranslationScenario { Reported = "de", Llm = { Answer = _ => throw busy } };
+        scenario.Engine.Failure = speech ? busy : null;
+
+        using var answer = await scenario.PostAsync([], fromBrowser: true);
+
+        AssertFailure(answer, HttpStatusCode.ServiceUnavailable, "provider_rate_limited");
+        Assert.Equal("120", Assert.Single(answer.Response.Headers.GetValues("Retry-After")));
+        Assert.Contains("Retry-After", Assert.Single(answer.Response.Headers.GetValues("Access-Control-Expose-Headers")));
+    }
+
+    [Fact]
+    public async Task RetryAfterIsLeftOutWhenTheProviderSentNone()
+    {
+        using var scenario = new TranslationScenario
+        {
+            Reported = "de", Llm = { Answer = _ => throw Failure(PluginRequestFailureKind.Authentication, 401, null) },
+        };
+
+        using var answer = await scenario.PostAsync([]);
+
+        Assert.False(answer.Response.Headers.Contains("Retry-After"));
+    }
+
+    public static TheoryData<Exception?, string> DownloadFailures => new()
+    {
+        { null, "HTTP 404" },
+        { new HttpRequestException(HttpRequestError.ConnectionError, "refused", new SocketException(111)), "connection" },
+        { new TaskCanceledException("timeout", new TimeoutException()), "stopped responding" },
+        { new IOException("No space left on device", 28), "disk space" },
+    };
+
+    [Theory]
+    [MemberData(nameof(DownloadFailures))]
+    public async Task FailedTranslationModelDownloadIsReportedLikeASpeechModel(Exception? failure, string text)
+    {
+        using var scenario = new TranslationScenario { DefaultLlm = null, Reported = "de" };
+        scenario.Download = () => failure is null ? new HttpResponseMessage(HttpStatusCode.NotFound) : throw failure;
+
+        using var answer = await scenario.PostAsync([]);
+
+        AssertFailure(answer, HttpStatusCode.ServiceUnavailable, "model_download_failed");
+        Assert.Contains(text, answer.Text("error"));
+    }
+
+    [Theory]
+    [CombinatorialFormats("", "  ", "\"\"")]
+    public async Task EmptyTranslationIsAnError(string format, string reply)
+    {
+        // The segments of verbose_json are translated well; only the full text is empty.
+        using var scenario = new TranslationScenario
+        {
+            Reported = "de",
+            Llm = { Answer = text => format == "verbose_json" && text.StartsWith('[') ? TranslatedSegments : reply },
+        };
+
+        using var answer = await scenario.PostAsync(new() { ["response_format"] = format });
+
+        AssertFailure(answer, HttpStatusCode.BadGateway, "provider_failed");
+        Assert.Contains("empty translation", answer.Text("error"));
+        Assert.Single(scenario.Llm.Requests);
+    }
+
+    private static PluginRequestException Failure(PluginRequestFailureKind kind, int? status = null) =>
+        // A zero wait keeps the retries of transient failures instant.
+        Failure(kind, status, TimeSpan.Zero);
+
+    private static PluginRequestException Failure(PluginRequestFailureKind kind, int? status, TimeSpan? retryAfter) =>
+        new("The AI service failed.", kind, status, retryAfter);
+
+    private static void AssertUnknownLanguage(ApiAnswer answer)
+    {
+        AssertFailure(answer, HttpStatusCode.UnprocessableEntity, "source_language_unknown");
+        Assert.Equal(
+            "The spoken language is unknown, so the text could not be translated. "
+            + "Set language, or choose a speech model that reports it.",
+            answer.Text("error"));
+    }
+
+    private static void AssertFailure(ApiAnswer answer, HttpStatusCode status, string reason)
+    {
+        Assert.Equal((status, reason), (answer.Status, answer.Text("reason")));
+        Assert.False(string.IsNullOrWhiteSpace(answer.Text("error")));
+    }
+
+    /// <summary>Every response format with each of the given values.</summary>
+    [AttributeUsage(AttributeTargets.Method)]
+    private sealed class CombinatorialFormatsAttribute(params string?[] values) : Xunit.Sdk.DataAttribute
+    {
+        public override IEnumerable<object?[]> GetData(MethodInfo testMethod) =>
+            from format in new[] { "text", "json", "verbose_json", "srt", "vtt" }
+            from value in values
+            select new object?[] { format, value };
+    }
+
+    private sealed record ApiAnswer(HttpResponseMessage Response, string Body) : IDisposable
+    {
+        public HttpStatusCode Status => Response.StatusCode;
+
+        public string? Text(string property)
+        {
+            using var json = JsonDocument.Parse(Body);
+            return json.RootElement.TryGetProperty(property, out var value) ? value.GetString() : null;
+        }
+
+        public void Dispose() => Response.Dispose();
+    }
+
+    /// <summary>German speech, one AI provider and the real translation service; nothing reaches the network.</summary>
+    private sealed class TranslationScenario(params string[] savedLanguages) : IDisposable
+    {
+        private readonly string _models = TestPaths.CreateTempDirectory("TypeWhisper.HttpApiTranslation");
+
+        public SpeechEngine Engine { get; } = new();
+        public AnsweringLlm Llm { get; } = new();
+        public string? Reported { init => Engine.Reported = value; }
+
+        /// <summary>Null leaves only the local models.</summary>
+        public string? DefaultLlm { get; init; } = "plugin:stub:m";
+
+        public Func<HttpResponseMessage> Download { get; set; } = () => throw new HttpRequestException("no network in tests");
+
+        public async Task<ApiAnswer> PostAsync(Dictionary<string, object?> payload, bool fromBrowser = false)
+        {
+            using var plugins = TestPluginManagerFactory.Create(llmProviders: DefaultLlm is null ? [] : [Llm]);
+            var settings = TestPluginManagerFactory.CreateSettings(
+                new AppSettings { DefaultLlmProvider = DefaultLlm, LocalModelStoragePath = _models }).Object;
+            using var translation = new TranslationService(plugins, settings);
+            typeof(TranslationService).GetField("_httpClient", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(translation, new HttpClient(new StubHandler(() => Download())));
+            var dictionary = new Mock<IDictionaryService>();
+            dictionary.Setup(service => service.GetEnabledTerms()).Returns([]);
+            dictionary.Setup(service => service.ApplyCorrections(It.IsAny<string>())).Returns((string text) => text);
+            dictionary.Setup(service => service.PreviewSegmentCorrections(It.IsAny<IReadOnlyList<string>>()))
+                .Returns((IReadOnlyList<string> texts) => texts);
+            using var fixture = new ApiFixture(
+                transcriptionEngine: Engine,
+                dictionary: dictionary.Object,
+                pipeline: new PostProcessingPipeline(),
+                translation: translation,
+                audioProbeResult: new ProcessRunOutcome(
+                    ProcessRunStatus.Exited, 0, [0, 1, 2, 3], [], ProcessOutputStatus.Complete, null));
+            fixture.Settings.Object.Update(current => current.WithLanguageHints(savedLanguages));
+            fixture.Start();
+            payload["path"] = fixture.CreateSupportedAudioFile();
+            payload.TryAdd("target_language", "en");
+            using var client = fixture.CreateTcpClient(withBearer: true, TimeSpan.FromSeconds(30));
+            if (fromBrowser)
+                client.DefaultRequestHeaders.Add("Origin", $"http://localhost:{fixture.Port}");
+            using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            var response = await client.PostAsync("/v1/transcribe/local-file", content);
+            return new ApiAnswer(response, await response.Content.ReadAsStringAsync());
+        }
+
+        public void Dispose() => TestPaths.DeleteDirectory(_models);
+    }
+
+    private sealed class StubHandler(Func<HttpResponseMessage> answer) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(answer());
+    }
+
+    private sealed class AnsweringLlm : ILlmProviderRole
+    {
+        public Func<string, string> Answer { get; set; } = text => text.StartsWith('[') ? TranslatedSegments : "Good day everyone";
+        public List<string> Requests { get; } = [];
+        public string PluginId => "stub";
+        public string ProviderName => "Stub AI";
+        public bool IsAvailable => true;
+        public IReadOnlyList<PluginModelInfo> SupportedModels { get; } = [new("m", "M")];
+
+        public Task<string> ProcessAsync(string systemPrompt, string userText, string model, CancellationToken ct)
+        {
+            Requests.Add(userText);
+            return Task.FromResult(Answer(userText));
+        }
+    }
+
+    private sealed class SpeechEngine : ITranscriptionEngineRole
+    {
+        public int Calls { get; private set; }
+        public string Text { get; set; } = "Guten Tag zusammen";
+        public string? Reported { get; set; }
+        public Exception? Failure { get; set; }
+        public string PluginId => "test-speech";
+        public string ProviderId => "test-speech";
+        public string ProviderDisplayName => "Test speech";
+        public bool IsConfigured => true;
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new(SelectedModelId, "Test")];
+        public string SelectedModelId => "test";
+        public bool SupportsTranslation { get; set; }
+        public bool SupportsLanguageHints { get; set; } = true;
+        public IReadOnlyList<string> SupportedLanguages { get; set; } = [];
+
+        public void SelectModel(string modelId) { }
+
+        public Task<PluginTranscriptionResult> TranscribeAsync(
+            byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct) => Answer();
+
+        public Task<PluginTranscriptionResult> TranscribeWithLanguageHintsAsync(
+            byte[] wavAudio, IReadOnlyList<string> languageHints, bool translate, string? prompt, CancellationToken ct) => Answer();
+
+        private Task<PluginTranscriptionResult> Answer()
+        {
+            Calls++;
+            return Failure is not null
+                ? Task.FromException<PluginTranscriptionResult>(Failure)
+                : Task.FromResult(new PluginTranscriptionResult(Text, Reported!, 4)
+                {
+                    Segments = Text.Length == 0 ? [] : [new("Guten Tag", 0.2, 1.3), new("zusammen", 2.1, 3.8)],
+                });
+        }
+    }
+}

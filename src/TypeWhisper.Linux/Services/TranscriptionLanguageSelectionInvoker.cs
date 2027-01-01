@@ -149,9 +149,14 @@ internal static class TranscriptionLanguageSelectionInvoker
         }
 
         (_, languageHints) = role.ResolveEngineLanguage(languageSelection, languageHints);
-        return languageHints.Select(role.ResolveHint).OfType<string>()
-            .Select(TranslationLanguageCode.ToBase).Distinct().Count() > 1;
+        return role.HasSeveralLanguages(languageHints);
     }
+
+    /// <summary>Whether the engine supports more than one of the languages, counting variants such as en-US once.</summary>
+    // ReSharper disable once ConvertToExtensionBlock -- see the note on the first method above.
+    public static bool HasSeveralLanguages(this ITranscriptionEngineRole role, IEnumerable<string?> languages) =>
+        languages.OfType<string>().Select(role.ResolveHint).OfType<string>()
+            .Select(TranslationLanguageCode.ToBase).Distinct().Count() > 1;
 
     // An advisory hint under automatic detection must reach the engine as a hint, never as the
     // single-language argument, which would force it.

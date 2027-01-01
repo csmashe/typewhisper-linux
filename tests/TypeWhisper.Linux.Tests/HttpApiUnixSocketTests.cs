@@ -25,7 +25,7 @@ using Xunit;
 
 namespace TypeWhisper.Linux.Tests;
 
-public sealed class HttpApiUnixSocketTests
+public sealed partial class HttpApiUnixSocketTests
 {
     [Theory]
     [InlineData("{}")]
@@ -1012,7 +1012,7 @@ public sealed class HttpApiUnixSocketTests
 
         Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        Assert.Single(json.RootElement.EnumerateObject());
+        Assert.Equal("translation_mismatch", json.RootElement.GetProperty("reason").GetString());
         Assert.Equal(
             "Translation did not preserve the subtitle segments. Retry with another LLM model.",
             json.RootElement.GetProperty("error").GetString());
@@ -1060,13 +1060,16 @@ public sealed class HttpApiUnixSocketTests
 
         using var response = await client.PostAsync("/v1/transcribe/local-file", content);
 
-        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
-        Assert.Contains("could not translate", await response.Content.ReadAsStringAsync());
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("could not translate", body);
+        Assert.Contains("\"translation_failed\"", body);
     }
 
     private static Mock<ITranslationService> CreateFailingTranslationMock(params string?[] segments)
     {
         var translation = new Mock<ITranslationService>(MockBehavior.Strict);
+        translation.Setup(service => service.EnsureCanTranslate(null, "de"));
         translation.Setup(service => service.TranslateAsync(
                 "Hello World", "en", "de", null, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new UnusableTranslationException("en", "de"));
@@ -1123,8 +1126,8 @@ public sealed class HttpApiUnixSocketTests
     [InlineData("verbose_json", "plugin:chosen:second", HttpStatusCode.OK)]
     [InlineData("srt", "plugin:chosen:second", HttpStatusCode.OK)]
     [InlineData("vtt", "plugin:chosen:second", HttpStatusCode.OK)]
-    [InlineData("json", "plugin:chosen:retired", HttpStatusCode.NotImplemented)]
-    [InlineData("srt", "plugin:chosen:retired", HttpStatusCode.NotImplemented)]
+    [InlineData("json", "plugin:chosen:retired", HttpStatusCode.ServiceUnavailable)]
+    [InlineData("srt", "plugin:chosen:retired", HttpStatusCode.ServiceUnavailable)]
     public async Task FileTranslationUsesOnlyTheDefaultLlm(string format, string defaultLlm, HttpStatusCode expected)
     {
         var models = new List<string>();
@@ -1874,6 +1877,7 @@ public sealed class HttpApiUnixSocketTests
     {
         var correctedTexts = new[] { "Hallo", "World" };
         var translation = new Mock<ITranslationService>(MockBehavior.Strict);
+        translation.Setup(service => service.EnsureCanTranslate(null, "de"));
         translation.Setup(service => service.TranslateAsync(
                 "Hello World", "en", "de", null, It.IsAny<CancellationToken>()))
             .ReturnsAsync("Hallo Welt");
@@ -1976,6 +1980,7 @@ public sealed class HttpApiUnixSocketTests
     private static Mock<ITranslationService> CreateTranslationMock()
     {
         var translation = new Mock<ITranslationService>(MockBehavior.Strict);
+        translation.Setup(service => service.EnsureCanTranslate(null, "de"));
         translation.Setup(service => service.TranslateAsync(
                 "Hello World", "en", "de", null, It.IsAny<CancellationToken>()))
             .ReturnsAsync("Hallo Welt");

@@ -587,6 +587,7 @@
   "Dictation.StatusStopped": "已停止。正在处理…",
   "Dictation.SpeechPluginDisabled": "{0} 已关闭。请在“插件”中启用。",
   "Dictation.TranslationUnsupported": "{0}无法翻译为英语。请选择支持翻译的模型，或将任务设为转录。",
+  "Translation.EmptyAnswer": "{0}返回了空的翻译。请重试，或在“提示词”中选择其他模型。",
   "Translation.JapaneseNeedsLlm": "翻译为日语需要LLM提供商。请在“插件”中配置，或选择其他目标语言。",
   "Translation.SourceLanguageUnknown": "未能识别所说的语言，因此无法翻译文本。请只选择一种口述语言，或在“插件”中配置LLM提供商。",
   "Dictation.StrategyClipboardPaste": "剪贴板粘贴",

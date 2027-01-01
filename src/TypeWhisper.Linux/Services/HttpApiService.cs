@@ -6,6 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -2086,7 +2087,7 @@ public sealed partial class HttpApiService : IDisposable
         {
             return (404, Serialize(new { error = ex.Message, reason = "profile_not_found" }));
         }
-        catch (NotSupportedException ex)
+        catch (Exception ex) when (ex is NotSupportedException or UnsupportedTranslationException)
         {
             return (501, Serialize(new { error = ex.Message, reason = "not_supported" }));
         }
@@ -2181,7 +2182,7 @@ public sealed partial class HttpApiService : IDisposable
     }
 
     // Plugin messages are already credential-redacted, so they can be returned as-is.
-    private static HttpApiResponse MapTranscriptionProviderFailure(PluginRequestException ex)
+    private static HttpApiResponse MapProviderFailure(PluginRequestException ex)
     {
         var (status, reason) = ex.FailureKind switch
         {
@@ -2196,8 +2197,15 @@ public sealed partial class HttpApiService : IDisposable
                 or PluginRequestFailureKind.RequestTooLarge => (502, "provider_rejected_request"),
             _ => (502, "provider_failed"),
         };
-        return (status, Serialize(new { error = ex.Message, reason }));
+        return new HttpApiResponse(status, Serialize(new { error = ex.Message, reason })) { RetryAfter = ex.RetryAfter };
     }
+
+    private static HttpApiResponse MapTranslationFailure(InvalidOperationException ex) => ex switch
+    {
+        PluginRequestException provider => MapProviderFailure(provider),
+        UnusableTranslationException => (422, Serialize(new { error = ex.Message, reason = "translation_failed" })),
+        _ => (501, Serialize(new { error = ex.Message, reason = "translation_unsupported_language" })),
+    };
 
     // One answer for every unusable local file, given after the model and option checks,
     // so a caller cannot probe which paths exist.
@@ -2289,6 +2297,28 @@ public sealed partial class HttpApiService : IDisposable
         var settings = _settings.Current;
         var (languageSelection, languageHints) = ResolveRequestLanguage(opts.Language, opts.LanguageHints, settings);
         string? configuredLanguage;
+        bool severalLanguages;
+
+        // Ahead of the upload, so a translation that is certain to fail costs no transcription.
+        if (!string.IsNullOrWhiteSpace(opts.TargetLanguage))
+        {
+            // A single saved language counts only when it is the target: the engine may still report another.
+            var spokenLanguage = opts.Task == TranscriptionTask.Translate
+                ? "en"
+                : RequestedLanguage(opts)
+                    ?? (languageHints.Count <= 1
+                        && TranslationLanguageCode.IsSame(languageSelection.LanguageTag, opts.TargetLanguage)
+                            ? opts.TargetLanguage
+                            : null);
+            try
+            {
+                _translation.EnsureCanTranslate(spokenLanguage, opts.TargetLanguage);
+            }
+            catch (InvalidOperationException ex) when (ex is UnsupportedTranslationException or PluginRequestException)
+            {
+                return MapTranslationFailure(ex);
+            }
+        }
 
         // A recognized extension passes the format gate without ffmpeg, but the
         // conversion below requires it — answer as service-unavailable up front
@@ -2396,6 +2426,7 @@ public sealed partial class HttpApiService : IDisposable
 
             (languageSelection, languageHints) = plugin.ResolveEffectiveLanguage(languageSelection, languageHints);
             configuredLanguage = languageSelection.LanguageTag;
+            severalLanguages = plugin.HasSeveralLanguages([configuredLanguage, .. languageHints]);
             // Engines without native hints would otherwise lose every hint the selection
             // does not already express.
             var unexpressedHints = languageHints.Count(hint =>
@@ -2428,7 +2459,7 @@ public sealed partial class HttpApiService : IDisposable
             catch (PluginRequestException ex) when (!ct.IsCancellationRequested)
             {
                 Trace.WriteLine($"[HttpApiService] Transcription provider failed ({ex.FailureKind}): {ex.Message}");
-                return MapTranscriptionProviderFailure(ex);
+                return MapProviderFailure(ex);
             }
             engineProviderId = plugin.ProviderId;
             selectedModelId = plugin.SelectedModelId;
@@ -2500,7 +2531,12 @@ public sealed partial class HttpApiService : IDisposable
         string? untranslatedSegments = null;
         // An engine that translated reports the spoken language, but its text is English.
         var engineTranslated = effectiveTask == TranscriptionTask.Translate;
-        var sourceLanguage = engineTranslated ? "en" : result.DetectedLanguage ?? configuredLanguage ?? "en";
+        var sourceLanguage = engineTranslated
+            ? "en"
+            : KnownLanguage(result.DetectedLanguage)
+                ?? RequestedLanguage(opts)
+                ?? (severalLanguages ? null : configuredLanguage)
+                ?? "auto";
         var needsTranslation = !string.IsNullOrWhiteSpace(opts.TargetLanguage)
             && !TranslationLanguageCode.IsSame(sourceLanguage, opts.TargetLanguage);
         var outputLanguage = needsTranslation || (engineTranslated && !string.IsNullOrWhiteSpace(opts.TargetLanguage))
@@ -2530,6 +2566,14 @@ public sealed partial class HttpApiService : IDisposable
         }
         if (!string.IsNullOrWhiteSpace(opts.TargetLanguage))
         {
+            if (sourceLanguage == "auto"
+                && RefusesUnknownSourceLanguage(opts.TargetLanguage)
+                && (!string.IsNullOrWhiteSpace(finalText)
+                    || (returnsSegments && responseSegments.Any(segment => !string.IsNullOrWhiteSpace(segment.Text)))))
+            {
+                return SourceLanguageUnknownResponse();
+            }
+
             try
             {
                 var fullTextTranslated = false;
@@ -2633,17 +2677,15 @@ public sealed partial class HttpApiService : IDisposable
                     }
                 }
             }
-            catch (NotSupportedException ex)
-            {
-                return (501, Serialize(new { error = ex.Message }));
-            }
             catch (SegmentTranslationMismatchException ex)
             {
-                return (502, Serialize(new { error = ex.Message }));
+                return (502, Serialize(new { error = ex.Message, reason = "translation_mismatch" }));
             }
-            catch (InvalidOperationException ex)
+            catch (InvalidOperationException ex) when (!ct.IsCancellationRequested
+                && ex is UnsupportedTranslationException or UnusableTranslationException or PluginRequestException)
             {
-                return (501, Serialize(new { error = ex.Message }));
+                Trace.WriteLine($"[HttpApiService] Translation failed: {ex.Message}");
+                return MapTranslationFailure(ex);
             }
         }
 
@@ -3499,7 +3541,7 @@ public sealed partial class HttpApiService : IDisposable
         {
             response.Headers["Access-Control-Allow-Origin"] = origin;
             response.Headers["Access-Control-Allow-Headers"] = AllowedCorsHeaders;
-            response.Headers["Access-Control-Expose-Headers"] = UntranslatedSegmentsHeader;
+            response.Headers["Access-Control-Expose-Headers"] = $"{UntranslatedSegmentsHeader}, Retry-After";
         }
 
         if (apiResponse.UntranslatedSegments is not null)
@@ -3507,10 +3549,40 @@ public sealed partial class HttpApiService : IDisposable
             response.Headers[UntranslatedSegmentsHeader] = apiResponse.UntranslatedSegments;
         }
 
+        if (apiResponse.RetryAfter is { } retryAfter)
+        {
+            response.Headers["Retry-After"] = Math.Max(0, (long)Math.Ceiling(retryAfter.TotalSeconds))
+                .ToString(CultureInfo.InvariantCulture);
+        }
+
         var bytes = Encoding.UTF8.GetBytes(apiResponse.Body);
         response.ContentLength = bytes.Length;
         await response.Body.WriteAsync(bytes, ct);
     }
+
+    // To let an AI provider translate from "auto" as in dictation, return
+    // _translation.NeedsSourceLanguage(targetLanguage) instead.
+    private static bool RefusesUnknownSourceLanguage(string targetLanguage) => true;
+
+    private static HttpApiResponse SourceLanguageUnknownResponse() =>
+        (
+            422,
+            Serialize(
+                new
+                {
+                    error = "The spoken language is unknown, so the text could not be translated. "
+                        + "Set language, or choose a speech model that reports it.",
+                    reason = "source_language_unknown",
+                }
+            )
+        );
+
+    // Engines report an unrecognized language as null, blank or "auto".
+    private static string? KnownLanguage(string? language) =>
+        TranslationLanguageCode.ToBase(language) == "auto" ? null : language;
+
+    private static string? RequestedLanguage(TranscriptionRunOptions opts) =>
+        LanguageSelectionResolver.Resolve(opts.Language).LanguageTag;
 
     private static HttpApiResponse TranslationUnsupportedResponse() =>
         (
