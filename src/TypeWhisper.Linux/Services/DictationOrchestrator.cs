@@ -4226,7 +4226,8 @@ public sealed partial class DictationOrchestrator : IDisposable
         // again in the batch path and fails identically, as does a non-transient rate limit such as a
         // monthly cap, and a silent service could bill twice; surface them instead of retrying. Other
         // kinds keep the fallback, which exists for stream-specific failures.
-        if (exception is PluginRequestException { FailureKind: PluginRequestFailureKind.Configuration }
+        if (exception is TimeoutException
+            or PluginRequestException { FailureKind: PluginRequestFailureKind.Configuration }
             or PluginRequestException
             {
                 FailureKind: PluginRequestFailureKind.Timeout or PluginRequestFailureKind.RateLimit, IsTransient: false,

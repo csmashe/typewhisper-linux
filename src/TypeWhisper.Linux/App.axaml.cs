@@ -61,7 +61,7 @@ public class App : Application
     ///     note there); ShutdownAndExitAsync sets this just before its final
     ///     desktop.Shutdown(). Only the UI thread sets it.
     /// </summary>
-    private static bool ClosePermitted { get; set; }
+    internal static bool ClosePermitted { get; private set; }
 
     // A manual reopen supersedes a close-time tray probe that is still in flight.
     private static int s_windowRequest;
@@ -111,16 +111,26 @@ public class App : Application
     internal static MessageDialogWindow ShowUnreadableFile(string path, string? uiLanguage)
     {
         InitializeLanguage(uiLanguage);
-        var dialog = new MessageDialogWindow
-        {
-            ShowInTaskbar = true, WindowStartupLocation = WindowStartupLocation.CenterScreen,
-        };
+        var dialog = new MessageDialogWindow();
         dialog.Opened += (_, _) => LinuxStartupNotification.NotifyComplete();
         _ = dialog.ShowMessageAsync(
             Loc.Instance["Startup.FileUnreadableTitle"],
             Loc.Instance.GetString("Startup.FileUnreadable", path)
         );
         return dialog;
+    }
+
+    // Posted: with --minimized, a later Opened handler first puts the window in the tray.
+    internal static void ShowMessageOnceOpened(Window main, string title, string message)
+    {
+        main.Opened += OnFirstOpen;
+        return;
+
+        void OnFirstOpen(object? sender, EventArgs e)
+        {
+            main.Opened -= OnFirstOpen;
+            Dispatcher.UIThread.Post(() => _ = new MessageDialogWindow().ShowMessageAsync(title, message));
+        }
     }
 
     public override void OnFrameworkInitializationCompleted()
@@ -243,44 +253,25 @@ public class App : Application
             BootTrace.Stage("MainWindow constructed");
             if (secretMigrationWarning is not null)
             {
-                var warningShown = false;
-                main.Opened += async (_, _) =>
-                {
-                    if (warningShown)
-                    {
-                        return;
-                    }
-
-                    warningShown = true;
-                    var dialog = new MessageDialogWindow();
-                    await dialog.ShowMessageAsync(
-                        Loc.Instance["Security.SecretMigrationWarningTitle"],
-                        secretMigrationWarning
-                    );
-                };
+                ShowMessageOnceOpened(
+                    main,
+                    Loc.Instance["Security.SecretMigrationWarningTitle"],
+                    secretMigrationWarning
+                );
             }
 
             if (services.GetRequiredService<LocalDataResetService>().TakeIncompleteReport() is { } resetReport)
             {
-                var resetReportShown = false;
-                main.Opened += async (_, _) =>
-                {
-                    if (resetReportShown)
-                    {
-                        return;
-                    }
-
-                    resetReportShown = true;
-                    await new MessageDialogWindow().ShowMessageAsync(
-                        Loc.Instance["About.ResetIncompleteTitle"],
-                        Loc.Instance.GetString(
-                            "About.ResetIncomplete",
-                            resetReport.RemainingCount,
-                            TypeWhisperEnvironment.BasePath,
-                            string.Join("\n", resetReport.Remaining)
-                        )
-                    );
-                };
+                ShowMessageOnceOpened(
+                    main,
+                    Loc.Instance["About.ResetIncompleteTitle"],
+                    Loc.Instance.GetString(
+                        "About.ResetIncomplete",
+                        resetReport.RemainingCount,
+                        TypeWhisperEnvironment.BasePath,
+                        string.Join("\n", resetReport.Remaining)
+                    )
+                );
             }
 
             main.Opened += (_, _) =>
@@ -447,7 +438,7 @@ public class App : Application
             catch (Exception ex)
             {
                 // Non-fatal: continue without remote-toggle IPC.
-                Debug.WriteLine($"[App] Control socket start failed: {ex.Message}");
+                Trace.WriteLine($"[App] Control socket start failed: {ex.Message}");
             }
 
             // Wait for the UI to start accepting page requests. Even a non-fatal
@@ -1212,8 +1203,6 @@ public class App : Application
             return;
         }
 
-        // The wait may outlast the window: a hidden owner cannot host the dialog.
-        ShowMainWindow(window);
         await new MessageDialogWindow().ShowMessageAsync(
             Loc.Instance["Plugins.PageNotFoundTitle"],
             Loc.Instance.GetString("Plugins.PageNotFound", page.PluginId ?? "")
@@ -1240,8 +1229,7 @@ public class App : Application
             s_sigtermShutdown ??= SigtermShutdown.Register(
                 () =>
                 {
-                    X11OpenWindows.UnmapAll();
-                    X11OpenWindows.KeepUnmapping(() => ClosePermitted);
+                    X11OpenWindows.StartUnmapping().Wait();
                     Dispatcher.UIThread.Post(() =>
                     {
                         if (ShuttingDown)

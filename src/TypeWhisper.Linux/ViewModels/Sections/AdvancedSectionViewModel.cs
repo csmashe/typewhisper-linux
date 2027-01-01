@@ -31,6 +31,7 @@ public partial class AdvancedSectionViewModel : ObservableObject
     private string? _configuredSpokenFeedbackVoiceId =
         SpeechFeedbackService.DefaultVoiceOptionId;
     private bool _isProgrammaticRefresh;
+    private int _historyRetentionChoices;
     private long _refreshGeneration;
 
     [ObservableProperty]
@@ -510,6 +511,7 @@ public partial class AdvancedSectionViewModel : ObservableObject
             return;
         }
 
+        _historyRetentionChoices++;
         if (
             _settings.Current.HistoryRetentionMode == value.Mode
             && (
@@ -550,6 +552,8 @@ public partial class AdvancedSectionViewModel : ObservableObject
 
     private async Task ConfirmHistoryRetentionAsync(HistoryRetentionOption option, int deleted)
     {
+        var asked = _settings.Current;
+        var choice = _historyRetentionChoices;
         try
         {
             var dialog = new MessageDialogWindow();
@@ -563,7 +567,11 @@ public partial class AdvancedSectionViewModel : ObservableObject
                     Loc.Instance.GetString("Advanced.RetentionDeleteMessage", option.DisplayName, deleted),
                     Loc.Instance["Common.Delete"]
                 );
-            if (confirmed)
+            // A choice made since the question replaces it.
+            if (confirmed
+                && choice == _historyRetentionChoices
+                && _settings.Current.HistoryRetentionMode == asked.HistoryRetentionMode
+                && _settings.Current.HistoryRetentionMinutes == asked.HistoryRetentionMinutes)
             {
                 SaveHistoryRetention(option);
             }

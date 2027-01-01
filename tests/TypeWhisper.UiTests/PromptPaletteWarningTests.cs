@@ -83,14 +83,35 @@ public sealed class PromptPaletteWarningTests(UiSession ui)
         Assert.StartsWith(AnsweringProvider.Answer, platform.Clipboard);
     }
 
+    // Started by hotkey there is no palette window, so a silent end looks as if nothing had happened.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Prompt_that_is_never_answered_is_reported_once(bool streams)
+    {
+        var platform = new RecordingTextInsertionPlatform();
+
+        var shown = await RunPromptAsync(
+            platform,
+            _ => { },
+            palette => palette.RequestDeadline = TimeSpan.FromMilliseconds(200),
+            new AnsweringProvider(() => { }) { Answers = false, Streams = streams });
+
+        Assert.Contains("Prompt processing failed: The AI service took too long to answer.", shown);
+        Assert.Empty(platform.Typed);
+        Assert.Equal(0, platform.PasteAttemptCount);
+        Assert.Equal("selected text", platform.Clipboard);
+    }
+
     /// <summary>Runs a prompt on selected text and returns the texts of the one dialog it must open.</summary>
-    private Task<List<string>> RunPromptAsync(RecordingTextInsertionPlatform platform, Action<FocusedWindow> onAnswer)
+    private Task<List<string>> RunPromptAsync(RecordingTextInsertionPlatform platform, Action<FocusedWindow> onAnswer,
+        Action<PromptPaletteService>? setUp = null, AnsweringProvider? provider = null)
     {
         return ui.Session.Dispatch(() =>
         {
             platform.OnCopy = () => platform.SetClipboardTextAsync("selected text");
             var window = new FocusedWindow();
-            var provider = new AnsweringProvider(() => onAnswer(window));
+            provider ??= new AnsweringProvider(() => onAnswer(window));
 
             var pluginManager = ui.Services.GetRequiredService<PluginManager>();
             var llmProviders = typeof(PluginManager).GetField("_llmProviders", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -105,6 +126,7 @@ public sealed class PromptPaletteWarningTests(UiSession ui)
                 ActivatorUtilities.CreateInstance<ActiveWindowService>(
                     ui.Services, (IEnumerable<IActiveWindowProvider>)[window], (Func<bool>)(() => true))
             );
+            setUp?.Invoke(palette);
             var opened = new List<Window>();
             using var subscription = Window.WindowOpenedEvent.AddClassHandler<Window>((w, _) => opened.Add(w));
 
@@ -121,7 +143,16 @@ public sealed class PromptPaletteWarningTests(UiSession ui)
                 }
 
                 var dialog = Assert.Single(opened.OfType<MessageDialogWindow>());
-                return dialog.GetVisualDescendants().OfType<TextBlock>().Select(block => block.Text ?? "").ToList();
+                var texts = dialog.GetVisualDescendants().OfType<TextBlock>().Select(block => block.Text ?? "").ToList();
+                dialog.Close();
+                while (!run.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    Dispatcher.UIThread.RunJobs();
+                }
+
+                Assert.True(run.IsCompletedSuccessfully);
+                Assert.Single(opened.OfType<MessageDialogWindow>());
+                return texts;
             }
             finally
             {
@@ -150,15 +181,23 @@ public sealed class PromptPaletteWarningTests(UiSession ui)
     private sealed class AnsweringProvider(Action onAnswer) : ILlmProviderRole
     {
         internal const string Answer = "Die Antwort für dich";
+        internal bool Answers { get; init; } = true;
+        internal bool Streams { get; init; } = true;
+        public bool StreamsResponse(string model) => Streams;
         public string PluginId => "ui.answering-llm";
         public string ProviderName => "Answering";
         public bool IsAvailable => true;
         public IReadOnlyList<PluginModelInfo> SupportedModels { get; } = [new("answering", "Answering")];
 
-        public Task<string> ProcessAsync(string systemPrompt, string userText, string model, CancellationToken ct)
+        public async Task<string> ProcessAsync(string systemPrompt, string userText, string model, CancellationToken ct)
         {
+            if (!Answers)
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+
             onAnswer();
-            return Task.FromResult(Answer);
+            return Answer;
         }
 
         public async IAsyncEnumerable<string> ProcessStreamingAsync(

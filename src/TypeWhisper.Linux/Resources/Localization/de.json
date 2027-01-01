@@ -1162,7 +1162,7 @@
   "Profiles.ContextMatchAnyHint": "Anwenden, wenn entweder eine App-Regel oder eine URL-Regel zutrifft. Verwenden, wenn ein Profil beide Kontexte abdecken soll.",
   "Profiles.ContextMatchMode": "App- und Website-Abgleich",
   "Profiles.DeleteTitle": "Profil löschen",
-  "Profiles.DeleteMessage": "Möchtest du das ausgewählte Profil löschen?",
+  "Profiles.DeleteMessage": "Möchtest du das Profil „{0}“ löschen?",
   "Profiles.DiscardTitle": "Nicht gespeicherte Änderungen verwerfen?",
   "Profiles.DiscardMessage": "Deine Änderungen an „{0}“ wurden nicht gespeichert. Wenn du sie verwirfst, gehen sie verloren.",
   "Profiles.DiscardConfirm": "Verwerfen",

@@ -505,7 +505,8 @@ public sealed class TransformSelectionService
     {
         await Dispatcher.UIThread.InvokeAsync(async () =>
         {
-            var dialog = new MessageDialogWindow();
+            // Another app has the focus; see PromptPaletteService.ShowWarningAsync.
+            var dialog = new MessageDialogWindow { Topmost = true };
             await dialog.ShowMessageAsync("TypeWhisper", message);
         });
     }

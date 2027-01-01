@@ -295,6 +295,7 @@ public sealed class PactlDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
     // SIGTERM (logout, `kill`) ends the process without App's teardown or even ProcessExit on
     // .NET 10, and pactl ignores SIGPIPE, so a child not killed here outlives the app forever.
     private readonly Func<Action, IDisposable> _registerSigtermHandler;
+    private readonly Action _unmapWindows;
     private IDisposable? _sigtermRegistration;
 
     public PactlDefaultDeviceWatcher(
@@ -349,12 +350,14 @@ public sealed class PactlDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
         TimeSpan? minRunBeforeRestart = null,
         TimeSpan? retryBackoff = null,
         Func<Action, IDisposable>? registerSigtermHandler = null,
+        Action? unmapWindows = null,
         Func<string?, bool>? isRelevant = null,
         TimeSpan? debounce = null,
         TimeSpan? maxDelay = null
     )
     {
         _registerSigtermHandler = registerSigtermHandler ?? RegisterSigtermHandler;
+        _unmapWindows = unmapWindows ?? (() => X11OpenWindows.StartUnmapping());
         _isPactlAvailable = isPactlAvailable;
         _subscriptionFactory = subscriptionFactory;
         _isRelevant = isRelevant ?? IsDefaultDeviceRelevant;
@@ -905,7 +908,7 @@ public sealed class PactlDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
 
         try
         {
-            _sigtermRegistration = _registerSigtermHandler(Dispose);
+            _sigtermRegistration = _registerSigtermHandler(OnSigterm);
         }
         catch (IOException ex)
         {
@@ -915,6 +918,15 @@ public sealed class PactlDefaultDeviceWatcher : IDefaultDeviceChangeWatcher
                 $"[PactlDefaultDeviceWatcher] Failed to register SIGTERM handler: {ex.Message}"
             );
         }
+    }
+
+    // .NET runs this before App's handler, which registered earlier. Killing pactl can take 25 ms;
+    // at a GNOME logout the windows must be off the screen by then. Not waiting for the unmap: an X
+    // server that does not answer would keep pactl alive and App's handler from forcing the exit.
+    private void OnSigterm()
+    {
+        _unmapWindows();
+        Dispose();
     }
 
     // Left uncancelled so SIGTERM still terminates the process.

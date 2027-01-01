@@ -1162,7 +1162,7 @@
   "Profiles.ContextMatchAnyHint": "アプリのルールとURLのルールのいずれかが一致した場合に適用します。1つのプロファイルで両方の状況に対応したい場合に使用してください。",
   "Profiles.ContextMatchMode": "アプリとWebサイトの照合",
   "Profiles.DeleteTitle": "プロファイルを削除",
-  "Profiles.DeleteMessage": "選択したプロファイルを削除しますか？",
+  "Profiles.DeleteMessage": "プロファイル「{0}」を削除しますか？",
   "Profiles.DiscardTitle": "保存されていない変更を破棄しますか？",
   "Profiles.DiscardMessage": "「{0}」への変更は保存されていません。破棄すると、変更内容は失われます。",
   "Profiles.DiscardConfirm": "破棄",

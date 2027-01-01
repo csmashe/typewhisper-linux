@@ -1,13 +1,14 @@
 using Avalonia.Controls;
-using Avalonia.Headless;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Media.Imaging;
 using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Integration.Tests.TestDoubles;
+using TypeWhisper.Linux;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
+using TypeWhisper.Linux.ViewModels;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.Linux.Views.Sections;
 using Xunit;
@@ -68,6 +69,46 @@ public sealed class GeneralSectionExamplesTests(UiSession ui)
             }
 
             return true;
+        }, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task LongApiStartFailureIsFullyShownAtTheMinimumWindowWidth()
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            var main = ui.Services.GetRequiredService<MainWindowViewModel>();
+            var nav = main.NavItems.Single(item => item.Content is GeneralSectionViewModel);
+            var vm = (GeneralSectionViewModel)nav.Content!;
+            var originalStatus = vm.ApiStatusText;
+            var window = new MainWindow(main) { Height = 640 };
+            window.Width = window.MinWidth;
+            window.Show();
+            try
+            {
+                main.SelectedItem = nav;
+                var path = "/tmp/" + new string('x', 200) + "/typewhisper/api.sock";
+                vm.ApiStatusText = Loc.Instance.GetString("General.ApiStatusFailed", $"The path '{path}' is of an invalid length.");
+                MainWindowRenderTests.Settle();
+
+                var status = window.GetVisualDescendants().OfType<TextBlock>().Single(block => block.Text == vm.ApiStatusText);
+                status.BringIntoView();
+                MainWindowRenderTests.Settle();
+                window.SaveSnapshot(
+                    Path.Join(UiEnvironment.SnapshotDir, "General-api-failure-min-width.png"), PngBitmapEncoderOptions.Default);
+
+                Assert.DoesNotContain(
+                    UiInspector.Inspect(status.GetVisualParent()!, new HashSet<string>()),
+                    finding => finding.Kind == UiInspector.ClippedText);
+                var bounds = status.GetTransformedBounds()!.Value;
+                var visible = bounds.Bounds.TransformToAABB(bounds.Transform).Intersect(bounds.Clip);
+                Assert.True(visible.Width >= status.Bounds.Width - 0.5 && visible.Height >= status.Bounds.Height - 0.5);
+            }
+            finally
+            {
+                window.Close();
+                vm.ApiStatusText = originalStatus;
+            }
         }, CancellationToken.None);
     }
 
