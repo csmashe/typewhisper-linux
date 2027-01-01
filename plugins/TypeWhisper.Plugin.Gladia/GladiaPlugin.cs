@@ -283,7 +283,8 @@ public sealed class GladiaPlugin
         return new ProviderJob($"{BaseUrl}/v2/{kind}/{id}", apiKey)
         {
             HeaderName = ApiKeyHeader,
-            // "Invalid state: QUEUED not in SUCCESS,ERROR"
+            // "Invalid state: QUEUED not in SUCCESS,ERROR". Repeated after the end too, in case that state
+            // lags behind; a wrong key gives 401.
             RunningStatus = 403,
         };
     }
@@ -330,7 +331,6 @@ public sealed class GladiaPlugin
             {
                 case "done":
                 case "error":
-                    job.Ended = true;
                     return json;
                 case "queued":
                 case "processing":

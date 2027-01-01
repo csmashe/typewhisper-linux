@@ -154,8 +154,6 @@ public class ProviderJobCleanupTests
     [InlineData(Speechmatics, 403)]
     [InlineData(Gladia, 400)]
     [InlineData(Gladia, 401)]
-    // While the job runs, this means that it cannot be deleted yet.
-    [InlineData(Gladia, 403)]
     [InlineData(Soniox, 401)]
     [InlineData(Soniox, 403)]
     public async Task ARefusalIsLoggedOnceWithoutSecretsAndEndsTheDeletion(string provider, int status)
@@ -171,6 +169,23 @@ public class ProviderJobCleanupTests
         Assert.Equal(
             $"{provider} cleanup could not delete a job: HTTP {status}.",
             Assert.Single(run.Logs, log => log.Level == PluginLogLevel.Warning).Message);
+    }
+
+    // The job has ended, but the service can still refuse for a moment.
+    [Theory]
+    [InlineData(Gladia, 403)]
+    [InlineData(Soniox, 409)]
+    public async Task ARefusalRightAfterTheEndIsRetried(string provider, int status)
+    {
+        using var run = await Run.StartAsync(provider);
+        run.Server.OnDelete = (attempt, _) => Answer(attempt == 1 ? status : 200);
+
+        await run.TranscribeAsync();
+        await run.AdvancePastRetryAsync(s_firstRetry);
+        await run.WaitUntilSettledAsync();
+
+        Assert.Equal(2, run.Server.Deletes.Count(url => url == run.Server.Deletes.First()));
+        Assert.Empty(run.Server.Stored);
     }
 
     [Theory]
