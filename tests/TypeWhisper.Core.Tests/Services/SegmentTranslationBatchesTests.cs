@@ -14,6 +14,8 @@ public sealed class SegmentTranslationBatchesTests
     [InlineData(" \r\n\t", true)]
     [InlineData("\u200B\u200C\u200D\u2060\uFEFF\u0001", true)]
     [InlineData(" \"\u200B\" ", true)]
+    [InlineData("\uFE0F\u034F\u3164\u2800\U000E0100", true)]
+    [InlineData("❤\uFE0F", false)]
     [InlineData("\"", false)]
     [InlineData("\"a\"", false)]
     [InlineData("\u200Ba", false)]

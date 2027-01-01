@@ -426,7 +426,8 @@ public sealed class TranslationService : ITranslationService, IDisposable
         do
         {
             first = file.ReadByte();
-        } while (first is ' ' or '\t' or '\r' or '\n' or 0xEF or 0xBB or 0xBF); // The last three are a UTF-8 BOM.
+            // The numbers are the byte order marks of UTF-8 and UTF-16, and the zero of a UTF-16 character.
+        } while (first is ' ' or '\t' or '\r' or '\n' or 0xEF or 0xBB or 0xBF or 0xFE or 0xFF or 0);
 
         return first is not (-1 or '<');
     }

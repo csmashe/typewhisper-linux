@@ -306,16 +306,24 @@ public sealed partial class HttpApiUnixSocketTests
 
     [Theory]
     [InlineData("<html>login</html>")]
+    [InlineData("<html>login</html>", "utf-16")]
+    [InlineData("<html>login</html>", "utf-16BE")]
     [InlineData("\uFEFF\n <!doctype html>")]
     [InlineData("")]
-    public async Task AnswerThatIsNoModelIsRefusedAndNotKept(string body)
+    public async Task AnswerThatIsNoModelIsRefusedAndNotKept(string body, string encoding = "utf-8")
     {
         using var scenario = new TranslationScenario { DefaultLlm = null, Reported = "de" };
         var downloads = 0;
         scenario.Download = () =>
         {
             downloads++;
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
+            var charset = Encoding.GetEncoding(encoding);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(encoding == "utf-8"
+                    ? charset.GetBytes(body)
+                    : [.. charset.GetPreamble(), .. charset.GetBytes(body)]),
+            };
         };
 
         for (var request = 1; request <= 2; request++)

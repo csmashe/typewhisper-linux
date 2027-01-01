@@ -15,7 +15,8 @@ public static class TranslationText
         foreach (var rune in (text ?? "").EnumerateRunes())
         {
             if (Rune.IsWhiteSpace(rune)
-                || Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format)
+                || Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format
+                || IsInvisibleMarkOrFiller(rune.Value))
             {
                 continue;
             }
@@ -30,4 +31,9 @@ public static class TranslationText
 
         return quotes is 0 or 2;
     }
+
+    // Unicode's ignorable marks and letters, such as variation selectors, and the blank Braille pattern.
+    private static bool IsInvisibleMarkOrFiller(int character) => character is
+        0x034F or 0x115F or 0x1160 or 0x17B4 or 0x17B5 or (>= 0x180B and <= 0x180F) or 0x2800 or 0x3164
+        or (>= 0xFE00 and <= 0xFE0F) or 0xFFA0 or (>= 0xE0100 and <= 0xE01EF);
 }
