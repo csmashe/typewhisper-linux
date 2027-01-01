@@ -270,6 +270,25 @@ public sealed class TransformSelectionServiceTests
     }
 
     [Fact]
+    public async Task CancelWhileTheTargetWindowSettles_StillStopsTheTyping()
+    {
+        using var cancel = new CancellationTokenSource();
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous", WindowActivates = true, OnDelay = cancel.Cancel,
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new TextInsertionService(platform).InsertTextAsync(new TextInsertionRequest(
+                "transformed text", TargetWindowId: "123", TargetProcessName: "codex",
+                OnDelivering: cancel.Token.ThrowIfCancellationRequested)));
+
+        Assert.True(cancel.IsCancellationRequested);
+        Assert.Equal(0, platform.TypeCalls);
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
+    [Fact]
     public async Task X11ValidatedReplacement_ActivatesCapturedXdotoolWindow()
     {
         var platform = new FakeTextInsertionPlatform { Clipboard = "previous" };
@@ -661,8 +680,12 @@ public sealed class TransformSelectionServiceTests
             return Task.FromResult(false);
         }
 
+        public Action? OnDelay { get; init; }
+        public bool WindowActivates { get; init; }
+
         public Task DelayAsync(TimeSpan delay)
         {
+            OnDelay?.Invoke();
             return Task.CompletedTask;
         }
 
@@ -675,7 +698,7 @@ public sealed class TransformSelectionServiceTests
         {
             ActivateCalls++;
             LastActivatedWindowId = windowId;
-            return Task.FromResult(false);
+            return Task.FromResult(WindowActivates);
         }
 
         public Task<bool> SendPasteAsync(bool useTerminalShortcut = false)

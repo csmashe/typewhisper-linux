@@ -439,8 +439,7 @@ public sealed class TextInsertionService
         if (tooLongToType && autoPaste && strategy is TextInsertionStrategy.DirectTyping)
         {
             LastFailureReason = InsertionFailureReason.TextTooLongToType;
-            request.OnDelivering?.Invoke();
-            return await CopyInsteadOfTypingAsync(text);
+            return await CopyInsteadOfTypingAsync(text, request.OnDelivering);
         }
 
         if (autoPaste && !_platform.IsPasteAvailable)
@@ -481,14 +480,14 @@ public sealed class TextInsertionService
             // Both xdotool and ydotool can drop characters and still exit successfully.
             // Restrict the entire request before any prefix or line break can be typed.
             var unicodeBackendsOnly = !IsAsciiSafe(text);
-            request.OnDelivering?.Invoke();
             var directResult = await TypeTextAsync(
                 text,
                 targetWindowId,
                 autoEnter,
                 request.LockedFocusTarget,
                 unicodeBackendsOnly,
-                request.TargetStillFocused
+                request.TargetStillFocused,
+                request.OnDelivering
             );
             var copyWithoutPaste = LastFailureReason is InsertionFailureReason.WtypeXWaylandTarget
                 or InsertionFailureReason.WtypeTargetUnverified or InsertionFailureReason.SessionLocked
@@ -511,7 +510,7 @@ public sealed class TextInsertionService
                 }
 
                 LogInsertionFallback("Direct typing fell back to clipboard: no suitable typing backend.");
-                return await CopyInsteadOfTypingAsync(text);
+                return await CopyInsteadOfTypingAsync(text, request.OnDelivering);
             }
 
             if (
@@ -1327,11 +1326,12 @@ public sealed class TextInsertionService
         return false;
     }
 
-    private async Task<InsertionResult> CopyInsteadOfTypingAsync(string text)
+    private async Task<InsertionResult> CopyInsteadOfTypingAsync(string text, Action? onDelivering)
     {
         if (!_platform.IsClipboardSetAvailable)
             return InsertionResult.MissingClipboardTool;
 
+        onDelivering?.Invoke();
         return await _platform.SetClipboardTextAsync(text)
             ? InsertionResult.CopiedToClipboard
             : InsertionResult.Failed;
@@ -1343,7 +1343,8 @@ public sealed class TextInsertionService
         bool autoEnter,
         LockedFocusTarget? lockedTarget,
         bool unicodeBackendsOnly = false,
-        Func<Task<bool>>? targetStillFocused = null
+        Func<Task<bool>>? targetStillFocused = null,
+        Action? onDelivering = null
     )
     {
         if (!await FocusTargetWindowAsync(targetWindowId))
@@ -1359,7 +1360,7 @@ public sealed class TextInsertionService
             LogInsertionFallback(
                 "Auto paste fell back to clipboard: the field focused at recording start could not be restored."
             );
-            return await CopyInsteadOfTypingAsync(text);
+            return await CopyInsteadOfTypingAsync(text, onDelivering);
         }
 
         Task<bool>? check = null;
@@ -1374,6 +1375,7 @@ public sealed class TextInsertionService
                 if (polls == MaxModifierPolls)
                 {
                     LogInsertionFallback("Direct typing fell back to clipboard: a modifier key stayed held.");
+                    onDelivering?.Invoke();
                     return await CopyUntypedTextAsync(text, typed);
                 }
 
@@ -1391,11 +1393,13 @@ public sealed class TextInsertionService
             {
                 LastFailureReason = InsertionFailureReason.FocusFailed;
                 LogInsertionFallback("Direct typing fell back to clipboard: focus left the target.");
+                onDelivering?.Invoke();
                 return await CopyUntypedTextAsync(text, typed);
             }
 
             var end = targetStillFocused is null ? text.Length : TypingPieceEnd(text, typed);
             check = checkWhileTyping && end < text.Length ? IsStillTargetedAsync(targetStillFocused) : null;
+            onDelivering?.Invoke();
             if (!await _platform.TypeTextAsync(text[typed..end], unicodeBackendsOnly))
             {
                 var delivered = _platform.LastTypingDeliveredPartialText;
