@@ -59,7 +59,8 @@ When AssemblyAI or Speechmatics transcribes a recording as a job, your account t
 All of this is best effort. TypeWhisper tries for up to 30 minutes and does not continue after a restart, so recordings and transcripts can stay in your account with any of these services if:
 
 - you quit TypeWhisper while the service is still working on the recording or before the deletion is done, or TypeWhisper crashes or is forced to quit,
-- you are offline for more than 30 minutes,
+- you update or remove the plugin before the deletion is done,
+- you are offline, or the service refuses the deletion, for more than 30 minutes,
 - you cancel while a recording is being uploaded or a job is being created, and the service has received the recording but its answer comes too late or not at all,
 - the recording was uploaded but the service then refused to create the job (AssemblyAI and Gladia), or
 - the service no longer accepts the API key.

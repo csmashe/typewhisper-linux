@@ -636,6 +636,35 @@ public class ProviderJobCleanupTests
 
     [Theory]
     [MemberData(nameof(Providers))]
+    public async Task DeactivateRightAfterACancelStillWaitsForTheJob(string provider)
+    {
+        using var run = await Run.StartAsync(provider);
+        using var cts = new CancellationTokenSource();
+        var creating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        run.Server.OnCreate = async ct =>
+        {
+            creating.SetResult();
+            await release.Task.WaitAsync(ct);
+            return null;
+        };
+        var transcription = run.TranscribeAsync(ct: cts.Token);
+        await creating.Task.WaitAsync(HangGuard);
+
+        // ReSharper disable once MethodHasAsyncOverload -- nothing may run between the cancel and the drain.
+        cts.Cancel();
+        var deactivation = run.Plugin.DeactivateAsync();
+        release.SetResult();
+        await deactivation.WaitAsync(HangGuard);
+        run.Plugin.Dispose();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => transcription);
+        Assert.Equal([run.DeleteUrl(1)], run.Server.Deletes);
+        Assert.Empty(run.Server.Stored);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
     public async Task DeactivateWaitsAtMostFourSecondsForManyStalledDeletions(string provider)
     {
         using var run = await Run.StartAsync(provider);

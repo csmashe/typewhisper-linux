@@ -94,22 +94,33 @@ internal sealed class ProviderJobCleanup(string provider, HttpClient httpClient,
         ct.ThrowIfCancellationRequested();
         var abort = new CancellationTokenSource();
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handedOver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         // Registered before the request starts, and decides at the moment of the cancel.
         await using var registered = ct.Register(() =>
         {
             if (audioSent?.Invoke() == false)
                 abort.Cancel();
+            // A quit right after the cancel then already waits for the job.
+            lock (_lock)
+                _firstTries.Add(handedOver.Task);
             cancelled.TrySetResult();
         });
-        var creation = create(abort.Token);
-        await Task.WhenAny(creation, cancelled.Task);
-        if (creation.IsCompletedSuccessfully || !ct.IsCancellationRequested)
-            return await creation;
+        try
+        {
+            var creation = create(abort.Token);
+            await Task.WhenAny(creation, cancelled.Task);
+            if (creation.IsCompletedSuccessfully || !ct.IsCancellationRequested)
+                return await creation;
 
-        Start(FinishAsync(), host);
-        throw new OperationCanceledException(ct);
+            Start(FinishAsync(creation), host);
+            throw new OperationCanceledException(ct);
+        }
+        finally
+        {
+            handedOver.TrySetResult();
+        }
 
-        async Task<ProviderJob> FinishAsync()
+        async Task<ProviderJob> FinishAsync(Task<ProviderJob> creation)
         {
             using var limit = new CancellationTokenSource(s_cancelledCreationLimit, clock);
             using var ended = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, _stop.Token);
