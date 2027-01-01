@@ -821,6 +821,204 @@ public sealed class SherpaOnnxChunkingTests
         Assert.Equal("color", result.Text);
     }
 
+    [Theory]
+    // Real decodes. Ultra: both chunks heard "Production"; Fluid Speech Pro: "a chemical's"; TDT v3: "Procter".
+    [InlineData("score productions", -0.78, 0.48, -0.30, 0.40, "production design", 0.06, 0.32, 0.54, 0.64, "score production design")]
+    [InlineData("a chemical", -0.62, 0.16, -0.46, 0.32, "chemical's pH", -0.26, 0.64, 0.38, 0.48, "a chemical's pH")]
+    [InlineData("Friday Proctor", -0.82, 0.56, -0.26, 0.32, "Procter Gamble", -0.02, 0.48, 0.54, 0.64, "Friday Procter Gamble")]
+    [InlineData("la première", -0.50, 0.10, -0.30, 0.40, "premiere est", 0.00, 0.32, 0.54, 0.30, "la premiere est")]
+    [InlineData("это большой", -0.60, 0.20, -0.30, 0.40, "большая река", 0.00, 0.40, 0.54, 0.30, "это большая река")]
+    public void Transducer_OneWordSpelledDifferentlyByEachChunk_IsKeptOnce(
+        string earlierText, double a1, double aLength1, double a2, double aLength2,
+        string laterText, double b1, double bLength1, double b2, double bLength2,
+        string expected
+    )
+    {
+        var (result, audio) = DecodeSeam(
+            Heard(earlierText, (a1, aLength1), (a2, aLength2)),
+            Heard(laterText, (b1, bLength1), (b2, bLength2))
+        );
+
+        Assert.Equal(expected, result.Text);
+        AssertTimingsValid(result, audio);
+    }
+
+    [Fact]
+    public void Transducer_WordsSpelledDifferentlyByEachChunk_AreKeptOnceAlthoughTheirTimesDoNotOverlap()
+    {
+        // Real decode (Fluid Speech Pro).
+        var (result, audio) = DecodeSeam(
+            Heard("and Spincer. Reed page", (-0.94, 0.08), (-0.86, 0.56), (-0.30, 0.24), (0.02, 0.16)),
+            Heard("Spencer. Read pages 10", (-0.34, 0.40), (0.06, 0.32), (0.38, 0.40), (0.78, 0.24))
+        );
+
+        Assert.Equal("and Spincer. Read pages 10", result.Text);
+        AssertTimingsValid(result, audio);
+    }
+
+    [Fact]
+    public void Transducer_AlikeNeighboursAfterAWordFromBeforeTheSharedAudio_AreBothKept()
+    {
+        // Only "production", which starts before the shared audio, overlaps its counterpart.
+        var (result, audio) = DecodeSeam(
+            Heard("production designs", (-0.80, 0.60), (-0.15, 0.15)),
+            Heard("productions design", (-0.40, 0.10), (0.10, 0.10))
+        );
+
+        Assert.Equal("production designs design", result.Text);
+        AssertTimingsValid(result, audio);
+    }
+
+    [Theory]
+    // Two alike words, each heard by one chunk only: they follow one another, however close.
+    [InlineData("Reed", -0.35, 0.33, "read", 0.00, 0.30)]
+    [InlineData("to", -0.20, 0.20, "two", 0.00, 0.30)]
+    [InlineData("four", -0.40, 0.30, "for", 0.05, 0.20)]
+    [InlineData("Reed page", -0.42, 0.10, "read pages", 0.02, 0.10)]
+    [InlineData("der", -0.20, 0.16, "den", 0.02, 0.16)]
+    // Times that drifted into a small overlap.
+    [InlineData("for", -0.24, 0.26, "four", -0.02, 0.26)]
+    [InlineData("better", -0.30, 0.34, "butter", -0.04, 0.40)]
+    // A long first word runs into the shared audio, up to the next one.
+    [InlineData("hour", -0.90, 0.95, "our", -0.05, 0.30)]
+    // Real decode (Ultra): overlapping times, but not one word.
+    [InlineData("environment", -1.89, 2.08, "MS", 0.14, 0.80)]
+    public void Transducer_DifferentNeighboursEachHeardByOneChunk_AreBothKept(
+        string earlier, double earlierStart, double earlierLength,
+        string later, double laterStart, double laterLength
+    )
+    {
+        var (result, audio) = DecodeSeam(
+            Heard(earlier, [.. earlier.Split(' ').Select((_, i) => (earlierStart + i * 0.22, earlierLength))]),
+            Heard(later, [.. later.Split(' ').Select((_, i) => (laterStart + i * 0.22, laterLength))])
+        );
+
+        Assert.Equal($"{earlier} {later}", result.Text);
+        AssertTimingsValid(result, audio);
+    }
+
+    [Theory]
+    [InlineData("had had")]
+    [InlineData("no no")]
+    [InlineData("very very")]
+    [InlineData("Reed read")]
+    [InlineData("to two")]
+    [InlineData("her hers")]
+    public void Transducer_AlikeNeighboursHeardByBothChunks_AreBothKept(string pair)
+    {
+        // Every place on the cut, with both chunks drifting as measured on real speech.
+        for (var shift = -0.7; shift <= 0.5; shift += 0.02)
+        {
+            foreach (var (earlierDrift, laterDrift) in new[] { (0.0, 0.0), (-0.16, 0.14), (-0.3, 0.06) })
+            {
+                var audio = Speech(20 * SampleRate);
+                var cut = SherpaDecodeCoordinator.PlanChunks(audio, false)[0].OwnedEnd / (double)SampleRate;
+                var words = new[]
+                {
+                    new Word("say", cut + shift - 0.35, Duration: 0.2),
+                    new Word(pair.Split(' ')[0], cut + shift, Duration: 0.15),
+                    new Word(pair.Split(' ')[1], cut + shift + 0.18, Duration: 0.15),
+                    new Word("today", cut + shift + 0.4, Duration: 0.2),
+                };
+
+                var result = DecodeTransducer(audio, words, chunkIndex => chunkIndex == 0 ? earlierDrift : laterDrift);
+
+                Assert.Equal($"say {pair} today", result.Text);
+            }
+        }
+    }
+
+    [Fact]
+    public void Transducer_WordTheLaterChunkMissed_IsKeptInOrder()
+    {
+        // Real decode (Fluid Speech Pro): "cleared" lies mostly after the cut.
+        var (result, audio) = DecodeSeam(
+            Heard("had cleared", (-0.27, 0.24), (-0.03, 0.48)),
+            Heard("please remember", (0.62, 0.32), (0.94, 0.32))
+        );
+
+        Assert.Equal("had cleared please remember", result.Text);
+        Assert.Equal(4, result.TokenTimings.Count);
+        AssertTimingsValid(result, audio);
+    }
+
+    [Fact]
+    public void Transducer_WordsTheEarlierChunkMissed_AreKeptInOrder()
+    {
+        // The first starts one frame into the later chunk; the last three share their start.
+        var (result, audio) = DecodeSeam(
+            Heard("others", (-1.2, 0.3)),
+            Heard("Northern in the Marianas", (-0.42, 0.24), (-0.1, 0.08), (-0.1, 0.08), (-0.1, 0.8))
+        );
+
+        Assert.Equal("others Northern in the Marianas", result.Text);
+        Assert.Equal(5, result.TokenTimings.Count);
+        AssertTimingsValid(result, audio);
+    }
+
+    [Fact]
+    public void Transducer_MissedWordStartingWithAKeptWord_KeepsItsChunksOrder()
+    {
+        var (laterMissed, laterAudio) = DecodeSeam(
+            Heard("Northern in", (-0.1, 0.4), (-0.1, 0.08)),
+            Heard("please", (0.9, 0.2))
+        );
+        var (earlierMissed, earlierAudio) = DecodeSeam(
+            Heard("others", (-1.2, 0.3)),
+            Heard("Northern in", (-0.1, 0.8), (-0.1, 0.08))
+        );
+
+        Assert.Equal("Northern in please", laterMissed.Text);
+        Assert.Equal("others Northern in", earlierMissed.Text);
+        AssertTimingsValid(laterMissed, laterAudio);
+        AssertTimingsValid(earlierMissed, earlierAudio);
+    }
+
+    [Fact]
+    public void Transducer_AlikeWordsTheLaterChunkHeardFirst_AreBothKept()
+    {
+        // The later chunk's words end before the earlier chunk's alike words start.
+        var (one, _) = DecodeSeam(
+            Heard("production stop", (-0.2, 0.1), (0.0, 0.1)),
+            Heard("productions", (-0.4, 0.1))
+        );
+        var (two, _) = DecodeSeam(
+            Heard("production designs stop", (-0.24, 0.06), (-0.16, 0.06), (0.0, 0.1)),
+            Heard("productions design", (-0.44, 0.06), (-0.36, 0.06))
+        );
+
+        Assert.Equal("production productions", one.Text);
+        Assert.Equal("production designs design", two.Text);
+    }
+
+    [Theory]
+    // Real decode (Parakeet TDT v3): "stairs" is the end of "upstairs".
+    [InlineData("from upstairs", -0.90, 0.16, -0.74, 0.40, "stairs Mr.", -0.34, 0.32, 0.14, 0.40, "from upstairs Mr.")]
+    // The end of a long word whose times drifted 0.1 s apart.
+    [InlineData("an international", -1.60, 0.10, -1.32, 0.80, "national team", -0.42, 0.36, 0.20, 0.30, "an international team")]
+    // Cut off at the later chunk's first sample.
+    [InlineData("one two", -2.60, 0.20, -2.30, 0.20, "terday we", -0.50, 0.30, 0.20, 0.20, "one two we")]
+    // Real decode (Ultra): one "hanno", timed 0.51 s apart.
+    [InlineData("scienziati hanno", -1.00, 0.95, -0.05, 0.32, "hanno potuto", 0.46, 0.32, 0.78, 0.56, "scienziati hanno potuto")]
+    // Cut off at the earlier chunk's last sample.
+    [InlineData("say super", -0.60, 0.30, 0.10, 0.60, "we go", 1.00, 0.20, 1.30, 0.20, "say we go")]
+    // Two readings of the same audio.
+    [InlineData("say divides", -0.60, 0.30, -0.20, 0.48, "Dividing by", 0.14, 0.72, 0.86, 0.24, "say Dividing by")]
+    public void Transducer_FragmentOrOtherReading_IsNotAddedAsAMissedWord(
+        string earlierText, double a1, double aLength1, double a2, double aLength2,
+        string laterText, double b1, double bLength1, double b2, double bLength2,
+        string expected
+    )
+    {
+        var (result, audio) = DecodeSeam(
+            Heard(earlierText, (a1, aLength1), (a2, aLength2)),
+            Heard(laterText, (b1, bLength1), (b2, bLength2))
+        );
+
+        Assert.Equal(expected, result.Text);
+        AssertTimingsValid(result, audio);
+    }
+
     [Fact]
     public void Transducer_ShortAlternativesOverTheSameAudio_KeepOne()
     {
@@ -1370,6 +1568,30 @@ public sealed class SherpaOnnxChunkingTests
         var result = coordinator.Decode(audio, parseCanaryPayload: false, CancellationToken.None);
         Assert.Equal(chunks.Count, index);
         return result;
+    }
+
+    // What one chunk wrote, with each word's start relative to the cut and its duration.
+    private static Func<double, SherpaDecodeChunk> Heard(string text, params (double Start, double Duration)[] times) =>
+        cutInChunk => new SherpaDecodeChunk(
+            text,
+            [.. text.Split(' ').Select(word => "▁" + word)],
+            [.. times.Select(time => (float)(cutInChunk + time.Start))],
+            [.. times.Select(time => (float)time.Duration)]
+        );
+
+    private static (SherpaDecodeResult Result, float[] Audio) DecodeSeam(
+        Func<double, SherpaDecodeChunk> earlier,
+        Func<double, SherpaDecodeChunk> later
+    )
+    {
+        var audio = Speech(20 * SampleRate);
+        var chunks = SherpaDecodeCoordinator.PlanChunks(audio, false);
+        var cut = chunks[0].OwnedEnd / (double)SampleRate;
+        var index = 0;
+        var coordinator = new SherpaDecodeCoordinator(_ =>
+            index++ == 0 ? earlier(cut) : later(cut - chunks[1].Start / (double)SampleRate)
+        );
+        return (coordinator.Decode(audio, parseCanaryPayload: false, CancellationToken.None), audio);
     }
 
     private static void AssertTimingsValid(SherpaDecodeResult result, float[] audio)
