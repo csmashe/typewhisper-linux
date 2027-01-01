@@ -1029,10 +1029,13 @@ public sealed partial class OpenRouterPlugin
             host.SetSetting(UserSelectedLlmModelSettingName, true);
     }
 
+    // Only OpenRouter's Batch API serves these; every request this plugin sends for one is refused.
+    private static bool IsBatchOnly(string modelId) => modelId.EndsWith(":batch", StringComparison.OrdinalIgnoreCase);
+
     private static List<OpenRouterFetchedModel> NormalizeFetchedModels(IEnumerable<OpenRouterFetchedModel> models)
     {
         var distinct = models
-            .Where(model => !string.IsNullOrWhiteSpace(model.Id))
+            .Where(model => !string.IsNullOrWhiteSpace(model.Id) && !IsBatchOnly(model.Id))
             .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
             .ToList();
         var normalized = distinct
@@ -1052,7 +1055,7 @@ public sealed partial class OpenRouterPlugin
 
     private static List<OpenRouterFetchedModel> NormalizeFetchedTranscriptionModels(IEnumerable<OpenRouterFetchedModel> models) =>
         models
-            .Where(model => !string.IsNullOrWhiteSpace(model.Id))
+            .Where(model => !string.IsNullOrWhiteSpace(model.Id) && !IsBatchOnly(model.Id))
             .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
             .OrderBy(model => model.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();

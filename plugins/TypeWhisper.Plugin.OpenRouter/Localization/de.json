@@ -25,5 +25,5 @@
   "Settings.ApiKeyNotConfigured": "API-Schlüssel nicht konfiguriert",
   "Settings.NotConfiguredApiKeyRequired": "Plugin nicht konfiguriert. API-Schlüssel erforderlich.",
   "Manifest.Name": "OpenRouter",
-  "Manifest.Description": "Zugriff auf LLMs und Sprache-zu-Text-Modelle von OpenAI, Anthropic, Meta, Google und mehr über OpenRouter. Zeigt Modellpreise und Kontostand. Erfordert API-Schlüssel."
+  "Manifest.Description": "Zugriff auf LLMs und Sprache-zu-Text-Modelle von OpenAI, Anthropic, Meta, Google und mehr über OpenRouter. Zeigt bei API-Schlüsseln mit Ausgabenlimit, wie viel davon noch übrig ist. Erfordert API-Schlüssel."
 }
