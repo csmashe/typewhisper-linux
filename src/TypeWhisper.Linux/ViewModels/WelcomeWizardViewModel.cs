@@ -12,6 +12,7 @@ using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.Services.Setup;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
 
 namespace TypeWhisper.Linux.ViewModels;
 
@@ -1159,6 +1160,7 @@ public partial class WelcomeWizardViewModel : ObservableObject
                     "Wizard.Transcribing",
                     plugin.ProviderDisplayName
                 );
+                using var dictation = TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation);
                 var result = await plugin.TranscribeAsync(
                     wav,
                     LanguageSelection.Automatic,

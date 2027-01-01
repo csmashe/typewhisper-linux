@@ -4,6 +4,8 @@
   "Settings.TranscriptionModel": "Modelo de transcripción",
   "Settings.ModelDescription": "Elige el modelo de Gladia.",
   "Settings.NotConfiguredApiKeyRequired": "Plugin no configurado. Se requiere una clave de API.",
+  "Errors.ApiKeyRejected": "Gladia rechazó la clave de API.",
+  "Errors.NoCredit": "Tu cuenta de Gladia no tiene crédito. Añade crédito en tu cuenta de Gladia.",
   "Manifest.Name": "Gladia",
   "Manifest.Description": "Motor de transcripción de voz a texto de Gladia"
 }

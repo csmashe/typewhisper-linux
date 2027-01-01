@@ -13,6 +13,9 @@
         <InternalsVisibleTo Include="TypeWhisper.PluginSystem.Tests" />
     </ItemGroup>
     <ItemGroup>
+        <Compile Include="..\Shared\Net\NoRedirectHttp.cs" Link="Shared\Net\NoRedirectHttp.cs" />
+    </ItemGroup>
+    <ItemGroup>
         <Content Include="manifest.json">
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
         </Content>

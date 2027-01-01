@@ -59,12 +59,27 @@ internal sealed class RefreshTestHost : IPluginHostServices
     public string? ActiveAppProcessName => null;
     public string? ActiveAppName => null;
     public IPluginEventBus EventBus { get; } = new NoEventBus();
+    public IPluginPcmPlaybackService PcmPlayback { get; init; } = UnavailablePluginPcmPlaybackService.Instance;
     public IReadOnlyList<string> AvailableProfileNames => [];
     public ConcurrentQueue<string> Logs { get; } = [];
     public void Log(PluginLogLevel level, string message) => Logs.Enqueue(message);
     public int CapabilityChanges => Volatile.Read(ref _capabilityChanges);
     public void NotifyCapabilitiesChanged() => Interlocked.Increment(ref _capabilityChanges);
     public IPluginLocalization Localization { get; } = new KeyLocalization();
+
+    public IPluginStateStore<T> OpenStateStore<T>(
+        string fileName, Func<T> createDefault, PluginStateStoreOptions? options = null) where T : notnull =>
+        new MemoryStateStore<T>(createDefault());
+
+    private sealed class MemoryStateStore<T>(T value) : IPluginStateStore<T> where T : notnull
+    {
+        private T _value = value;
+
+        public ValueTask<T> ReadAsync(CancellationToken cancellationToken = default) => ValueTask.FromResult(_value);
+
+        public ValueTask<T> UpdateAsync(Func<T, T> update, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(_value = update(_value));
+    }
 
     private sealed class KeyLocalization : IPluginLocalization
     {

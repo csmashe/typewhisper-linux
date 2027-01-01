@@ -42,9 +42,10 @@ internal sealed class GuiInstance : IDisposable
             {
                 case Ready:
                     int? exitCode;
+                    var ownerSocketPath = ReadOwnerSocketPath();
                     try
                     {
-                        exitCode = TryForward(ReadOwnerSocketPath(), action);
+                        exitCode = TryForward(ownerSocketPath, action);
                     }
                     catch (IOException) when (ReadState() == Closing)
                     {
@@ -61,9 +62,13 @@ internal sealed class GuiInstance : IDisposable
                     // take over if its lock is gone too. Otherwise IPC is unavailable.
                     if (ControlSocketOwnership.TryLock(_handle, _lockPath))
                         return Start();
-                    if (ReadState() == Ready)
+                    if (ReadState() != Ready)
+                        continue;
+                    if (SocketPathResolver.DescribeTooLongPath(ownerSocketPath) is not { } reason)
                         throw new IOException("The running instance has no control socket.");
-                    continue;
+
+                    Console.Error.WriteLine($"TypeWhisper is already running but can't be reached: {reason}");
+                    return 1;
 
                 case Closing:
                     // A slow engine can hold teardown indefinitely. The next owner's
@@ -119,7 +124,8 @@ internal sealed class GuiInstance : IDisposable
     // The owner may run with another XDG_RUNTIME_DIR, or have moved the profile that held its socket.
     private string ReadOwnerSocketPath()
     {
-        Span<byte> path = stackalloc byte[256];
+        // PATH_MAX. Paths too long for a socket are published too, so a launch can name their folder.
+        Span<byte> path = stackalloc byte[4096];
         path = path[..RandomAccess.Read(_handle, path, 1)];
         var end = path.IndexOf((byte)0);
         return end > 0 ? Encoding.UTF8.GetString(path[..end]) : _socketPath;

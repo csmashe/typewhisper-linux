@@ -33,6 +33,7 @@ public sealed class DictationRelearningTests
             var result = await BoundedTest.WaitAsync(fixture.WaitForResultAsync(session));
             Assert.Equal(fixture.AtSpi.FieldText, result.Text + " ");
 
+            Assert.True(SpinWait.SpinUntil(() => tracker.WatchedText is not null, TimeSpan.FromSeconds(5)));
             fixture.AtSpi.EditAndLeave($"Ask {corrected} for the key ");
             await BoundedTest.WaitAsync(tracker.LastCommitTask!);
 

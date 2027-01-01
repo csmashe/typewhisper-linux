@@ -21,7 +21,7 @@
   "Settings.ApiKeyValid": "API-Schlüssel ist gültig.",
   "Settings.ApiKeyUnverified": "API-Schlüssel gespeichert, aber der Sprachzugriff konnte nicht geprüft werden: dem Schlüssel fehlt die Berechtigung user_read. Starte eine Diktierung, um den Speech-to-Text-Zugriff zu bestätigen.",
   "Settings.ApiKeyInvalid": "API-Schlüssel ist ungültig.",
-  "Settings.ApiKeyUnavailable": "ElevenLabs war zur Prüfung des API-Schlüssels nicht erreichbar. Prüfen Sie Ihre Verbindung und versuchen Sie es erneut.",
+  "Settings.ApiKeyUnavailable": "Der API-Schlüssel konnte bei ElevenLabs nicht überprüft werden. Prüfen Sie Ihre Internetverbindung und versuchen Sie es später erneut.",
   "Errors.QuotaExceeded": "Dieser ElevenLabs-API-Schlüssel hat sein Guthabenlimit aufgebraucht. Erhöhen Sie das Limit des Schlüssels oder laden Sie in Ihrem ElevenLabs-Konto Guthaben auf.",
   "Errors.MissingSpeechToTextPermission": "Diesem ElevenLabs-API-Schlüssel fehlt die Berechtigung „Speech to Text“. Aktivieren Sie sie für den Schlüssel in Ihrem ElevenLabs-Konto.",
   "Errors.ApiKeyRejected": "ElevenLabs hat den API-Schlüssel abgelehnt.",

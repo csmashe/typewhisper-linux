@@ -30,6 +30,8 @@ public sealed class SpeechmaticsPlugin
     private static readonly TimeSpan s_pollLimit = TimeSpan.FromMinutes(4);
 
     private readonly HttpClient _httpClient;
+    // Lazy, because Clock is set after the constructor.
+    private readonly Lazy<ProviderJobCleanup> _cleanup;
     private IPluginHostServices? _host;
     private string? _apiKey;
 
@@ -68,13 +70,14 @@ public sealed class SpeechmaticsPlugin
     ];
 
     public SpeechmaticsPlugin()
-        : this(new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
+        : this(NoRedirectHttp.CreateClient(TimeSpan.FromMinutes(5)))
     {
     }
 
     internal SpeechmaticsPlugin(HttpClient httpClient)
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+        _cleanup = new Lazy<ProviderJobCleanup>(() => new ProviderJobCleanup("Speechmatics", _httpClient, Clock));
     }
 
     public string PluginId => "com.typewhisper.speechmatics";
@@ -93,10 +96,10 @@ public sealed class SpeechmaticsPlugin
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured}, region={RegionId})");
     }
 
-    public Task DeactivateAsync()
+    public async Task DeactivateAsync()
     {
+        await _cleanup.Value.DrainAsync();
         _host = null;
-        return Task.CompletedTask;
     }
 
     public string ProviderId => "speechmatics";
@@ -111,6 +114,9 @@ public sealed class SpeechmaticsPlugin
 
     internal TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(2);
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
+    /// <summary>Tests await this task to observe the background deletions deterministically.</summary>
+    internal Task FirstCleanupTries => _cleanup.Value.FirstTries;
 
     // Live transcription has no automatic detection, so Automatic streams in this language.
     internal string? LiveLanguage { get; private set; }
@@ -238,18 +244,26 @@ public sealed class SpeechmaticsPlugin
         var submitJson = await submitResponse.Content.ReadAsStringAsync(ct);
 
         using var submitDoc = JsonDocument.Parse(submitJson);
-        var jobId =
-            submitDoc.RootElement.GetProperty("id").GetString()
-            ?? throw new InvalidOperationException("No job ID in Speechmatics response");
+        // Dots are not escaped, and in a URL they would lead out of the job's own path.
+        if (submitDoc.RootElement.GetProperty("id").GetString() is not { Length: > 0 } id || id is "." or "..")
+            throw new InvalidOperationException("No job ID in Speechmatics response");
 
-        var transcript = await PollForTranscriptAsync(
-            baseUrl,
-            apiKey,
-            Uri.EscapeDataString(jobId),
-            requestedLanguage,
-            ct
-        );
-        return transcript;
+        var jobId = Uri.EscapeDataString(id);
+        try
+        {
+            return await PollForTranscriptAsync(
+                baseUrl,
+                apiKey,
+                jobId,
+                requestedLanguage,
+                ct
+            );
+        }
+        finally
+        {
+            // Without force, Speechmatics refuses to delete a running job.
+            _cleanup.Value.Start(new ProviderJob($"{baseUrl}/jobs/{jobId}?force=true", $"Bearer {apiKey}"), _host);
+        }
     }
 
     internal static Dictionary<string, object> BuildJobConfig(
@@ -474,6 +488,7 @@ public sealed class SpeechmaticsPlugin
 
     public void Dispose()
     {
+        _cleanup.Value.Stop();
         _httpClient.Dispose();
     }
 

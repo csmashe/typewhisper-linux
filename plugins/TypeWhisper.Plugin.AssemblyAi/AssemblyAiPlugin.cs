@@ -44,8 +44,12 @@ public sealed class AssemblyAiPlugin
     private const int FastPolls = 5;
     private static readonly TimeSpan s_fastPollDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan s_pollDelay = TimeSpan.FromSeconds(2);
+    // How long a submission may go on after a cancel.
+    private static readonly TimeSpan s_cancelledSubmitLimit = TimeSpan.FromSeconds(10);
 
     private readonly HttpClient _httpClient;
+    // Lazy, because Clock is set after the constructor.
+    private readonly Lazy<ProviderJobCleanup> _cleanup;
     private IPluginHostServices? _host;
 
     private static readonly IReadOnlyList<PluginModelInfo> s_models =
@@ -59,14 +63,18 @@ public sealed class AssemblyAiPlugin
     ];
 
     public AssemblyAiPlugin()
-        : this(new HttpClient()) { }
+        : this(NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(100))) { }
 
     internal AssemblyAiPlugin(HttpClient httpClient)
     {
         _httpClient = httpClient;
+        _cleanup = new Lazy<ProviderJobCleanup>(() => new ProviderJobCleanup("AssemblyAI", _httpClient, Clock));
     }
 
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
+    /// <summary>Tests await this task to observe the background deletions deterministically.</summary>
+    internal Task FirstCleanupTries => _cleanup.Value.FirstTries;
 
     public string PluginId => "com.typewhisper.assemblyai";
     public string PluginName => "AssemblyAI";
@@ -87,10 +95,10 @@ public sealed class AssemblyAiPlugin
         host.Log(PluginLogLevel.Info, $"Activated (configured={IsConfigured})");
     }
 
-    public Task DeactivateAsync()
+    public async Task DeactivateAsync()
     {
+        await _cleanup.Value.DrainAsync();
         _host = null;
-        return Task.CompletedTask;
     }
 
     public string ProviderId => "assemblyai";
@@ -181,8 +189,8 @@ public sealed class AssemblyAiPlugin
         CancellationToken ct
     )
     {
-        // Settings can change during the upload, so the model is read once.
-        if (!IsConfigured || SelectedModelId is not { } modelId)
+        // Settings can change during the upload, so the model and key are read once.
+        if (ApiKey is not { Length: > 0 } apiKey || SelectedModelId is not { } modelId)
             throw new PluginRequestException(
                 "Plugin not configured. API key and model required.", PluginRequestFailureKind.Configuration
             );
@@ -196,7 +204,7 @@ public sealed class AssemblyAiPlugin
         {
             try
             {
-                return await TranscribeSyncAsync(wavAudio, sync, duration, ct);
+                return await TranscribeSyncAsync(wavAudio, sync, duration, apiKey, ct);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested
                 && ex is PluginRequestException { FailureKind: not PluginRequestFailureKind.Authentication }
@@ -231,11 +239,19 @@ public sealed class AssemblyAiPlugin
         // Uploads for every job: AssemblyAI does not guarantee that an upload URL works for a second one.
         async Task<PluginTranscriptionResult> RunAsyncJobAsync(IReadOnlyList<string> jobKeyterms)
         {
-            var uploadUrl = await UploadAudioAsync(wavAudio, ct);
-            var transcriptId = await SubmitTranscriptionAsync(
+            var uploadUrl = await UploadAudioAsync(wavAudio, apiKey, ct);
+            var job = await CreateJobAsync(
                 new SubmitOptions(uploadUrl, model.AsyncModels, normalizedLanguage, jobKeyterms, speakerLabels),
+                apiKey,
                 ct);
-            return await PollForResultAsync(transcriptId, speakerLabels, ct);
+            try
+            {
+                return await PollForResultAsync(job, speakerLabels, ct);
+            }
+            finally
+            {
+                _cleanup.Value.Start(job, _host);
+            }
         }
     }
 
@@ -271,12 +287,13 @@ public sealed class AssemblyAiPlugin
         byte[] wavAudio,
         SyncRequest sync,
         TimeSpan? duration,
+        string apiKey,
         CancellationToken ct
     )
     {
         var started = Stopwatch.StartNew();
         using var request = new HttpRequestMessage(HttpMethod.Post, SyncUrl);
-        request.Headers.Add("Authorization", ApiKey);
+        request.Headers.Add("Authorization", apiKey);
         request.Headers.Add("X-AAI-Model", sync.ModelId);
         request.Content = CreateSyncContent(wavAudio, sync);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -349,10 +366,10 @@ public sealed class AssemblyAiPlugin
         return null;
     }
 
-    private async Task<string> UploadAudioAsync(byte[] wavAudio, CancellationToken ct)
+    private async Task<string> UploadAudioAsync(byte[] wavAudio, string apiKey, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/v2/upload");
-        request.Headers.Add("Authorization", ApiKey);
+        request.Headers.Add("Authorization", apiKey);
         request.Content = new ByteArrayContent(wavAudio);
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
 
@@ -366,12 +383,36 @@ public sealed class AssemblyAiPlugin
             : throw InvalidResponse();
     }
 
-    private async Task<string> SubmitTranscriptionAsync(SubmitOptions options, CancellationToken ct)
+    // A cancel returns at once, but the submission goes on: without its id, the job could not be deleted.
+    private async Task<ProviderJob> CreateJobAsync(SubmitOptions options, string apiKey, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var abort = new CancellationTokenSource();
+        var submission = SubmitTranscriptionAsync(options, apiKey, abort.Token);
+        try
+        {
+            return await submission.WaitAsync(ct);
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            _cleanup.Value.Start(FinishAsync(), _host);
+            throw new OperationCanceledException(ct);
+        }
+
+        async Task<ProviderJob> FinishAsync()
+        {
+            using var limit = new CancellationTokenSource(s_cancelledSubmitLimit, Clock);
+            await using var registration = limit.Token.Register(abort.Cancel);
+            return await submission;
+        }
+    }
+
+    private async Task<ProviderJob> SubmitTranscriptionAsync(SubmitOptions options, string apiKey, CancellationToken ct)
     {
         var body = CreateSubmitBody(options);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/v2/transcript");
-        request.Headers.Add("Authorization", ApiKey);
+        request.Headers.Add("Authorization", apiKey);
         request.Content = new StringContent(
             JsonSerializer.Serialize(body),
             Encoding.UTF8,
@@ -382,7 +423,13 @@ public sealed class AssemblyAiPlugin
             _httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
             (errorResponse, errorBody) => ErrorMessage("submit", errorResponse.StatusCode, errorBody));
         using var doc = await ReadObjectAsync(response, ct);
-        return RequiredString(doc.RootElement, "id");
+        var id = Uri.EscapeDataString(RequiredString(doc.RootElement, "id"));
+        // Not escaped, and in a URL they would lead out of the job's own path.
+        if (id is "." or "..")
+            throw InvalidResponse();
+
+        // AssemblyAI does not say whether a job deleted in progress still stores its text at the end.
+        return new ProviderJob($"{BaseUrl}/v2/transcript/{id}", apiKey) { HasEnded = HasEnded };
     }
 
     internal sealed record SubmitOptions(
@@ -474,7 +521,7 @@ public sealed class AssemblyAiPlugin
     }
 
     private async Task<PluginTranscriptionResult> PollForResultAsync(
-        string transcriptId,
+        ProviderJob job,
         bool speakerLabels,
         CancellationToken ct
     )
@@ -488,11 +535,8 @@ public sealed class AssemblyAiPlugin
 
             var json = await polling.GetJsonAsync(async token =>
             {
-                using var request = new HttpRequestMessage(
-                    HttpMethod.Get,
-                    $"{BaseUrl}/v2/transcript/{Uri.EscapeDataString(transcriptId)}"
-                );
-                request.Headers.Add("Authorization", ApiKey);
+                using var request = new HttpRequestMessage(HttpMethod.Get, job.Url);
+                request.Headers.Add("Authorization", job.Authorization);
 
                 using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
                     _httpClient, request, HttpCompletionOption.ResponseContentRead, token,
@@ -502,6 +546,7 @@ public sealed class AssemblyAiPlugin
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
+            job.Ended = IsEnded(root);
             switch (RequiredString(root, "status"))
             {
                 case "queued" or "processing":
@@ -515,6 +560,22 @@ public sealed class AssemblyAiPlugin
                 default:
                     throw InvalidResponse();
             }
+        }
+    }
+
+    private static bool IsEnded(JsonElement transcript) =>
+        OptionalString(transcript, "status") is "completed" or "error";
+
+    private static bool HasEnded(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            return IsEnded(doc.RootElement);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            return false;
         }
     }
 
@@ -691,6 +752,7 @@ public sealed class AssemblyAiPlugin
 
     public void Dispose()
     {
+        _cleanup.Value.Stop();
         _httpClient.Dispose();
     }
 

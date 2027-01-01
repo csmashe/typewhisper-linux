@@ -13,7 +13,7 @@
   "Settings.SpeechSpeed": "语速",
   "Settings.SpeechSpeedDescription": "Lightning声音的说话速度。请在“语音反馈”下选择声音。",
   "Settings.RefreshVoices": "刷新声音",
-  "Settings.RefreshVoicesDescription": "从Smallest AI加载当前的Lightning和Lightning Pro声音。",
+  "Settings.RefreshVoicesDescription": "从Smallest AI加载当前的Lightning Pro声音。",
   "Speech.VoicesRefreshed": "“语音反馈”下有{0}个可用声音。",
   "Speech.InvalidVoiceCatalog": "Smallest AI返回的声音列表无法读取。将保留之前的列表。",
   "Speech.NoVoices": "Smallest AI未返回任何声音。将保留之前的列表。",

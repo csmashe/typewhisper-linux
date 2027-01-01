@@ -21,7 +21,7 @@
   "Settings.ApiKeyValid": "API-ключ действителен.",
   "Settings.ApiKeyUnverified": "Ключ API сохранён, но доступ к распознаванию речи проверить не удалось: у ключа нет разрешения user_read. Попробуйте диктовку, чтобы подтвердить доступ к Speech-to-Text.",
   "Settings.ApiKeyInvalid": "API-ключ недействителен.",
-  "Settings.ApiKeyUnavailable": "Не удалось связаться с ElevenLabs для проверки ключа API. Проверьте подключение и повторите попытку.",
+  "Settings.ApiKeyUnavailable": "Не удалось проверить ключ API в ElevenLabs. Проверьте подключение к интернету и повторите попытку позже.",
   "Errors.QuotaExceeded": "Этот API-ключ ElevenLabs исчерпал свой лимит кредитов. Увеличьте лимит ключа или пополните кредиты в аккаунте ElevenLabs.",
   "Errors.MissingSpeechToTextPermission": "У этого API-ключа ElevenLabs нет разрешения Speech to Text. Включите его для ключа в аккаунте ElevenLabs.",
   "Errors.ApiKeyRejected": "ElevenLabs отклонил API-ключ.",

@@ -228,7 +228,7 @@ public class GladiaPluginTests
                     """
                     {
                       "id": "job-123",
-                      "result_url": "https://results.gladia.test/custom/jobs/job-123?token=returned"
+                      "result_url": "https://api.gladia.io/custom/jobs/job-123?token=returned"
                     }
                     """,
                     HttpStatusCode.Created
@@ -237,7 +237,7 @@ public class GladiaPluginTests
 
             if (request.Method == HttpMethod.Get
                 && request.RequestUri?.ToString()
-                    == "https://results.gladia.test/custom/jobs/job-123?token=returned")
+                    == "https://api.gladia.io/custom/jobs/job-123?token=returned")
             {
                 return JsonResponse(DoneResponse);
             }
@@ -274,7 +274,7 @@ public class GladiaPluginTests
             [
                 "POST https://api.gladia.io/v2/upload",
                 "POST https://api.gladia.io/v2/pre-recorded",
-                "GET https://results.gladia.test/custom/jobs/job-123?token=returned",
+                "GET https://api.gladia.io/custom/jobs/job-123?token=returned",
                 "DELETE https://api.gladia.io/v2/pre-recorded/job-123",
             ],
             seen
@@ -408,7 +408,7 @@ public class GladiaPluginTests
     }
 
     [Fact]
-    public async Task TranscribeAsync_TerminalErrorIncludesProviderDetailsAndDeletesJob()
+    public async Task TranscribeAsync_TerminalErrorIsExplainedAndDeletesJob()
     {
         var deleteCount = 0;
         var handler = new CapturingHandler((request, _) =>
@@ -456,7 +456,7 @@ public class GladiaPluginTests
 
         using var sut = await CreateConfiguredPluginAsync(handler);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => sut.TranscribeAsync(
                 [1, 2, 3],
                 "en",
@@ -466,10 +466,8 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains("status=error", exception.Message);
-        Assert.Contains("422", exception.Message);
-        Assert.Contains("Audio could not be decoded", exception.Message);
-        Assert.Contains("G-request-7", exception.Message);
+        Assert.Equal("Gladia error 422: Audio could not be decoded", exception.Message);
+        Assert.Equal(PluginRequestFailureKind.InvalidRequest, exception.FailureKind);
         Assert.Equal(1, deleteCount);
     }
 
@@ -519,7 +517,7 @@ public class GladiaPluginTests
 
         using var sut = await CreateConfiguredPluginAsync(handler);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => sut.TranscribeAsync(
                 [1, 2, 3],
                 "en",
@@ -529,7 +527,7 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains("result.transcription.full_transcript", exception.Message);
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
         Assert.Equal(1, deleteCount);
     }
 
@@ -691,7 +689,7 @@ public class GladiaPluginTests
 
         using var sut = await CreateConfiguredPluginAsync(handler);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => sut.TranscribeAsync(
                 [1, 2, 3],
                 "en",
@@ -701,13 +699,13 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains("status", exception.Message);
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
         Assert.Equal(1, deleteCount);
     }
 
     [Theory]
     [InlineData(
-        """{ "result_url": "https://results.gladia.test/custom/jobs/job-123" }""",
+        """{ "result_url": "https://api.gladia.io/custom/jobs/job-123" }""",
         "id"
     )]
     [InlineData("""{ "id": "job-123" }""", "result_url")]
@@ -741,7 +739,7 @@ public class GladiaPluginTests
 
         using var sut = await CreateConfiguredPluginAsync(handler);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => sut.TranscribeAsync(
                 [1, 2, 3],
                 "en",
@@ -751,18 +749,22 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains(missingField, exception.Message);
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
         string?[] expectedDeletes = missingField == "id" ? [] : ["/v2/pre-recorded/job-123"];
         Assert.Equal(expectedDeletes, deletedPaths);
     }
 
     [Theory]
-    [InlineData("http://results.gladia.test/custom/jobs/job-123?token=returned")]
-    [InlineData("ftp://results.gladia.test/custom/jobs/job-123")]
+    [InlineData("http://api.gladia.io/v2/pre-recorded/job-123")]
+    [InlineData("ftp://api.gladia.io/v2/pre-recorded/job-123")]
+    [InlineData("https://results.gladia.test/v2/pre-recorded/job-123")]
+    [InlineData("https://api.gladia.io.gladia.test/v2/pre-recorded/job-123")]
+    [InlineData("https://api.gladia.io@gladia.test/v2/pre-recorded/job-123")]
+    [InlineData("https://api.gladia.io:8443/v2/pre-recorded/job-123")]
     [InlineData("not-a-url")]
-    public async Task TranscribeAsync_RejectsNonHttpsResultUrl(string resultUrl)
+    public async Task TranscribeAsync_RejectsResultUrlOutsideGladia(string resultUrl)
     {
-        // Non-HTTPS result_url would leak x-gladia-key in plaintext during polling; must be rejected.
+        // Polling sends x-gladia-key to result_url.
         var deletedPaths = new List<string?>();
         var handler = new CapturingHandler((request, _) =>
         {
@@ -791,7 +793,7 @@ public class GladiaPluginTests
 
         using var sut = await CreateConfiguredPluginAsync(handler);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => sut.TranscribeAsync(
                 [1, 2, 3],
                 "en",
@@ -801,7 +803,7 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains("result_url", exception.Message);
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
         Assert.Equal(["/v2/pre-recorded/job-123"], deletedPaths);
     }
 
@@ -1425,7 +1427,7 @@ public class GladiaPluginTests
             """
             {
               "id": "job-123",
-              "result_url": "https://results.gladia.test/custom/jobs/job-123?token=returned"
+              "result_url": "https://api.gladia.io/custom/jobs/job-123?token=returned"
             }
             """,
             HttpStatusCode.Created
@@ -1480,7 +1482,7 @@ public class GladiaPluginTests
 
             if (request.Method == HttpMethod.Get
                 && request.RequestUri?.ToString()
-                    == "https://results.gladia.test/custom/jobs/job-123?token=returned")
+                    == "https://api.gladia.io/custom/jobs/job-123?token=returned")
             {
                 return JsonResponse(DoneResponse);
             }

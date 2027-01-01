@@ -260,7 +260,10 @@ public sealed class AssemblyAiSubtitleTests
         await sut.ActivateAsync(host.Object);
         sut.SelectModel(model);
         await sut.SetSettingValueAsync("transcriptionMode", mode);
-        return (await sut.TranscribeAsync([1, 2, 3], language, false, null, CancellationToken.None), handler.Paths);
+        var result = await sut.TranscribeAsync([1, 2, 3], language, false, null, CancellationToken.None);
+        // The deletion in the background adds a path too.
+        await sut.FirstCleanupTries;
+        return (result, handler.Paths);
     }
 
     private sealed class StubHandler(bool syncFails) : HttpMessageHandler

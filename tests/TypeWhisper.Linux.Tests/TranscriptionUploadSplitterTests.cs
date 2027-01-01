@@ -82,6 +82,37 @@ public sealed class TranscriptionUploadSplitterTests
         Assert.Equal(2.25, result.TokenTimings[1].StartSeconds, 3);
     }
 
+    [Theory]
+    // Each part is text:segment; the result keeps the segments only when no part has text without one.
+    [InlineData("a:a|b:", "a b", "")]
+    [InlineData("a:|b:b", "a b", "")]
+    [InlineData("a:a|b: ", "a b", "")]
+    [InlineData("a:a|:", "a", "a")]
+    [InlineData(" :|b:b", "b", "b")]
+    [InlineData("a:|b:", "a b", "")]
+    [InlineData("a:a|b:b", "a b", "a|b")]
+    public async Task SplitResult_HasSegmentsOnlyWhenNoTextLacksThem(string answers, string text, string segments)
+    {
+        var wav = WavEncoder.Encode(Tone(SampleRate * 4));
+        var parts = new Queue<string[]>(answers.Split('|').Select(part => part.Split(':')));
+
+        var result = await TranscriptionUploadSplitter.TranscribeAsync(wav, (upload, _) =>
+        {
+            if (upload.Length == wav.Length)
+                throw new PluginRequestException("too large", PluginRequestFailureKind.RequestTooLarge);
+            var part = parts.Dequeue();
+            return Task.FromResult(new PluginTranscriptionResult(part[0], "en", 0)
+            {
+                Segments = part[1].Length == 0 ? [] : [new PluginTranscriptionSegment(part[1], 0, 1)],
+                TokenTimings = [new VocabularyTokenTiming("t", 0, 1)],
+            });
+        }, CancellationToken.None);
+
+        Assert.Equal(text, result.Text);
+        Assert.Equal(segments, string.Join('|', result.Segments.Select(segment => segment.Text)));
+        Assert.Equal(2, result.TokenTimings.Count);
+    }
+
     [Fact]
     public async Task SplitPoint_MovesToSilenceBeforeTheMidpoint()
     {

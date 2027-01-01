@@ -10,6 +10,10 @@
         <InternalsVisibleTo Include="TypeWhisper.PluginSystem.Tests" />
     </ItemGroup>
     <ItemGroup>
+        <Compile Include="..\Shared\Net\NoRedirectHttp.cs" Link="Shared\Net\NoRedirectHttp.cs" />
+        <Compile Include="..\Shared\Net\ProviderAnswer.cs" Link="Shared\Net\ProviderAnswer.cs" />
+    </ItemGroup>
+    <ItemGroup>
         <ProjectReference Include="..\..\src\TypeWhisper.PluginSDK\TypeWhisper.PluginSDK.csproj" />
     </ItemGroup>
     <ItemGroup>

@@ -7,6 +7,8 @@
   "Settings.ApiKeyValid": "APIキーは有効です。",
   "Settings.ApiKeyUnavailable": "Deepgram で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
+  "Errors.ApiKeyRejected": "DeepgramがAPIキーを拒否しました。",
+  "Errors.NoCredit": "Deepgramプロジェクトのクレジットが残っていません。Deepgramコンソールでクレジットを追加してください。",
   "Manifest.Name": "Deepgram",
   "Manifest.Description": "Deepgram Nova文字起こしエンジン"
 }

@@ -423,14 +423,34 @@ public class VoxtralPluginTests
     }
 
     [Fact]
-    public async Task ErrorHandler_DisposesTheResponseWhenTheErrorBodyCannotBeRead()
+    public async Task ErrorHandler_KeepsTheStatusWhenTheErrorBodyCannotBeRead()
     {
         var content = new UnreadableContent();
         using var invoker = new HttpMessageInvoker(new MistralErrorHandler(new StubHttpMessageHandler((_, _) =>
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = content }))));
         using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.mistral.ai/v1/models");
 
-        await Assert.ThrowsAsync<HttpRequestException>(() => invoker.SendAsync(request, CancellationToken.None));
+        using var response = await invoker.SendAsync(request, CancellationToken.None);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal("", await response.Content.ReadAsStringAsync());
+        Assert.True(content.Disposed);
+    }
+
+    [Fact]
+    public async Task ErrorHandler_DisposesTheResponseWhenTheCallerCancels()
+    {
+        using var caller = new CancellationTokenSource();
+        var content = new UnreadableContent();
+        using var invoker = new HttpMessageInvoker(new MistralErrorHandler(new StubHttpMessageHandler((_, _) =>
+        {
+            // ReSharper disable once AccessToDisposedClosure -- the handler only runs inside the awaited call below.
+            caller.Cancel();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = content });
+        })));
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.mistral.ai/v1/models");
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => invoker.SendAsync(request, caller.Token));
 
         Assert.True(content.Disposed);
     }

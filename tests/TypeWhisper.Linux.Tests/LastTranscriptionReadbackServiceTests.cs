@@ -13,7 +13,7 @@ namespace TypeWhisper.Linux.Tests;
 public sealed class LastTranscriptionReadbackServiceTests
 {
     [Fact]
-    public void Toggle_SpeaksLatestEntryWithRecordLanguage()
+    public async Task Toggle_SpeaksLatestEntryWithRecordLanguage()
     {
         var now = DateTime.UtcNow;
         var history = new Mock<IHistoryService>(MockBehavior.Strict);
@@ -28,11 +28,13 @@ public sealed class LastTranscriptionReadbackServiceTests
         ]);
         var store = new RecentTranscriptionStore();
         store.RecordTranscription("latest", "session text", now, null, null);
-        var provider = new ControlledTtsProvider(new ControlledPlaybackSession());
+        var session = new ControlledPlaybackSession();
+        var provider = new ControlledTtsProvider(session);
         using var speech = CreateSpeech(provider);
         var sut = new LastTranscriptionReadbackService(history.Object, store, speech);
 
         sut.Toggle();
+        await session.HandlerAttached.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         var request = Assert.Single(provider.Requests);
         Assert.Equal("session text", request.Text);
@@ -43,7 +45,7 @@ public sealed class LastTranscriptionReadbackServiceTests
     }
 
     [Fact]
-    public void Toggle_WhileSpeaking_StopsWithoutQueueing()
+    public async Task Toggle_WhileSpeaking_StopsWithoutQueueing()
     {
         var history = new Mock<IHistoryService>(MockBehavior.Strict);
         history.SetupGet(service => service.Records).Returns([
@@ -59,6 +61,7 @@ public sealed class LastTranscriptionReadbackServiceTests
         var sut = new LastTranscriptionReadbackService(history.Object, new RecentTranscriptionStore(), speech);
 
         sut.Toggle();
+        await session.HandlerAttached.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(session.IsActive);
         sut.Toggle();
 
@@ -68,7 +71,7 @@ public sealed class LastTranscriptionReadbackServiceTests
     }
 
     [Fact]
-    public void Toggle_WithHistoryClearedWhileSpeaking_StopsInsteadOfReportingEmptyState()
+    public async Task Toggle_WithHistoryClearedWhileSpeaking_StopsInsteadOfReportingEmptyState()
     {
         var records = new List<TranscriptionRecord>
         {
@@ -87,6 +90,7 @@ public sealed class LastTranscriptionReadbackServiceTests
         sut.FeedbackRequested += (message, _) => feedback.Add(message);
 
         sut.Toggle();
+        await session.HandlerAttached.Task.WaitAsync(TimeSpan.FromSeconds(5));
         records.Clear();
         sut.Toggle();
 
@@ -113,17 +117,19 @@ public sealed class LastTranscriptionReadbackServiceTests
     }
 
     [Fact]
-    public void Toggle_SessionOnlyEntry_UsesConfiguredLanguageFallback()
+    public async Task Toggle_SessionOnlyEntry_UsesConfiguredLanguageFallback()
     {
         var history = new Mock<IHistoryService>(MockBehavior.Strict);
         history.SetupGet(service => service.Records).Returns([]);
         var store = new RecentTranscriptionStore();
         store.RecordTranscription("session", "read this", DateTime.UtcNow, null, null);
-        var provider = new ControlledTtsProvider(new ControlledPlaybackSession());
+        var session = new ControlledPlaybackSession();
+        var provider = new ControlledTtsProvider(session);
         using var speech = CreateSpeech(provider);
         var sut = new LastTranscriptionReadbackService(history.Object, store, speech);
 
         sut.Toggle();
+        await session.HandlerAttached.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Equal("ru", Assert.Single(provider.Requests).Language);
     }

@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
 
 namespace TypeWhisper.Plugin.Zoom;
@@ -249,7 +250,9 @@ public sealed partial class ZoomPlugin
         deadline.CancelAfter(timeout);
         try
         {
-            using var response = await _httpClient.SendAsync(request, deadline.Token);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, deadline.Token);
+            if (!response.IsSuccessStatusCode)
+                await ProviderResponse.BufferErrorBodyAsync(response, deadline.Token);
             var json = await response.Content.ReadAsStringAsync(deadline.Token);
             if (!response.IsSuccessStatusCode)
                 throw Rejected((int)response.StatusCode, json, response.Headers.RetryAfter?.Delta);

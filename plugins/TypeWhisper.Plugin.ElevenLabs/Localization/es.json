@@ -21,7 +21,7 @@
   "Settings.ApiKeyValid": "La clave de API es válida.",
   "Settings.ApiKeyUnverified": "Clave de API guardada, pero no se pudo verificar el acceso de voz: a la clave le falta el permiso user_read. Prueba un dictado para confirmar el acceso a Speech-to-Text.",
   "Settings.ApiKeyInvalid": "La clave de API no es válida.",
-  "Settings.ApiKeyUnavailable": "No se pudo conectar con ElevenLabs para verificar la clave de API. Comprueba tu conexión e inténtalo de nuevo.",
+  "Settings.ApiKeyUnavailable": "No se pudo verificar la clave de API con ElevenLabs. Comprueba tu conexión e inténtalo de nuevo más tarde.",
   "Errors.QuotaExceeded": "Esta clave de API de ElevenLabs ha agotado su cuota de créditos. Aumenta el límite de la clave o añade créditos en tu cuenta de ElevenLabs.",
   "Errors.MissingSpeechToTextPermission": "A esta clave de API de ElevenLabs le falta el permiso Speech to Text. Actívalo para la clave en tu cuenta de ElevenLabs.",
   "Errors.ApiKeyRejected": "ElevenLabs rechazó la clave de API.",

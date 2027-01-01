@@ -8,6 +8,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -66,7 +67,7 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
     private long _catalogGeneration;
 
     public CerebrasPlugin()
-        : this(new HttpClient(), refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
+        : this(NoRedirectHttp.CreateTextClient(), refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 
@@ -123,6 +124,9 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
 
     // Discovery is bounded as a whole, not only by the HTTP client timeout.
     internal TimeSpan ModelDiscoveryDeadline { get; init; } = TimeSpan.FromSeconds(60);
+
+    // A key check loads the same list while the user waits.
+    internal TimeSpan KeyCheckDeadline { get; init; } = TimeSpan.FromSeconds(30);
 
     public async Task<string> ProcessAsync(
         string systemPrompt,
@@ -253,10 +257,10 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
     ///     Lists the models available to the key. An empty, malformed or oversized catalog is
     ///     rejected whole, so a partial list is never saved.
     /// </summary>
-    internal async Task<List<string>> FetchModelsAsync(string apiKey, CancellationToken ct)
+    internal async Task<List<string>> FetchModelsAsync(string apiKey, CancellationToken ct, TimeSpan? limit = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(ModelDiscoveryDeadline);
+        deadline.CancelAfter(limit ?? ModelDiscoveryDeadline);
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/models");
@@ -539,7 +543,7 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
         List<string> models;
         try
         {
-            models = await FetchModelsAsync(apiKey, ct);
+            models = await FetchModelsAsync(apiKey, ct, KeyCheckDeadline);
         }
         catch (PluginRequestException ex) when (ex.FailureKind is PluginRequestFailureKind.Authentication
                                                     or PluginRequestFailureKind.Permission)

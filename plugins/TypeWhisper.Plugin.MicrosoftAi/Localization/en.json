@@ -34,6 +34,7 @@
   "Error.TranslationUnsupported": "MAI Transcribe does not support translation.",
   "Error.AudioTooLarge": "The audio file is too large for MAI Transcribe. Use WAV audio shorter than two hours and smaller than 250 MB.",
   "Error.NetworkUnreachable": "Could not reach Azure Speech. Check the endpoint and your network connection.",
+  "Error.Redirected": "Azure Speech sent the request to another address. TypeWhisper stopped to protect the API key.",
   "Error.Timeout": "The Azure Speech transcription request timed out.",
   "Error.Authentication": "Azure Speech rejected the API key. Check the key and endpoint for the selected Speech resource.",
   "Error.SizeLimit": "The audio file is too large for Azure Speech. Use WAV audio shorter than two hours and smaller than 250 MB.",

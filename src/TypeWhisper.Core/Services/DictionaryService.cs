@@ -280,10 +280,16 @@ public sealed partial class DictionaryService : IDictionaryService
         return texts;
     }
 
-    public string ApplyCorrections(string text, DictionaryCorrectionTrace trace)
+    public string ApplyCorrections(string text, DictionaryCorrectionTrace trace) =>
+        ApplyCorrectionsCore(text, recordUsage: true, trace);
+
+    public string PreviewCorrections(string text, DictionaryCorrectionTrace trace) =>
+        ApplyCorrectionsCore(text, recordUsage: false, trace);
+
+    private string ApplyCorrectionsCore(string text, bool recordUsage, DictionaryCorrectionTrace trace)
     {
         string[] texts = [text];
-        ApplyCorrectionsCore(texts, recordUsage: true, trace);
+        ApplyCorrectionsCore(texts, recordUsage, trace);
         trace.Complete(texts[0]);
         return texts[0];
     }

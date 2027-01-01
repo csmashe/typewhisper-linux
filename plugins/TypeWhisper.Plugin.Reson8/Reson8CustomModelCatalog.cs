@@ -63,13 +63,19 @@ public sealed partial class Reson8Plugin
         get
         {
             lock (_catalogLock)
-            {
-                return VisibleCatalog is not { } catalog
-                    || catalog.Models.Any(m => m.Id == _selectedModelId)
-                    || NonDefaultListedModels(catalog.ListedModels).Any(m => m.Id == _selectedModelId)
-                        ? _selectedModelId
-                        : DefaultModelId;
-            }
+                return ResolveModelId(_selectedModelId);
+        }
+    }
+
+    private string ResolveModelId(string saved)
+    {
+        lock (_catalogLock)
+        {
+            return VisibleCatalog is not { } catalog
+                || catalog.Models.Any(m => m.Id == saved)
+                || NonDefaultListedModels(catalog.ListedModels).Any(m => m.Id == saved)
+                    ? saved
+                    : DefaultModelId;
         }
     }
 

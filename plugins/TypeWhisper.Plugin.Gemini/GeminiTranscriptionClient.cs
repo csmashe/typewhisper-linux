@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
 
 namespace TypeWhisper.Plugin.Gemini;
@@ -339,7 +340,7 @@ internal static class GeminiTranscriptionClient
         HttpResponseMessage response;
         try
         {
-            response = await httpClient.SendAsync(request, ct);
+            response = await ProviderResponse.SendAsync(httpClient, request, ct);
         }
         catch (HttpRequestException ex)
         {
@@ -363,6 +364,8 @@ internal static class GeminiTranscriptionClient
         using (response)
         {
             var statusCode = (int)response.StatusCode;
+            if (statusCode is not (401 or 429))
+                await ProviderResponse.BufferErrorBodyAsync(response, ct, httpClient);
             var retryAfter = response.Headers.RetryAfter?.Delta;
             if (retryAfter is null && response.Headers.RetryAfter?.Date is { } retryAt)
             {

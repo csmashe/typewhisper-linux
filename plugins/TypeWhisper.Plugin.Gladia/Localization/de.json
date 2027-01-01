@@ -4,6 +4,8 @@
   "Settings.TranscriptionModel": "Transkriptionsmodell",
   "Settings.ModelDescription": "Wählen Sie das Gladia-Modell.",
   "Settings.NotConfiguredApiKeyRequired": "Plugin nicht konfiguriert. API-Schlüssel erforderlich.",
+  "Errors.ApiKeyRejected": "Gladia hat den API-Schlüssel abgelehnt.",
+  "Errors.NoCredit": "Ihr Gladia-Konto hat kein Guthaben mehr. Laden Sie in Ihrem Gladia-Konto Guthaben auf.",
   "Manifest.Name": "Gladia",
   "Manifest.Description": "Gladia-Sprache-zu-Text-Transkriptions-Engine"
 }

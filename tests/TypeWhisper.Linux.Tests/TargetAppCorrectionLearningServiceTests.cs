@@ -255,7 +255,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         using var service = CreateService(client, enabled: true);
 
         var arm = service.ArmAsync("new dictation");
-        Assert.Equal(1, client.PokeCalls);
+        Assert.True(SpinWait.SpinUntil(() => client.PokeCalls == 1, TimeSpan.FromSeconds(5)));
         Assert.False(arm.IsCompleted);
         client.RaiseFocus(s_field);
         poke.SetResult();
@@ -483,7 +483,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         };
         using var service = CreateService(client, enabled: true, frames);
         var arm = service.ArmAsync("new dictation");
-        Assert.Equal(1, client.PokeCalls);
+        Assert.True(SpinWait.SpinUntil(() => client.PokeCalls == 1, TimeSpan.FromSeconds(5)));
         frames.FocusedHandle = currentHandle;
         poke.SetResult();
         await arm.WaitAsync(TimeSpan.FromSeconds(5));
@@ -506,7 +506,10 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         using var service = CreateService(client, settings);
         service.Initialize();
         await service.LastListenTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        // Initialize() poked already; only the arm's own poke shows that it is pending.
+        var pokesBeforeArm = client.PokeCalls;
         var arm = service.ArmAsync("new dictation");
+        Assert.True(SpinWait.SpinUntil(() => client.PokeCalls > pokesBeforeArm, TimeSpan.FromSeconds(5)));
         Assert.False(arm.IsCompleted);
 
         settings.Save(settings.Current with { TargetAppCorrectionLearningEnabled = false });
@@ -1428,6 +1431,32 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
         await last.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.True(client.StopCalls >= 1);
+    }
+
+    [Fact]
+    public async Task OptOut_WhileAnArmIsStarting_EndsStopped()
+    {
+        var client = new FakeAtSpiEventClient { CurrentFocusedElement = s_field };
+        var settings = new FakeSettingsService(
+            AppSettings.Default with { TargetAppCorrectionLearningEnabled = true }
+        );
+        using var service = CreateService(client, settings);
+        service.Initialize();
+        await service.LastListenTask!.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.StartGate = startGate;
+        var arm = service.ArmAsync("new dictation");
+        await WaitUntilAsync(() => client.EnsureStartedCalls == 2);
+        settings.Save(settings.Current with { TargetAppCorrectionLearningEnabled = false });
+        await service.LastListenTask!.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, client.StopCalls);
+
+        // The arm's start now connects after the opt-out has already stopped the client.
+        startGate.SetResult();
+        await arm.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(client.IsRunning);
     }
 
     // A service that keeps crashing would otherwise be started again forever.
@@ -3005,7 +3034,7 @@ public sealed class TargetAppCorrectionLearningServiceTests : IDisposable
 
         // When set, EnsureStartedAsync blocks on this until released — lets a test hold a start
         // in flight while a disable is issued, to exercise the start/stop serialization.
-        public TaskCompletionSource? StartGate { get; init; }
+        public TaskCompletionSource? StartGate { get; set; }
 
         public event Action<AtSpiElementRef>? FocusChanged;
         public event Action<AtSpiElementRef, AtSpiTextEdit?>? TextChanged;

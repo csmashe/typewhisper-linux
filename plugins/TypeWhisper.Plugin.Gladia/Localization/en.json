@@ -4,6 +4,8 @@
   "Settings.TranscriptionModel": "Transcription model",
   "Settings.ModelDescription": "Choose the Gladia model.",
   "Settings.NotConfiguredApiKeyRequired": "Plugin not configured. API key required.",
+  "Errors.ApiKeyRejected": "Gladia rejected the API key.",
+  "Errors.NoCredit": "Your Gladia account has no credit left. Add credit in your Gladia account.",
   "Manifest.Name": "Gladia",
   "Manifest.Description": "Gladia speech-to-text transcription engine"
 }

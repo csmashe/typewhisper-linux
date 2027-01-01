@@ -44,11 +44,11 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Avalonia" Version="12.1.4"/>
-        <PackageReference Include="Avalonia.Desktop" Version="12.1.4"/>
+        <PackageReference Include="Avalonia" Version="12.1.6"/>
+        <PackageReference Include="Avalonia.Desktop" Version="12.1.6"/>
         <PackageReference Include="FluentIcons.Avalonia" Version="2.1.323"/>
-        <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.4"/>
-        <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.4"/>
+        <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.6"/>
+        <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.6"/>
         <PackageReference Include="AvaloniaUI.DiagnosticsSupport" Version="2.2.1">
             <IncludeAssets Condition="'$(Configuration)' != 'Debug'">None</IncludeAssets>
             <PrivateAssets Condition="'$(Configuration)' != 'Debug'">All</PrivateAssets>
@@ -62,7 +62,7 @@
              (target-app correction learning). Low-level protocol binding: a
              persistent connection with signal match rules, no per-read subprocess.
              Pinned to 0.94.1 because that is the version Avalonia.FreeDesktop
-             12.1.4 depends on and resolves at startup. Other releases
+             12.1.6 depends on and resolves at startup. Other releases
              change the Tmds.DBus.Protocol types Avalonia loads during X11/IME init,
              so a mismatched pin makes Avalonia throw TypeLoadException before the window
              ever appears.

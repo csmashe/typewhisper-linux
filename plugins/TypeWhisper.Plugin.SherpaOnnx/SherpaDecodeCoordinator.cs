@@ -51,6 +51,13 @@ internal sealed partial class SherpaDecodeCoordinator
     // Two frames of the drift between the chunks' timings.
     private const double SeamDriftSeconds = 0.16;
 
+    // Less overlap than this between two words is rounding: they only touch.
+    private const double TouchingSeconds = 0.02;
+
+    // Shorter alike words are often two different ones ("for four", "Reed read"). Every word that real speech
+    // needed this for was longer ("production", "chemical", "Procter").
+    private const int MinimumLoneRespelledLength = 7;
+
     private const int BoundarySearchDurationSeconds = 2;
     private const int BoundarySearchSampleCount = SampleRate * BoundarySearchDurationSeconds;
     // Matches upstream's Canary cut: a 100 ms window finds a pause between words
@@ -509,8 +516,7 @@ internal sealed partial class SherpaDecodeCoordinator
     // Replaces the earlier chunk's words in the shared audio with one reading of it.
     // Words both chunks heard are paired by sequence; the earlier chunk keeps the words
     // before the pair nearest the cut, the later chunk that pair and the rest. With no
-    // pair, the cut divides them. On real dictation, also keeping words only the
-    // non-owning chunk heard added alternative readings and recovered no lost words.
+    // pair, the cut divides them, except where only one chunk heard anything.
     private static void MergeSeam(
         List<TimedWord> words,
         List<TimedWord> next,
@@ -566,13 +572,36 @@ internal sealed partial class SherpaDecodeCoordinator
                     keptB.Add(rescued);
             }
             keptB = [.. b.Where(keptB.Contains)];
+            var respelled = AlignRespelled(a, b, sharedStart, earlierEnd)
+                .Where(pair => keptB.Contains(b[pair.B]))
+                .Select(pair => a[pair.A])
+                .ToList();
             region.AddRange(
                 a.Where(word =>
                     word.Midpoint < cut
+                    && !respelled.Contains(word)
                     && !keptB.Exists(other => OverlapSeconds(word, other) > SeamDriftSeconds)
                 )
             );
             region.AddRange(keptB);
+
+            // A chunk can miss a word on its own side of the cut. The other chunk's copy fills in, unless it
+            // may be cut off at that chunk's first or last sample.
+            var missedByLater = a.Where(word =>
+                word.Midpoint >= cut
+                && word.EndKnown
+                && word.AcousticEnd < earlierEnd
+                && !b.Exists(other => CanBeSameAudio(word, other))
+            );
+            foreach (var word in missedByLater)
+                InsertInOrder(a, word);
+            var missedByEarlier = b.Where(word =>
+                word.Midpoint < cut
+                && word.Start > sharedStart + EdgeFrameSeconds / 2
+                && !a.Exists(other => CanBeSameAudio(word, other))
+            );
+            foreach (var word in missedByEarlier)
+                InsertInOrder(b, word);
         }
         else
         {
@@ -599,6 +628,15 @@ internal sealed partial class SherpaDecodeCoordinator
         words.RemoveRange(first, a.Count);
         words.AddRange(region);
         words.AddRange(next.Skip(b.Count));
+        return;
+
+        // Words that start together keep their chunk's order.
+        void InsertInOrder(List<TimedWord> chunk, TimedWord word)
+        {
+            var position = chunk.IndexOf(word);
+            var index = region.FindIndex(other => other.Start > word.Start || chunk.IndexOf(other) > position);
+            region.Insert(index < 0 ? region.Count : index, word);
+        }
     }
 
     // Longest common subsequence of the two readings, pairing only the same word timed
@@ -608,9 +646,11 @@ internal sealed partial class SherpaDecodeCoordinator
         List<TimedWord> a,
         List<TimedWord> b,
         double sharedStart,
-        double earlierEnd
+        double earlierEnd,
+        Func<string, string, bool>? isSameSpelling = null
     )
     {
+        isSameSpelling ??= string.Equals;
         // Each pair scores more than any total timing difference can subtract.
         const double pairScore = 1000;
         var scores = new double[a.Count + 1, b.Count + 1];
@@ -660,8 +700,59 @@ internal sealed partial class SherpaDecodeCoordinator
                 Math.Abs(earlier.Start - later.Start) <= MaximumSeamShiftSeconds
                 || OverlapSeconds(earlier, later) > 0
             )
-            && string.Equals(earlier.Key, later.Key, StringComparison.Ordinal);
+            && isSameSpelling(earlier.Key, later.Key);
     }
+
+    // Words the chunks spelled differently ("Reed page" / "Read pages"). Alike words can also be neighbours of
+    // which each chunk heard one. Those follow one another, so the two paired stretches must overlap, and not
+    // through a word from before the shared audio, which can be stretched into it.
+    private static List<(int A, int B)> AlignRespelled(
+        List<TimedWord> a,
+        List<TimedWord> b,
+        double sharedStart,
+        double earlierEnd
+    )
+    {
+        var pairs = AlignSeam(a, b, sharedStart, earlierEnd, AreAlike)
+            .SkipWhile(pair => a[pair.A].Start < sharedStart)
+            .ToList();
+        if (
+            pairs.Count == 0
+            || (pairs is [var (i, j)] && Math.Min(a[i].Key.Length, b[j].Key.Length) < MinimumLoneRespelledLength)
+        )
+            return [];
+        var (firstA, firstB) = (a[pairs[0].A], b[pairs[0].B]);
+        var (lastA, lastB) = (a[pairs[^1].A], b[pairs[^1].B]);
+        var overlap = Math.Min(lastA.KnownEnd, lastB.KnownEnd) - Math.Max(firstA.Start, firstB.Start);
+        return overlap > TouchingSeconds ? pairs : [];
+    }
+
+    private static bool AreAlike(string a, string b) => EditDistance(a, b) * 3 <= Math.Max(a.Length, b.Length);
+
+    private static int EditDistance(string a, string b)
+    {
+        var row = Enumerable.Range(0, b.Length + 1).ToArray();
+        for (var i = 1; i <= a.Length; i++)
+        {
+            var diagonal = row[0];
+            row[0] = i;
+            for (var j = 1; j <= b.Length; j++)
+            {
+                var substituted = diagonal + (a[i - 1] == b[j - 1] ? 0 : 1);
+                diagonal = row[j];
+                row[j] = Math.Min(substituted, Math.Min(row[j - 1], row[j]) + 1);
+            }
+        }
+
+        return row[^1];
+    }
+
+    // Whether one can be a reading of the same audio as the other: close enough, allowing for the drift between
+    // the chunks' timings, or alike, as the same word was once timed 0.51 s apart.
+    private static bool CanBeSameAudio(TimedWord a, TimedWord b) =>
+        Math.Abs(a.Start - b.Start) <= MaximumSeamShiftSeconds
+        || OverlapSeconds(a, b) >= -SeamDriftSeconds
+        || AreAlike(a.Key, b.Key);
 
     private static double OverlapSeconds(TimedWord a, TimedWord b) =>
         Math.Min(a.KnownEnd, b.KnownEnd) - Math.Max(a.Start, b.Start);

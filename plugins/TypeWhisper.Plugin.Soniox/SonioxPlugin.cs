@@ -803,7 +803,7 @@ public sealed class SonioxPlugin
         {
             throw;
         }
-        catch (HttpRequestException)
+        catch (Exception ex) when (ex is HttpRequestException or PluginRequestException)
         {
             return (KeyCheckFailure.Unavailable, null);
         }
@@ -1274,21 +1274,23 @@ public sealed class SonioxPlugin
 
                 detectedLanguage ??= GetString(token, "language");
 
-                if (!TryGetDouble(token, "start_ms", out var startMs)
-                    || !TryGetDouble(token, "end_ms", out var endMs))
+                var hasDuration = TryGetDouble(token, "start_ms", out var startMs)
+                    & TryGetDouble(token, "end_ms", out var endMs)
+                    && endMs > startMs;
+                var previousCursor = transcriptCursor;
+                var displayText = ResolveDisplayText(text, tokenText, ref transcriptCursor);
+
+                // Soniox occasionally emits zero/inverted ranges that would corrupt subtitle
+                // timing. Such a token keeps its text, if the transcript has it, but not its times.
+                if (!hasDuration)
                 {
+                    if (transcriptCursor > previousCursor)
+                        segmentTokens.Add(new SonioxTimedToken(displayText, 0, 0));
                     continue;
                 }
 
                 var start = startMs / 1000.0;
                 var end = endMs / 1000.0;
-                var displayText = ResolveDisplayText(text, tokenText, ref transcriptCursor);
-
-                // Drop tokens with a non-positive duration — Soniox occasionally emits
-                // zero/inverted ranges that would otherwise corrupt subtitle timing.
-                if (end <= start)
-                    continue;
-
                 if (!string.IsNullOrWhiteSpace(displayText))
                     segmentTokens.Add(new SonioxTimedToken(displayText, start, end));
 
@@ -1298,15 +1300,16 @@ public sealed class SonioxPlugin
 
         return new PluginTranscriptionResult(text, detectedLanguage ?? fallbackLanguage, duration, NoSpeechProbability: null)
         {
-            Segments = BuildSubtitleSegments(segmentTokens),
+            Segments = BuildSubtitleSegments(
+                SonioxWords.Join(segmentTokens, MaxSubtitleSegmentCharacters, MaxSubtitleSegmentDurationSeconds)),
         };
     }
 
-    // Groups word-level Soniox tokens into subtitle-sized segments: breaks on a
+    // Groups whole words into subtitle-sized segments: breaks on a
     // pause, at a sentence terminator (once long enough), or when a segment grows
-    // past the character/duration caps. Without this each token would become its
+    // past the character/duration caps. Without this each word would become its
     // own one-word subtitle cue.
-    private static List<PluginTranscriptionSegment> BuildSubtitleSegments(IReadOnlyList<SonioxTimedToken> tokens)
+    private static List<PluginTranscriptionSegment> BuildSubtitleSegments(IReadOnlyList<SonioxTimedToken> words)
     {
         var segments = new List<PluginTranscriptionSegment>();
         var text = new StringBuilder();
@@ -1314,20 +1317,20 @@ public sealed class SonioxPlugin
         var end = 0.0;
         var hasSegment = false;
 
-        foreach (var token in tokens)
+        foreach (var word in words)
         {
-            if (hasSegment && ShouldStartNewSubtitleSegment(token, text, start, end))
+            if (hasSegment && ShouldStartNewSubtitleSegment(word, text, start, end))
                 FlushSegment();
 
             if (!hasSegment)
             {
                 text.Clear();
-                start = token.Start;
+                start = word.Start;
                 hasSegment = true;
             }
 
-            text.Append(token.Text);
-            end = token.End;
+            text.Append(word.Text);
+            end = word.End;
 
             if (ShouldEndSubtitleSegment(text, start, end))
                 FlushSegment();
@@ -1342,7 +1345,7 @@ public sealed class SonioxPlugin
                 return;
 
             var normalizedText = NormalizeSubtitleText(text.ToString());
-            if (normalizedText.Length > 0)
+            if (!normalizedText.All(ch => char.IsPunctuation(ch) || ch == ' '))
                 segments.Add(new PluginTranscriptionSegment(normalizedText, start, end));
 
             text.Clear();
@@ -1370,7 +1373,7 @@ public sealed class SonioxPlugin
     {
         var normalizedText = NormalizeSubtitleText(currentText.ToString());
         if (normalizedText.Length >= MinSentenceSegmentCharacters
-            && EndsWithSentenceTerminator(normalizedText))
+            && SonioxWords.EndsSentence(normalizedText))
         {
             return true;
         }
@@ -1379,7 +1382,7 @@ public sealed class SonioxPlugin
     }
 
     // Slices the spacing/casing from the full transcript text so grouped segments
-    // keep the original spacing between tokens; falls back to the trimmed token.
+    // keep the original spacing between tokens; falls back to the token itself.
     private static string ResolveDisplayText(string transcriptText, string tokenText, ref int transcriptCursor)
     {
         var trimmedToken = tokenText.Trim();
@@ -1400,7 +1403,7 @@ public sealed class SonioxPlugin
             }
         }
 
-        return trimmedToken;
+        return tokenText;
     }
 
     private static string NormalizeSubtitleText(string text)
@@ -1428,20 +1431,6 @@ public sealed class SonioxPlugin
         }
 
         return sb.ToString();
-    }
-
-    private static bool EndsWithSentenceTerminator(string text)
-    {
-        for (var i = text.Length - 1; i >= 0; i--)
-        {
-            var ch = text[i];
-            if (ch is '"' or '\'' or ')' or ']' or '}')
-                continue;
-
-            return ch is '.' or '!' or '?';
-        }
-
-        return false;
     }
 
     private static void AddAuthorization(HttpRequestMessage request, string apiKey) =>
@@ -1534,9 +1523,12 @@ public sealed class SonioxPlugin
         return false;
     }
 
-    private static HttpClient CreateHttpClient() => new() { Timeout = TimeSpan.FromMinutes(5) };
+    private static HttpClient CreateHttpClient() => NoRedirectHttp.CreateClient(TimeSpan.FromMinutes(5));
 
-    private sealed record SonioxTimedToken(string Text, double Start, double End);
+    internal sealed record SonioxTimedToken(string Text, double Start, double End)
+    {
+        internal bool HasDuration => End > Start;
+    }
 
     private sealed record RemoteItem(string Name, string Uri, string ApiKey);
 

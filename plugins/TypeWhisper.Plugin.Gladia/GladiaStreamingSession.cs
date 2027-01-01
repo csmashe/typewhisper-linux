@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.WebSockets;
 
@@ -32,11 +33,12 @@ internal sealed class GladiaStreamingSession : IStreamingSession, IStreamingSess
         string apiKey,
         string? language,
         IReadOnlyList<string> vocabulary,
+        IPluginLocalization? localization,
         CancellationToken ct
     )
     {
         var pump = await WebSocketSessionPump.ConnectAsync(
-            new GladiaWebSocketAdapter(httpClient, apiKey, language, vocabulary),
+            new GladiaWebSocketAdapter(httpClient, apiKey, language, vocabulary) { Localization = localization },
             ct
         );
         return new GladiaStreamingSession(pump);
@@ -93,13 +95,7 @@ internal sealed class GladiaStreamingSession : IStreamingSession, IStreamingSess
         try
         {
             using var document = JsonDocument.Parse(json);
-            return document.RootElement.TryGetProperty(
-                    "url",
-                    out var urlElement
-                )
-                && urlElement.ValueKind == JsonValueKind.String
-                    ? urlElement.GetString()
-                    : null;
+            return ProviderAnswer.Text(document.RootElement, "url");
         }
         catch (JsonException)
         {
@@ -186,7 +182,7 @@ internal sealed class GladiaStreamingSession : IStreamingSession, IStreamingSess
     }
 
     // status_code may be a number or a string.
-    private static int? ParseStatusCode(JsonElement code) =>
+    internal static int? ParseStatusCode(JsonElement code) =>
         code.ValueKind switch
         {
             JsonValueKind.Number when code.TryGetInt32(out var number) => number,
@@ -196,10 +192,8 @@ internal sealed class GladiaStreamingSession : IStreamingSession, IStreamingSess
             _ => null,
         };
 
-    // Built from the documented fields only: the raw payload is never echoed.
-    internal static PluginRequestException CreateRequestException(GladiaError error)
-    {
-        var kind = error.StatusCode switch
+    internal static PluginRequestFailureKind FailureKind(int? statusCode) =>
+        statusCode switch
         {
             401 => PluginRequestFailureKind.Authentication,
             402 or 403 => PluginRequestFailureKind.Permission,
@@ -211,16 +205,19 @@ internal sealed class GladiaStreamingSession : IStreamingSession, IStreamingSess
             _ => PluginRequestFailureKind.InvalidRequest,
         };
 
+    // Built from the documented fields only: the raw payload is never echoed.
+    internal static PluginRequestException CreateRequestException(GladiaError error, IReadOnlyList<string> sent)
+    {
         var description = new StringBuilder("Gladia streaming error: ");
-        if (!string.IsNullOrWhiteSpace(error.Exception))
-            description.Append(error.Exception).Append(": ");
+        if (ProviderAnswer.Clean(error.Exception, sent) is { } exception)
+            description.Append(exception).Append(": ");
         description.Append(
-            !string.IsNullOrWhiteSpace(error.Message) ? error.Message
+            ProviderAnswer.Clean(error.Message, sent) is { } message ? message
             : error.StatusCode is { } status ? $"HTTP {status}"
             : "request rejected"
         );
 
-        return new PluginRequestException(description.ToString(), kind, error.StatusCode);
+        return new PluginRequestException(description.ToString(), FailureKind(error.StatusCode), error.StatusCode);
     }
 
     internal static PluginRequestException CreateIncompleteException(
@@ -254,6 +251,8 @@ internal sealed class GladiaWebSocketAdapter(
 
     private bool _stopRecordingAcknowledged;
 
+    internal IPluginLocalization? Localization { get; init; }
+
     public string ProviderName => "Gladia";
     public WebSocketReadinessPolicy Readiness => WebSocketReadinessPolicy.Immediate;
     public WebSocketTerminalPolicy Terminal =>
@@ -278,15 +277,14 @@ internal sealed class GladiaWebSocketAdapter(
 
         using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
             httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
-            (errorResponse, errorBody) => $"Gladia live init failed {(int)errorResponse.StatusCode}: {errorBody}");
+            (errorResponse, errorBody) => GladiaPlugin.ErrorMessage(
+                Localization, (int)errorResponse.StatusCode, errorBody, vocabulary));
         var json = await response.Content.ReadAsStringAsync(ct);
 
-        var url =
-            GladiaStreamingSession.ParseSessionUrl(json)
-            ?? throw new InvalidOperationException(
-                "Gladia live init response missing 'url'."
-            );
-        return new WebSocketConnectionOptions(new Uri(url));
+        return Uri.TryCreate(GladiaStreamingSession.ParseSessionUrl(json), UriKind.Absolute, out var url)
+            && url.Scheme is "wss" or "ws"
+                ? new WebSocketConnectionOptions(url)
+                : throw ProviderAnswer.Invalid("Gladia");
     }
 
     public ValueTask<IReadOnlyList<WebSocketOutboundMessage>> OnConnectedAsync(
@@ -344,7 +342,7 @@ internal sealed class GladiaWebSocketAdapter(
         }
 
         if (message.Error is not null)
-            return Fault(GladiaStreamingSession.CreateRequestException(message.Error));
+            return Fault(GladiaStreamingSession.CreateRequestException(message.Error, [apiKey, .. vocabulary]));
 
         if (message is { MessageType: "stop_recording", Acknowledged: true })
             _stopRecordingAcknowledged = true;

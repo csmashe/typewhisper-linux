@@ -6,6 +6,7 @@
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -27,17 +28,21 @@ public sealed partial class VoxtralPlugin
         new(MaxTerms: 200, MaxCharsPerTerm: 200, MaxTotalChars: 8000);
 
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _textClient;
     private IPluginHostServices? _host;
 
     public VoxtralPlugin()
-        : this(new HttpClient(new MistralErrorHandler(new HttpClientHandler())) { Timeout = TimeSpan.FromSeconds(60) })
+        : this(
+            new HttpClient(new MistralErrorHandler(NoRedirectHttp.CreateHandler())) { Timeout = TimeSpan.FromSeconds(60) },
+            new HttpClient(new MistralErrorHandler(NoRedirectHttp.CreateTextHandler())) { Timeout = NoRedirectHttp.s_textTimeout })
     {
     }
 
-    // The plugin takes ownership of the supplied client and disposes it.
-    internal VoxtralPlugin(HttpClient httpClient)
+    // The plugin takes ownership of the supplied clients and disposes them.
+    internal VoxtralPlugin(HttpClient httpClient, HttpClient? textClient = null)
     {
         _httpClient = httpClient;
+        _textClient = textClient ?? httpClient;
     }
 
     public string PluginId => "com.typewhisper.voxtral";
@@ -88,6 +93,8 @@ public sealed partial class VoxtralPlugin
     ];
 
     public string? SelectedModelId { get; private set; }
+
+    public string? TranscriptionModelForUnlistedSelection(string modelId) => ResolveTranscriptionModel(modelId);
 
     // Mistral documents no OpenAI-style translations endpoint; re-enable only with a documented implementation.
     public bool SupportsTranslation => false;
@@ -464,6 +471,7 @@ public sealed partial class VoxtralPlugin
     public void Dispose()
     {
         _httpClient.Dispose();
+        _textClient.Dispose();
         _apiKeyWriteLock.Dispose();
     }
 }

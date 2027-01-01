@@ -28,11 +28,19 @@ public sealed class GroqPlugin
     // Groq's named replacement for the retired Llama models.
     internal const string DefaultLlmModelId = "openai/gpt-oss-120b";
 
+    private const int GptOssThinkingTokens = 2048;
+    private const int MaxGptOssRequestTokens = 7500;
+
+    // These think before they answer.
+    private static readonly HashSet<string> s_gptOssModels =
+        new([DefaultLlmModelId, "openai/gpt-oss-20b"], StringComparer.OrdinalIgnoreCase);
+
     internal static readonly TimeSpan s_llmModelRefreshInterval = TimeSpan.FromHours(24);
 
     internal static readonly TimeSpan s_llmModelRefreshRetryDelay = TimeSpan.FromMinutes(15);
 
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _textClient;
     private readonly TimeProvider _clock;
     private readonly bool _refreshLlmModelsAutomatically;
     private readonly Lock _llmModelsLock = new();
@@ -70,15 +78,17 @@ public sealed class GroqPlugin
     ];
 
     public GroqPlugin()
-        : this(CreateHttpClient(), refreshLlmModelsAutomatically: true) { }
+        : this(CreateHttpClient(), refreshLlmModelsAutomatically: true, textClient: NoRedirectHttp.CreateTextClient()) { }
 
     internal GroqPlugin(
         HttpClient httpClient,
         bool refreshLlmModelsAutomatically = false,
-        TimeProvider? clock = null
+        TimeProvider? clock = null,
+        HttpClient? textClient = null
     )
     {
         _httpClient = httpClient;
+        _textClient = textClient ?? httpClient;
         _refreshLlmModelsAutomatically = refreshLlmModelsAutomatically;
         _clock = clock ?? TimeProvider.System;
     }
@@ -215,13 +225,13 @@ public sealed class GroqPlugin
         StartLlmModelRefreshIfStale();
         var modelId = ResolveLlmModelId(string.IsNullOrWhiteSpace(model) ? null : model);
         return await OpenAiChatHelper.SendChatCompletionAsync(
-            _httpClient,
+            _textClient,
             BaseUrl,
             ApiKey!,
             modelId,
             systemPrompt,
             userText,
-            BuildRequestOptions(modelId),
+            BuildRequestOptions(modelId, systemPrompt, userText),
             ct
         );
     }
@@ -247,13 +257,13 @@ public sealed class GroqPlugin
         StartLlmModelRefreshIfStale();
         var modelId = ResolveLlmModelId(string.IsNullOrWhiteSpace(model) ? null : model);
         var source = OpenAiChatHelper.SendChatCompletionStreamingAsync(
-            _httpClient,
+            _textClient,
             BaseUrl,
             ApiKey!,
             modelId,
             systemPrompt,
             userText,
-            BuildRequestOptions(modelId),
+            BuildRequestOptions(modelId, systemPrompt, userText),
             ct
         );
 
@@ -261,8 +271,20 @@ public sealed class GroqPlugin
             yield return delta;
     }
 
-    private static OpenAiChatRequestOptions BuildRequestOptions(string modelId)
+    private static OpenAiChatRequestOptions BuildRequestOptions(string modelId, string systemPrompt, string userText)
     {
+        if (s_gptOssModels.Contains(modelId))
+        {
+            return new OpenAiChatRequestOptions
+            {
+                ProviderName = "Groq",
+                ReasoningEffort = "low",
+                MaxOutputTokenParameter = "max_completion_tokens",
+                MaxOutputTokens = GptOssOutputLimit(systemPrompt, userText),
+                ScaleOutputTokens = false,
+            };
+        }
+
         // Groq returns Qwen reasoning inline unless the reasoning format is hidden.
         return modelId.StartsWith("qwen", StringComparison.OrdinalIgnoreCase)
             ? new OpenAiChatRequestOptions
@@ -271,6 +293,34 @@ public sealed class GroqPlugin
                 AdditionalBodyFields = new Dictionary<string, object?> { ["reasoning_format"] = "hidden" },
             }
             : new OpenAiChatRequestOptions { ProviderName = "Groq" };
+    }
+
+    // Thinking counts towards the output limit, so there is extra room for it. Groq counts the prompt and the
+    // whole limit against the tokens per minute, 8,000 on free accounts, so the extra room stays below that.
+    private static int GptOssOutputLimit(string systemPrompt, string userText)
+    {
+        var plain = LlmOutputTokenBudget.Calculate(systemPrompt, userText);
+        var room = MaxGptOssRequestTokens - EstimateTokens(systemPrompt + userText);
+        return Math.Max(plain, Math.Min(plain + GptOssThinkingTokens, room));
+    }
+
+    // On the high side, so the request stays within the limit: three characters per token for Latin text,
+    // two for other scripts, one for Chinese, Japanese and Korean.
+    private static int EstimateTokens(string text)
+    {
+        var sixths = 0;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            sixths += rune.Value switch
+            {
+                < 0x0370 => 2,
+                >= 0x1100 and <= 0x11FF or >= 0x2E80 and <= 0x9FFF or >= 0xAC00 and <= 0xD7FF
+                    or >= 0xF900 and <= 0xFAFF or >= 0xFF00 and <= 0xFFEF or >= 0x20000 and <= 0x3FFFF => 6,
+                _ => 3 * rune.Utf16SequenceLength,
+            };
+        }
+
+        return (sixths + 5) / 6;
     }
 
     internal string? ApiKey { get; private set; }
@@ -443,7 +493,7 @@ public sealed class GroqPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return null;
 
@@ -544,12 +594,13 @@ public sealed class GroqPlugin
         }
     }
 
-    private static HttpClient CreateHttpClient() => new() { Timeout = TimeSpan.FromSeconds(30) };
+    private static HttpClient CreateHttpClient() => NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(30));
 
     public void Dispose()
     {
         CancelLlmModelRefresh();
         _httpClient.Dispose();
+        _textClient.Dispose();
     }
 
     public IReadOnlyList<PluginSettingDefinition> GetSettingDefinitions() =>

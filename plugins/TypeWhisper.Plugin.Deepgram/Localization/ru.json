@@ -7,6 +7,8 @@
   "Settings.ApiKeyValid": "API-ключ действителен.",
   "Settings.ApiKeyUnavailable": "Не удалось проверить ключ API в Deepgram. Проверьте подключение к интернету и повторите попытку позже.",
   "Settings.ApiKeyInvalid": "API-ключ недействителен.",
+  "Errors.ApiKeyRejected": "Deepgram отклонил API-ключ.",
+  "Errors.NoCredit": "В вашем проекте Deepgram не осталось кредитов. Пополните кредиты в консоли Deepgram.",
   "Manifest.Name": "Deepgram",
   "Manifest.Description": "Движок транскрипции Deepgram Nova"
 }

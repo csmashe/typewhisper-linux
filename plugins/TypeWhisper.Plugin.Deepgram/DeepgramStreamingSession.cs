@@ -1,5 +1,6 @@
 using System.Net.WebSockets;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.WebSockets;
 
@@ -210,18 +211,12 @@ internal sealed class DeepgramWebSocketAdapter(
     private static WebSocketInboundResult Fault(string message) =>
         new([], Fault: new InvalidOperationException(message));
 
-    private static string ExtractError(JsonElement root)
+    private string ExtractError(JsonElement root)
     {
         foreach (var propertyName in new[] { "description", "message", "error" })
         {
-            if (
-                root.TryGetProperty(propertyName, out var property)
-                && property.ValueKind == JsonValueKind.String
-                && !string.IsNullOrWhiteSpace(property.GetString())
-            )
-            {
-                return property.GetString()!;
-            }
+            if (ProviderAnswer.Clean(ProviderAnswer.Text(root, propertyName), [apiKey]) is { } sentence)
+                return sentence;
         }
 
         return "Unknown provider error.";

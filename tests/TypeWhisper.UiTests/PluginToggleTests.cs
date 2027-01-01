@@ -60,6 +60,34 @@ public sealed class PluginToggleTests(UiSession ui)
         }, CancellationToken.None);
     }
 
+    [Fact]
+    public async Task SwitchingOnElsewhereWhileThePageSwitchesOffEndsOnWithoutAnError()
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            var plugin = new SwitchPlugin("test.plugin")
+            {
+                Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+            };
+            WithPage(true, [plugin], (window, vm, manager, _) =>
+            {
+                Click(window, plugin);
+                Pump(() => plugin.Attempts == 1);
+                var on = manager.EnablePluginAsync(plugin.PluginId);
+                plugin.Gate.SetResult();
+                Pump(() => on.IsCompleted && !vm.ToggleEnabledCommand.IsRunning);
+
+                Assert.Equal(2, plugin.Attempts);
+                Assert.True(manager.IsEnabled(plugin.PluginId));
+                vm.SelectedTab = 0;
+                MainWindowRenderTests.Settle();
+                Assert.True(Switch(window, plugin).IsChecked);
+                Assert.True(Switch(window, plugin).IsEffectivelyEnabled);
+                Assert.False(Shows(window, Loc.Instance["Plugins.DisableFailed"]));
+            });
+        }, CancellationToken.None);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

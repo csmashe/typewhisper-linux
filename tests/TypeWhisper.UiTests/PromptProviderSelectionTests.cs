@@ -11,9 +11,12 @@ using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
+using TypeWhisper.Linux;
 using TypeWhisper.Linux.Controls;
 using TypeWhisper.Linux.Services;
+using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
+using TypeWhisper.Linux.ViewModels;
 using TypeWhisper.Linux.ViewModels.Sections;
 using TypeWhisper.Linux.Views.Sections;
 using TypeWhisper.PluginSDK;
@@ -207,6 +210,36 @@ public sealed class PromptProviderSelectionTests(UiSession ui)
                 window.Close();
                 providers.SetValue(manager, original);
                 Dispatcher.UIThread.RunJobs();
+            }
+        }, CancellationToken.None);
+    }
+
+    [Theory]
+    [MemberData(nameof(MainWindowRenderTests.Languages), MemberType = typeof(MainWindowRenderTests))]
+    public async Task DefaultLlmLabelFitsTheSmallestWindow(string language)
+    {
+        await ui.Session.Dispatch(() =>
+        {
+            var originalLanguage = Loc.Instance.CurrentLanguage;
+            Loc.Instance.CurrentLanguage = language;
+            var main = ui.Services.GetRequiredService<MainWindowViewModel>();
+            var window = new MainWindow(main) { Height = 600 };
+            window.Width = window.MinWidth;
+            window.Show();
+            try
+            {
+                main.SelectedItem = main.NavItems.Single(item => item.Content is PromptsSectionViewModel);
+                MainWindowRenderTests.Settle();
+                var label = window.GetVisualDescendants().OfType<TextBlock>()
+                    .Single(text => text.Text == Loc.Instance["Prompts.CleanupProvider"]);
+
+                Assert.True(label.TextLayout.Width <= label.Bounds.Width + 0.5);
+                Assert.True(label.TextLayout.Height <= label.Bounds.Height + 0.5);
+            }
+            finally
+            {
+                window.Close();
+                Loc.Instance.CurrentLanguage = originalLanguage;
             }
         }, CancellationToken.None);
     }

@@ -3,6 +3,7 @@
 // Plugin types are instantiated by the host via reflection and invoked through plugin interfaces
 // and JSON settings binding; the analyzer cannot see those consumers, so these .Global inspections misfire.
 
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
@@ -42,6 +43,9 @@ public sealed partial class OpenRouterPlugin
     private const string LegacyFallbackDefaultLlmModelId = "openai/gpt-4o";
     internal const string DefaultTranscriptionModelId = "openai/whisper-large-v3-turbo";
 
+    // Long enough for the app's retries and a few files; the next request may reach another provider.
+    private static readonly TimeSpan s_refusedTimesMemory = TimeSpan.FromMinutes(5);
+
     // Room for the tokens a model's chat template adds around the prompt.
     private const int ChatTemplateTokens = 1024;
 
@@ -52,9 +56,11 @@ public sealed partial class OpenRouterPlugin
     };
 
     private readonly HttpClient _httpClient;
+    private readonly HttpClient _textClient;
     private readonly TimeSpan _catalogDeadline;
     private readonly Lock _catalogLock = new();
     private readonly ModelCatalogAutoRefresh _catalogRefresh;
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _refusedTimesAt = new(StringComparer.OrdinalIgnoreCase);
     private long _catalogGeneration;
     private IPluginHostServices? _host;
     // The saved choices. While a list lacks one, its default is used instead, and the saved one applies
@@ -112,8 +118,9 @@ public sealed partial class OpenRouterPlugin
 
     public OpenRouterPlugin()
         : this(
-            new HttpClient { Timeout = TimeSpan.FromSeconds(120) },
-            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
+            NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120)),
+            refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess,
+            textClient: NoRedirectHttp.CreateTextClient())
     {
     }
 
@@ -122,9 +129,11 @@ public sealed partial class OpenRouterPlugin
         HttpClient httpClient,
         TimeSpan? catalogDeadline = null,
         bool refreshModelsAutomatically = false,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        HttpClient? textClient = null)
     {
         _httpClient = httpClient;
+        _textClient = textClient ?? httpClient;
         _catalogRefresh = new ModelCatalogAutoRefresh(refreshModelsAutomatically, clock);
         _catalogDeadline = catalogDeadline ?? TimeSpan.FromSeconds(20);
     }
@@ -186,8 +195,12 @@ public sealed partial class OpenRouterPlugin
     // ReSharper disable once ReturnTypeCanBeNotNullable -- matches the interface contract, which declares this member nullable.
     public string? SelectedModelId => TranscriptionModelInUse;
 
-    private string TranscriptionModelInUse =>
-        ResolveSelection(_savedTranscriptionModelId, TranscriptionModels, DefaultTranscriptionModelId);
+    public string TranscriptionModelForUnlistedSelection(string modelId) => ResolveTranscriptionModel(modelId);
+
+    private string TranscriptionModelInUse => ResolveTranscriptionModel(_savedTranscriptionModelId);
+
+    private string ResolveTranscriptionModel(string? saved) =>
+        ResolveSelection(saved, TranscriptionModels, DefaultTranscriptionModelId);
 
     public IReadOnlyList<string> SupportedLanguages => LanguagesFor(SelectedModelId);
 
@@ -307,7 +320,7 @@ public sealed partial class OpenRouterPlugin
 
         IAsyncEnumerable<string> Stream(int maxTokens) =>
             OpenAiChatHelper.SendChatCompletionStreamingAsync(
-                _httpClient, BaseUrl, apiKey, modelId, systemPrompt, userText,
+                _textClient, BaseUrl, apiKey, modelId, systemPrompt, userText,
                 options with { MaxOutputTokens = maxTokens }, ct);
     }
 
@@ -569,7 +582,7 @@ public sealed partial class OpenRouterPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return [];
 
@@ -620,6 +633,7 @@ public sealed partial class OpenRouterPlugin
 
     internal async Task<List<OpenRouterFetchedModel>> FetchTranscriptionModelsAsync(CancellationToken ct = default)
     {
+        var abilities = FetchTimeAbilitiesAsync(ct);
         using var request = new HttpRequestMessage(
             HttpMethod.Get,
             $"{BaseUrl}/v1/models?output_modalities=transcription");
@@ -628,7 +642,7 @@ public sealed partial class OpenRouterPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return [];
 
@@ -645,7 +659,7 @@ public sealed partial class OpenRouterPlugin
                 .Where(model => !string.IsNullOrWhiteSpace(model.Id))
                 .ToList();
 
-            return NormalizeFetchedTranscriptionModels(models);
+            return WithTimeAbilities(NormalizeFetchedTranscriptionModels(models), await abilities);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (TaskCanceledException)
@@ -666,6 +680,66 @@ public sealed partial class OpenRouterPlugin
         }
     }
 
+    // A model that the list of abilities lacks keeps the ones already known.
+    private List<OpenRouterFetchedModel> WithTimeAbilities(
+        List<OpenRouterFetchedModel> models,
+        Dictionary<string, (bool VerboseJson, bool SegmentTimes, bool WordTimes)>? abilities)
+    {
+        var known = _fetchedTranscriptionModels.ToDictionary(
+            model => model.Id,
+            model => (model.VerboseJson, model.SegmentTimes, model.WordTimes),
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var (id, times) in abilities ?? [])
+            known[id] = times;
+        return models.ConvertAll(model => known.TryGetValue(model.Id, out var times)
+            ? model with { VerboseJson = times.VerboseJson, SegmentTimes = times.SegmentTimes, WordTimes = times.WordTimes }
+            : model);
+    }
+
+    // Only this public list says which times a model can send. Null when it can't be loaded.
+    private async Task<Dictionary<string, (bool VerboseJson, bool SegmentTimes, bool WordTimes)>?> FetchTimeAbilitiesAsync(
+        CancellationToken ct)
+    {
+        // Shorter than the whole refresh, so that a slow answer can't cost the model list.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(_catalogDeadline / 4);
+        try
+        {
+            using var response = await _httpClient.GetAsync($"{BaseUrl}/v1/audio/transcriptions/models", deadline.Token);
+            if (!response.IsSuccessStatusCode)
+                return null;
+
+            var json = await response.Content.ReadAsStringAsync(deadline.Token);
+            if (JsonSerializer.Deserialize<TranscriptionAbilitiesResponse>(json, s_jsonOptions)?.Data is not { Count: > 0 } data)
+                return null;
+
+            var abilities = new Dictionary<string, (bool, bool, bool)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var model in data)
+            {
+                var parameters = model?.OutputModalities?.Find(output => output?.Type == "transcription")?.SupportedParameters;
+                if (string.IsNullOrWhiteSpace(model?.Id) || parameters?.ResponseFormat?.Values is not { } formats
+                    || formats.TrueForAll(string.IsNullOrWhiteSpace))
+                    continue;
+
+                var granularities = parameters.TimestampGranularities?.Items?.Values ?? [];
+                if (parameters.TimestampGranularities is not null && granularities.TrueForAll(string.IsNullOrWhiteSpace))
+                    continue;
+
+                abilities[model.Id] = (
+                    formats.Contains("verbose_json"),
+                    granularities.Contains("segment"),
+                    granularities.Contains("word"));
+            }
+
+            return abilities;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException
+            or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     internal async Task<double?> FetchCreditsAsync(CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(ApiKey))
@@ -676,7 +750,7 @@ public sealed partial class OpenRouterPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return null;
 
@@ -747,6 +821,7 @@ public sealed partial class OpenRouterPlugin
     {
         _catalogRefresh.Dispose();
         _httpClient.Dispose();
+        _textClient.Dispose();
     }
 
     // Network paths
@@ -779,7 +854,7 @@ public sealed partial class OpenRouterPlugin
 
         Task<string> Send(int maxTokens) =>
             OpenAiChatHelper.SendChatCompletionAsync(
-                _httpClient, BaseUrl, apiKey, model, systemPrompt, userText,
+                _textClient, BaseUrl, apiKey, model, systemPrompt, userText,
                 options with { MaxOutputTokens = maxTokens }, ct);
     }
 
@@ -834,6 +909,42 @@ public sealed partial class OpenRouterPlugin
         };
     }
 
+    // The granularities to ask for with verbose_json; null asks for plain json.
+    private string[]? TimestampGranularitiesFor(string modelId)
+    {
+        if (SupportsVerboseTimestamps(modelId))
+            return ["segment"];
+
+        // A dictation has no use for times.
+        if (TranscriptionRequestContext.Purpose == TranscriptionPurpose.Dictation)
+            return null;
+
+        // OpenRouter's list of abilities lacks this model, which does send segments.
+        if (modelId.Split(':')[0] == "fish-audio/transcribe-2-pro")
+            return [];
+
+        var listed = _fetchedTranscriptionModels.Find(
+            model => string.Equals(model.Id, modelId, StringComparison.OrdinalIgnoreCase));
+        return listed switch
+        {
+            { VerboseJson: true, SegmentTimes: true, WordTimes: true } => ["segment", "word"],
+            { VerboseJson: true, SegmentTimes: true } => ["segment"],
+            { VerboseJson: true, WordTimes: true } => ["word"],
+            { VerboseJson: true } => [],
+            _ => null,
+        };
+    }
+
+    private bool RefusedTimesLately(string modelId)
+    {
+        if (!_refusedTimesAt.TryGetValue(modelId, out var refusedAt))
+            return false;
+
+        // A negative age is a clock that was set back.
+        var age = _catalogRefresh.UtcNow - refusedAt;
+        return age >= TimeSpan.Zero && age < s_refusedTimesMemory;
+    }
+
     private async Task<PluginTranscriptionResult> SendAudioTranscriptionAsync(
         string model,
         byte[] wavAudio,
@@ -853,23 +964,61 @@ public sealed partial class OpenRouterPlugin
         if (!string.IsNullOrWhiteSpace(language))
             body["language"] = language;
 
-        if (SupportsVerboseTimestamps(model))
+        // Read once, so a retry keeps the same key.
+        var apiKey = ApiKey;
+        // Whisper's segments are always kept as they are, and a dictation has no use for times.
+        var checkTimes = !SupportsVerboseTimestamps(model) && TranscriptionRequestContext.Purpose != TranscriptionPurpose.Dictation;
+        var preferWords = false;
+        if (!RefusedTimesLately(model) && TimestampGranularitiesFor(model) is { } granularities)
         {
             body["response_format"] = "verbose_json";
-            body["timestamp_granularities"] = new[] { "segment" };
+            if (granularities.Length > 0)
+                body["timestamp_granularities"] = granularities;
+            preferWords = granularities.Contains("word");
+
+            try
+            {
+                return await Send();
+            }
+            catch (PluginRequestException ex) when (ex.HttpStatusCode == 400 && !SupportsVerboseTimestamps(model))
+            {
+                // The provider may refuse only the times; the text matters more.
+                ct.ThrowIfCancellationRequested();
+                body.Remove("response_format");
+                body.Remove("timestamp_granularities");
+            }
+
+            try
+            {
+                var plain = await Send();
+                _refusedTimesAt[model] = _catalogRefresh.UtcNow;
+                return plain;
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or PluginRequestException { HttpStatusCode: 400 }))
+            {
+                // The app may send the audio again; the times would only be refused, and billed, once more.
+                _refusedTimesAt[model] = _catalogRefresh.UtcNow;
+                throw;
+            }
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/v1/audio/transcriptions");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ApiKey);
-        request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        return await Send();
 
-        var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_httpClient, request, ct);
-        var json = await response.Content.ReadAsStringAsync(ct);
-        return ParseTranscriptionResponse(json, request.Headers.Authorization.Parameter, FishAudioSpeakerMarkers.AppliesTo(model));
+        async Task<PluginTranscriptionResult> Send()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/v1/audio/transcriptions");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+            using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(_httpClient, request, ct);
+            var json = await response.Content.ReadAsStringAsync(ct);
+            return ParseTranscriptionResponse(
+                json, apiKey, FishAudioSpeakerMarkers.AppliesTo(model), checkTimes, preferWords);
+        }
     }
 
     private static PluginTranscriptionResult ParseTranscriptionResponse(
-        string json, string? apiKey, bool removeSpeakerMarkers)
+        string json, string? apiKey, bool removeSpeakerMarkers, bool checkTimes, bool preferWords)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
@@ -884,24 +1033,34 @@ public sealed partial class OpenRouterPlugin
         if (removeSpeakerMarkers)
             text = FishAudioSpeakerMarkers.Remove(text);
 
-        var duration = 0.0;
-        if (root.TryGetProperty("duration", out var durationElement)
-            && durationElement.TryGetDouble(out var rootDuration))
-        {
-            duration = rootDuration;
-        }
-        else if (root.TryGetProperty("usage", out var usage)
-            && usage.TryGetProperty("seconds", out var secondsElement)
-            && secondsElement.TryGetDouble(out var usageSeconds))
-        {
-            duration = usageSeconds;
-        }
+        var duration = Seconds(root, "duration") is > 0 and var reported
+            ? reported
+            : (root.TryGetProperty("usage", out var usage) ? Seconds(usage, "seconds") : null) ?? 0;
 
         var segments = ParseSegments(root, removeSpeakerMarkers);
+        List<VocabularyTokenTiming> timings = [];
+        if (checkTimes)
+        {
+            // A segment without any length can't be shown.
+            segments.RemoveAll(segment => segment.End <= segment.Start);
+            if (!TranscriptCoverage.IsComplete(text, segments.Select(segment => segment.Text))
+                || (removeSpeakerMarkers && HasSplitSound(segments, text)))
+                segments = [];
+
+            // Words that were asked for come first: some models send one segment for the whole recording.
+            var lengthSeconds = duration > 0 || segments.Count == 0 ? duration : segments.Max(segment => segment.End);
+            (var cues, timings) = OpenRouterWords.Read(root, text, lengthSeconds, removeSpeakerMarkers);
+            if (cues.Count > 0 && (preferWords || segments.Count == 0))
+                segments = cues;
+        }
 
         var reportedLanguage = root.TryGetProperty("language", out var languageElement)
             && languageElement.ValueKind == JsonValueKind.String ? languageElement.GetString()!.Trim() : null;
-        var result = new PluginTranscriptionResult(text, reportedLanguage, duration, null) { Segments = segments };
+        var result = new PluginTranscriptionResult(text, reportedLanguage, duration, null)
+        {
+            Segments = segments,
+            TokenTimings = timings,
+        };
         // The result turns known language names into codes; any other word, such as "unknown", is no language.
         return result.DetectedLanguage is { } language && !LanguageCode().IsMatch(language)
             ? result with { DetectedLanguage = null }
@@ -940,8 +1099,23 @@ public sealed partial class OpenRouterPlugin
         return text[..(char.IsHighSurrogate(text[298]) ? 298 : 299)] + "…";
     }
 
+    // Providers send times as numbers or as strings.
+    internal static double? Seconds(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object
+        && TryReadDouble(element, name, out var seconds)
+        && double.IsFinite(seconds) && seconds >= 0 ? seconds : null;
+
+    // A Fish Audio sound description split between segments, as in "[loud" and "noise] Hello", stays in them. The
+    // text doesn't have it.
+    private static bool HasSplitSound(List<PluginTranscriptionSegment> segments, string text) =>
+        segments.Exists(segment =>
+            segment.Text.LastIndexOf('[') is >= 0 and var start
+            && segment.Text.IndexOf(']', start) < 0
+            && !text.Contains(segment.Text[start..].TrimEnd(), StringComparison.Ordinal));
+
     private static List<PluginTranscriptionSegment> ParseSegments(JsonElement root, bool removeSpeakerMarkers)
     {
+        var afterMarker = false;
         var segments = new List<PluginTranscriptionSegment>();
         if (!root.TryGetProperty("segments", out var segmentArray)
             || segmentArray.ValueKind != JsonValueKind.Array)
@@ -967,7 +1141,7 @@ public sealed partial class OpenRouterPlugin
             var text = segmentText.GetString()!;
             if (removeSpeakerMarkers)
             {
-                text = FishAudioSpeakerMarkers.Remove(text);
+                text = FishAudioSpeakerMarkers.Remove(text, ref afterMarker);
                 if (text.Length == 0)
                     continue;
             }
@@ -1029,10 +1203,13 @@ public sealed partial class OpenRouterPlugin
             host.SetSetting(UserSelectedLlmModelSettingName, true);
     }
 
+    // Only OpenRouter's Batch API serves these; every request this plugin sends for one is refused.
+    private static bool IsBatchOnly(string modelId) => modelId.EndsWith(":batch", StringComparison.OrdinalIgnoreCase);
+
     private static List<OpenRouterFetchedModel> NormalizeFetchedModels(IEnumerable<OpenRouterFetchedModel> models)
     {
         var distinct = models
-            .Where(model => !string.IsNullOrWhiteSpace(model.Id))
+            .Where(model => !string.IsNullOrWhiteSpace(model.Id) && !IsBatchOnly(model.Id))
             .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
             .ToList();
         var normalized = distinct
@@ -1052,7 +1229,7 @@ public sealed partial class OpenRouterPlugin
 
     private static List<OpenRouterFetchedModel> NormalizeFetchedTranscriptionModels(IEnumerable<OpenRouterFetchedModel> models) =>
         models
-            .Where(model => !string.IsNullOrWhiteSpace(model.Id))
+            .Where(model => !string.IsNullOrWhiteSpace(model.Id) && !IsBatchOnly(model.Id))
             .DistinctBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
             .OrderBy(model => model.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -1287,6 +1464,18 @@ public sealed partial class OpenRouterPlugin
         int? ContextLength,
         OpenRouterReasoning? Reasoning,
         OpenRouterTopProvider? TopProvider);
+
+    private sealed record TranscriptionAbilitiesResponse(List<TranscriptionAbilities?>? Data);
+
+    private sealed record TranscriptionAbilities(string Id, List<TranscriptionOutput?>? OutputModalities);
+
+    private sealed record TranscriptionOutput(string? Type, TranscriptionParameters? SupportedParameters);
+
+    private sealed record TranscriptionParameters(AllowedValues? ResponseFormat, AllowedItems? TimestampGranularities);
+
+    private sealed record AllowedItems(AllowedValues? Items);
+
+    private sealed record AllowedValues(List<string>? Values);
 
     private sealed record OpenRouterPricing(string? Prompt, string? Completion);
 

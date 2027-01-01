@@ -454,7 +454,7 @@ public sealed class ClaudePluginTests
     [InlineData(400, "Your credit balance is too low", "Anthropic API returned 400: Bad Request")]
     [InlineData(500, """{"error":{"type":"overloaded_error"}}""", "Errors.Overloaded")]
     [InlineData(403, """{"error":{"type":"invalid_request_error"}}""", "Errors.Permission")]
-    [InlineData(418, """{"error":{"type":"new_error","message":"\ud800"}}""", "Anthropic API returned 418:")]
+    [InlineData(418, """{"error":{"type":"new_error","message":"\ud800"}}""", "Anthropic API returned 418")]
     public async Task HttpErrorWithAnUnusualBody_FallsBackToTheStatus(int status, string body, string expected)
     {
         var (error, _) = await FailAsync(Json(body, (HttpStatusCode)status), streaming: false);

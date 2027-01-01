@@ -39,7 +39,7 @@ public partial class HistorySectionViewModel : ObservableObject
     private readonly IDictionaryService _dictionary;
     private readonly List<TranscriptionRecord> _filtered = [];
     private readonly IHistoryService _history;
-    private readonly Func<string, CancellationToken, Task<TranscriptionRecord>>? _retry;
+    private readonly Func<string, Action<string>, CancellationToken, Task<TranscriptionRecord>>? _retry;
     private readonly HistorySearchService? _search;
     private readonly Dictionary<string, HistoryRecordRow> _rows = [];
 
@@ -105,7 +105,7 @@ public partial class HistorySectionViewModel : ObservableObject
             audioPlayback,
             TimeZoneInfo.Local,
             () => DateTime.UtcNow,
-            recovery is null ? null : recovery.RetryFromHistoryAsync,
+            recovery is null ? null : (id, showNotice, ct) => recovery.RetryFromHistoryAsync(id, ct, showNotice),
             speech,
             search: search
         ) { }
@@ -118,7 +118,7 @@ public partial class HistorySectionViewModel : ObservableObject
         AudioPlaybackService audioPlayback,
         TimeZoneInfo timeZone,
         Func<DateTime> utcNow,
-        Func<string, CancellationToken, Task<TranscriptionRecord>>? retry = null,
+        Func<string, Action<string>, CancellationToken, Task<TranscriptionRecord>>? retry = null,
         SpeechFeedbackService? speech = null,
         Action<Action>? postToUi = null,
         HistorySearchService? search = null
@@ -539,10 +539,10 @@ public partial class HistorySectionViewModel : ObservableObject
     // rather than offering a retry that cannot run.
     internal bool CanRetry => _retry is not null;
 
-    internal Task<TranscriptionRecord> RetryAsync(string id) =>
+    internal Task<TranscriptionRecord> RetryAsync(string id, Action<string> showNotice) =>
         _retry is null
             ? throw new InvalidOperationException("No recovery service is available.")
-            : _retry(id, CancellationToken.None);
+            : _retry(id, showNotice, CancellationToken.None);
 
     internal bool HasSessionAudio(TranscriptionRecord record)
     {
@@ -1025,8 +1025,10 @@ public partial class HistoryRecordRow : ObservableObject
         RetryResult = "";
         try
         {
-            Record = await _owner.RetryAsync(Record.Id);
-            RetryResult = Loc.Instance["History.RetryCopied"];
+            string? notice = null;
+            Record = await _owner.RetryAsync(Record.Id, message => notice = message);
+            var copied = Loc.Instance["History.RetryCopied"];
+            RetryResult = notice is null ? copied : $"{copied} {notice}";
         }
         catch (FileNotFoundException)
         {

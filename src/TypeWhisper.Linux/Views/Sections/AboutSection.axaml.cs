@@ -240,17 +240,18 @@ public partial class AboutSection : UserControl
             return;
         }
 
+        var deleteModels = viewModel.DeleteModelsOnReset;
         try
         {
             var confirmed = await new MessageDialogWindow().ShowConfirmationAsync(
                 Loc.Instance["About.ResetConfirmTitle"],
-                Loc.Instance[viewModel.DeleteModelsOnReset ? "About.ResetConfirmWithModels" : "About.ResetConfirm"],
+                Loc.Instance[deleteModels ? "About.ResetConfirmWithModels" : "About.ResetConfirm"],
                 Loc.Instance["About.ResetConfirmButton"],
                 acknowledgement: Loc.Instance["About.ResetAcknowledge"]
             );
             if (confirmed)
             {
-                await viewModel.ResetAllDataAsync();
+                await viewModel.ResetAllDataAsync(deleteModels);
             }
         }
         catch (Exception ex)

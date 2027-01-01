@@ -5,6 +5,7 @@ using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Linux.Views;
+using TypeWhisper.PluginSDK.Models;
 
 namespace TypeWhisper.Linux.Services;
 
@@ -366,16 +367,19 @@ public sealed class TransformSelectionService
             string? command;
             try
             {
-                var transcription = await plugin.TranscribeAsync(
-                    wav,
-                    languageSelection,
-                    languageHints,
-                    false,
-                    null,
-                    processingCts.Token
-                );
-                // ReSharper disable once ConditionalAccessQualifierIsNonNullableAccordingToAPIContract -- Text comes from a plugin TranscribeAsync result; the non-null annotation is not guaranteed across plugin implementations
-                command = transcription.Text?.Trim();
+                using (TranscriptionRequestContext.Begin(TranscriptionPurpose.Dictation))
+                {
+                    var transcription = await plugin.TranscribeAsync(
+                        wav,
+                        languageSelection,
+                        languageHints,
+                        false,
+                        null,
+                        processingCts.Token
+                    );
+                    // ReSharper disable once ConditionalAccessQualifierIsNonNullableAccordingToAPIContract -- Text comes from a plugin TranscribeAsync result; the non-null annotation is not guaranteed across plugin implementations
+                    command = transcription.Text?.Trim();
+                }
             }
             finally
             {
@@ -501,7 +505,8 @@ public sealed class TransformSelectionService
     {
         await Dispatcher.UIThread.InvokeAsync(async () =>
         {
-            var dialog = new MessageDialogWindow();
+            // Another app has the focus; see PromptPaletteService.ShowWarningAsync.
+            var dialog = new MessageDialogWindow { Topmost = true };
             await dialog.ShowMessageAsync("TypeWhisper", message);
         });
     }

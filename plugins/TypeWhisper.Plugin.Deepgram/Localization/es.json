@@ -7,6 +7,8 @@
   "Settings.ApiKeyValid": "La clave de API es válida.",
   "Settings.ApiKeyUnavailable": "No se pudo verificar la clave de API con Deepgram. Comprueba tu conexión e inténtalo de nuevo más tarde.",
   "Settings.ApiKeyInvalid": "La clave de API no es válida.",
+  "Errors.ApiKeyRejected": "Deepgram rechazó la clave de API.",
+  "Errors.NoCredit": "Tu proyecto de Deepgram no tiene crédito. Añade crédito en la consola de Deepgram.",
   "Manifest.Name": "Deepgram",
   "Manifest.Description": "Motor de transcripción Deepgram Nova"
 }

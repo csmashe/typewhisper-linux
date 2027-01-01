@@ -8,6 +8,7 @@ using TypeWhisper.Integration.Tests.TestDoubles;
 using TypeWhisper.Linux.Models;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Models;
 using Xunit;
 
 namespace TypeWhisper.Integration.Tests;
@@ -114,13 +115,19 @@ public sealed class IncompleteAiAnswerTests
         }));
 
         await BoundedTest.WaitAsync(transform.ToggleAsync());
-        fixture.Plugin.EnqueueText("make it concise");
+        TranscriptionPurpose? purpose = null;
+        fixture.Plugin.EnqueueResult(_ =>
+        {
+            purpose = TranscriptionRequestContext.Purpose;
+            return Task.FromResult(new PluginTranscriptionResult("make it concise", "en", 1));
+        });
         fixture.FeedNonSilentAudio();
         await BoundedTest.WaitAsync(transform.ToggleAsync());
 
         Assert.Equal(1, provider.Requests);
         Assert.Equal(0, platform.Insertions);
         Assert.Contains("content filter", warning);
+        Assert.Equal(TranscriptionPurpose.Dictation, purpose);
     });
 
     private static void AssertNothingInserted(

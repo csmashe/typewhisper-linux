@@ -25,9 +25,13 @@ public sealed class ActionPluginExecutionHost(
         CancellationToken cancellationToken
     )
     {
-        var result = await plugin.ExecuteAsync(input, context, cancellationToken);
-        var normalized = Normalize(result);
+        var normalized = Normalize(await plugin.ExecuteAsync(input, context, cancellationToken));
+        PublishCompleted(plugin, normalized, appName);
+        return normalized;
+    }
 
+    internal void PublishCompleted(IActionPlugin plugin, ActionPluginExecutionResult normalized, string? appName)
+    {
         eventBus.Publish(
             new ActionCompletedEvent
             {
@@ -40,8 +44,6 @@ public sealed class ActionPluginExecutionHost(
                 AppName = appName,
             }
         );
-
-        return normalized;
     }
 
     internal ActionPluginExecutionResult Normalize(ActionResult result)
@@ -102,4 +104,10 @@ public sealed record ActionPluginExecutionResult(
     string? Url,
     string? Icon,
     int DisplayDurationMilliseconds
-);
+)
+{
+    /// <summary>Why the host stopped waiting for the plugin, for the History entry. Null when the plugin answered.</summary>
+    internal string? AbandonReason { get; init; }
+
+    internal bool IsCanceled { get; init; }
+}

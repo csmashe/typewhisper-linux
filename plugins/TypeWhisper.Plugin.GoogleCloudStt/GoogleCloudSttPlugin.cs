@@ -7,6 +7,7 @@ using TypeWhisper.PluginSDK.Helpers;
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Models;
 
@@ -44,7 +45,7 @@ public sealed class GoogleCloudSttPlugin
     private string? _apiKey;
 
     public GoogleCloudSttPlugin()
-        : this(new HttpClientHandler()) { }
+        : this(NoRedirectHttp.CreateHandler()) { }
 
     // Bounds each request round trip, not the total segmented transcription. A 55s chunk has
     // ample headroom for its ~2.3 MB base64 upload; 120s matches the other cloud STT plugins here.

@@ -162,8 +162,10 @@ public sealed class TranscriptionLanguageSelectionInvokerTests
     [Theory]
     [InlineData(true, 0, 1.25)]
     [InlineData(false, 0, 1.25)]
-    [InlineData(true, 3.5, 3.5)]
-    public async Task MissingDurationUsesTheAudioLength(bool splitting, double reported, double expected)
+    [InlineData(true, 0.9, 1.25)]
+    [InlineData(false, 0.9, 1.25)]
+    [InlineData(true, 3.5, 1.25)]
+    public async Task DurationIsTheAudioLength(bool splitting, double reported, double expected)
     {
         var role = new FakeRole { SupportsHostSplitting = splitting, Duration = reported };
         var wav = WavEncoder.Encode(new float[20_000]);
@@ -172,6 +174,50 @@ public sealed class TranscriptionLanguageSelectionInvokerTests
 
         Assert.Equal(expected, result.DurationSeconds);
         Assert.Single(role.Uploads);
+    }
+
+    [Theory]
+    [InlineData("streamed", 1.25)]
+    [InlineData("extra chunks", 1.25)]
+    [InlineData("truncated", 0.5)]
+    [InlineData("no samples", 0.9)]
+    [InlineData("32-bit float", 0.9)]
+    [InlineData("not a WAV", 0.9)]
+    public async Task DurationIsTheReportedOneOnlyWhenTheAudioCannotBeMeasured(string kind, double expected)
+    {
+        var wav = WavEncoder.Encode(new float[20_000]);
+        byte[] list = [.. "LIST"u8, 5, 0, 0, 0, 1, 2, 3, 4, 5, 0];
+        switch (kind)
+        {
+            case "streamed":
+                // What ffmpeg writes to a pipe.
+                wav.AsSpan(4, 4).Fill(0xFF);
+                wav.AsSpan(40, 4).Fill(0xFF);
+                break;
+            case "extra chunks":
+                wav = [.. wav[..36], .. list, .. wav[36..], .. list];
+                break;
+            case "truncated":
+                // Half a sample is left at the end.
+                wav = wav[..(44 + 16_001)];
+                break;
+            case "no samples":
+                wav = WavEncoder.Encode([]);
+                break;
+            case "32-bit float":
+                wav[20] = 3;
+                wav[34] = 32;
+                break;
+            case "not a WAV":
+                wav = [1, 2, 3];
+                break;
+        }
+
+        var role = new FakeRole { Duration = 0.9 };
+
+        var result = await role.TranscribeAsync(wav, LanguageSelection.Automatic, false, null, CancellationToken.None);
+
+        Assert.Equal(expected, result.DurationSeconds);
     }
 
     [Fact]

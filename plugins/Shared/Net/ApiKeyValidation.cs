@@ -30,14 +30,14 @@ internal static class ApiKeyValidation
     internal static PluginSettingsValidationResult Failure(IPluginLocalization? loc, bool? valid) =>
         new(false, loc.L(valid == false ? "Settings.ApiKeyInvalid" : "Settings.ApiKeyUnavailable"));
 
-    // xAI inspects the body of a 403 response to distinguish account restrictions.
+    // Returns at the headers, since most checks need only the status. Buffer an error body before reading it.
     internal static async Task<HttpResponseMessage?> TrySendAsync(
         HttpClient client, HttpRequestMessage request, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         try
         {
-            var response = await client.SendAsync(request, ct);
+            var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!ct.IsCancellationRequested)
                 return response;
 
