@@ -7,6 +7,8 @@
   "Settings.ApiKeyValid": "API key is valid.",
   "Settings.ApiKeyUnavailable": "Could not verify the API key with Deepgram. Check your connection and try again later.",
   "Settings.ApiKeyInvalid": "API key is invalid.",
+  "Errors.ApiKeyRejected": "Deepgram rejected the API key.",
+  "Errors.NoCredit": "Your Deepgram project has no credit left. Add credit in the Deepgram console.",
   "Manifest.Name": "Deepgram",
   "Manifest.Description": "Deepgram Nova transcription engine"
 }

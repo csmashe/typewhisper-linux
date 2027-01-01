@@ -6,6 +6,7 @@ using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.WebSockets;
 
@@ -157,7 +158,7 @@ internal sealed class ElevenLabsStreamingSession : IStreamingSession, IStreaming
 
             if (IsErrorMessageType(messageType))
             {
-                error = ExtractErrorMessage(root) ?? json;
+                error = ExtractErrorMessage(root) ?? "The live transcription failed.";
                 return false;
             }
 
@@ -211,9 +212,9 @@ internal sealed class ElevenLabsStreamingSession : IStreamingSession, IStreaming
                 return true;
             }
         }
-        catch (JsonException ex)
+        catch (JsonException)
         {
-            error = $"ElevenLabs sent malformed JSON: {ex.Message}";
+            error = "ElevenLabs sent malformed JSON.";
         }
 
         return false;
@@ -272,14 +273,8 @@ internal sealed class ElevenLabsStreamingSession : IStreamingSession, IStreaming
     {
         foreach (var propertyName in new[] { "error", "message", "details" })
         {
-            if (
-                root.TryGetProperty(propertyName, out var property)
-                && property.ValueKind == JsonValueKind.String
-                && !string.IsNullOrWhiteSpace(property.GetString())
-            )
-            {
-                return property.GetString();
-            }
+            if (ProviderAnswer.Clean(ProviderAnswer.Text(root, propertyName)) is { } sentence)
+                return sentence;
         }
 
         return null;
@@ -459,7 +454,7 @@ internal sealed class ElevenLabsWebSocketAdapter(
             return new WebSocketInboundResult(
                 [],
                 Fault: new InvalidOperationException(
-                    $"ElevenLabs streaming provider error: {error}"
+                    $"ElevenLabs streaming provider error: {ProviderAnswer.Clean(error, [apiKey])}"
                 )
             );
         }

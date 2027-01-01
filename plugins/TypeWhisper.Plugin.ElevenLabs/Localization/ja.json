@@ -21,7 +21,7 @@
   "Settings.ApiKeyValid": "APIキーは有効です。",
   "Settings.ApiKeyUnverified": "APIキーを保存しましたが、音声へのアクセスを確認できませんでした。キーにuser_read権限がありません。音声入力を試して、Speech-to-Textへのアクセスを確認してください。",
   "Settings.ApiKeyInvalid": "APIキーが無効です。",
-  "Settings.ApiKeyUnavailable": "APIキーを確認するためにElevenLabsに接続できませんでした。接続を確認して、もう一度お試しください。",
+  "Settings.ApiKeyUnavailable": "ElevenLabs で API キーを確認できませんでした。接続を確認し、しばらくしてから再試行してください。",
   "Errors.QuotaExceeded": "このElevenLabs APIキーはクレジットの上限に達しました。キーの上限を引き上げるか、ElevenLabsアカウントでクレジットを追加してください。",
   "Errors.MissingSpeechToTextPermission": "このElevenLabs APIキーにはSpeech to Textの権限がありません。ElevenLabsアカウントでこのキーの権限を有効にしてください。",
   "Errors.ApiKeyRejected": "ElevenLabsがAPIキーを拒否しました。",

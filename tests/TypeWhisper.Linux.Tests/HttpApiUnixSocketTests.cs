@@ -2048,6 +2048,7 @@ public sealed class HttpApiUnixSocketTests
     [InlineData(PluginRequestFailureKind.RequestTooLarge, HttpStatusCode.BadGateway, "provider_rejected_request", 1)]
     [InlineData(PluginRequestFailureKind.EmptyResponse, HttpStatusCode.BadGateway, "provider_failed", 1)]
     [InlineData(PluginRequestFailureKind.Unknown, HttpStatusCode.BadGateway, "provider_failed", 1)]
+    [InlineData(PluginRequestFailureKind.OutputIncomplete, HttpStatusCode.BadGateway, "provider_failed", 1)]
     public async Task LocalFileEndpointReportsProviderFailureInsteadOfInternalError(
         PluginRequestFailureKind kind, HttpStatusCode expectedStatus, string expectedReason, int expectedAttempts)
     {

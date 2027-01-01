@@ -157,7 +157,7 @@ public sealed class GladiaPlugin
         if (!IsConfigured)
             throw new PluginRequestException(Loc.L("Settings.NotConfiguredApiKeyRequired"), PluginRequestFailureKind.Configuration);
 
-        return await GladiaStreamingSession.ConnectAsync(_httpClient, _apiKey!, language, vocabulary, ct);
+        return await GladiaStreamingSession.ConnectAsync(_httpClient, _apiKey!, language, vocabulary, Loc, ct);
     }
 
     public void SelectModel(string modelId)
@@ -187,23 +187,27 @@ public sealed class GladiaPlugin
             throw new PluginRequestException(Loc.L("Settings.NotConfiguredApiKeyRequired"), PluginRequestFailureKind.Configuration);
 
         var audioUrl = await UploadAudioAsync(wavAudio, apiKey, ct);
+        string[] sent = [audioUrl, .. vocabulary];
         var job = await InitiateTranscriptionAsync(audioUrl, language, vocabulary, apiKey, ct);
 
         // Once the job exists, cancellation and poll faults must still clean it up.
         try
         {
-            var terminalJson = await PollUntilTerminalAsync(job, apiKey, ct);
-            using var terminalDocument = ParseProtocolJson(
-                terminalJson,
-                "polling"
-            );
+            var terminalJson = await PollUntilTerminalAsync(job, apiKey, sent, ct);
+            using var terminalDocument = ParseProtocolJson(terminalJson);
             var terminal = terminalDocument.RootElement;
-            var status = RequireString(terminal, "status", "polling");
+            var status = RequireString(terminal, "status");
 
             if (string.Equals(status, "error", StringComparison.OrdinalIgnoreCase))
             {
-                throw new InvalidOperationException(
-                    $"Gladia transcription failed: {ExtractProviderDetails(terminal)}"
+                // A failed job names an HTTP status as its cause.
+                var errorCode = terminal.TryGetProperty("error_code", out var code)
+                    ? GladiaStreamingSession.ParseStatusCode(code)
+                    : null;
+                throw new PluginRequestException(
+                    ErrorMessage(Loc, errorCode, terminalJson, [apiKey, .. sent]),
+                    GladiaStreamingSession.FailureKind(errorCode),
+                    errorCode
                 );
             }
 
@@ -257,9 +261,9 @@ public sealed class GladiaPlugin
         AddApiKey(request, apiKey);
         request.Content = multipart;
 
-        var json = await SendJsonAsync(request, "Gladia audio upload", ct);
-        using var document = ParseProtocolJson(json, "audio upload");
-        return RequireString(document.RootElement, "audio_url", "audio upload");
+        var json = await SendJsonAsync(request, [], ct);
+        using var document = ParseProtocolJson(json);
+        return RequireString(document.RootElement, "audio_url");
     }
 
     private async Task<InitiatedJob> InitiateTranscriptionAsync(
@@ -295,9 +299,9 @@ public sealed class GladiaPlugin
             "application/json"
         );
 
-        var json = await SendJsonAsync(request, "Gladia transcription initiation", ct);
-        using var document = ParseProtocolJson(json, "transcription initiation");
-        var id = RequireString(document.RootElement, "id", "transcription initiation");
+        var json = await SendJsonAsync(request, [audioUrl, .. vocabulary], ct);
+        using var document = ParseProtocolJson(json);
+        var id = RequireString(document.RootElement, "id");
 
         // The job exists from here on, so a bad result_url must not orphan it.
         try
@@ -313,15 +317,13 @@ public sealed class GladiaPlugin
 
     private static Uri ReadResultUrl(JsonElement root)
     {
-        var resultUrl = RequireString(root, "result_url", "transcription initiation");
+        var resultUrl = RequireString(root, "result_url");
 
         // Polling sends x-gladia-key to this URL, so only Gladia's own HTTPS address is accepted.
         if (!Uri.TryCreate(resultUrl, UriKind.Absolute, out var resultUri)
             || resultUri.GetLeftPart(UriPartial.Authority) != BaseUrl)
         {
-            throw new InvalidOperationException(
-                "Gladia transcription initiation response contained an invalid result_url."
-            );
+            throw InvalidResponse();
         }
 
         return resultUri;
@@ -330,6 +332,7 @@ public sealed class GladiaPlugin
     private async Task<string> PollUntilTerminalAsync(
         InitiatedJob job,
         string apiKey,
+        IReadOnlyList<string> sent,
         CancellationToken ct
     )
     {
@@ -347,14 +350,10 @@ public sealed class GladiaPlugin
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, job.ResultUrl);
                 AddApiKey(request, apiKey);
-                return await SendJsonAsync(request, "Gladia transcription polling", token);
+                return await SendJsonAsync(request, sent, token);
             });
             using var document = JsonDocument.Parse(json);
-            var status = RequireString(
-                document.RootElement,
-                "status",
-                "transcription polling"
-            );
+            var status = RequireString(document.RootElement, "status");
 
             switch (status.ToLowerInvariant())
             {
@@ -365,9 +364,7 @@ public sealed class GladiaPlugin
                 case "processing":
                     break;
                 default:
-                    throw new InvalidOperationException(
-                        $"Gladia transcription polling response contained unknown status '{status}'."
-                    );
+                    throw InvalidResponse();
             }
 
             await polling.DelayAsync(_pollDelay);
@@ -376,13 +373,13 @@ public sealed class GladiaPlugin
 
     private async Task<string> SendJsonAsync(
         HttpRequestMessage request,
-        string operation,
+        IReadOnlyList<string> sent,
         CancellationToken ct
     )
     {
         using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
             _httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
-            (errorResponse, errorBody) => $"{operation} error {(int)errorResponse.StatusCode}: {ExtractProviderDetails(errorBody)}");
+            (errorResponse, errorBody) => ErrorMessage(Loc, (int)errorResponse.StatusCode, errorBody, sent));
         var json = await response.Content.ReadAsStringAsync(ct);
 
         return json;
@@ -532,20 +529,11 @@ public sealed class GladiaPlugin
             || !result.TryGetProperty("transcription", out var transcription)
             || transcription.ValueKind != JsonValueKind.Object)
         {
-            throw new InvalidOperationException(
-                "Gladia done response did not include result.transcription."
-            );
+            throw InvalidResponse();
         }
 
-        if (!transcription.TryGetProperty("full_transcript", out var transcriptElement)
-            || transcriptElement.ValueKind != JsonValueKind.String
-            || transcriptElement.GetString() is not { } transcript)
-        {
-            throw new InvalidOperationException(
-                "Gladia done response did not include a string result.transcription.full_transcript."
-            );
-        }
-
+        // Silence has an empty text.
+        var transcript = ProviderAnswer.Text(transcription, "full_transcript") ?? throw InvalidResponse();
         var detectedLanguage = FirstLanguage(transcription);
         var duration = ReadDuration(root, result);
         var segments = ReadSegments(transcription, ref duration, ref detectedLanguage);
@@ -638,38 +626,24 @@ public sealed class GladiaPlugin
         return segments;
     }
 
-    private static JsonDocument ParseProtocolJson(string json, string operation)
+    private static PluginRequestException InvalidResponse() => ProviderAnswer.Invalid("Gladia");
+
+    private static JsonDocument ParseProtocolJson(string json)
     {
         try
         {
             return JsonDocument.Parse(json);
         }
-        catch (JsonException ex)
+        catch (JsonException)
         {
-            throw new InvalidOperationException(
-                $"Gladia {operation} response contained invalid JSON.",
-                ex
-            );
+            throw InvalidResponse();
         }
     }
 
-    private static string RequireString(
-        JsonElement root,
-        string propertyName,
-        string operation
-    )
-    {
-        if (root.TryGetProperty(propertyName, out var property)
-            && property.ValueKind == JsonValueKind.String
-            && !string.IsNullOrWhiteSpace(property.GetString()))
-        {
-            return property.GetString()!;
-        }
-
-        throw new InvalidOperationException(
-            $"Gladia {operation} response did not include a string {propertyName}."
-        );
-    }
+    private static string RequireString(JsonElement root, string propertyName) =>
+        ProviderAnswer.Text(root, propertyName) is { } value && !string.IsNullOrWhiteSpace(value)
+            ? value
+            : throw InvalidResponse();
 
     private static bool TryGetString(
         JsonElement root,
@@ -677,9 +651,7 @@ public sealed class GladiaPlugin
         out string value
     )
     {
-        if (root.TryGetProperty(propertyName, out var property)
-            && property.ValueKind == JsonValueKind.String
-            && property.GetString() is { } stringValue)
+        if (ProviderAnswer.Text(root, propertyName) is { } stringValue)
         {
             value = stringValue;
             return true;
@@ -707,58 +679,38 @@ public sealed class GladiaPlugin
         return false;
     }
 
-    private static string ExtractProviderDetails(string json)
+    // Passes on Gladia's own sentence, never the raw body. A null status is a failed job without a cause.
+    internal static string ErrorMessage(
+        IPluginLocalization? loc, int? status, string body, IReadOnlyList<string> sent)
     {
-        if (string.IsNullOrWhiteSpace(json))
-            return "empty response";
-
-        try
+        switch (status)
         {
-            using var document = JsonDocument.Parse(json);
-            return ExtractProviderDetails(document.RootElement);
-        }
-        catch (JsonException)
-        {
-            return json.Trim();
+            case 401:
+                return loc.L("Errors.ApiKeyRejected");
+            case 402:
+                return loc.L("Errors.NoCredit");
+            default:
+                var prefix = status is null ? "Gladia error" : $"Gladia error {status}";
+                return ErrorSentence(body, sent) is { } sentence ? $"{prefix}: {sentence}" : prefix;
         }
     }
 
-    private static string ExtractProviderDetails(JsonElement root)
-    {
-        // TryGetProperty throws on non-objects, so render those bodies directly.
-        if (root.ValueKind != JsonValueKind.Object)
-        {
-            return root.ValueKind == JsonValueKind.String
-                ? root.GetString() ?? string.Empty
-                : root.GetRawText();
-        }
-
-        var details = new List<string>();
-        foreach (var propertyName in new[]
-                 {
-                     "status",
-                     "error_code",
-                     "error",
-                     "error_type",
-                     "error_message",
-                     "message",
-                     "request_id",
-                 })
-        {
-            if (!root.TryGetProperty(propertyName, out var value)
-                || value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+    private static string? ErrorSentence(string body, IReadOnlyList<string> sent) =>
+        ProviderAnswer.Sentence(
+            body,
+            static root =>
             {
-                continue;
-            }
+                var errors = root.TryGetProperty("validation_errors", out var list)
+                    && list.ValueKind == JsonValueKind.Array
+                        ? string.Join("; ", list.EnumerateArray()
+                            .Where(static entry => entry.ValueKind == JsonValueKind.String))
+                        : "";
+                string?[] parts = [ProviderAnswer.Text(root, "message"), errors];
+                return string.Join(": ", parts.Where(static part => !string.IsNullOrWhiteSpace(part)));
+            },
+            sent);
 
-            var rendered = value.ValueKind == JsonValueKind.String
-                ? value.GetString()
-                : value.GetRawText();
-            details.Add($"{propertyName}={rendered}");
-        }
-
-        return details.Count > 0 ? string.Join(", ", details) : root.GetRawText();
-    }
+    private static string ExtractProviderDetails(string json) => ErrorSentence(json, []) ?? "no details";
 
     // Gladia has no prompt field; API prompt text (possibly the host's language-hint sentence)
     // is not vocabulary, so it stays unsent as before.
