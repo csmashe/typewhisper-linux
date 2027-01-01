@@ -568,6 +568,7 @@ public sealed class ClaudePluginTests
 
         await foreach (var _ in sut.ProcessStreamingAsync("system", "user", "", CancellationToken.None))
         {
+            // Drain the stream so the request is sent.
         }
     }
 
