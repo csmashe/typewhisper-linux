@@ -248,6 +248,50 @@ public sealed class TransformSelectionServiceTests
         Assert.Equal(0, platform.TypeCalls);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancelWhileTheOldClipboardIsRead_StillStopsTheDelivery(bool validated)
+    {
+        // Reading it can take seconds on Wayland.
+        using var cancel = new CancellationTokenSource();
+        var platform = new FakeTextInsertionPlatform { Clipboard = "previous", OnClipboardRead = cancel.Cancel };
+        var textInsertion = new TextInsertionService(platform);
+        var commit = cancel.Token.ThrowIfCancellationRequested;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => validated
+            ? TransformSelectionService.DeliverValidatedTransformAsync(
+                textInsertion, "transformed text", Snapshot("123", "kwin"), isWaylandSession: true, commit)
+            : TransformSelectionService.DeliverAbortedTransformAsync(textInsertion, "transformed text", commit));
+
+        Assert.Equal("previous", platform.Clipboard);
+        Assert.Equal(0, platform.PasteCalls);
+        Assert.Equal(0, platform.TypeCalls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancelBeforeTheFirstKey_StillStopsTheTyping(bool whileTheWindowSettles)
+    {
+        using var cancel = new CancellationTokenSource();
+        var platform = new FakeTextInsertionPlatform
+        {
+            Clipboard = "previous", WindowActivates = true,
+            OnDelay = whileTheWindowSettles ? cancel.Cancel : null,
+            OnFocusProbe = whileTheWindowSettles ? null : cancel.Cancel,
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new TextInsertionService(platform).InsertTextAsync(new TextInsertionRequest(
+                "transformed text", TargetWindowId: "123", TargetProcessName: "codex",
+                OnDelivering: cancel.Token.ThrowIfCancellationRequested)));
+
+        Assert.True(cancel.IsCancellationRequested);
+        Assert.Equal(0, platform.TypeCalls);
+        Assert.Equal("previous", platform.Clipboard);
+    }
+
     [Fact]
     public async Task X11ValidatedReplacement_ActivatesCapturedXdotoolWindow()
     {
@@ -621,8 +665,11 @@ public sealed class TransformSelectionServiceTests
         public InsertionFailureReason LastFailureReason => InsertionFailureReason.None;
         public bool LastTypingDeliveredPartialText => false;
 
+        public Action? OnClipboardRead { get; init; }
+
         public Task<string?> TryGetClipboardTextAsync()
         {
+            OnClipboardRead?.Invoke();
             return Task.FromResult(Clipboard);
         }
 
@@ -637,8 +684,12 @@ public sealed class TransformSelectionServiceTests
             return Task.FromResult(false);
         }
 
+        public Action? OnDelay { get; init; }
+        public bool WindowActivates { get; init; }
+
         public Task DelayAsync(TimeSpan delay)
         {
+            OnDelay?.Invoke();
             return Task.CompletedTask;
         }
 
@@ -651,13 +702,23 @@ public sealed class TransformSelectionServiceTests
         {
             ActivateCalls++;
             LastActivatedWindowId = windowId;
-            return Task.FromResult(false);
+            return Task.FromResult(WindowActivates);
         }
 
         public Task<bool> SendPasteAsync(bool useTerminalShortcut = false)
         {
             PasteCalls++;
             return Task.FromResult(false);
+        }
+
+        /// <summary>A Wayland backend looks up the focused window before it types.</summary>
+        public Action? OnFocusProbe { get; init; }
+
+        public Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly, Action? throwIfCanceled)
+        {
+            OnFocusProbe?.Invoke();
+            throwIfCanceled?.Invoke();
+            return TypeTextAsync(text);
         }
 
         public Task<bool> TypeTextAsync(string text)

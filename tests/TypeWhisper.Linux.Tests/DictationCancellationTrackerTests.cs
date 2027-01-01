@@ -110,4 +110,99 @@ public sealed class DictationCancellationTrackerTests
         tracker.SetRetryRunning(false);
         Assert.Equal([true, false, true, false], changes);
     }
+
+    [Fact]
+    public void Cancel_HitsTheLiveRecordingBeforeANewerJob()
+    {
+        var tracker = new DictationCancellationTracker(_ => { });
+        var older = tracker.BeginJob();
+        var recording = tracker.Begin();
+        recording.SessionId = 1;
+        // Still starting, so it has no microphone yet.
+        var newer = tracker.BeginJob(isRecording: true);
+
+        Assert.Same(recording, tracker.TryCancelNewest(out _));
+        Assert.Same(newer, tracker.TryCancelNewest(out _));
+        Assert.Same(older, tracker.TryCancelNewest(out _));
+
+        var stopped = tracker.Begin();
+        tracker.EndRecording(stopped);
+        var last = tracker.BeginJob();
+        Assert.Same(last, tracker.TryCancelNewest(out _));
+    }
+
+    [Fact]
+    public void SecondPressOfADoublePress_HitsNothingOlder()
+    {
+        var tracker = new DictationCancellationTracker(_ => { });
+        var older = tracker.BeginJob();
+        tracker.BeginJob();
+        Assert.NotNull(tracker.TryCancelNewest(out _, onlyNewer: true));
+
+        Assert.Null(tracker.TryCancelNewest(out _, onlyNewer: true));
+        Assert.False(older.Token.IsCancellationRequested);
+
+        var startedSince = tracker.BeginJob();
+        Assert.Same(startedSince, tracker.TryCancelNewest(out _, onlyNewer: true));
+
+        tracker.SetRetryRunning(true);
+        tracker.MarkRetryCanceled();
+        tracker.SetRetryRunning(false);
+        Assert.Null(tracker.TryCancelNewest(out _, onlyNewer: true));
+        Assert.Same(older, tracker.TryCancelNewest(out _));
+    }
+
+    [Fact]
+    public void HistoryRetry_ComesAfterALiveRecordingAndNewerJobs()
+    {
+        var tracker = new DictationCancellationTracker(_ => { });
+        var older = tracker.BeginJob();
+        tracker.SetRetryRunning(true);
+        Assert.False(tracker.IsAnythingBeforeRetry);
+
+        var newer = tracker.BeginJob();
+        Assert.True(tracker.IsAnythingBeforeRetry);
+        tracker.End(newer);
+        Assert.False(tracker.IsAnythingBeforeRetry);
+
+        older.IsRecording = true;
+        older.IsMicrophoneOpen = true;
+        Assert.True(tracker.IsAnythingBeforeRetry);
+    }
+
+    [Fact]
+    public async Task OtherRecording_IsStoppedWithoutTouchingDictations()
+    {
+        var stopped = 0;
+        var tracker = new DictationCancellationTracker(_ => { });
+        var dictation = tracker.Begin();
+        var processing = tracker.BeginJob();
+        var recording = tracker.BeginJob(isRecording: true, () =>
+        {
+            stopped++;
+            return Task.CompletedTask;
+        });
+
+        await tracker.TryCancelOtherRecording();
+        await tracker.TryCancelOtherRecording();
+
+        Assert.Equal(1, stopped);
+        Assert.True(recording.Token.IsCancellationRequested);
+        Assert.False(dictation.Token.IsCancellationRequested);
+        Assert.False(processing.Token.IsCancellationRequested);
+        Assert.Same(dictation, tracker.NewestRunning());
+    }
+
+    [Fact]
+    public void Shortcut_StaysArmedUntilTheLastOwnerIsDone()
+    {
+        var changes = new List<bool>();
+        var tracker = new DictationCancellationTracker(changes.Add);
+        var dictation = tracker.Begin();
+        var transform = tracker.BeginJob();
+        tracker.End(dictation);
+        Assert.Equal([true], changes);
+        Assert.True(tracker.TryCommit(transform));
+        Assert.Equal([true, false], changes);
+    }
 }

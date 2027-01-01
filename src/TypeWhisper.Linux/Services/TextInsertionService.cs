@@ -56,7 +56,10 @@ public sealed record TextInsertionRequest(
     TextInsertionStrategy Strategy = TextInsertionStrategy.Auto,
     LockedFocusTarget? LockedFocusTarget = null,
     // Rechecked right before the keystrokes, before each paste retry and before Enter.
-    Func<Task<bool>>? TargetStillFocused = null
+    Func<Task<bool>>? TargetStillFocused = null,
+    // Runs right before the first text is copied or typed, and again before a fallback. May throw to give up.
+    Action? OnDelivering = null,
+    CancellationToken CancelWaiting = default
 );
 
 /// <summary>
@@ -365,7 +368,7 @@ public sealed class TextInsertionService
         var queued = !await _insertionGate.WaitAsync(0);
         if (queued)
         {
-            await _insertionGate.WaitAsync();
+            await _insertionGate.WaitAsync(request.CancelWaiting);
         }
 
         try
@@ -436,7 +439,7 @@ public sealed class TextInsertionService
         if (tooLongToType && autoPaste && strategy is TextInsertionStrategy.DirectTyping)
         {
             LastFailureReason = InsertionFailureReason.TextTooLongToType;
-            return await CopyInsteadOfTypingAsync(text);
+            return await CopyInsteadOfTypingAsync(text, request.OnDelivering);
         }
 
         if (autoPaste && !_platform.IsPasteAvailable)
@@ -483,7 +486,8 @@ public sealed class TextInsertionService
                 autoEnter,
                 request.LockedFocusTarget,
                 unicodeBackendsOnly,
-                request.TargetStillFocused
+                request.TargetStillFocused,
+                request.OnDelivering
             );
             var copyWithoutPaste = LastFailureReason is InsertionFailureReason.WtypeXWaylandTarget
                 or InsertionFailureReason.WtypeTargetUnverified or InsertionFailureReason.SessionLocked
@@ -506,7 +510,7 @@ public sealed class TextInsertionService
                 }
 
                 LogInsertionFallback("Direct typing fell back to clipboard: no suitable typing backend.");
-                return await CopyInsteadOfTypingAsync(text);
+                return await CopyInsteadOfTypingAsync(text, request.OnDelivering);
             }
 
             if (
@@ -557,6 +561,7 @@ public sealed class TextInsertionService
         var previousRichFormats = autoPaste && previousClipboardHasNonTextFormats
             ? await _platform.TryCaptureRichClipboardAsync()
             : null;
+        request.OnDelivering?.Invoke();
         if (!await _platform.SetClipboardTextAsync(text))
         {
             return InsertionResult.Failed;
@@ -1321,11 +1326,12 @@ public sealed class TextInsertionService
         return false;
     }
 
-    private async Task<InsertionResult> CopyInsteadOfTypingAsync(string text)
+    private async Task<InsertionResult> CopyInsteadOfTypingAsync(string text, Action? onDelivering)
     {
         if (!_platform.IsClipboardSetAvailable)
             return InsertionResult.MissingClipboardTool;
 
+        onDelivering?.Invoke();
         return await _platform.SetClipboardTextAsync(text)
             ? InsertionResult.CopiedToClipboard
             : InsertionResult.Failed;
@@ -1337,7 +1343,8 @@ public sealed class TextInsertionService
         bool autoEnter,
         LockedFocusTarget? lockedTarget,
         bool unicodeBackendsOnly = false,
-        Func<Task<bool>>? targetStillFocused = null
+        Func<Task<bool>>? targetStillFocused = null,
+        Action? onDelivering = null
     )
     {
         if (!await FocusTargetWindowAsync(targetWindowId))
@@ -1353,7 +1360,7 @@ public sealed class TextInsertionService
             LogInsertionFallback(
                 "Auto paste fell back to clipboard: the field focused at recording start could not be restored."
             );
-            return await CopyInsteadOfTypingAsync(text);
+            return await CopyInsteadOfTypingAsync(text, onDelivering);
         }
 
         Task<bool>? check = null;
@@ -1368,7 +1375,7 @@ public sealed class TextInsertionService
                 if (polls == MaxModifierPolls)
                 {
                     LogInsertionFallback("Direct typing fell back to clipboard: a modifier key stayed held.");
-                    return await CopyUntypedTextAsync(text, typed);
+                    return await CopyUntypedTextAsync(text, typed, onDelivering);
                 }
 
                 await _platform.DelayAsync(s_modifierPollDelay);
@@ -1385,12 +1392,12 @@ public sealed class TextInsertionService
             {
                 LastFailureReason = InsertionFailureReason.FocusFailed;
                 LogInsertionFallback("Direct typing fell back to clipboard: focus left the target.");
-                return await CopyUntypedTextAsync(text, typed);
+                return await CopyUntypedTextAsync(text, typed, onDelivering);
             }
 
             var end = targetStillFocused is null ? text.Length : TypingPieceEnd(text, typed);
             check = checkWhileTyping && end < text.Length ? IsStillTargetedAsync(targetStillFocused) : null;
-            if (!await _platform.TypeTextAsync(text[typed..end], unicodeBackendsOnly))
+            if (!await _platform.TypeTextAsync(text[typed..end], unicodeBackendsOnly, onDelivering))
             {
                 var delivered = _platform.LastTypingDeliveredPartialText;
                 var focusLeft = (check is not null && !await check) || !await IsStillTargetedAsync(targetStillFocused);
@@ -1408,7 +1415,7 @@ public sealed class TextInsertionService
                 // Only copy the suffix when we know exactly where typing stopped.
                 LastTypingDeliveredPartialText = delivered;
                 return !delivered && (typed > 0 || focusLeft)
-                    ? await CopyUntypedTextAsync(text, typed)
+                    ? await CopyUntypedTextAsync(text, typed, onDelivering)
                     : InsertionResult.Failed;
             }
 
@@ -1433,7 +1440,7 @@ public sealed class TextInsertionService
     }
 
     // Only the rest, so that pasting it after the part already typed completes the dictation.
-    private async Task<InsertionResult> CopyUntypedTextAsync(string text, int typed)
+    private async Task<InsertionResult> CopyUntypedTextAsync(string text, int typed, Action? onDelivering)
     {
         LastTypingDeliveredPartialText = typed > 0;
         if (!_platform.IsClipboardSetAvailable)
@@ -1441,6 +1448,7 @@ public sealed class TextInsertionService
             return InsertionResult.MissingClipboardTool;
         }
 
+        onDelivering?.Invoke();
         return await _platform.SetClipboardTextAsync(text[typed..])
             ? InsertionResult.CopiedToClipboard
             : InsertionResult.Failed;
@@ -1737,8 +1745,11 @@ internal interface ITextInsertionPlatform
     /// <summary>
     ///     Runs <paramref name="throwIfCanceled" /> before each typing operation, so a throw leaves no key pressed.
     /// </summary>
-    Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly, Action? throwIfCanceled) =>
-        TypeTextAsync(text, unicodeBackendsOnly);
+    Task<bool> TypeTextAsync(string text, bool unicodeBackendsOnly, Action? throwIfCanceled)
+    {
+        throwIfCanceled?.Invoke();
+        return TypeTextAsync(text, unicodeBackendsOnly);
+    }
 
     /// <summary>
     ///     Synthesizes a copy. When <paramref name="useTerminalShortcut" /> is true,

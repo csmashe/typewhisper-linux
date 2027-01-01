@@ -128,7 +128,7 @@ internal sealed class DictationRun : IAsyncDisposable
     internal void CancelOldest()
     {
         var tracker = Field<DictationCancellationTracker>(Fixture.Orchestrator, "_cancellation");
-        _ = tracker.TryCancel(Field<List<CancellableDictation>>(tracker, "_dictations")[0]);
+        _ = tracker.TryCancel((CancellableDictation)Field<List<CancellableJob>>(tracker, "_jobs")[0]);
     }
 
     public ValueTask DisposeAsync() => Fixture.DisposeAsync();

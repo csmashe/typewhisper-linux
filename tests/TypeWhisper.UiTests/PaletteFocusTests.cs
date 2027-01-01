@@ -230,7 +230,8 @@ public sealed class PaletteFocusTests(UiSession ui)
             pluginManager,
             new ActiveWindowService([desktop], ui.Services.GetRequiredService<AtSpiUrlExtractor>(), new HeadlessProcessRunner()),
             ui.Services.GetRequiredService<ActionPluginExecutionHost>(),
-            ui.Services.GetRequiredService<DictationOrchestrator>()
+            ui.Services.GetRequiredService<DictationOrchestrator>(),
+            ui.Services.GetRequiredService<OverlayCoordinator>()
         );
         setUp?.Invoke(service, provider);
         try
