@@ -429,7 +429,7 @@ public partial class SmallestAiPluginTests
         using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
         {
             paths.Add(request.RequestUri!.AbsolutePath);
-            return JsonResponse("""{ "error": "probe" }""", HttpStatusCode.BadRequest);
+            return JsonResponse("""{ "status": true }""");
         }));
         var sut = new SmallestAiPlugin(httpClient);
         await sut.SetApiKeyAsync("smallest-key");
@@ -438,7 +438,7 @@ public partial class SmallestAiPluginTests
 
         Assert.NotNull(result);
         Assert.True(result.IsSuccess);
-        Assert.Equal(["/waves/v1/pulse/get_text"], paths);
+        Assert.Equal(["/atoms/v1/user"], paths);
     }
 
     [Fact]

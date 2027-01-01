@@ -11,18 +11,17 @@ internal static class ApiKeyValidation
     // True means accepted, false means rejected, null means the provider
     // could not confirm either. Never surface an exception or response body.
     internal static async Task<bool?> CheckAsync(
-        HttpClient client, HttpRequestMessage request, CancellationToken ct,
-        Func<HttpStatusCode, bool>? alsoAccepted = null)
+        HttpClient client, HttpRequestMessage request, CancellationToken ct)
     {
         using var response = await TrySendAsync(client, request, ct);
-        return Classify(response, alsoAccepted);
+        return Classify(response);
     }
 
-    internal static bool? Classify(HttpResponseMessage? response, Func<HttpStatusCode, bool>? alsoAccepted = null)
+    internal static bool? Classify(HttpResponseMessage? response)
     {
         if (response is null)
             return null;
-        if (response.IsSuccessStatusCode || alsoAccepted?.Invoke(response.StatusCode) == true)
+        if (response.IsSuccessStatusCode)
             return true;
         return response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden ? false : null;
     }

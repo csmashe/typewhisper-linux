@@ -149,8 +149,10 @@ public partial class SmallestAiPluginTests
     [Fact]
     public async Task SettingsProvider_ValidateAsyncReportsMissingAndValidApiKey()
     {
-        var handler = new CapturingHandler((_, _) =>
-            JsonResponse("""{ "error": "probe" }""", HttpStatusCode.BadRequest));
+        var handler = new CapturingHandler((request, _) =>
+            request.RequestUri!.AbsolutePath == "/atoms/v1/user"
+                ? JsonResponse("""{ "status": true }""")
+                : JsonResponse("""{ "error": "probe" }""", HttpStatusCode.BadRequest));
         using var httpClient = new HttpClient(handler);
         var host = new TestPluginHostServices();
         var sut = new SmallestAiPlugin(httpClient);
@@ -162,7 +164,7 @@ public partial class SmallestAiPluginTests
 
         await sut.SetSettingValueAsync("api-key", "smallest-key");
 
-        // The probe accepts the key; the voice refresh fails, so the default catalog stays.
+        // The key check succeeds; the voice refresh fails, so the default catalog stays.
         var valid = await sut.ValidateAsync();
         Assert.NotNull(valid);
         Assert.True(valid.IsSuccess);
@@ -170,28 +172,30 @@ public partial class SmallestAiPluginTests
         Assert.Single(sut.AvailableVoices);
     }
 
-    [Fact]
-    public async Task ValidateApiKeyAsync_TreatsUnauthorizedAsInvalidAndBadAudioAsAuthenticated()
+    [Theory]
+    [InlineData(200, true)]
+    [InlineData(401, false)]
+    [InlineData(204, null)]
+    [InlineData(302, null)]
+    [InlineData(400, null)]
+    [InlineData(403, null)]
+    [InlineData(500, null)]
+    public async Task ValidateApiKeyAsync_AsksForTheUserAndTrustsOnlyOkAndUnauthorized(int status, bool? expected)
     {
-        var seenStatuses = new Queue<HttpStatusCode>(
-            [HttpStatusCode.BadRequest, HttpStatusCode.Unauthorized, HttpStatusCode.InternalServerError]);
-        var handler = new CapturingHandler((request, body) =>
+        var handler = new CapturingHandler((request, _) =>
         {
-            Assert.Equal(HttpMethod.Post, request.Method);
-            Assert.Equal("https://api.smallest.ai/waves/v1/pulse/get_text", request.RequestUri?.GetLeftPart(UriPartial.Path));
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("https://api.smallest.ai/atoms/v1/user", request.RequestUri?.AbsoluteUri);
             Assert.Equal("Bearer probe-key", request.Headers.Authorization?.ToString());
-            Assert.Equal("audio/wav", request.Content?.Headers.ContentType?.MediaType);
-            Assert.NotNull(body);
+            Assert.Null(request.Content);
 
-            return JsonResponse("""{ "error": "probe" }""", seenStatuses.Dequeue());
+            return JsonResponse("{}", (HttpStatusCode)status);
         });
 
         using var httpClient = new HttpClient(handler);
         var sut = new SmallestAiPlugin(httpClient);
 
-        Assert.True(await sut.ValidateApiKeyAsync("probe-key"));
-        Assert.False(await sut.ValidateApiKeyAsync("probe-key"));
-        Assert.Null(await sut.ValidateApiKeyAsync("probe-key"));
+        Assert.Equal(expected, await sut.ValidateApiKeyAsync("probe-key"));
     }
 
     [Fact]
