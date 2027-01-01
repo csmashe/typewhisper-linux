@@ -443,7 +443,7 @@ public sealed class GroqPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return null;
 

@@ -571,7 +571,7 @@ public sealed class XaiPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return [];
 
@@ -591,7 +591,7 @@ public sealed class XaiPlugin
                 .OrderBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
-        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return [];
         }
@@ -626,6 +626,7 @@ public sealed class XaiPlugin
         if (response.StatusCode != HttpStatusCode.Forbidden)
             return ApiKeyCheck.Unavailable;
 
+        await ProviderResponse.BufferErrorBodyAsync(response, ct, _httpClient);
         try
         {
             var body = await response.Content.ReadAsStringAsync(ct);
@@ -649,7 +650,7 @@ public sealed class XaiPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return [];
 
@@ -670,7 +671,7 @@ public sealed class XaiPlugin
                 .OrderBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
-        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return [];
         }

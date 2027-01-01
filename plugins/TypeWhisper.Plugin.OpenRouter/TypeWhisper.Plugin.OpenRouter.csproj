@@ -18,6 +18,7 @@
         <Compile Include="..\Shared\Catalog\ModelCatalogAutoRefresh.cs"
                  Link="Shared\Catalog\ModelCatalogAutoRefresh.cs" />
         <Compile Include="..\Shared\Net\ApiKeyValidation.cs" Link="Net\ApiKeyValidation.cs" />
+        <Compile Include="..\..\src\TypeWhisper.PluginSDK\Helpers\ProviderResponse.cs" Link="Net\ProviderResponse.cs" />
     </ItemGroup>
     <ItemGroup>
         <ProjectReference Include="..\..\src\TypeWhisper.PluginSDK\TypeWhisper.PluginSDK.csproj" />

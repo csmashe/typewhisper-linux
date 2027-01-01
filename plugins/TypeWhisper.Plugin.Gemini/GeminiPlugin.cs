@@ -692,7 +692,7 @@ public sealed class GeminiPlugin
         {
             return await fetch();
         }
-        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             _host?.Log(PluginLogLevel.Warning, $"{catalogLabel} request timed out.");
             return null;
@@ -744,7 +744,7 @@ public sealed class GeminiPlugin
         return await TryFetchAsync("Model catalog", async () =>
         {
             using var request = CreateAuthenticatedRequest(HttpMethod.Get, $"{BaseUrl}/models", apiKey);
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
             {
                 _host?.Log(
@@ -806,7 +806,7 @@ public sealed class GeminiPlugin
                     url += $"&pageToken={Uri.EscapeDataString(pageToken)}";
 
                 using var request = CreateNativeRequest(HttpMethod.Get, url, apiKey);
-                using var response = await _httpClient.SendAsync(request, ct);
+                using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
                 if (!response.IsSuccessStatusCode)
                 {
                     _host?.Log(
@@ -1012,6 +1012,7 @@ public sealed class GeminiPlugin
 
         // Gemini also answers other problems, such as a disabled API, with HTTP 400 or 403.
         // Only the structured reason identifies a rejected key.
+        await ProviderResponse.BufferErrorBodyAsync(response, ct, _httpClient);
         try
         {
             using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
