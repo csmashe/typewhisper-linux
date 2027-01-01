@@ -109,9 +109,10 @@ internal sealed class ProviderJobCleanup(string provider, HttpClient httpClient,
         {
             var creation = create(abort.Token);
             await Task.WhenAny(creation, cancelled.Task);
-            if (creation.IsCompletedSuccessfully || !ct.IsCancellationRequested)
+            if (!ct.IsCancellationRequested)
                 return await creation;
 
+            // Even a job that was just created: a quit could be over before the caller starts the deletion.
             Start(FinishAsync(creation), host);
             throw new OperationCanceledException(ct);
         }

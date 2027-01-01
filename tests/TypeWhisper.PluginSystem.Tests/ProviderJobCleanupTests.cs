@@ -1,3 +1,4 @@
+extern alias Gladia;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
@@ -12,6 +13,8 @@ using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
 using TypeWhisper.PluginSDK.WebSockets;
+using ProviderJob = Gladia::TypeWhisper.Plugins.Shared.Net.ProviderJob;
+using ProviderJobCleanup = Gladia::TypeWhisper.Plugins.Shared.Net.ProviderJobCleanup;
 
 namespace TypeWhisper.PluginSystem.Tests;
 
@@ -553,6 +556,34 @@ public class ProviderJobCleanupTests
 
         Assert.Equal([run.DeleteUrl(1)], run.Server.Deletes);
         Assert.Empty(run.Server.Stored);
+    }
+
+    [Fact]
+    public async Task ACancelledCreationThatSucceedsIsDeletedWithoutTheCaller()
+    {
+        var server = new Server(Gladia);
+        using var client = new HttpClient(server);
+        var cleanup = new ProviderJobCleanup(Gladia, client, TimeProvider.System);
+        using var cts = new CancellationTokenSource();
+        var job = new ProviderJob("https://api.gladia.io/v2/pre-recorded/job-1", FirstKey) { HeaderName = "x-gladia-key" };
+
+        var creation = cleanup.CreateAsync(
+            _ =>
+            {
+                // ReSharper disable once AccessToDisposedClosure -- runs during CreateAsync, before cts is disposed.
+                cts.Cancel();
+                return Task.FromResult(job);
+            },
+            host: null,
+            cts.Token);
+        // The plugin goes away before the caller can react.
+        // ReSharper disable once MethodSupportsCancellation -- cts is already cancelled here.
+        await cleanup.DrainAsync().WaitAsync(HangGuard);
+        cleanup.Stop();
+
+        var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation);
+        Assert.Equal(cts.Token, ex.CancellationToken);
+        Assert.Equal([job.Url], server.Deletes);
     }
 
     [Theory]
