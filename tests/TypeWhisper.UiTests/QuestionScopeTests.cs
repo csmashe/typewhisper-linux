@@ -88,6 +88,30 @@ public sealed class QuestionScopeTests(UiSession ui)
         });
 
     [Fact]
+    public Task Discard_asks_again_when_the_profile_changed_outside_the_editor() =>
+        OnPage<ProfilesSectionViewModel>((window, viewModel, dialogs) =>
+        {
+            var service = AddProfiles();
+            Select(viewModel, "a");
+            viewModel.EditName = "A edited";
+            viewModel.ListSelection = viewModel.Profiles.Single(profile => profile.Id == "b");
+            MainWindowRenderTests.Settle();
+            var profile = service.Profiles.Single(profile => profile.Id == "a");
+            service.UpdateProfile(profile with { IsEnabled = !profile.IsEnabled });
+            MainWindowRenderTests.Settle();
+
+            Confirm(dialogs);
+            MainWindowRenderTests.Settle();
+            Assert.Equal("a", viewModel.SelectedProfile?.Id);
+            Assert.Equal(2, dialogs.Count);
+            Confirm([dialogs[1]]);
+            MainWindowRenderTests.Settle();
+
+            Assert.Equal("b", viewModel.SelectedProfile?.Id);
+            Assert.Equal(2, dialogs.Count);
+        });
+
+    [Fact]
     public Task Reset_deletes_models_only_when_the_question_said_so() =>
         ui.Session.Dispatch(async () =>
         {

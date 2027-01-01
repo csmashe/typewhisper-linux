@@ -885,7 +885,6 @@ public partial class ProfilesSectionViewModel : ObservableObject
         if (_isAskingToDiscard || SelectedProfile is not { } edited)
             return;
 
-        var draft = ApplyEdits(edited);
         _isAskingToDiscard = true;
         try
         {
@@ -895,18 +894,27 @@ public partial class ProfilesSectionViewModel : ObservableObject
                 UiFailureKind.Window,
                 async () =>
                 {
-                    var confirmed = await new MessageDialogWindow().ShowConfirmationAsync(
-                        Loc.Instance["Profiles.DiscardTitle"],
-                        Loc.Instance.GetString("Profiles.DiscardMessage", edited.Name),
-                        Loc.Instance["Profiles.DiscardConfirm"],
-                        Loc.Instance["Profiles.DiscardKeepEditing"]
-                    );
-                    // The question may have waited while the main window was hidden.
-                    if (confirmed
-                        && SelectedProfile?.Id == edited.Id
-                        && HasUnsavedEdits
-                        && HasSameSettings(ApplyEdits(edited), draft))
-                        proceed();
+                    // The page can change while the question waits; changed edits are asked about again.
+                    while (SelectedProfile?.Id == edited.Id && HasUnsavedEdits)
+                    {
+                        var draft = ApplyEdits(edited);
+                        var confirmed = await new MessageDialogWindow().ShowConfirmationAsync(
+                            Loc.Instance["Profiles.DiscardTitle"],
+                            Loc.Instance.GetString("Profiles.DiscardMessage", edited.Name),
+                            Loc.Instance["Profiles.DiscardConfirm"],
+                            Loc.Instance["Profiles.DiscardKeepEditing"]
+                        );
+                        if (!confirmed)
+                            return;
+
+                        if (SelectedProfile?.Id == edited.Id
+                            && HasUnsavedEdits
+                            && HasSameSettings(ApplyEdits(edited), draft))
+                        {
+                            proceed();
+                            return;
+                        }
+                    }
                 }
             );
         }
