@@ -1266,6 +1266,11 @@ public class App : Application
     private static void ForceExitAfterSigterm(IServiceProvider services)
     {
         var failures = TryRestoreAudioAndMedia(services);
+        // Bounded like the trace: a failed save is traced too.
+        Task.WaitAny(
+            [Task.Run(() => services.GetService<PluginManager>()?.StopSwitching())],
+            s_forcedExitTraceBudget
+        );
         TraceWithin(
             s_forcedExitTraceBudget,
             ["[App] Quit after SIGTERM did not finish in time; forcing exit.", .. failures]
@@ -1294,6 +1299,8 @@ public class App : Application
         // Their pactl children would outlive the process.
         Try("pactl", PactlDefaultDeviceWatcher.DisposeAll);
         failures.AddRange(TryRestoreAudioAndMedia(services));
+        // Saves the choice for a plugin that is still switching. Last, since a hanging plugin can block it.
+        Try("Plugin switches", () => services.GetService<PluginManager>()?.StopSwitching());
         TraceWithin(s_forcedExitTraceBudget, ["[App] The X connection was lost; exiting.", .. failures]);
         return;
 
