@@ -2498,17 +2498,34 @@ public sealed partial class HttpApiService : IDisposable
 
         var finalText = processed.Text;
         string? untranslatedSegments = null;
-        var sourceLanguage = result.DetectedLanguage ?? configuredLanguage ?? "en";
+        // An engine that translated reports the spoken language, but its text is English.
+        var engineTranslated = effectiveTask == TranscriptionTask.Translate;
+        var sourceLanguage = engineTranslated ? "en" : result.DetectedLanguage ?? configuredLanguage ?? "en";
         var needsTranslation = !string.IsNullOrWhiteSpace(opts.TargetLanguage)
             && !TranslationLanguageCode.IsSame(sourceLanguage, opts.TargetLanguage);
-        var outputLanguage = needsTranslation ? opts.TargetLanguage : result.DetectedLanguage;
+        var outputLanguage = needsTranslation || (engineTranslated && !string.IsNullOrWhiteSpace(opts.TargetLanguage))
+            ? opts.TargetLanguage
+            : result.DetectedLanguage;
         var responseSegments = result.Segments;
         var returnsSegments = opts.ResponseFormat is "verbose_json" or "srt" or "vtt";
-        if (opts.ApplyCorrections && returnsSegments && result.Segments.Count > 0)
+        if (engineTranslated && returnsSegments)
+        {
+            // Before the dictionary, as in the full text, so its corrections win.
+            responseSegments = responseSegments.Select(segment => segment with
+            {
+                Text = EnglishOutputNormalizationService.NormalizeText(
+                    segment.Text,
+                    settings.EnglishOutputVariant,
+                    effectiveTask,
+                    translationTarget: opts.TargetLanguage),
+            }).ToList();
+        }
+
+        if (opts.ApplyCorrections && returnsSegments && responseSegments.Count > 0)
         {
             // Preview avoids double-counting dictionary usage already recorded by the full-text pass.
-            var corrected = _dictionary.PreviewSegmentCorrections(result.Segments.Select(s => s.Text).ToList());
-            responseSegments = result.Segments.Select((segment, index) =>
+            var corrected = _dictionary.PreviewSegmentCorrections(responseSegments.Select(s => s.Text).ToList());
+            responseSegments = responseSegments.Select((segment, index) =>
                 segment with { Text = corrected[index] }).ToList();
         }
         if (!string.IsNullOrWhiteSpace(opts.TargetLanguage))

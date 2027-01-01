@@ -10,7 +10,7 @@ public interface ITranslationService
 {
     /// <summary>
     ///     True when translating to <paramref name="targetLang" /> works only from a known language:
-    ///     no LLM provider is available, and the target does not require one.
+    ///     no default LLM is set, no LLM provider is available, and the target does not require one.
     /// </summary>
     bool NeedsSourceLanguage(string targetLang);
 
@@ -21,6 +21,9 @@ public interface ITranslationService
     ///     local), the call is recorded to <paramref name="capture" /> so the history
     ///     Inspect panel can show what left the machine.
     /// </summary>
+    /// <exception cref="InvalidOperationException">
+    ///     The default LLM is set but cannot serve a request.
+    /// </exception>
     /// <exception cref="TypeWhisper.Core.Services.UnusableTranslationException">
     ///     The local model gave no usable translation.
     /// </exception>

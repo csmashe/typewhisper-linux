@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Moq;
+using TypeWhisper.Core.Interfaces;
 using TypeWhisper.Core.Models;
 using TypeWhisper.Core.Services;
 using TypeWhisper.Core.Translation;
@@ -354,6 +355,97 @@ public sealed class TranslationServiceTests
         Assert.Equal("ありがとうございます。", await service.TranslateAsync("Thank you.", "en", "ja"));
     }
 
+    [Theory]
+    [InlineData("plugin:second:b2", false, "b2")]
+    [InlineData("plugin:second:b2", true, "b2")]
+    [InlineData("plugin:unfetched:saved", false, "saved")]
+    public async Task DefaultLlmTranslatesWithItsModel(string selection, bool segments, string model)
+    {
+        using var scenario = new DefaultLlmScenario(selection);
+
+        await scenario.TranslateAsync(segments);
+
+        Assert.Equal([$"{selection.Split(':')[1]}:{model}"], scenario.Requests);
+    }
+
+    [Theory]
+    [InlineData("plugin:signed-out:c1", "Prompts.SelectedProviderUnavailable", "signed-out")]
+    [InlineData("plugin:missing:x", "Prompts.SelectedProviderMissing", "missing · x")]
+    [InlineData("plugin:second:retired", "Prompts.SelectedModelMissing", "retired", "second")]
+    public async Task BrokenDefaultLlmRefusesInsteadOfUsingAnotherModel(
+        string selection, string messageKey, params string[] messageArguments)
+    {
+        using var scenario = new DefaultLlmScenario(selection);
+
+        foreach (var segments in new[] { false, true })
+        {
+            var error = await Assert.ThrowsAsync<PluginRequestException>(() => scenario.TranslateAsync(segments));
+            Assert.Equal(PluginRequestFailureKind.Configuration, error.FailureKind);
+            Assert.Equal(Loc.Instance.GetString(messageKey, [.. messageArguments]), error.Message);
+        }
+
+        Assert.Empty(scenario.Requests);
+        Assert.False(scenario.Service.NeedsSourceLanguage("de"));
+    }
+
+    [Fact]
+    public async Task TextThatNeedsNoTranslationPassesWithABrokenDefaultLlm()
+    {
+        using var scenario = new DefaultLlmScenario("plugin:missing:x");
+
+        Assert.Equal(" ", await scenario.Service.TranslateAsync(" ", "en", "de"));
+        Assert.Equal("Hallo", await scenario.Service.TranslateAsync("Hallo", "de-AT", "de"));
+        Assert.Equal(["", " "], await scenario.Service.TranslateSegmentsAsync(["", " "], "en", "de"));
+        Assert.Equal(["Hallo"], await scenario.Service.TranslateSegmentsAsync(["Hallo"], "de-AT", "de"));
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(null, true)]
+    [InlineData(" ", false)]
+    public async Task WithoutADefaultLlmTheFirstAvailableProviderWithModelsTranslates(string? selection, bool segments)
+    {
+        using var scenario = new DefaultLlmScenario(selection);
+
+        await scenario.TranslateAsync(segments);
+
+        Assert.Equal(["first:a1"], scenario.Requests);
+        Assert.False(scenario.Service.NeedsSourceLanguage("de"));
+    }
+
+    [Fact]
+    public async Task ProviderWithoutModelsLeavesTranslationToTheLocalModel()
+    {
+        var provider = CreateProvider();
+        provider.SetupGet(p => p.SupportedModels).Returns([]);
+        using var manager = TestPluginManagerFactory.Create(llmProviders: [provider.Object]);
+        using var service = new TranslationService(manager);
+        // Loading the local model observes the canceled token.
+        var canceled = new CancellationToken(canceled: true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            service.TranslateAsync("Hello", "en", "de", ct: canceled));
+        Assert.True(service.NeedsSourceLanguage("de"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetryKeepsProviderAndModelWhenTheDefaultLlmChanges(bool segments)
+    {
+        using var scenario = new DefaultLlmScenario("plugin:second:b2");
+        scenario.BeforeAnswer = () =>
+        {
+            if (scenario.Requests.Count > 1) return;
+            scenario.SetDefault("plugin:first:a1");
+            throw new PluginRequestException("busy", PluginRequestFailureKind.ServerError, 503);
+        };
+
+        await scenario.TranslateAsync(segments);
+
+        Assert.Equal(["second:b2", "second:b2"], scenario.Requests);
+    }
+
     [Fact]
     public void NextTokenIsNotThePadTokenTheModelConfigBans()
     {
@@ -451,6 +543,61 @@ public sealed class TranslationServiceTests
         {
             Service.Dispose();
             _manager.Dispose();
+        }
+    }
+
+    // Offers, in this order: a provider without models, "signed-out", "first" and "second".
+    private sealed class DefaultLlmScenario : IDisposable
+    {
+        private readonly PluginManager _manager;
+        private readonly ISettingsService _settings;
+
+        public DefaultLlmScenario(string? defaultLlm)
+        {
+            _manager = TestPluginManagerFactory.Create(llmProviders:
+            [
+                Create("unfetched", true), Create("signed-out", false, "c1"),
+                Create("first", true, "a1", "a2"), Create("second", true, "b1", "b2"),
+            ]);
+            _settings = TestPluginManagerFactory.CreateSettings(
+                new AppSettings { DefaultLlmProvider = defaultLlm }).Object;
+            Service = new TranslationService(_manager, _settings,
+                new PromptProcessingService(_manager, _settings, new MemoryService(_manager)));
+        }
+
+        public TranslationService Service { get; }
+        public List<string> Requests { get; } = [];
+        public Action? BeforeAnswer { get; set; }
+
+        public void SetDefault(string selection) =>
+            _settings.Update(current => current with { DefaultLlmProvider = selection });
+
+        public Task TranslateAsync(bool segments) => segments
+            ? Service.TranslateSegmentsAsync(["Hello"], "en", "de")
+            : Service.TranslateAsync("Hello", "en", "de");
+
+        public void Dispose()
+        {
+            Service.Dispose();
+            _manager.Dispose();
+        }
+
+        private ILlmProviderRole Create(string id, bool available, params string[] models)
+        {
+            var provider = new Mock<ILlmProviderRole> { CallBase = true };
+            provider.SetupGet(p => p.PluginId).Returns(id);
+            provider.SetupGet(p => p.ProviderName).Returns(id);
+            provider.SetupGet(p => p.IsAvailable).Returns(available);
+            provider.SetupGet(p => p.SupportedModels).Returns([.. models.Select(model => new PluginModelInfo(model, model))]);
+            provider.Setup(p => p.ProcessAsync(
+                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Returns<string, string, string, CancellationToken>((_, text, model, _) =>
+                {
+                    Requests.Add($"{id}:{model}");
+                    BeforeAnswer?.Invoke();
+                    return Task.FromResult(text);
+                });
+            return provider.Object;
         }
     }
 

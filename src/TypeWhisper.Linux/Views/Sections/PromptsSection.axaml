@@ -72,7 +72,8 @@
                 <StackPanel Spacing="8">
                     <TextBlock Text="{loc:Str Prompts.CleanupProvider}"
                                FontSize="16"
-                               FontWeight="SemiBold" />
+                               FontWeight="SemiBold"
+                               TextWrapping="Wrap" />
                     <controls:SearchableComboBox ItemsSource="{Binding DefaultProviderOptions}"
                                                  AutomationProperties.Name="{loc:Str Prompts.CleanupProvider}"
                                                  SelectedItem="{Binding SelectedDefaultLlmProvider}"

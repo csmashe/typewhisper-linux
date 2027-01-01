@@ -67,13 +67,23 @@ public sealed partial class PromptProcessingService
     {
         try
         {
-            var (provider, model) = ResolveProvider(null, reportProviderProblems: false);
-            return provider is null ? null : (provider, model);
+            return ResolveDefaultProvider(reportProviderProblems: false);
         }
         catch (PluginRequestException)
         {
             return null;
         }
+    }
+
+    /// <summary>
+    ///     Like <see cref="TryResolveDefaultProvider" />, but null only means that no default is
+    ///     configured and no provider is available.
+    /// </summary>
+    /// <exception cref="PluginRequestException">The configured default cannot serve a request.</exception>
+    public (ILlmProviderRole Provider, string ModelId)? ResolveDefaultProvider(bool reportProviderProblems = true)
+    {
+        var (provider, model) = ResolveProvider(null, reportProviderProblems);
+        return provider is null ? null : (provider, model);
     }
 
     private bool HasSelectedProvider(string? providerOverride)
@@ -464,21 +474,25 @@ public sealed partial class PromptProcessingService
             return RequireConfiguredProvider(ResolvePluginModelId(defaultProvider), defaultProvider, reportProviderProblems);
         }
 
-        foreach (var provider in _pluginManager.LlmProviders)
+        return FirstAvailableProvider(_pluginManager) is var (first, model) ? (first, model) : (null, string.Empty);
+    }
+
+    internal static (ILlmProviderRole Provider, string ModelId)? FirstAvailableProvider(PluginManager pluginManager)
+    {
+        foreach (var provider in pluginManager.LlmProviders)
         {
             if (!provider.IsAvailable)
             {
                 continue;
             }
 
-            var firstModel = provider.SupportedModels.Count > 0 ? provider.SupportedModels[0] : null;
-            if (firstModel is not null)
+            if (provider.SupportedModels is [{ } firstModel, ..])
             {
                 return (provider, firstModel.Id);
             }
         }
 
-        return (null, string.Empty);
+        return null;
     }
 
     private (ILlmProviderRole? Provider, string ModelId) ResolvePluginModelId(
@@ -568,8 +582,8 @@ public sealed partial class PromptProcessingService
     }
 
     // Single source of the configuration messages, shared by the up-front guards and the
-    // throwing path so both name the same problem. Logging here (rather than at each of the four
-    // call sites) puts exactly one error-log entry behind every prompt, palette, transform and
+    // throwing path so both name the same problem. Logging here (rather than at each call site)
+    // puts exactly one error-log entry behind every prompt, palette, transform, translation and
     // spoken-command configuration failure.
     private string? DescribeProviderProblem(
         (ILlmProviderRole? Provider, string ModelId) resolved,
