@@ -3,6 +3,7 @@
 // Plugin types are instantiated by the host via reflection and invoked through plugin interfaces
 // and JSON settings binding; the analyzer cannot see those consumers, so these .Global inspections misfire.
 
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using TypeWhisper.Plugins.Shared.Net;
@@ -23,6 +24,9 @@ public sealed partial class SmallestAiPlugin
     private const string BaseUrl = "https://api.smallest.ai";
     private const string AutomaticLanguage = "auto";
     private const string PulseEndpoint = $"{BaseUrl}/waves/v1/pulse/get_text";
+
+    // Any key may call it, whatever its scopes: https://docs.smallest.ai/api-reference/voice-agents/user/get-user-details
+    private const string UserEndpoint = $"{BaseUrl}/atoms/v1/user";
     private const string ApiKeySecretName = "api-key";
     private const string DefaultModelId = "pulse";
 
@@ -232,12 +236,16 @@ public sealed partial class SmallestAiPlugin
         if (normalized is null)
             return false;
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, PulseEndpoint);
+        using var request = new HttpRequestMessage(HttpMethod.Get, UserEndpoint);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", normalized);
-        request.Content = CreateWavContent([0]);
-        // The intentionally short WAV can fail audio validation after authentication.
-        return await ApiKeyValidation.CheckAsync(_httpClient, request, ct,
-            static status => (int)status is 400 or 415 or 422);
+        // The answer holds the user's name and email, so only its status is read.
+        using var response = await ApiKeyValidation.TrySendAsync(_httpClient, request, ct);
+        return response?.StatusCode switch
+        {
+            HttpStatusCode.OK => true,
+            HttpStatusCode.Unauthorized => false,
+            _ => null,
+        };
     }
 
     internal static PluginTranscriptionResult ParseTranscriptionResponse(string json, string? fallbackLanguage)

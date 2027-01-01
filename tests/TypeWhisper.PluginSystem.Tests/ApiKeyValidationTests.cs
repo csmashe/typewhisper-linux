@@ -61,6 +61,8 @@ public sealed class ApiKeyValidationTests
                 (403, "Xai") => "Settings.ApiKeyForbidden",
                 // Gemini gives a reason when it rejects the key itself.
                 (403, "Gemini") => "Settings.ApiKeyUnavailable",
+                // Any Smallest AI key may ask for its user, so only 401 is about the key.
+                (403, "SmallestAi") => "Settings.ApiKeyUnavailable",
                 _ => "Settings.ApiKeyInvalid",
             }, result.Message);
         }
@@ -106,10 +108,10 @@ public sealed class ApiKeyValidationTests
     [InlineData(400)]
     [InlineData(415)]
     [InlineData(422)]
-    public async Task SmallestAiAcceptsTheBadAudioProbe(int status)
+    public async Task SmallestAiDoesNotTakeABadRequestForAValidKey(int status)
     {
         var result = await Probe("SmallestAi", _ => Response(status));
-        Assert.True(result.IsSuccess);
+        Assert.Equal("Settings.ApiKeyUnavailable", result.Message);
     }
 
     [Theory]
