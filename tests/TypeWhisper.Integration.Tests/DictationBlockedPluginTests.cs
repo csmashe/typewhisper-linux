@@ -295,11 +295,14 @@ public sealed class DictationBlockedPluginTests
         run.Fixture.Llm.OnAvailabilityRead = held.Block;
 
         older.Release.SetResult();
+        await BoundedTest.WaitAsync(held.Entered.Task);
         await BoundedTest.WaitAsync(newer.Stop);
+        Assert.False(older.Stop.IsCompleted);
         held.Dispose();
         await BoundedTest.WaitAsync(older.Stop);
         Assert.True(SpinWait.SpinUntil(() => run.Fixture.Llm.BatchCalls > 0, TimeSpan.FromSeconds(5)));
 
+        Assert.Equal(1, run.Fixture.Llm.BatchCalls);
         Assert.Equal(earlier, run.Fixture.Llm.Prompts.Last().User);
     });
 
