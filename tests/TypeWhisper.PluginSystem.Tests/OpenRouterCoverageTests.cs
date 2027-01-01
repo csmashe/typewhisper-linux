@@ -37,6 +37,10 @@ public sealed class OpenRouterCoverageTests
     [InlineData("Call five five five one two.", "Call 55512.")]
     [InlineData("Around 3.5 percent and a hundred more.", "Around three point five percent and 100 more.")]
     [InlineData("一共一百零五元", "一共105元")]
+    [InlineData("一百一十", "110")]
+    [InlineData("一百十", "110")]
+    [InlineData("一千零一十五", "1015")]
+    [InlineData("十", "10")]
     [InlineData("We paid five dollars for lunch, got ten percent off, and saved twenty dollars for later.",
         "We paid $5 for lunch, got 10% off, and saved $20 for later.")]
     [InlineData("Rates rose ten per cent, then five per cent in June.", "Rates rose 10%, then 5% in June.")]

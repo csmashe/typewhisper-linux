@@ -425,6 +425,24 @@ public sealed class OpenRouterSubtitleTests
     }
 
     [Theory]
+    [InlineData("\"duration\":6", 30, false)]
+    [InlineData("\"usage\":{\"seconds\":6}", 30, false)]
+    [InlineData("\"duration\":0,\"usage\":{\"seconds\":6}", 30, false)]
+    // Without a duration, the segments tell the length.
+    [InlineData("\"language\":\"en\"", 30, true)]
+    [InlineData("\"duration\":0", 90, false)]
+    public async Task SegmentThatEndsTooLate_DoesNotLetWordsEndAfterTheRecording(string json, int start, bool usesWords)
+    {
+        var result = await AnswerAsync($$"""
+            {"text":"Hello there.",{{json}},"segments":[{"text":"Hello there.","start":0,"end":60}],
+             "words":[{"word":"Hello","start":{{start}},"end":{{start}}.5},{"word":"there.","start":{{start}}.5,"end":{{start + 1}}}]}
+            """);
+
+        Assert.Equal(usesWords ? start + 1 : 60, Assert.Single(result.Segments).End);
+        Assert.Equal(usesWords, result.TokenTimings.Count > 0);
+    }
+
+    [Theory]
     // A second segment without a usable time, a missing second segment, and no length at all.
     [InlineData("""{"text":"Hello there.","start":0,"end":1},{"text":"How are you?","start":null,"end":2}""")]
     [InlineData("""{"text":"Hello there.","start":0,"end":1}""")]

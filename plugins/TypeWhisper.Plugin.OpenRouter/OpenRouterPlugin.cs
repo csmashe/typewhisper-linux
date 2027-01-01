@@ -1028,9 +1028,9 @@ public sealed partial class OpenRouterPlugin
         if (removeSpeakerMarkers)
             text = FishAudioSpeakerMarkers.Remove(text);
 
-        var duration = Seconds(root, "duration")
-            ?? (root.TryGetProperty("usage", out var usage) ? Seconds(usage, "seconds") : null)
-            ?? 0;
+        var duration = Seconds(root, "duration") is > 0 and var reported
+            ? reported
+            : (root.TryGetProperty("usage", out var usage) ? Seconds(usage, "seconds") : null) ?? 0;
 
         var segments = ParseSegments(root, removeSpeakerMarkers);
         List<VocabularyTokenTiming> timings = [];
@@ -1043,7 +1043,7 @@ public sealed partial class OpenRouterPlugin
                 segments = [];
 
             // Words that were asked for come first: some models send one segment for the whole recording.
-            var lengthSeconds = Math.Max(duration, segments.Count > 0 ? segments.Max(segment => segment.End) : 0);
+            var lengthSeconds = duration > 0 || segments.Count == 0 ? duration : segments.Max(segment => segment.End);
             (var cues, timings) = OpenRouterWords.Read(root, text, lengthSeconds, removeSpeakerMarkers);
             if (cues.Count > 0 && (preferWords || segments.Count == 0))
                 segments = cues;
