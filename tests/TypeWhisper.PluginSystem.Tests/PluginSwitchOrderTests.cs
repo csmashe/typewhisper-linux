@@ -86,15 +86,17 @@ public sealed class PluginSwitchOrderTests : IDisposable
     public async Task QuittingWaitsForTheRunningSwitchAndSavesTheLastRequest(string requests)
     {
         var wanted = requests.Split(' ').Select(request => request == "on").ToArray();
+        var idle = Plugin("com.test.idle");
         var plugin = Plugin();
-        var manager = await StartAsync(!wanted[0], plugin);
+        var manager = await StartAsync(!wanted[0], idle, plugin);
         var gate = plugin.Hold();
         var first = Switch(manager, wanted[0]);
         await plugin.Entered.WaitAsync(s_guard);
         var later = wanted.Skip(1).Select(on => Switch(manager, on)).ToArray();
 
         var quit = Task.Run(manager.Dispose);
-        await Task.Delay(100);
+        // Idle plugins go first, so quitting has now seen the running switch.
+        await idle.Disposed.WaitAsync(s_guard);
         gate.TrySetResult();
         await quit.WaitAsync(s_guard);
 
@@ -138,14 +140,16 @@ public sealed class PluginSwitchOrderTests : IDisposable
     [Fact]
     public async Task QuittingWhileSwitchingOffFailsStillSavesOff()
     {
+        var idle = Plugin("com.test.idle");
         var plugin = Plugin();
-        var manager = await StartAsync(true, plugin);
+        var manager = await StartAsync(true, idle, plugin);
         var gate = plugin.Hold();
         var off = Switch(manager, false);
         await plugin.Entered.WaitAsync(s_guard);
 
         var quit = Task.Run(manager.Dispose);
-        await Task.Delay(100);
+        // Idle plugins go first, so quitting has now seen the running switch.
+        await idle.Disposed.WaitAsync(s_guard);
         gate.SetException(new InvalidOperationException("still busy"));
         await quit.WaitAsync(s_guard);
 
