@@ -432,7 +432,7 @@ public class GladiaPluginTests
                     {
                       "status": "error",
                       "error_code": 422,
-                      "message": "Audio could not be decoded",
+                      "error": { "message": "Audio could not be decoded" },
                       "request_id": "G-request-7"
                     }
                     """

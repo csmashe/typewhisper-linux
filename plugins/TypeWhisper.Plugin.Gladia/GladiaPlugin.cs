@@ -705,7 +705,10 @@ public sealed class GladiaPlugin
                         ? string.Join("; ", list.EnumerateArray()
                             .Where(static entry => entry.ValueKind == JsonValueKind.String))
                         : "";
-                string?[] parts = [ProviderAnswer.Text(root, "message"), errors];
+                var message = ProviderAnswer.Text(root, "message")
+                    ?? ProviderAnswer.Text(root, "error_message")
+                    ?? (root.TryGetProperty("error", out var error) ? ProviderAnswer.Text(error, "message") : null);
+                string?[] parts = [message, errors];
                 return string.Join(": ", parts.Where(static part => !string.IsNullOrWhiteSpace(part)));
             },
             sent);

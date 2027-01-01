@@ -231,6 +231,18 @@ public sealed class SpeechProviderErrorTests
     public void ElevenLabsLiveErrors_NeverShowTheRawMessage(string json, string expected) =>
         AssertFault(new ElevenLabsWebSocketAdapter(Key, "scribe_v2_realtime", null, true), json, expected);
 
+    [Fact]
+    public void AKeyWhereALongLiveErrorIsCut_IsStillRedacted()
+    {
+        var adapter = new ElevenLabsWebSocketAdapter(Key, "scribe_v2_realtime", null, true);
+        var json = $$"""{"message_type":"error","error":"{{new string('x', 240)}} {{Key}}"}""";
+
+        var result = adapter.HandleMessage(WebSocketMessageType.Text, Encoding.UTF8.GetBytes(json));
+
+        Assert.NotNull(result.Fault);
+        Assert.DoesNotContain(Key[..6], result.Fault.Message);
+    }
+
     [Theory]
     [InlineData("""{"type":"Error","description":"Bad audio","request_id":"r"}""", "Deepgram streaming provider error: Bad audio")]
     [InlineData("""{"type":"Error","description":"{\"a\":1}","message":"Bad made-up-key-0123456789"}""", "Deepgram streaming provider error: Bad [redacted]")]
