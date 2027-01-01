@@ -72,13 +72,17 @@ public sealed class PromptActionCancelTests
     public Task DictationWhoseMicrophoneIsClosed_DoesNotComeBeforeANewerAction() => RunAsync(async run =>
     {
         // Holds the dictation between the end of its recording and its transcription.
-        var window = new Stage();
-        run.Fixture.ActiveWindow!.Gate = window.HoldAsync();
+        var stopped = new Stage();
+        run.Fixture.Orchestrator.RecordingStateChanged += (_, recording) =>
+        {
+            if (!recording)
+                stopped.Block();
+        };
         run.Fixture.Plugin.EnqueueText("dictated");
         await run.RecordDictationAsync();
         await Task.Delay(350);
         run.Press(Dictate);
-        await UntilAsync(() => !run.Fixture.Audio.IsRecording);
+        await stopped.Entered;
         var ai = new Stage();
         run.Ai.Hold(ai, obeys: true);
         run.Press(Prompt);
@@ -87,7 +91,8 @@ public sealed class PromptActionCancelTests
         run.PressEscape();
 
         await UntilAsync(() => !run.Prompts.IsActive);
-        window.Release();
+        Assert.False(stopped.TimedOut);
+        stopped.Release();
         await UntilAsync(() => run.Inserted.Count > 0);
         Assert.Equal(["dictated"], run.Inserted.Select(text => text.Trim()));
     });

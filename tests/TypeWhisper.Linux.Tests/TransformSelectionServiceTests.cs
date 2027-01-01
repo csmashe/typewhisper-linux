@@ -248,6 +248,27 @@ public sealed class TransformSelectionServiceTests
         Assert.Equal(0, platform.TypeCalls);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancelWhileTheOldClipboardIsRead_StillStopsTheDelivery(bool validated)
+    {
+        // Reading it can take seconds on Wayland.
+        using var cancel = new CancellationTokenSource();
+        var platform = new FakeTextInsertionPlatform { Clipboard = "previous", OnClipboardRead = cancel.Cancel };
+        var textInsertion = new TextInsertionService(platform);
+        var commit = cancel.Token.ThrowIfCancellationRequested;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => validated
+            ? TransformSelectionService.DeliverValidatedTransformAsync(
+                textInsertion, "transformed text", Snapshot("123", "kwin"), isWaylandSession: true, commit)
+            : TransformSelectionService.DeliverAbortedTransformAsync(textInsertion, "transformed text", commit));
+
+        Assert.Equal("previous", platform.Clipboard);
+        Assert.Equal(0, platform.PasteCalls);
+        Assert.Equal(0, platform.TypeCalls);
+    }
+
     [Fact]
     public async Task X11ValidatedReplacement_ActivatesCapturedXdotoolWindow()
     {
@@ -621,8 +642,11 @@ public sealed class TransformSelectionServiceTests
         public InsertionFailureReason LastFailureReason => InsertionFailureReason.None;
         public bool LastTypingDeliveredPartialText => false;
 
+        public Action? OnClipboardRead { get; init; }
+
         public Task<string?> TryGetClipboardTextAsync()
         {
+            OnClipboardRead?.Invoke();
             return Task.FromResult(Clipboard);
         }
 

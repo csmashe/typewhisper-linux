@@ -57,7 +57,7 @@ public sealed record TextInsertionRequest(
     LockedFocusTarget? LockedFocusTarget = null,
     // Rechecked right before the keystrokes, before each paste retry and before Enter.
     Func<Task<bool>>? TargetStillFocused = null,
-    // Runs once no other insertion is under way, before anything is copied or typed. May throw to give up.
+    // Runs right before the first text is copied or typed, and again before a fallback. May throw to give up.
     Action? OnDelivering = null,
     CancellationToken CancelWaiting = default
 );
@@ -373,8 +373,6 @@ public sealed class TextInsertionService
 
         try
         {
-            request.OnDelivering?.Invoke();
-
             // The caller verified focus before queueing. With neither a window id to re-activate nor a focus
             // check before the keystrokes, focus may have moved while this waited, so only copy the text.
             // ReSharper disable once InvertIf -- inverting would duplicate the single insertion call below.
@@ -441,6 +439,7 @@ public sealed class TextInsertionService
         if (tooLongToType && autoPaste && strategy is TextInsertionStrategy.DirectTyping)
         {
             LastFailureReason = InsertionFailureReason.TextTooLongToType;
+            request.OnDelivering?.Invoke();
             return await CopyInsteadOfTypingAsync(text);
         }
 
@@ -482,6 +481,7 @@ public sealed class TextInsertionService
             // Both xdotool and ydotool can drop characters and still exit successfully.
             // Restrict the entire request before any prefix or line break can be typed.
             var unicodeBackendsOnly = !IsAsciiSafe(text);
+            request.OnDelivering?.Invoke();
             var directResult = await TypeTextAsync(
                 text,
                 targetWindowId,
@@ -562,6 +562,7 @@ public sealed class TextInsertionService
         var previousRichFormats = autoPaste && previousClipboardHasNonTextFormats
             ? await _platform.TryCaptureRichClipboardAsync()
             : null;
+        request.OnDelivering?.Invoke();
         if (!await _platform.SetClipboardTextAsync(text))
         {
             return InsertionResult.Failed;
