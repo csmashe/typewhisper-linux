@@ -117,7 +117,7 @@ public sealed partial class OpenRouterPlugin
 
     public OpenRouterPlugin()
         : this(
-            new HttpClient { Timeout = TimeSpan.FromSeconds(120) },
+            NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120)),
             refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }

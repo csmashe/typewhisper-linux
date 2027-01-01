@@ -68,7 +68,7 @@ public sealed class SpeechmaticsPlugin
     ];
 
     public SpeechmaticsPlugin()
-        : this(new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
+        : this(NoRedirectHttp.CreateClient(TimeSpan.FromMinutes(5)))
     {
     }
 

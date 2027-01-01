@@ -66,6 +66,20 @@ internal sealed class RefreshTestHost : IPluginHostServices
     public void NotifyCapabilitiesChanged() => Interlocked.Increment(ref _capabilityChanges);
     public IPluginLocalization Localization { get; } = new KeyLocalization();
 
+    public IPluginStateStore<T> OpenStateStore<T>(
+        string fileName, Func<T> createDefault, PluginStateStoreOptions? options = null) where T : notnull =>
+        new MemoryStateStore<T>(createDefault());
+
+    private sealed class MemoryStateStore<T>(T value) : IPluginStateStore<T> where T : notnull
+    {
+        private T _value = value;
+
+        public ValueTask<T> ReadAsync(CancellationToken cancellationToken = default) => ValueTask.FromResult(_value);
+
+        public ValueTask<T> UpdateAsync(Func<T, T> update, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(_value = update(_value));
+    }
+
     private sealed class KeyLocalization : IPluginLocalization
     {
         public string CurrentLanguage => "en";

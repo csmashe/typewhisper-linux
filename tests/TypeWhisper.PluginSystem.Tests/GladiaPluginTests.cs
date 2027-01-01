@@ -228,7 +228,7 @@ public class GladiaPluginTests
                     """
                     {
                       "id": "job-123",
-                      "result_url": "https://results.gladia.test/custom/jobs/job-123?token=returned"
+                      "result_url": "https://api.gladia.io/custom/jobs/job-123?token=returned"
                     }
                     """,
                     HttpStatusCode.Created
@@ -237,7 +237,7 @@ public class GladiaPluginTests
 
             if (request.Method == HttpMethod.Get
                 && request.RequestUri?.ToString()
-                    == "https://results.gladia.test/custom/jobs/job-123?token=returned")
+                    == "https://api.gladia.io/custom/jobs/job-123?token=returned")
             {
                 return JsonResponse(DoneResponse);
             }
@@ -274,7 +274,7 @@ public class GladiaPluginTests
             [
                 "POST https://api.gladia.io/v2/upload",
                 "POST https://api.gladia.io/v2/pre-recorded",
-                "GET https://results.gladia.test/custom/jobs/job-123?token=returned",
+                "GET https://api.gladia.io/custom/jobs/job-123?token=returned",
                 "DELETE https://api.gladia.io/v2/pre-recorded/job-123",
             ],
             seen
@@ -707,7 +707,7 @@ public class GladiaPluginTests
 
     [Theory]
     [InlineData(
-        """{ "result_url": "https://results.gladia.test/custom/jobs/job-123" }""",
+        """{ "result_url": "https://api.gladia.io/custom/jobs/job-123" }""",
         "id"
     )]
     [InlineData("""{ "id": "job-123" }""", "result_url")]
@@ -757,12 +757,16 @@ public class GladiaPluginTests
     }
 
     [Theory]
-    [InlineData("http://results.gladia.test/custom/jobs/job-123?token=returned")]
-    [InlineData("ftp://results.gladia.test/custom/jobs/job-123")]
+    [InlineData("http://api.gladia.io/v2/pre-recorded/job-123")]
+    [InlineData("ftp://api.gladia.io/v2/pre-recorded/job-123")]
+    [InlineData("https://results.gladia.test/v2/pre-recorded/job-123")]
+    [InlineData("https://api.gladia.io.gladia.test/v2/pre-recorded/job-123")]
+    [InlineData("https://api.gladia.io@gladia.test/v2/pre-recorded/job-123")]
+    [InlineData("https://api.gladia.io:8443/v2/pre-recorded/job-123")]
     [InlineData("not-a-url")]
-    public async Task TranscribeAsync_RejectsNonHttpsResultUrl(string resultUrl)
+    public async Task TranscribeAsync_RejectsResultUrlOutsideGladia(string resultUrl)
     {
-        // Non-HTTPS result_url would leak x-gladia-key in plaintext during polling; must be rejected.
+        // Polling sends x-gladia-key to result_url.
         var deletedPaths = new List<string?>();
         var handler = new CapturingHandler((request, _) =>
         {
@@ -1425,7 +1429,7 @@ public class GladiaPluginTests
             """
             {
               "id": "job-123",
-              "result_url": "https://results.gladia.test/custom/jobs/job-123?token=returned"
+              "result_url": "https://api.gladia.io/custom/jobs/job-123?token=returned"
             }
             """,
             HttpStatusCode.Created
@@ -1480,7 +1484,7 @@ public class GladiaPluginTests
 
             if (request.Method == HttpMethod.Get
                 && request.RequestUri?.ToString()
-                    == "https://results.gladia.test/custom/jobs/job-123?token=returned")
+                    == "https://api.gladia.io/custom/jobs/job-123?token=returned")
             {
                 return JsonResponse(DoneResponse);
             }

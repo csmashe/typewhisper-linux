@@ -59,7 +59,7 @@ public sealed class AssemblyAiPlugin
     ];
 
     public AssemblyAiPlugin()
-        : this(new HttpClient()) { }
+        : this(NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(100))) { }
 
     internal AssemblyAiPlugin(HttpClient httpClient)
     {

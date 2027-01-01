@@ -988,7 +988,7 @@ public sealed class OpenAiPlugin
         {
             return null;
         }
-        catch (HttpRequestException)
+        catch (Exception ex) when (ex is HttpRequestException or PluginRequestException)
         {
             return null;
         }
@@ -1731,7 +1731,7 @@ public sealed class OpenAiPlugin
         }
     }
 
-    private static HttpClient CreateHttpClient() => new() { Timeout = TimeSpan.FromSeconds(120) };
+    private static HttpClient CreateHttpClient() => NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120));
 
     private static string? NormalizeApiKey(string? apiKey) =>
         string.IsNullOrWhiteSpace(apiKey) ? null : apiKey.Trim();

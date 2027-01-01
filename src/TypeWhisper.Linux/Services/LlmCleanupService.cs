@@ -117,9 +117,9 @@ public sealed class LlmCleanupService
             // Light because the LLM call failed (key, network, provider outage).
             var failure = $"AI cleanup failed and fell back to Light cleanup: {safeMessage}";
             // A configuration failure is already one entry from PromptProcessingService; wrapping it
-            // here would describe the same event twice.
+            // here would describe the same event twice. One with an HTTP status came from the provider.
             var alreadyLogged =
-                ex is PluginRequestException { FailureKind: PluginRequestFailureKind.Configuration };
+                ex is PluginRequestException { FailureKind: PluginRequestFailureKind.Configuration, HttpStatusCode: null };
             if (!alreadyLogged
                 && !string.Equals(failure, _lastLoggedFailure, StringComparison.Ordinal))
             {
