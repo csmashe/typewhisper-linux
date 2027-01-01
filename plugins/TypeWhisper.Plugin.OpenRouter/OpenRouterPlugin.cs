@@ -191,8 +191,12 @@ public sealed partial class OpenRouterPlugin
     // ReSharper disable once ReturnTypeCanBeNotNullable -- matches the interface contract, which declares this member nullable.
     public string? SelectedModelId => TranscriptionModelInUse;
 
-    private string TranscriptionModelInUse =>
-        ResolveSelection(_savedTranscriptionModelId, TranscriptionModels, DefaultTranscriptionModelId);
+    public string TranscriptionModelForUnlistedSelection(string modelId) => ResolveTranscriptionModel(modelId);
+
+    private string TranscriptionModelInUse => ResolveTranscriptionModel(_savedTranscriptionModelId);
+
+    private string ResolveTranscriptionModel(string? saved) =>
+        ResolveSelection(saved, TranscriptionModels, DefaultTranscriptionModelId);
 
     public IReadOnlyList<string> SupportedLanguages => LanguagesFor(SelectedModelId);
 

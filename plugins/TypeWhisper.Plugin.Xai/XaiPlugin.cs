@@ -150,6 +150,8 @@ public sealed class XaiPlugin
     public IReadOnlyList<PluginModelInfo> TranscriptionModels => s_sttModels;
     public string? SelectedModelId { get; private set; }
 
+    public string TranscriptionModelForUnlistedSelection(string modelId) => NormalizeSttModelId(modelId);
+
     public bool SupportsTranslation => false;
     public bool SupportsStreaming => true;
     public bool SupportsStructuredDictionaryTerms => true;

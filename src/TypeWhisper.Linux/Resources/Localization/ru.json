@@ -583,7 +583,7 @@
   "Dictation.StatusPressHotkey": "Нажмите горячую клавишу или кнопку «Переключить», чтобы начать запись.",
   "Dictation.StatusReady": "Готово",
   "Dictation.StatusRecording": "Запись… нажмите горячую клавишу ещё раз, чтобы остановить.",
-  "Dictation.StatusReplacedFormat": "Нет в списке моделей провайдера. Вместо неё диктовка использует {0}.",
+  "Dictation.StatusReplacedFormat": "Нет в списке моделей провайдера. Вместо неё диктовка использует модель «{0}».",
   "Dictation.StatusStopped": "Остановлено. Обработка…",
   "Dictation.SpeechPluginDisabled": "{0} отключён. Включите его в разделе «Плагины».",
   "Dictation.TranslationUnsupported": "{0} не умеет переводить на английский. Выберите модель с поддержкой перевода или переключите задачу на транскрибирование.",

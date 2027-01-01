@@ -221,6 +221,9 @@ public sealed class GeminiPlugin
     // ReSharper disable once ReturnTypeCanBeNotNullable -- matches the interface contract, which declares this member nullable.
     public string? SelectedModelId => SelectedTranscriptionModel?.Id;
 
+    public string? TranscriptionModelForUnlistedSelection(string modelId) =>
+        ResolveTranscriptionModel(NormalizePreferredModelId(modelId))?.Id;
+
     public bool SupportsTranslation => false;
 
     // Without this the host drops every advisory hint and never calls the hint-aware overloads.
@@ -1173,11 +1176,16 @@ public sealed class GeminiPlugin
         {
             lock (_transcriptionSelectionSync)
             {
-                var models = AvailableTranscriptionModels;
-                return FindTranscriptionModel(models, _preferredTranscriptionModelId)
-                    ?? FindTranscriptionModel(models, ResolveDefaultTranscriptionModelId(models));
+                return ResolveTranscriptionModel(_preferredTranscriptionModelId);
             }
         }
+    }
+
+    private GeminiFetchedTranscriptionModel? ResolveTranscriptionModel(string? preferredId)
+    {
+        var models = AvailableTranscriptionModels;
+        return FindTranscriptionModel(models, preferredId)
+            ?? FindTranscriptionModel(models, ResolveDefaultTranscriptionModelId(models));
     }
 
     private static GeminiFetchedTranscriptionModel? FindTranscriptionModel(
