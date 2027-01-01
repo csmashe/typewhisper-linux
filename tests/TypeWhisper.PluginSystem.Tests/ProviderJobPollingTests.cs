@@ -95,7 +95,7 @@ public class ProviderJobPollingTests
 
         Assert.Equal(PluginRequestFailureKind.ServerError, ex.FailureKind);
         Assert.Equal(503, ex.HttpStatusCode);
-        Assert.Equal(6, job.Count(request));
+        Assert.Equal(6 + job.CleanupChecks, job.Count(request));
         Assert.Equal(s_retryWaits, job.Clock.Waits.TakeLast(5));
         job.AssertOneJobAndOneCleanupAtTheEnd();
     }
@@ -164,7 +164,7 @@ public class ProviderJobPollingTests
         var ex = await Assert.ThrowsAsync<PluginRequestException>(() => job.RunAsync());
 
         Assert.Equal(int.Parse(failure), ex.HttpStatusCode);
-        Assert.Equal(1, job.Count(request));
+        Assert.Equal(1 + job.CleanupChecks, job.Count(request));
         job.AssertOneJobAndOneCleanupAtTheEnd();
     }
 
@@ -186,7 +186,7 @@ public class ProviderJobPollingTests
     [MemberData(nameof(Providers))]
     public async Task AJobThatNeverFinishesEndsAtItsTimeLimit(string provider)
     {
-        var job = new Job(provider) { StatusFallback = static (job, ct) => job.Running(ct) };
+        var job = new Job(provider) { StatusFallback = static (job, ct) => job.RunningUntilLimit(ct) };
 
         await Assert.ThrowsAsync<TimeoutException>(() => job.RunAsync());
 
@@ -203,8 +203,10 @@ public class ProviderJobPollingTests
         {
             StatusFallback = (job, ct) =>
             {
-                job.Clock.Advance(slow);
-                return job.Running(ct);
+                var answer = job.RunningUntilLimit(ct);
+                if (job.Clock.Elapsed < job.Limit)
+                    job.Clock.Advance(slow);
+                return answer;
             },
         };
 
@@ -221,7 +223,8 @@ public class ProviderJobPollingTests
     public async Task RepeatsCountTowardsTheTimeLimit(string provider, string request)
     {
         var job = new Job(provider);
-        for (var i = 0; i < 6; i++)
+        // One for each minute of the limit, so none is left for the cleanup.
+        for (var i = 0; i < job.Limit.TotalMinutes; i++)
             job.Answers(request).Enqueue(job.Failure("429", TimeSpan.FromSeconds(60)));
 
         await Assert.ThrowsAsync<TimeoutException>(() => job.RunAsync());
@@ -246,7 +249,7 @@ public class ProviderJobPollingTests
 
         var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
         Assert.Equal(cts.Token, ex.CancellationToken);
-        Assert.Equal(1, job.Count(request));
+        Assert.Equal(1 + job.CleanupChecks, job.Count(request));
         job.AssertOneJobAndOneCleanupAtTheEnd();
     }
 
@@ -269,14 +272,14 @@ public class ProviderJobPollingTests
         await cts.CancelAsync();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
-        Assert.Equal(1, job.Count(request));
+        Assert.Equal(1 + job.CleanupChecks, job.Count(request));
         job.AssertOneJobAndOneCleanupAtTheEnd();
     }
 
     [Fact]
     public async Task AssemblyAiChecksSlowDownAfterTheFirstFew()
     {
-        var job = new Job(AssemblyAi) { StatusFallback = static (job, ct) => job.Running(ct) };
+        var job = new Job(AssemblyAi) { StatusFallback = static (job, ct) => job.RunningUntilLimit(ct) };
 
         await Assert.ThrowsAsync<TimeoutException>(() => job.RunAsync());
 
@@ -326,6 +329,9 @@ public class ProviderJobPollingTests
             _ => TimeSpan.FromMinutes(4),
         };
 
+        /// <summary>AssemblyAI's cleanup checks once more whether a job that was not seen finished has ended.</summary>
+        public int CleanupChecks => provider == AssemblyAi ? 1 : 0;
+
         public Queue<Func<CancellationToken, Task<HttpResponseMessage>>> Answers(string request) => _answers[request];
 
         public int Count(string request)
@@ -339,6 +345,10 @@ public class ProviderJobPollingTests
             Speechmatics => """{"job":{"status":"running"}}""",
             _ => """{"status":"processing"}""",
         });
+
+        // Ends for the cleanup, whose waits would otherwise move the clock on.
+        public Task<HttpResponseMessage> RunningUntilLimit(CancellationToken ct) =>
+            Clock.Elapsed < Limit ? Running(ct) : Finished(Status);
 
         public Task<HttpResponseMessage> JobFailed(CancellationToken _) => Json(provider switch
         {
@@ -401,8 +411,13 @@ public class ProviderJobPollingTests
                 }
                 finally
                 {
-                    if (sut is SonioxPlugin soniox)
-                        await AssertCompletesAsync(soniox.LastCleanupTask);
+                    await AssertCompletesAsync(sut switch
+                    {
+                        AssemblyAiPlugin assemblyAi => assemblyAi.FirstCleanupTries,
+                        SonioxPlugin soniox => soniox.LastCleanupTask,
+                        SpeechmaticsPlugin speechmatics => speechmatics.FirstCleanupTries,
+                        _ => Task.CompletedTask,
+                    });
                 }
             }
         }
@@ -413,7 +428,7 @@ public class ProviderJobPollingTests
             Assert.Equal(provider == Speechmatics ? 0 : 1, Count("upload"));
             lock (_log)
             {
-                Assert.Equal(provider is Gladia or Soniox, _log.Contains("delete"));
+                Assert.Contains("delete", _log);
                 Assert.DoesNotContain("delete", _log.SkipLast(_deleted.Count));
                 Assert.Equal(_deleted.Distinct(), _deleted);
             }
