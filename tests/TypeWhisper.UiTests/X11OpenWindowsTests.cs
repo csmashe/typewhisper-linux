@@ -22,10 +22,10 @@ public sealed class X11OpenWindowsTests(UiSession ui)
                 main.Show();
                 separate.Show();
                 _ = dialog.ShowDialog(main);
-                Assert.Superset(all.ToHashSet<WindowBase>(), X11OpenWindows.Visible.ToHashSet());
+                Assert.Superset(all.ToHashSet<WindowBase>(), Visible());
 
                 separate.Hide();
-                Assert.DoesNotContain(separate, X11OpenWindows.Visible);
+                Assert.DoesNotContain(separate, Visible());
             }
             finally
             {
@@ -35,6 +35,36 @@ public sealed class X11OpenWindowsTests(UiSession ui)
                 }
             }
 
-            Assert.Empty(X11OpenWindows.Visible.Intersect(all));
+            Assert.Empty(Visible().Intersect(all));
         }, CancellationToken.None);
+
+    [Fact]
+    public async Task WindowThatNeverGetsTheFocus_IsUnmappedLater() =>
+        await ui.Session.Dispatch(() =>
+        {
+            var main = new Window();
+            var overlay = new Window { ShowActivated = false };
+            try
+            {
+                overlay.Show();
+                main.Show();
+
+                var first = ToUnmap(TimeSpan.Zero);
+                Assert.Contains(main, first);
+                Assert.DoesNotContain(overlay, first);
+                Assert.Contains(overlay, Visible());
+            }
+            finally
+            {
+                main.Close();
+                overlay.Close();
+            }
+        }, CancellationToken.None);
+
+    private static HashSet<WindowBase> Visible() => ToUnmap(TimeSpan.FromSeconds(1));
+
+    // Not on the UI thread, as at a logout.
+    private static HashSet<WindowBase> ToUnmap(TimeSpan elapsed) =>
+        Task.Run(() => X11OpenWindows.ToUnmap(elapsed).Select(entry => entry.Key).ToHashSet())
+            .GetAwaiter().GetResult();
 }
