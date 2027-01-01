@@ -10,6 +10,7 @@ using TypeWhisper.Core.Translation;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Helpers;
 
 namespace TypeWhisper.Linux.Services;
 
@@ -119,7 +120,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         CancellationToken ct = default
     )
     {
-        if (string.IsNullOrWhiteSpace(text) || TranslationLanguageCode.IsSame(sourceLang, targetLang))
+        if (TranslationText.IsBlank(text) || TranslationLanguageCode.IsSame(sourceLang, targetLang))
         {
             return text;
         }
@@ -151,7 +152,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         CancellationToken ct = default
     )
     {
-        if (TranslationLanguageCode.IsSame(sourceLang, targetLang) || texts.All(string.IsNullOrWhiteSpace))
+        if (TranslationLanguageCode.IsSame(sourceLang, targetLang) || texts.All(TranslationText.IsBlank))
         {
             return texts;
         }
@@ -178,7 +179,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         foreach (var text in texts)
         {
             ct.ThrowIfCancellationRequested();
-            translated.Add(string.IsNullOrWhiteSpace(text)
+            translated.Add(TranslationText.IsBlank(text)
                 ? text
                 : await TranslateLocalAsync(text, sourceLang, targetLang, ct));
             ct.ThrowIfCancellationRequested();
@@ -221,7 +222,9 @@ public sealed class TranslationService : ITranslationService, IDisposable
                     ($"{provider.ProviderName} timed out.", PluginRequestFailureKind.Timeout),
                 HttpRequestException or IOException =>
                     ($"{provider.ProviderName} could not be reached.", PluginRequestFailureKind.Network),
-                InvalidOperationException or NotSupportedException => (ex.Message, PluginRequestFailureKind.Unknown),
+                InvalidOperationException { Message: OpenAiChatHelper.ReasoningOnlyResponseMessage } =>
+                    (ex.Message, PluginRequestFailureKind.Unknown),
+                // The message could quote the answer, and with it the text or a key.
                 _ => ($"{provider.ProviderName} returned an unreadable answer.", PluginRequestFailureKind.Unknown),
             };
             throw new PluginRequestException(message, kind, innerException: ex);
@@ -231,8 +234,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
     // After the retries, so an answer that was paid for is not requested again.
     private static void ThrowIfEmpty(string answer, ILlmProviderRole provider)
     {
-        // Some models answer nothing with a pair of quotes.
-        if (string.IsNullOrWhiteSpace(answer) || answer.Trim() == "\"\"")
+        if (TranslationText.IsBlank(answer))
         {
             throw new PluginRequestException(
                 Loc.Instance.GetString("Translation.EmptyAnswer", provider.ProviderName),
@@ -410,7 +412,23 @@ public sealed class TranslationService : ITranslationService, IDisposable
             model.Files.All(file => HasModelFile(Path.Join(directory, file.FileName)));
     }
 
-    private static bool HasModelFile(string path) => new FileInfo(path) is { Exists: true, Length: > 0 };
+    // A login page answered with status 200 is no model: neither JSON nor ONNX starts with "<".
+    private static bool HasModelFile(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        using var file = File.OpenRead(path);
+        int first;
+        do
+        {
+            first = file.ReadByte();
+        } while (first is ' ' or '\t' or '\r' or '\n');
+
+        return first is not (-1 or '<');
+    }
 
     private async Task DownloadMissingFilesAsync(
         TranslationModelInfo modelInfo,
@@ -448,6 +466,11 @@ public sealed class TranslationService : ITranslationService, IDisposable
             )
             {
                 await contentStream.CopyToAsync(fileStream, ct);
+            }
+
+            if (!HasModelFile(tempPath))
+            {
+                throw new InvalidDataException($"The server did not send the model file {file.FileName}.");
             }
 
             File.Move(tempPath, filePath, true);
@@ -558,7 +581,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
     internal static bool IsUsableTranslation(string translated, ReadOnlySpan<int> outputIds)
     {
         const int loopLength = 20;
-        return !string.IsNullOrWhiteSpace(translated)
+        return !TranslationText.IsBlank(translated)
             && (outputIds.Length < MaxOutputTokens
                 || outputIds[^loopLength..].ContainsAnyExcept(outputIds[^1]));
     }

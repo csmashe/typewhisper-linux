@@ -116,8 +116,6 @@ public sealed partial class HttpApiUnixSocketTests
 
     [Theory]
     // No AI provider: only local models could translate.
-    [InlineData(null, "qaa", "en", null, HttpStatusCode.NotImplemented, "translation_unsupported_language")]
-    [InlineData(null, "de", "ja", null, HttpStatusCode.NotImplemented, "translation_unsupported_language")]
     [InlineData(null, null, "ja", "translate", HttpStatusCode.NotImplemented, "translation_unsupported_language")]
     [InlineData("plugin:gone:m", null, "en", null, HttpStatusCode.ServiceUnavailable, "provider_not_configured")]
     [InlineData("plugin:stub:retired", "de", "en", null, HttpStatusCode.ServiceUnavailable, "provider_not_configured")]
@@ -166,6 +164,32 @@ public sealed partial class HttpApiUnixSocketTests
         Assert.Equal(0, scenario.Engine.Calls);
     }
 
+    [Fact]
+    public async Task ChosenLanguageDoesNotStopSpeechTheEngineReportsInTheTarget()
+    {
+        using var scenario = new TranslationScenario { DefaultLlm = null, Reported = "ja" };
+
+        using var answer = await scenario.PostAsync(new() { ["language"] = "de", ["target_language"] = "ja" });
+
+        Assert.Equal(HttpStatusCode.OK, answer.Status);
+        Assert.Equal("Guten Tag zusammen", answer.Text("text"));
+    }
+
+    [Theory]
+    [InlineData("ca", "es")]
+    [InlineData("yue", "zh")]
+    [InlineData("uk", "ru")]
+    public async Task ChosenLanguageWithoutAModelIsNoErrorWhenTheEngineReportsAnother(string language, string reported)
+    {
+        using var scenario = new TranslationScenario { DefaultLlm = null, Reported = reported };
+
+        using var answer = await scenario.PostAsync(new() { ["language"] = language });
+
+        // Reaching for the reported language's model shows that the pair was accepted.
+        AssertFailure(answer, HttpStatusCode.ServiceUnavailable, "model_download_failed");
+        Assert.Equal(1, scenario.Engine.Calls);
+    }
+
     [Theory]
     [InlineData("qaa", "en")]
     [InlineData("de", "ja")]
@@ -198,6 +222,34 @@ public sealed partial class HttpApiUnixSocketTests
         { new JsonException("raw"), HttpStatusCode.BadGateway, "provider_failed" },
         { new InvalidOperationException("raw"), HttpStatusCode.BadGateway, "provider_failed" },
     };
+
+    [Theory]
+    [InlineData("json")]
+    [InlineData("srt")]
+    public async Task UnreadableAnswerIsNotQuotedInTheErrorOrTheLog(string format)
+    {
+        var log = new StringWriter();
+        using var listener = new System.Diagnostics.TextWriterTraceListener(TextWriter.Synchronized(log));
+        using var scenario = new TranslationScenario
+        {
+            Reported = "de", Llm = { Answer = _ => throw new InvalidOperationException("Body: sk-secret-4711 Guten Tag") },
+        };
+        System.Diagnostics.Trace.Listeners.Add(listener);
+        try
+        {
+            using var answer = await scenario.PostAsync(new() { ["response_format"] = format });
+
+            AssertFailure(answer, HttpStatusCode.BadGateway, "provider_failed");
+            Assert.Equal("Stub AI returned an unreadable answer.", answer.Text("error"));
+        }
+        finally
+        {
+            System.Diagnostics.Trace.Listeners.Remove(listener);
+        }
+
+        Assert.Contains("Translation failed: Unknown", log.ToString());
+        Assert.DoesNotContain("sk-secret-4711", log.ToString());
+    }
 
     [Theory]
     [MemberData(nameof(AiFailures))]
@@ -249,7 +301,31 @@ public sealed partial class HttpApiUnixSocketTests
         { new HttpRequestException(HttpRequestError.ConnectionError, "refused", new SocketException(111)), "connection" },
         { new TaskCanceledException("timeout", new TimeoutException()), "stopped responding" },
         { new IOException("No space left on device", 28), "disk space" },
+        { new UnauthorizedAccessException("/private/path"), "not writable" },
     };
+
+    [Theory]
+    [InlineData("<html>login</html>")]
+    [InlineData("\n <!doctype html>")]
+    [InlineData("")]
+    public async Task AnswerThatIsNoModelIsRefusedAndNotKept(string body)
+    {
+        using var scenario = new TranslationScenario { DefaultLlm = null, Reported = "de" };
+        var downloads = 0;
+        scenario.Download = () =>
+        {
+            downloads++;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
+        };
+
+        for (var request = 1; request <= 2; request++)
+        {
+            using var answer = await scenario.PostAsync([]);
+
+            AssertFailure(answer, HttpStatusCode.ServiceUnavailable, "model_download_failed");
+            Assert.Equal(request, downloads);
+        }
+    }
 
     [Theory]
     [MemberData(nameof(DownloadFailures))]
@@ -265,7 +341,7 @@ public sealed partial class HttpApiUnixSocketTests
     }
 
     [Theory]
-    [CombinatorialFormats("", "  ", "\"\"")]
+    [CombinatorialFormats("", "  ", "\"\"", "\u200B", "\uFEFF")]
     public async Task EmptyTranslationIsAnError(string format, string reply)
     {
         // The segments of verbose_json are translated well; only the full text is empty.

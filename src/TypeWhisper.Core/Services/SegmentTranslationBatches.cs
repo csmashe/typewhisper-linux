@@ -16,7 +16,7 @@ public static class SegmentTranslationBatches
         // Blank cues stay as they are; only the rest is sent, with ids = original indices.
         var translated = texts.ToList();
         var pending = Enumerable.Range(0, texts.Count)
-            .Where(id => !string.IsNullOrWhiteSpace(texts[id]))
+            .Where(id => !TranslationText.IsBlank(texts[id]))
             .ToList();
         for (var start = 0; start < pending.Count;)
         {
@@ -92,7 +92,7 @@ public static class SegmentTranslationBatches
                     || index != ids[translated.Count]
                     || !item.TryGetProperty("text", out var text)
                     || text.ValueKind != JsonValueKind.String
-                    || string.IsNullOrWhiteSpace(text.GetString())
+                    || TranslationText.IsBlank(text.GetString())
                 )
                 {
                     throw new SegmentTranslationMismatchException();

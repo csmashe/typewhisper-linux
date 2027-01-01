@@ -126,6 +126,7 @@ public sealed class DictationDefaultLlmTranslationTests
     [InlineData("", false)]
     [InlineData("  ", false)]
     [InlineData("\"\"", false)]
+    [InlineData("\u200B", false)]
     [InlineData("", true)]
     [Trait("Category", "Integration")]
     public Task EmptyTranslation_KeepsTheDictationForARetry(string answer, bool afterPrompt) => BoundedTest.RunAsync(async () =>

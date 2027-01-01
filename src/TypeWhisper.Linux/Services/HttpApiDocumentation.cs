@@ -73,7 +73,7 @@ internal static class HttpApiDocumentation
         <tr><td>task</td><td>transcribe (default) or translate.</td></tr>
         <tr><td>target_language</td><td>Translate the resulting text and, when requested, segments to this language.
         If the spoken language is unknown, this returns 422 (<code>source_language_unknown</code>): send <code>language</code>, or use a speech model
-        that reports the language. Several languages in the settings or hints do not name one.</td></tr>
+        that reports the language. A hint, or several languages in the settings, does not name the language.</td></tr>
         <tr><td>response_format</td><td>json (default), verbose_json, text, srt, or vtt.</td></tr>
         <tr><td>prompt</td><td>Optional context for the transcription engine.</td></tr>
         <tr><td>engine</td><td>Request-scoped engine override.</td></tr>

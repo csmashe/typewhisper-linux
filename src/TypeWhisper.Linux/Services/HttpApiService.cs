@@ -1633,6 +1633,7 @@ public sealed partial class HttpApiService : IDisposable
                 "The model download failed: the connection to the server failed or was interrupted.",
             TimeoutException or OperationCanceledException { InnerException: TimeoutException } =>
                 "The model download failed: the server stopped responding.",
+            UnauthorizedAccessException => "The model download failed: the model folder is not writable.",
             OperationCanceledException => "The model download was stopped before it finished.",
             InvalidDataException =>
                 "The model download failed: the downloaded files did not pass verification. Please retry the download.",
@@ -2303,14 +2304,14 @@ public sealed partial class HttpApiService : IDisposable
         // Ahead of the upload, so a translation that is certain to fail costs no transcription.
         if (!string.IsNullOrWhiteSpace(opts.TargetLanguage))
         {
-            // A single saved language counts only when it is the target: the engine may still report another.
-            var spokenLanguage = opts.Task == TranscriptionTask.Translate
-                ? "en"
-                : RequestedLanguage(opts)
-                    ?? (requestedPlugin?.HasSeveralLanguages([languageSelection.LanguageTag, .. languageHints]) != true
-                        && TranslationLanguageCode.IsSame(languageSelection.LanguageTag, opts.TargetLanguage)
-                            ? opts.TargetLanguage
-                            : null);
+            // The engine may report another language than the chosen one, so a choice only shows
+            // that no translation may be needed.
+            var choseTarget = TranslationLanguageCode.IsSame(languageSelection.LanguageTag, opts.TargetLanguage)
+                && (RequestedLanguage(opts) is not null
+                    || requestedPlugin?.HasSeveralLanguages([languageSelection.LanguageTag, .. languageHints]) != true);
+            var spokenLanguage = opts.Task == TranscriptionTask.Translate ? "en"
+                : choseTarget ? opts.TargetLanguage
+                : null;
             try
             {
                 _translation.EnsureCanTranslate(spokenLanguage, opts.TargetLanguage);
@@ -2569,8 +2570,8 @@ public sealed partial class HttpApiService : IDisposable
         {
             if (sourceLanguage == "auto"
                 && RefusesUnknownSourceLanguage(opts.TargetLanguage)
-                && (!string.IsNullOrWhiteSpace(finalText)
-                    || (returnsSegments && responseSegments.Any(segment => !string.IsNullOrWhiteSpace(segment.Text)))))
+                && (!TranslationText.IsBlank(finalText)
+                    || (returnsSegments && responseSegments.Any(segment => !TranslationText.IsBlank(segment.Text)))))
             {
                 return SourceLanguageUnknownResponse();
             }
@@ -2593,7 +2594,7 @@ public sealed partial class HttpApiService : IDisposable
                     }
                     catch (UnusableTranslationException)
                         when (opts.ResponseFormat == "verbose_json"
-                            && responseSegments.Any(segment => !string.IsNullOrWhiteSpace(segment.Text)))
+                            && responseSegments.Any(segment => !TranslationText.IsBlank(segment.Text)))
                     {
                         // The translated segments supply the text below.
                     }
@@ -2637,7 +2638,7 @@ public sealed partial class HttpApiService : IDisposable
                         if (untranslated.Count > 0)
                         {
                             // One short segment must not fail a whole file, but nothing translated is a failure.
-                            if (!fullTextTranslated && translated.All(string.IsNullOrWhiteSpace))
+                            if (!fullTextTranslated && translated.All(TranslationText.IsBlank))
                             {
                                 throw new UnusableTranslationException(sourceLanguage, opts.TargetLanguage);
                             }
@@ -2686,7 +2687,8 @@ public sealed partial class HttpApiService : IDisposable
             catch (InvalidOperationException ex) when (!ct.IsCancellationRequested
                 && ex is UnsupportedTranslationException or UnusableTranslationException or PluginRequestException)
             {
-                Trace.WriteLine($"[HttpApiService] Translation failed: {ex.Message}");
+                Trace.WriteLine(
+                    $"[HttpApiService] Translation failed: {(ex as PluginRequestException)?.FailureKind.ToString() ?? ex.GetType().Name}");
                 return MapTranslationFailure(ex);
             }
         }
@@ -3562,8 +3564,8 @@ public sealed partial class HttpApiService : IDisposable
         await response.Body.WriteAsync(bytes, ct);
     }
 
-    // To let an AI provider translate from "auto" as in dictation, return
-    // _translation.NeedsSourceLanguage(targetLanguage) instead.
+    // To let an AI provider translate from "auto" as in dictation, drop "static" and
+    // return _translation.NeedsSourceLanguage(targetLanguage) instead.
     private static bool RefusesUnknownSourceLanguage(string targetLanguage) => true;
 
     private static HttpApiResponse SourceLanguageUnknownResponse() =>

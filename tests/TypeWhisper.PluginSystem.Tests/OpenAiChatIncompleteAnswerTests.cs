@@ -216,7 +216,8 @@ public sealed class OpenAiChatIncompleteAnswerTests
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => SendAsync(body));
 
-        Assert.Contains($"Body: {body}", failure.Message);
+        Assert.StartsWith("Invalid chat completion response", failure.Message);
+        Assert.DoesNotContain(body, failure.Message);
     }
 
     [Theory]
@@ -229,7 +230,8 @@ public sealed class OpenAiChatIncompleteAnswerTests
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => StreamAsync(Event(body), []));
 
-        Assert.Contains($"Body: {body}", failure.Message);
+        Assert.StartsWith("Invalid chat completion response", failure.Message);
+        Assert.DoesNotContain(body, failure.Message);
     }
 
     [Fact]

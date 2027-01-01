@@ -11,5 +11,6 @@
     <ItemGroup>
         <InternalsVisibleTo Include="TypeWhisper.Integration.Tests"/>
         <InternalsVisibleTo Include="TypeWhisper.PluginSystem.Tests"/>
+        <InternalsVisibleTo Include="typewhisper"/>
     </ItemGroup>
 </Project>
