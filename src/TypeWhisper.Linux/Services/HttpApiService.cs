@@ -2267,7 +2267,8 @@ public sealed partial class HttpApiService : IDisposable
             return TranslationUnsupportedResponse();
         }
 
-        if (ProviderNotConfiguredResponse(_models.GetTranscriptionPlugin(resolvedModelId)) is { } notConfigured)
+        var requestedPlugin = _models.GetTranscriptionPlugin(resolvedModelId);
+        if (ProviderNotConfiguredResponse(requestedPlugin) is { } notConfigured)
         {
             return notConfigured;
         }
@@ -2306,7 +2307,7 @@ public sealed partial class HttpApiService : IDisposable
             var spokenLanguage = opts.Task == TranscriptionTask.Translate
                 ? "en"
                 : RequestedLanguage(opts)
-                    ?? (languageHints.Count <= 1
+                    ?? (requestedPlugin?.HasSeveralLanguages([languageSelection.LanguageTag, .. languageHints]) != true
                         && TranslationLanguageCode.IsSame(languageSelection.LanguageTag, opts.TargetLanguage)
                             ? opts.TargetLanguage
                             : null);
@@ -2591,7 +2592,8 @@ public sealed partial class HttpApiService : IDisposable
                         fullTextTranslated = true;
                     }
                     catch (UnusableTranslationException)
-                        when (opts.ResponseFormat == "verbose_json" && responseSegments.Count > 0)
+                        when (opts.ResponseFormat == "verbose_json"
+                            && responseSegments.Any(segment => !string.IsNullOrWhiteSpace(segment.Text)))
                     {
                         // The translated segments supply the text below.
                     }

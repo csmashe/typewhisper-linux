@@ -1066,6 +1066,21 @@ public sealed partial class HttpApiUnixSocketTests
         Assert.Contains("\"translation_failed\"", body);
     }
 
+    [Fact]
+    public async Task BlankSegmentsDoNotReplaceAFailedTranslation()
+    {
+        using var fixture = CreateSegmentFixture(
+            CreateFailingTranslationMock(" ").Object, [new PluginTranscriptionSegment(" ", 0, 1)]);
+        fixture.Start();
+        using var client = fixture.CreateTcpClient(withBearer: true);
+        using var content = CreateSegmentRequest(fixture, "verbose_json", "de");
+
+        using var response = await client.PostAsync("/v1/transcribe/local-file", content);
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Contains("\"translation_failed\"", await response.Content.ReadAsStringAsync());
+    }
+
     private static Mock<ITranslationService> CreateFailingTranslationMock(params string?[] segments)
     {
         var translation = new Mock<ITranslationService>(MockBehavior.Strict);

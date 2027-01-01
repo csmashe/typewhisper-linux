@@ -364,10 +364,9 @@ public sealed class TranslationService : ITranslationService, IDisposable
                 );
 
             var modelDir = ResolveModelDirectory(modelInfo, TypeWhisperEnvironment.ModelsPath);
-            Directory.CreateDirectory(modelDir);
-
             try
             {
+                Directory.CreateDirectory(modelDir);
                 await DownloadMissingFilesAsync(modelInfo, modelDir, ct);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)

@@ -155,6 +155,17 @@ public sealed partial class HttpApiUnixSocketTests
         Assert.Equal(1, scenario.Engine.Calls);
     }
 
+    [Fact]
+    public async Task HintForAnotherLanguageLeavesABrokenDefaultLlmCertainToFail()
+    {
+        using var scenario = new TranslationScenario("de") { DefaultLlm = "plugin:gone:m" };
+
+        using var answer = await scenario.PostAsync(new() { ["language_hints"] = new[] { "en" }, ["target_language"] = "de" });
+
+        AssertFailure(answer, HttpStatusCode.ServiceUnavailable, "provider_not_configured");
+        Assert.Equal(0, scenario.Engine.Calls);
+    }
+
     [Theory]
     [InlineData("qaa", "en")]
     [InlineData("de", "ja")]
