@@ -1231,11 +1231,10 @@ public sealed class SpeechFeedbackServiceTests
         using var reservation = sut.ReserveStartupFeedback();
         launch();
 
-        // The reservation detached the registered request, and it completes once the
-        // launch has found that out, so the late launch cannot speak over the startup lane.
-        await reservation.StopPriorPlaybackAsync().WaitAsync(s_testGuard);
-        await Task.Delay(100);
+        // Before the prior playback is stopped, so only the detached request can keep the launch quiet.
+        await sut.LastLaunchTask!.WaitAsync(s_testGuard);
         Assert.Empty(provider.Requests);
+        await reservation.StopPriorPlaybackAsync().WaitAsync(s_testGuard);
     }
 
     [Fact]

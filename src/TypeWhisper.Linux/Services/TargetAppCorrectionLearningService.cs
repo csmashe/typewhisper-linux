@@ -333,6 +333,8 @@ public sealed class TargetAppCorrectionLearningService : IDisposable
         if (IsOptedOut())
         {
             DisarmIfCurrent(armSequence);
+            // The start above can have reconnected after the opt-out's stop.
+            await ReconcileListeningAsync().ConfigureAwait(false);
             return;
         }
 

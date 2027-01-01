@@ -100,8 +100,16 @@ internal sealed class DictationRun : IAsyncDisposable
     {
         Fixture.Plugin.EnqueueText(text);
         // Refused until the previous stop has let go of the microphone.
-        while (await Fixture.Orchestrator.StartAsync(profileId) == 0)
+        // Gives up before a blocked plugin is released by itself, or a start that waits for it would pass.
+        var deadline = DateTime.UtcNow + BoundedTest.s_innerTimeout;
+        while (true)
+        {
+            var started = await Fixture.Orchestrator.StartAsync(profileId) > 0;
+            Assert.True(DateTime.UtcNow < deadline, "The dictation could not start in time.");
+            if (started)
+                break;
             await Task.Delay(10);
+        }
         Fixture.FeedNonSilentAudio();
         return new PendingDictation(Fixture.Orchestrator.StopAsync(), NewSignal());
     }

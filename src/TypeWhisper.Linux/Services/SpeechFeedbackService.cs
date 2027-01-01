@@ -261,6 +261,9 @@ public sealed class SpeechFeedbackService : IDisposable
     private long _playbackVersion;
     private StartupFeedbackReservation? _startupFeedbackReservation;
 
+    // Test seam: ends once the last launch has called the provider or dropped its request.
+    internal Task? LastLaunchTask { get; private set; }
+
     // ReSharper disable once UnusedMember.Global -- resolved by DI (AddSingleton<SpeechFeedbackService>); the analyzer cannot see the reflection-driven construction.
     public SpeechFeedbackService(
         ISettingsService settings,
@@ -727,7 +730,7 @@ public sealed class SpeechFeedbackService : IDisposable
     // and the provider's synchronous SpeakAsync prefix). A plugin that blocks there must not
     // hold up the caller, which can be a dictation others wait for. Dedicated thread for the
     // same reason as LaunchCancelAndStop.
-    private void LaunchPlayback(PendingPlayback pending) => _ = Task.Factory.StartNew(
+    private void LaunchPlayback(PendingPlayback pending) => LastLaunchTask = Task.Factory.StartNew(
         () => RunPlayback(pending),
         CancellationToken.None,
         TaskCreationOptions.LongRunning,
