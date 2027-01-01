@@ -42,7 +42,11 @@ public sealed partial class MemoryService
         _pluginManager = pluginManager;
     }
 
-    public async Task ExtractAndStoreAsync(
+    /// <summary>
+    ///     Claims the cooldown on the caller's thread, so the first caller wins. The plugins run off it,
+    ///     because one that blocks must not hold up the dictation.
+    /// </summary>
+    public Task ExtractAndStoreAsync(
         string text,
         ILlmProviderRole llm,
         string model,
@@ -52,25 +56,36 @@ public sealed partial class MemoryService
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length < MinTextLength)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         if (DateTime.UtcNow - _lastExtraction < s_cooldown)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         var plugins = _pluginManager.GetPlugins<IMemoryStoragePlugin>();
         var memoryPlugin = plugins.Count > 0 ? plugins[0] : null;
         if (memoryPlugin is null)
         {
-            return;
+            return Task.CompletedTask;
         }
 
+        _lastExtraction = DateTime.UtcNow;
+        return Task.Run(() => ExtractCoreAsync(memoryPlugin, text, llm, model, capture, ct), CancellationToken.None);
+    }
+
+    private async Task ExtractCoreAsync(
+        IMemoryStoragePlugin memoryPlugin,
+        string text,
+        ILlmProviderRole llm,
+        string model,
+        LlmCallCapture? capture,
+        CancellationToken ct
+    )
+    {
         try
         {
-            _lastExtraction = DateTime.UtcNow;
-
             // Record before the call so a mid-request fault is still captured.
             var provenance = RecordProvenance(capture, llm, model, text);
 

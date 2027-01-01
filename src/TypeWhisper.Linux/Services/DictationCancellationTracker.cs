@@ -37,7 +37,8 @@ internal sealed class CancellableDictation
 
     internal bool IsActionRunning => RunningAction is { IsCancellationRequested: false };
 
-    internal bool IsCancellable => IsActionRunning || (!IsCommitted && !Source.IsCancellationRequested);
+    internal bool IsCancellable =>
+        !IsDelivered && (IsActionRunning || (!IsCommitted && !Source.IsCancellationRequested));
 }
 
 /// <summary>
@@ -150,6 +151,7 @@ internal sealed class DictationCancellationTracker(Action<bool> setShortcutEnabl
         lock (_lock)
         {
             dictation.IsDelivered = true;
+            UpdateShortcutLocked();
         }
     }
 

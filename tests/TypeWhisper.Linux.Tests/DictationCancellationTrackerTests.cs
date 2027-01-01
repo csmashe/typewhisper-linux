@@ -74,6 +74,23 @@ public sealed class DictationCancellationTrackerTests
     }
 
     [Fact]
+    public void DeliveredDictation_NeitherRunsNorCanBeCancelled_EvenIfItNeverCommitted()
+    {
+        var changes = new List<bool>();
+        var tracker = new DictationCancellationTracker(changes.Add);
+        var failed = tracker.Begin();
+        failed.SessionId = 1;
+        Assert.True(tracker.IsAnyProcessing);
+
+        tracker.MarkDelivered(failed);
+
+        Assert.False(tracker.IsAnyProcessing);
+        Assert.Null(tracker.NewestRunning());
+        Assert.Null(tracker.TryCancelNewest(out _));
+        Assert.Equal([true, false], changes);
+    }
+
+    [Fact]
     public void Shortcut_IsOnlyArmedWhileSomethingCanBeCancelled()
     {
         var changes = new List<bool>();

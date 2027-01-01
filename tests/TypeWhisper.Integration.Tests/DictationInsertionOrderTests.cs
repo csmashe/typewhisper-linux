@@ -1,8 +1,10 @@
 // ReSharper disable AccessToDisposedClosure -- every hook runs while its dictation is awaited, before the fixture is disposed.
 using System.Collections.Concurrent;
+using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Models;
+using TypeWhisper.Integration.Tests.TestDoubles;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.PluginSDK;
@@ -228,6 +230,41 @@ public sealed class DictationInsertionOrderTests
         Assert.Equal(Waiting, messages.Last());
         older.Release.SetResult();
         await BoundedTest.WaitAsync(Task.WhenAll(older.Stop, newer.Stop));
+    });
+
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData("inserted")]
+    [InlineData("transcription fails")]
+    [InlineData("AI step fails")]
+    [InlineData("model is refused")]
+    public Task ResultStatus_ComesBeforeTheNextDictationsTurn(string end) => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        var fixture = run.Fixture;
+        if (end == "transcription fails")
+            fixture.Plugin.EnqueueFailure("engine down");
+        else
+            fixture.Plugin.EnqueueText("text");
+        if (end == "AI step fails")
+            fixture.Llm.Failure = new InvalidOperationException("service down");
+        var slots = typeof(DictationOrchestrator).GetField("_insertionOrder", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(fixture.Orchestrator) as DictationInsertionOrderGate;
+        var messages = new ConcurrentQueue<(string Text, bool HeldTheSlot)>();
+        fixture.Orchestrator.StatusMessage += (_, message) => messages.Enqueue((message, slots!.HasPending));
+
+        Assert.True(await fixture.Orchestrator.StartAsync(end == "AI step fails" ? "prompt" : "plain") > 0);
+        if (end == "model is refused")
+        {
+            // Before the start it would refuse the recording itself.
+            fixture.Plugin.TranscriptionModels = [new PluginModelInfo(RecordingTranscriptionPlugin.ModelId, "Scripted model") { SupportsTranslation = false }];
+            fixture.Settings.Update(settings => settings with { TranscriptionTask = "translate" });
+        }
+        fixture.FeedNonSilentAudio();
+        await BoundedTest.WaitAsync(fixture.Orchestrator.StopAsync());
+
+        Assert.Equal(end == "inserted" ? 1 : 0, fixture.InsertionPlatform.Typed.Count);
+        Assert.True(messages.Last().HeldTheSlot, messages.Last().Text);
     });
 
     [Fact]

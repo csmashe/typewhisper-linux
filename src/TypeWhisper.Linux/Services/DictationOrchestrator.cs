@@ -2461,9 +2461,10 @@ public sealed partial class DictationOrchestrator : IDisposable
             ?? (context.TranscriptionTaskUsed == "translate" ? _models.GetTranslationRejection(effectiveModelId) : null);
         if (rejection is not null)
         {
-            CommitWithoutInsertion(context);
-            Trace.WriteLine($"[Dictation] Transcription refused for model '{effectiveModelId}': {rejection}");
+            CommitOutcome(context);
             ReportStatus(context, rejection);
+            FinishInsertion(context);
+            Trace.WriteLine($"[Dictation] Transcription refused for model '{effectiveModelId}': {rejection}");
             ShowFeedback(context, rejection, true);
             var savedToHistory = AddFailedHistoryRecord(context, wavPath, duration, "", TranscriptionRecordStatus.TranscriptionFailed,
                 rejection, disabled?.Name ?? _models.GetTranscriptionPlugin(effectiveModelId)?.ProviderId ?? "unknown",
@@ -3282,6 +3283,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     + $"(action='{actionPlugin?.ActionId ?? "<none>"}')."
                 );
                 ReportCanceled(context);
+                FinishInsertion(context);
                 return;
             }
             catch (Exception ex)
@@ -3301,10 +3303,6 @@ public sealed partial class DictationOrchestrator : IDisposable
                 ShowFeedback(context, Localization.Loc.Instance["Overlay.InsertionFailed"], true);
                 insertion = ClassifyThrownInsertionFailure(actionPlugin is not null);
                 insertionThrew = true;
-            }
-            finally
-            {
-                FinishInsertion(context);
             }
 
             insertionOperation?.SetTag("insertion.result", insertion.ToString());
@@ -3356,6 +3354,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                 var isCanceled =
                     insertion is InsertionResult.NoText && commandResult.CancelInsertion;
                 ReportStatus(context, completionMessage);
+                // Only now: the next insertion resets the failure details read above, and its status comes next.
+                FinishInsertion(context);
                 if (actionExecutionResult is not null)
                 {
                     ShowActionFeedback(context, actionExecutionResult);
@@ -3388,13 +3388,12 @@ public sealed partial class DictationOrchestrator : IDisposable
                 if (context is { Capture: not null, PersistLlmCalls: true })
                 {
                     // ReSharper disable once MethodSupportsCancellation -- best-effort memory extraction; awaited only to record its provenance before history, deliberately not tied to the recording's cancellation token (mirrors the fire-and-forget sibling below).
-                    memoryBeforeHistory = Task.Run(() => _memory.ExtractAndStoreAsync(finalText, memoryLlm, memoryModel, context.Capture));
+                    memoryBeforeHistory = _memory.ExtractAndStoreAsync(finalText, memoryLlm, memoryModel, context.Capture);
                 }
                 else
                 {
                     // ReSharper disable once MethodSupportsCancellation -- fire-and-forget background memory extraction; intentionally not tied to a cancellation token.
-                    // Off this thread, because a plugin that blocks would keep the text out of History below.
-                    FireAndLog(() => Task.Run(() => _memory.ExtractAndStoreAsync(finalText, memoryLlm, memoryModel)), "memory extraction");
+                    FireAndLog(() => _memory.ExtractAndStoreAsync(finalText, memoryLlm, memoryModel), "memory extraction");
                 }
             }
 
