@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -209,13 +210,15 @@ public sealed class AssemblyAiPluginTests
     public async Task TranscribeAsync_StopsWhenCancelledDuringTheRetry()
     {
         using var cts = new CancellationTokenSource();
-        var api = new AsyncApi(PromptTooLongJob) { OnSecondSubmit = cts.Cancel };
+        var api = new AsyncApi(PromptTooLongJob, """{"status":"completed","text":"ok"}""") { OnSecondSubmit = cts.Cancel };
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             api.TranscribeAsync("assemblyai-stt-3-7", ["Acme"], ct: cts.Token));
 
         Assert.Equal(2, api.Submits.Count);
-        Assert.Equal(1, api.Polls);
+        // One for the first job, and one that finds the cancelled job ended before it is deleted.
+        Assert.Equal(["1", "2"], api.Polls);
+        Assert.Equal(["1", "2"], api.Deletes.Order());
     }
 
     [Fact]
@@ -791,7 +794,7 @@ public sealed class AssemblyAiPluginTests
         var paths = new List<string>();
         using var httpClient = new HttpClient(new CapturingHandler((request, _) =>
         {
-            paths.Add(request.RequestUri!.Host + request.RequestUri.AbsolutePath);
+            paths.Add($"{request.Method} {request.RequestUri!.Host}{request.RequestUri.AbsolutePath}");
             return request.RequestUri.AbsolutePath switch
             {
                 "/v1/transcribe" => new HttpResponseMessage(status) { Content = new StringContent(body) },
@@ -806,8 +809,15 @@ public sealed class AssemblyAiPluginTests
         var result = await sut.TranscribeAsync(CreateWav(TimeSpan.FromSeconds(1)), "en", false, null, CancellationToken.None);
 
         Assert.Equal("from async", result.Text);
+        await sut.FirstCleanupTries;
         Assert.Equal(
-            ["sync.assemblyai.com/v1/transcribe", "api.assemblyai.com/v2/upload", "api.assemblyai.com/v2/transcript", "api.assemblyai.com/v2/transcript/t1"],
+            [
+                "POST sync.assemblyai.com/v1/transcribe",
+                "POST api.assemblyai.com/v2/upload",
+                "POST api.assemblyai.com/v2/transcript",
+                "GET api.assemblyai.com/v2/transcript/t1",
+                "DELETE api.assemblyai.com/v2/transcript/t1",
+            ],
             paths);
     }
 
@@ -1132,7 +1142,8 @@ public sealed class AssemblyAiPluginTests
         private int _uploads;
 
         public List<string> Submits { get; } = [];
-        public int Polls { get; private set; }
+        public ConcurrentQueue<string> Polls { get; } = [];
+        public ConcurrentQueue<string> Deletes { get; } = [];
         public Action? OnSecondSubmit { get; init; }
         // How many submissions fail with an HTTP 400 instead of creating a job.
         public int RejectedSubmits { get; init; }
@@ -1152,7 +1163,14 @@ public sealed class AssemblyAiPluginTests
             await sut.SetSettingValueAsync("useDictionaryTerms", "true", ct);
             await sut.SetSettingValueAsync("transcriptionMode", "async", ct);
             await sut.SetSettingValueAsync("speakerLabels", speakerLabels ? "true" : "false", ct);
-            return await sut.TranscribeAsync([1, 2, 3], "de", false, PluginTranscriptionPrompt.Encode(null, terms), ct);
+            try
+            {
+                return await sut.TranscribeAsync([1, 2, 3], "de", false, PluginTranscriptionPrompt.Encode(null, terms), ct);
+            }
+            finally
+            {
+                await sut.FirstCleanupTries;
+            }
         }
 
         private HttpResponseMessage Respond(HttpRequestMessage request, string? body)
@@ -1169,8 +1187,15 @@ public sealed class AssemblyAiPluginTests
                         ? new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent(RejectionBody) }
                         : Json($$"""{"id":"{{Submits.Count}}"}""");
                 default:
-                    Polls++;
-                    return Json(jobs[int.Parse(request.RequestUri.Segments[^1]) - 1]);
+                    var id = request.RequestUri.Segments[^1];
+                    if (request.Method == HttpMethod.Delete)
+                    {
+                        Deletes.Enqueue(id);
+                        return Json("{}");
+                    }
+
+                    Polls.Enqueue(id);
+                    return Json(jobs[int.Parse(id) - 1]);
             }
         }
     }

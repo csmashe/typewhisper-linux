@@ -354,12 +354,14 @@ public class SpeechmaticsPluginTests
         Assert.Equal("Hello.", result.Text);
         Assert.Equal("en", result.DetectedLanguage);
         Assert.Equal(3.5, result.DurationSeconds);
+        await sut.FirstCleanupTries;
         Assert.Equal(
             [
                 "POST https://au1.asr.api.speechmatics.com/v2/jobs",
                 "GET https://au1.asr.api.speechmatics.com/v2/jobs/job%2F1",
                 "GET https://au1.asr.api.speechmatics.com/v2/jobs/job%2F1",
                 "GET https://au1.asr.api.speechmatics.com/v2/jobs/job%2F1/transcript?format=json-v2",
+                "DELETE https://au1.asr.api.speechmatics.com/v2/jobs/job%2F1?force=true",
             ],
             handler.Requests
         );
@@ -378,7 +380,8 @@ public class SpeechmaticsPluginTests
         Assert.Equal("", result.Text);
         Assert.Null(result.DetectedLanguage);
         Assert.Equal(1.5, result.DurationSeconds);
-        Assert.Equal(2, handler.Requests.Count);
+        await sut.FirstCleanupTries;
+        Assert.Equal(["POST", "GET", "DELETE"], handler.Requests.Select(request => request.Split(' ')[0]));
     }
 
     [Theory]
@@ -410,7 +413,8 @@ public class SpeechmaticsPluginTests
             sut.TranscribeAsync([1, 2, 3], "en", translate: false, null, CancellationToken.None));
 
         Assert.Contains(status, ex.Message);
-        Assert.Equal(2, handler.Requests.Count);
+        await sut.FirstCleanupTries;
+        Assert.Equal(["POST", "GET", "DELETE"], handler.Requests.Select(request => request.Split(' ')[0]));
     }
 
     [Fact]
@@ -635,7 +639,7 @@ public class SpeechmaticsPluginTests
         }
     }
 
-    // Accepts the submit as job "job/1", then answers each later request in order.
+    // Accepts the submit as job "job/1", then answers each later GET in order.
     private sealed class JobHandler(params string[] responses) : HttpMessageHandler
     {
         private int _next;
@@ -648,7 +652,9 @@ public class SpeechmaticsPluginTests
         {
             Requests.Add($"{request.Method} {request.RequestUri?.AbsoluteUri}");
             Assert.Equal("Bearer sm-key", request.Headers.Authorization?.ToString());
-            var body = request.Method == HttpMethod.Post ? """{ "id": "job/1" }""" : responses[_next++];
+            var body = request.Method == HttpMethod.Post ? """{ "id": "job/1" }"""
+                : request.Method == HttpMethod.Delete ? "{}"
+                : responses[_next++];
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(body, Encoding.UTF8, "application/json"),
