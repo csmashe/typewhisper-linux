@@ -1,6 +1,7 @@
 // ReSharper disable UnusedMember.Global
 // Linked into TypeWhisper.UiTests, where only GatedCueProcessRunner calls it.
 using System.Collections.Concurrent;
+using System.Diagnostics;
 
 namespace TypeWhisper.Integration.Tests;
 
@@ -14,11 +15,12 @@ internal static class BoundedTest
     // and keeps owning sockets and XDG state. Recording what was abandoned lets the next
     // test fail with the real cause instead of cascading through ResetApplicationState.
     private static readonly ConcurrentBag<Task> s_abandoned = [];
+    private static bool s_gaveUp;
 
     internal static async Task RunAsync(Func<Task> body)
     {
         ArgumentNullException.ThrowIfNull(body);
-        ThrowIfEarlierWorkIsStillRunning();
+        await WaitForEarlierWorkAsync().ConfigureAwait(false);
 
         // Task.Run also places synchronous construction/teardown work inside the
         // whole-test deadline, before the async body reaches its first await.
@@ -27,12 +29,9 @@ internal static class BoundedTest
         {
             await run.WaitAsync(s_testTimeout).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (TimeoutException)
         {
-            if (ex is TimeoutException)
-                Abandon(run);
-            // Paid once by the test that failed, so work that only ends late doesn't fail the tests after it.
-            await Task.WhenAny(Task.WhenAll(s_abandoned.Select(static task => Task.WhenAny(task))), Task.Delay(s_testTimeout)).ConfigureAwait(false);
+            Abandon(run);
             throw;
         }
     }
@@ -63,9 +62,11 @@ internal static class BoundedTest
         }
     }
 
-    private static void Abandon(Task task)
+    /// <summary>Makes the next test wait for <paramref name="task" />, which this test leaves running.</summary>
+    internal static void Abandon(Task task)
     {
         // A signal that never came is no work and may never complete, so it must not count as running.
+        // The fixture reports the dictation behind it, if that still runs.
         // Only a TaskCompletionSource's task is a plain Task or Task<T> that waits for its activation.
         var type = task.GetType();
         if (task.Status == TaskStatus.WaitingForActivation
@@ -87,9 +88,25 @@ internal static class BoundedTest
         );
     }
 
-    private static void ThrowIfEarlierWorkIsStillRunning()
+    private static async Task WaitForEarlierWorkAsync()
     {
-        var live = s_abandoned.Count(static task => !task.IsCompleted);
+        var waited = Stopwatch.StartNew();
+        int live;
+        while (true)
+        {
+            var known = s_abandoned.ToArray();
+            live = known.Count(static task => !task.IsCompleted);
+            // An abandoned test can still report its dictation just before it ends itself.
+            if (live == 0 && s_abandoned.Count > known.Length)
+                continue;
+            if (live == 0 || s_gaveUp || waited.Elapsed >= s_testTimeout)
+                break;
+
+            await Task.Delay(20).ConfigureAwait(false);
+        }
+
+        // Waited for only once, so work that never ends doesn't cost every later test the whole limit.
+        s_gaveUp = live > 0;
         if (live == 0)
         {
             return;

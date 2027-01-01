@@ -1465,6 +1465,15 @@ public sealed partial class DictationOrchestrator : IDisposable
 
     internal CancellableDictation? RecordingDictation => _recordingDictation;
 
+    private int _unfinishedStops;
+
+    /// <summary>
+    ///     True until a stopped dictation or a History retry has written everything, which is later
+    ///     than <see cref="HasDictationInFlight" />. Only tests need it.
+    /// </summary>
+    internal bool HasUnfinishedWork =>
+        Volatile.Read(ref _unfinishedStops) > 0 || Volatile.Read(ref _recoveryCompletion) is not null;
+
     /// <summary>Stops <paramref name="dictation" />, but never a recording started after it.</summary>
     internal async Task StopIfCurrentAsync(CancellableDictation dictation)
     {
@@ -1567,8 +1576,21 @@ public sealed partial class DictationOrchestrator : IDisposable
         showFeedback(recordingContext, message, true, false);
     }
 
-    // Runs the stop teardown assuming the caller already owns _toggleGate; the finally releases it.
     private async Task StopWhileHoldingGateAsync()
+    {
+        Interlocked.Increment(ref _unfinishedStops);
+        try
+        {
+            await StopAndDeliverWhileHoldingGateAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _unfinishedStops);
+        }
+    }
+
+    // Runs the stop teardown assuming the caller already owns _toggleGate; the finally releases it.
+    private async Task StopAndDeliverWhileHoldingGateAsync()
     {
         var earlyCleanupDone = false;
         var wasRecording = false;

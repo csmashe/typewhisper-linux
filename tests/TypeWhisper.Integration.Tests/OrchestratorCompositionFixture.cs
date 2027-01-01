@@ -311,8 +311,23 @@ internal sealed class OrchestratorCompositionFixture : IAsyncDisposable
             subscription.Dispose();
         }
 
-        await BoundedTest.WaitAsync(Task.Run(Orchestrator.Dispose));
+        try
+        {
+            await BoundedTest.WaitAsync(Task.Run(Orchestrator.Dispose));
+        }
+        finally
+        {
+            if (Orchestrator.HasUnfinishedWork)
+                BoundedTest.Abandon(WaitForUnfinishedWorkAsync());
+        }
+
         await BoundedTest.WaitAsync(Task.Run(async () => await Provider.DisposeAsync()));
+    }
+
+    private async Task WaitForUnfinishedWorkAsync()
+    {
+        while (Orchestrator.HasUnfinishedWork)
+            await Task.Delay(20);
     }
 
     private void OnSessionCompleted(DictationSessionResult result)
