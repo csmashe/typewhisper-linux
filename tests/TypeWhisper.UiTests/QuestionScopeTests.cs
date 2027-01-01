@@ -239,13 +239,17 @@ public sealed class QuestionScopeTests(UiSession ui)
             var config = Path.Join(UiEnvironment.Root, "config", file);
             Environment.SetEnvironmentVariable("HOME", home);
             Environment.SetEnvironmentVariable("XDG_SESSION_TYPE", "wayland");
+            // A browser installed on this computer would already be in the plan.
+            BrowserAccessibilitySetupHelper.SystemLauncherDirectoriesOverride = [];
             try
             {
                 test(config, Path.Join(home, ".config", file));
             }
             finally
             {
-                File.Delete(config);
+                if (File.Exists(config))
+                    File.Delete(config);
+                BrowserAccessibilitySetupHelper.SystemLauncherDirectoriesOverride = null;
                 Environment.SetEnvironmentVariable("HOME", oldHome);
                 Environment.SetEnvironmentVariable("XDG_SESSION_TYPE", oldSession);
             }
