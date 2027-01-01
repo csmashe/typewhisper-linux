@@ -8,11 +8,18 @@ namespace TypeWhisper.Plugins.Shared.Net;
 
 /// <summary>A job the plugin created, with the address and key it was created with.</summary>
 /// <param name="url">The address that deletes the job.</param>
-/// <param name="authorization">The value of the Authorization header.</param>
+/// <param name="authorization">The value of the header that carries the key.</param>
 internal sealed class ProviderJob(string url, string authorization)
 {
     public string Url => url;
     public string Authorization => authorization;
+    public string HeaderName { get; init; } = "Authorization";
+
+    /// <summary>
+    ///     The status with which the provider refuses to delete a job that still runs. The deletion is then repeated,
+    ///     but not once the job was seen to end: the same status can also mean a key without access.
+    /// </summary>
+    public int? RunningStatus { get; init; }
 
     /// <summary>
     ///     Tells from the answer to a GET of <see cref="Url" /> whether the job finished or failed. Set it when the
@@ -22,6 +29,13 @@ internal sealed class ProviderJob(string url, string authorization)
 
     /// <summary>The job was seen finished or failed.</summary>
     public bool Ended { get; set; }
+
+    /// <summary>
+    ///     A job id for use in a URL, or null when it is missing or a dot segment: dots are not escaped, and would
+    ///     lead out of the job's own path.
+    /// </summary>
+    public static string? PathSegment(string? id) =>
+        string.IsNullOrWhiteSpace(id) || id is "." or ".." ? null : Uri.EscapeDataString(id);
 }
 
 /// <summary>
@@ -35,6 +49,8 @@ internal sealed class ProviderJobCleanup(string provider, HttpClient httpClient,
     private static readonly TimeSpan s_firstDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_maxDelay = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_window = TimeSpan.FromMinutes(30);
+    // How long a creation may go on after a cancel.
+    private static readonly TimeSpan s_cancelledCreationLimit = TimeSpan.FromSeconds(10);
     // About 8 minutes; a job that still runs then is deleted anyway.
     private const int MaxEndChecks = 20;
 
@@ -59,10 +75,55 @@ internal sealed class ProviderJobCleanup(string provider, HttpClient httpClient,
         }
     }
 
+    /// <summary>
+    ///     Creates a job. A cancel returns at once, but the creation goes on briefly and the job is then deleted:
+    ///     without the provider's answer, its id is unknown.
+    /// </summary>
+    /// <param name="create">Sends the request. It can outlive this call, so it must own what it disposes.</param>
+    /// <param name="host">Gets the log entries.</param>
+    /// <param name="ct">The caller's token.</param>
+    /// <param name="audioSent">
+    ///     For a request that carries the recording: whether all of it was sent. Until then, a cancel stops the request.
+    /// </param>
+    public async Task<ProviderJob> CreateAsync(
+        Func<CancellationToken, Task<ProviderJob>> create,
+        IPluginHostServices? host,
+        CancellationToken ct,
+        Func<bool>? audioSent = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        var abort = new CancellationTokenSource();
+        var creation = create(abort.Token);
+        var answer = creation.WaitAsync(ct);
+        // Decides at the moment of the cancel. Registered last, so it runs before the wait ends and removes it.
+        await using var stopUpload = ct.Register(() =>
+        {
+            if (audioSent?.Invoke() == false)
+                abort.Cancel();
+        });
+        try
+        {
+            return await answer;
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            Start(FinishAsync(), host);
+            throw new OperationCanceledException(ct);
+        }
+
+        async Task<ProviderJob> FinishAsync()
+        {
+            using var limit = new CancellationTokenSource(s_cancelledCreationLimit, clock);
+            using var ended = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, _stop.Token);
+            await using var registration = ended.Token.Register(abort.Cancel);
+            return await creation;
+        }
+    }
+
     public void Start(ProviderJob job, IPluginHostServices? host) => Start(Task.FromResult(job), host);
 
-    /// <summary>Deletes a job whose creation may still be under way. If that fails, there is nothing to delete.</summary>
-    public void Start(Task<ProviderJob> creation, IPluginHostServices? host)
+    // If the creation fails, there is nothing to delete.
+    private void Start(Task<ProviderJob> creation, IPluginHostServices? host)
     {
         var firstTry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_lock)
@@ -137,8 +198,8 @@ internal sealed class ProviderJobCleanup(string provider, HttpClient httpClient,
                     if (reply.Status is >= 200 and < 300 or 404 or 410)
                         return;
 
-                    // Undocumented: AssemblyAI may refuse to delete a job in progress with a 400.
-                    if (!reply.IsPassing && !(reply.Status == 400 && job is { HasEnded: not null, Ended: false }))
+                    var isRunning = !job.Ended && reply.Status is { } status && status == job.RunningStatus;
+                    if (!reply.IsPassing && !isRunning)
                     {
                         host?.Log(PluginLogLevel.Warning, $"{provider} cleanup could not delete a job: {reply.Reason}.");
                         return;
@@ -232,7 +293,7 @@ internal sealed class ProviderJobCleanup(string provider, HttpClient httpClient,
             using var limit = new CancellationTokenSource(s_tryLimit, clock);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, ct);
             using var request = new HttpRequestMessage(method, job.Url);
-            request.Headers.Add("Authorization", job.Authorization);
+            request.Headers.Add(job.HeaderName, job.Authorization);
             // The status of a deletion is enough; a stalled body must not turn it into a retry.
             using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token);
             var status = (int)response.StatusCode;

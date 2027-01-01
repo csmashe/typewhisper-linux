@@ -414,6 +414,7 @@ public class ProviderJobPollingTests
                     await AssertCompletesAsync(sut switch
                     {
                         AssemblyAiPlugin assemblyAi => assemblyAi.FirstCleanupTries,
+                        GladiaPlugin gladia => gladia.FirstCleanupTries,
                         SonioxPlugin soniox => soniox.LastCleanupTask,
                         SpeechmaticsPlugin speechmatics => speechmatics.FirstCleanupTries,
                         _ => Task.CompletedTask,

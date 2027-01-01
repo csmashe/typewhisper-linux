@@ -48,11 +48,6 @@ public sealed class SonioxPlugin
     // recordings do not hammer the API.
     private static readonly TimeSpan s_defaultInitialPollDelay = TimeSpan.FromMilliseconds(150);
     private static readonly TimeSpan s_defaultMaxPollDelay = TimeSpan.FromSeconds(2);
-    // Below the 5 s the host gives plugins to deactivate at quit.
-    private static readonly TimeSpan s_defaultCleanupBudget = TimeSpan.FromSeconds(4);
-    private static readonly TimeSpan s_initialCleanupRetryDelay = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan s_maxCleanupRetryDelay = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan s_cleanupRetryWindow = TimeSpan.FromMinutes(30);
     // After a failed background refresh, wait before trying again so an offline machine does not
     // retry on every dictation.
     internal static readonly TimeSpan s_catalogRetryDelay = TimeSpan.FromMinutes(10);
@@ -90,12 +85,10 @@ public sealed class SonioxPlugin
     private readonly TimeSpan _maxPollDelay;
     // Only tests set this; the app is bound by s_pollLimit.
     private readonly int _maxPollAttempts;
-    private readonly TimeSpan _cleanupBudget;
     private readonly TimeSpan _regionProbeTimeout;
     private readonly SemaphoreSlim _apiKeyWriteLock = new(1, 1);
-    private readonly Lock _cleanupChainLock = new();
-    private readonly CancellationTokenSource _disposeCts = new();
     private readonly TimeProvider _clock;
+    private readonly ProviderJobCleanup _cleanup;
     private readonly Lock _settingsLock = new();
     private readonly ModelCatalogAutoRefresh _catalogRefresh;
     private long _settingsVersion;
@@ -122,17 +115,12 @@ public sealed class SonioxPlugin
         HttpClient httpClient,
         TimeSpan? pollDelay = null,
         int maxPollAttempts = int.MaxValue,
-        TimeSpan? cleanupBudget = null,
         TimeSpan? regionProbeTimeout = null,
         TimeProvider? timeProvider = null,
         bool backgroundCatalogRefresh = false)
     {
         if (maxPollAttempts <= 0)
             throw new ArgumentOutOfRangeException(nameof(maxPollAttempts), "Poll attempts must be positive.");
-
-        var resolvedCleanupBudget = cleanupBudget ?? s_defaultCleanupBudget;
-        if (resolvedCleanupBudget <= TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(cleanupBudget), "Cleanup budget must be positive.");
 
         var resolvedRegionProbeTimeout = regionProbeTimeout ?? TimeSpan.FromSeconds(10);
         if (resolvedRegionProbeTimeout <= TimeSpan.Zero)
@@ -143,8 +131,8 @@ public sealed class SonioxPlugin
         _initialPollDelay = pollDelay ?? s_defaultInitialPollDelay;
         _maxPollDelay = pollDelay ?? s_defaultMaxPollDelay;
         _maxPollAttempts = maxPollAttempts;
-        _cleanupBudget = resolvedCleanupBudget;
         _clock = timeProvider ?? TimeProvider.System;
+        _cleanup = new ProviderJobCleanup("Soniox", httpClient, _clock);
         _catalogRefresh = new ModelCatalogAutoRefresh(backgroundCatalogRefresh, timeProvider);
     }
 
@@ -188,22 +176,8 @@ public sealed class SonioxPlugin
 
     public async Task DeactivateAsync()
     {
-        // Finish the first deletion attempts before the host (and then the HttpClient) go away.
-        // CleanupAsync bounds them, and its background retries are not awaited here. A
-        // transcription finishing mid-drain appends to the chain, so loop until it stops growing.
         await StopCatalogRefreshAsync();
-
-        Task pending;
-        do
-        {
-            lock (_cleanupChainLock)
-            {
-                pending = LastCleanupTask;
-            }
-
-            await pending;
-        } while (!IsCleanupChainAt(pending));
-
+        await _cleanup.DrainAsync();
         _host = null;
     }
 
@@ -312,30 +286,33 @@ public sealed class SonioxPlugin
 
         RefreshCatalogInBackgroundIfStale();
 
-        string? fileId = null;
-        string? transcriptionId = null;
+        var (fileId, file) = await UploadFileAsync(wavAudio, region.BaseUrl, apiKey, ct);
+        ProviderJob? transcription = null;
 
         try
         {
-            fileId = await UploadFileAsync(wavAudio, region.BaseUrl, apiKey, ct);
             var normalizedLanguageHints = languageHints
                 .Select(NormalizeLanguage)
                 .Where(static language => language is not null)
                 .Select(static language => language!)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
-            transcriptionId = await CreateTranscriptionAsync(
-                fileId, asyncModelId, normalizedLanguageHints, CreateRequestContext(prompt, contextText),
-                region.BaseUrl, apiKey, ct);
-            using var polling = new ProviderJobPolling(
-                "Soniox", s_pollLimit, PollTimeoutMessage(transcriptionId), _clock, ct);
-            var completedDetails = await WaitUntilCompletedAsync(polling, transcriptionId, region.BaseUrl, apiKey);
-            var transcriptJson = await FetchTranscriptAsync(polling, transcriptionId, region.BaseUrl, apiKey);
+            var context = CreateRequestContext(prompt, contextText);
+            transcription = await _cleanup.CreateAsync(
+                token => CreateTranscriptionAsync(
+                    fileId, asyncModelId, normalizedLanguageHints, context, region.BaseUrl, apiKey, token),
+                _host,
+                ct);
+            using var polling = new ProviderJobPolling("Soniox", s_pollLimit, PollTimeoutMessage, _clock, ct);
+            var completedDetails = await WaitUntilCompletedAsync(polling, transcription.Url, apiKey);
+            var transcriptJson = await FetchTranscriptAsync(polling, transcription.Url, apiKey);
             return ParseTranscript(transcriptJson, completedDetails, fallbackLanguage);
         }
         finally
         {
-            StartCleanup(transcriptionId, fileId, region.BaseUrl, apiKey);
+            if (transcription is not null)
+                _cleanup.Start(transcription, _host);
+            _cleanup.Start(file, _host);
         }
     }
 
@@ -510,7 +487,7 @@ public sealed class SonioxPlugin
     internal string? ApiKey { get; private set; }
 
     /// <summary>Tests await this task to observe background cleanup deterministically.</summary>
-    internal Task LastCleanupTask { get; private set; } = Task.CompletedTask;
+    internal Task LastCleanupTask => _cleanup.FirstTries;
 
     private IPluginLocalization? _injectedLocalization;
 
@@ -1000,7 +977,8 @@ public sealed class SonioxPlugin
 
     private sealed class SettingsChangedException() : Exception("Soniox settings changed while the model list was loading.");
 
-    private async Task<string> UploadFileAsync(byte[] wavAudio, string baseUrl, string apiKey, CancellationToken ct)
+    // The id goes into the transcription request, the job deletes the file.
+    private async Task<(string Id, ProviderJob File)> UploadFileAsync(byte[] wavAudio, string baseUrl, string apiKey, CancellationToken ct)
     {
         using var form = new MultipartFormDataContent();
         var fileContent = new ByteArrayContent(wavAudio);
@@ -1013,11 +991,16 @@ public sealed class SonioxPlugin
 
         var json = await SendJsonAsync(request, "Soniox file upload", ct);
         using var doc = JsonDocument.Parse(json);
-        return GetString(doc.RootElement, "id")
-            ?? throw new InvalidOperationException("Soniox file upload response did not include a file id.");
+        var id = GetString(doc.RootElement, "id");
+        return ProviderJob.PathSegment(id) is { } segment
+            ? (id!, RemoteItem($"{baseUrl}/v1/files/{segment}", apiKey))
+            : throw new InvalidOperationException("Soniox file upload response did not include a file id.");
     }
 
-    private async Task<string> CreateTranscriptionAsync(
+    // 409 means the job is still running.
+    private static ProviderJob RemoteItem(string url, string apiKey) => new(url, $"Bearer {apiKey}") { RunningStatus = 409 };
+
+    private async Task<ProviderJob> CreateTranscriptionAsync(
         string fileId,
         string model,
         List<string> languageHints,
@@ -1046,19 +1029,20 @@ public sealed class SonioxPlugin
 
         var json = await SendJsonAsync(request, "Soniox transcription creation", ct);
         using var doc = JsonDocument.Parse(json);
-        return GetString(doc.RootElement, "id")
-            ?? throw new InvalidOperationException("Soniox transcription response did not include a transcription id.");
+        return ProviderJob.PathSegment(GetString(doc.RootElement, "id")) is { } segment
+            ? RemoteItem($"{baseUrl}/v1/transcriptions/{segment}", apiKey)
+            : throw new InvalidOperationException("Soniox transcription response did not include a transcription id.");
     }
 
     private async Task<JsonElement> WaitUntilCompletedAsync(
-        ProviderJobPolling polling, string transcriptionId, string baseUrl, string apiKey)
+        ProviderJobPolling polling, string transcriptionUrl, string apiKey)
     {
         var delay = _initialPollDelay;
         for (var attempt = 0; attempt < _maxPollAttempts; attempt++)
         {
             var json = await polling.GetJsonAsync(async token =>
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/v1/transcriptions/{transcriptionId}");
+                using var request = new HttpRequestMessage(HttpMethod.Get, transcriptionUrl);
                 AddAuthorization(request, apiKey);
                 return await SendJsonAsync(request, "Soniox transcription status", token);
             });
@@ -1081,22 +1065,20 @@ public sealed class SonioxPlugin
             delay = NextPollDelay(delay, _maxPollDelay);
         }
 
-        throw new TimeoutException(PollTimeoutMessage(transcriptionId));
+        throw new TimeoutException(PollTimeoutMessage);
     }
 
-    private static string PollTimeoutMessage(string transcriptionId) =>
-        $"Soniox transcription {transcriptionId} did not complete within the configured polling window.";
+    private const string PollTimeoutMessage =
+        "The Soniox transcription did not complete within the configured polling window.";
 
     internal static TimeSpan NextPollDelay(TimeSpan current, TimeSpan max) =>
         TimeSpan.FromTicks((long)Math.Min(current.Ticks * 1.5, max.Ticks));
 
     private Task<string> FetchTranscriptAsync(
-        ProviderJobPolling polling, string transcriptionId, string baseUrl, string apiKey) =>
+        ProviderJobPolling polling, string transcriptionUrl, string apiKey) =>
         polling.GetJsonAsync(async token =>
         {
-            using var request = new HttpRequestMessage(
-                HttpMethod.Get,
-                $"{baseUrl}/v1/transcriptions/{transcriptionId}/transcript");
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{transcriptionUrl}/transcript");
             AddAuthorization(request, apiKey);
 
             return await SendJsonAsync(request, "Soniox transcript retrieval", token);
@@ -1110,140 +1092,6 @@ public sealed class SonioxPlugin
         var json = await response.Content.ReadAsStringAsync(ct);
 
         return json;
-    }
-
-    private bool IsCleanupChainAt(Task task)
-    {
-        lock (_cleanupChainLock)
-        {
-            return ReferenceEquals(LastCleanupTask, task);
-        }
-    }
-
-    private void StartCleanup(string? transcriptionId, string? fileId, string baseUrl, string apiKey)
-    {
-        List<RemoteItem> items = [];
-        if (transcriptionId is not null)
-            items.Add(new RemoteItem("transcription", $"{baseUrl}/v1/transcriptions/{transcriptionId}", apiKey));
-        if (fileId is not null)
-            items.Add(new RemoteItem("file", $"{baseUrl}/v1/files/{fileId}", apiKey));
-        if (items.Count == 0)
-            return;
-
-        // Captured because the retries can outlive the activation.
-        var host = _host;
-        var cleanup = Task.Run(() => CleanupAsync(items, host));
-        // Chain rather than replace so an overlapping transcription's cleanup is never lost
-        // and DeactivateAsync can drain every pending deletion.
-        lock (_cleanupChainLock)
-        {
-            LastCleanupTask = Task.WhenAll(LastCleanupTask, cleanup);
-        }
-    }
-
-    private async Task CleanupAsync(List<RemoteItem> items, IPluginHostServices? host)
-    {
-        try
-        {
-            var remaining = await DeleteAsync(items, host, logRetryable: true, _disposeCts.Token);
-            // Not awaited: DeactivateAsync waits for this task without a limit of its own.
-            if (remaining.Count > 0)
-                _ = RetryCleanupAsync(remaining, host).ContinueWith(
-                    static faulted => _ = faulted.Exception,
-                    CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted,
-                    TaskScheduler.Default);
-        }
-        catch (OperationCanceledException)
-        {
-            // Disposed.
-        }
-    }
-
-    private async Task RetryCleanupAsync(List<RemoteItem> remaining, IPluginHostServices? host)
-    {
-        using var windowCts = new CancellationTokenSource(s_cleanupRetryWindow, _clock);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(windowCts.Token, _disposeCts.Token);
-        var delay = s_initialCleanupRetryDelay;
-
-        try
-        {
-            while (remaining.Count > 0)
-            {
-                await Task.Delay(delay, _clock, linkedCts.Token);
-                remaining = await DeleteAsync(remaining, host, logRetryable: false, linkedCts.Token);
-                delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, s_maxCleanupRetryDelay.Ticks));
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            var names = string.Join(" and ", remaining.Select(static item => item.Name));
-            if (_disposeCts.IsCancellationRequested)
-                host?.Log(PluginLogLevel.Info, $"Soniox cleanup stopped with the plugin before deleting {names}.");
-            else
-                host?.Log(
-                    PluginLogLevel.Warning,
-                    $"Soniox cleanup gave up on deleting {names} after {s_cleanupRetryWindow.TotalMinutes:0} minutes.");
-        }
-    }
-
-    /// <summary>Tries to delete every item at once and returns those worth another attempt.</summary>
-    private async Task<List<RemoteItem>> DeleteAsync(
-        List<RemoteItem> items, IPluginHostServices? host, bool logRetryable, CancellationToken ct)
-    {
-        var retry = await Task.WhenAll(items.Select(item => ShouldRetryDeleteAsync(item, host, logRetryable, ct)));
-        return items.Where((_, index) => retry[index]).ToList();
-    }
-
-    // Logs only status codes and error kinds: a response or exception message could echo the key or transcript text.
-    private async Task<bool> ShouldRetryDeleteAsync(
-        RemoteItem item, IPluginHostServices? host, bool logRetryable, CancellationToken ct)
-    {
-        using var budgetCts = new CancellationTokenSource(_cleanupBudget, _clock);
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(budgetCts.Token, ct);
-        string reason;
-        var retry = true;
-
-        try
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Delete, item.Uri);
-            AddAuthorization(request, item.ApiKey);
-            // The status is enough; a stalled body must not turn it into a retry.
-            using var response = await _httpClient.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token);
-            if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NotFound)
-                return false;
-
-            // 409 means the job is still running.
-            retry = response.StatusCode is HttpStatusCode.Conflict or HttpStatusCode.TooManyRequests
-                || (int)response.StatusCode >= 500;
-            reason = $"HTTP {(int)response.StatusCode}";
-        }
-        catch (Exception) when (ct.IsCancellationRequested)
-        {
-            // Disposal also closes the HttpClient, which can surface as another exception type.
-            throw new OperationCanceledException(ct);
-        }
-        catch (HttpRequestException ex)
-        {
-            reason = $"network error ({ex.HttpRequestError})";
-        }
-        catch (OperationCanceledException)
-        {
-            reason = "the request timed out";
-        }
-        catch (Exception ex)
-        {
-            retry = false;
-            reason = ex.GetType().Name;
-        }
-
-        if (!retry)
-            host?.Log(PluginLogLevel.Warning, $"Soniox cleanup could not delete {item.Name}: {reason}.");
-        else if (logRetryable)
-            host?.Log(PluginLogLevel.Warning, $"Soniox cleanup could not delete {item.Name} yet, retrying: {reason}.");
-
-        return retry;
     }
 
     internal static PluginTranscriptionResult ParseTranscript(
@@ -1538,15 +1386,12 @@ public sealed class SonioxPlugin
 
     private sealed record SonioxTimedToken(string Text, double Start, double End);
 
-    private sealed record RemoteItem(string Name, string Uri, string ApiKey);
-
     public void Dispose()
     {
         lock (_settingsLock)
             _catalogRefreshActive = false;
         _catalogRefresh.Dispose();
-        // Not disposed: running cleanups still hold this token.
-        _disposeCts.Cancel();
+        _cleanup.Stop();
         _httpClient.Dispose();
         _apiKeyWriteLock.Dispose();
     }

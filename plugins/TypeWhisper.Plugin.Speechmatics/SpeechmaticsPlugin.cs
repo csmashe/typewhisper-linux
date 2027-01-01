@@ -4,6 +4,7 @@
 
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -220,35 +221,24 @@ public sealed class SpeechmaticsPlugin
             BuildJobConfig(requestedLanguage, SelectedModelId ?? s_models[0].Id, ExtractVocabulary(prompt))
         );
 
-        using var submitContent = new MultipartFormDataContent();
+        // Disposed with the request, which can outlive this call.
+        var submitContent = new SubmitContent();
         var fileContent = new ByteArrayContent(wavAudio);
         fileContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
         submitContent.Add(fileContent, "data_file", "audio.wav");
         submitContent.Add(new StringContent(config, Encoding.UTF8, "application/json"), "config");
 
-        using var submitRequest = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/jobs");
-        submitRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        submitRequest.Content = submitContent;
-
-        using var submitResponse = await OpenAiApiHelper.SendWithErrorHandlingAsync(
-            _httpClient, submitRequest, HttpCompletionOption.ResponseContentRead, ct,
-            // Status + reason only: the body can echo upload metadata and partial transcripts.
-            (errorResponse, _) =>
+        var jobId = "";
+        var job = await _cleanup.Value.CreateAsync(
+            async token =>
             {
-                _host?.Log(
-                    PluginLogLevel.Warning,
-                    $"Speechmatics submit error {(int)errorResponse.StatusCode} ({errorResponse.ReasonPhrase})"
-                );
-                return $"Speechmatics API error {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}";
-            });
-        var submitJson = await submitResponse.Content.ReadAsStringAsync(ct);
-
-        using var submitDoc = JsonDocument.Parse(submitJson);
-        // Dots are not escaped, and in a URL they would lead out of the job's own path.
-        if (submitDoc.RootElement.GetProperty("id").GetString() is not { Length: > 0 } id || id is "." or "..")
-            throw new InvalidOperationException("No job ID in Speechmatics response");
-
-        var jobId = Uri.EscapeDataString(id);
+                jobId = await SubmitJobAsync(submitContent, baseUrl, apiKey, token);
+                // Without force, Speechmatics refuses to delete a running job.
+                return new ProviderJob($"{baseUrl}/jobs/{jobId}?force=true", $"Bearer {apiKey}");
+            },
+            _host,
+            ct,
+            () => submitContent.IsSent);
         try
         {
             return await PollForTranscriptAsync(
@@ -261,8 +251,50 @@ public sealed class SpeechmaticsPlugin
         }
         finally
         {
-            // Without force, Speechmatics refuses to delete a running job.
-            _cleanup.Value.Start(new ProviderJob($"{baseUrl}/jobs/{jobId}?force=true", $"Bearer {apiKey}"), _host);
+            _cleanup.Value.Start(job, _host);
+        }
+    }
+
+    // Returns the job's id as a path segment.
+    private async Task<string> SubmitJobAsync(SubmitContent submitContent, string baseUrl, string apiKey, CancellationToken ct)
+    {
+        using var submitRequest = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/jobs");
+        submitRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        submitRequest.Content = submitContent;
+
+        using var submitResponse = await OpenAiApiHelper.SendWithErrorHandlingAsync(
+            _httpClient, submitRequest, HttpCompletionOption.ResponseContentRead, ct,
+            // Status + reason only: the body can echo upload metadata and partial transcripts.
+            (errorResponse, _) =>
+            {
+                _host?.Log(
+                    PluginLogLevel.Warning,
+                    $"Speechmatics submit error {(int)errorResponse.StatusCode}"
+                );
+                return $"Speechmatics API error {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}";
+            });
+        var submitJson = await submitResponse.Content.ReadAsStringAsync(ct);
+
+        using var submitDoc = JsonDocument.Parse(submitJson);
+        return ProviderJob.PathSegment(submitDoc.RootElement.GetProperty("id").GetString())
+            ?? throw new InvalidOperationException("No job ID in Speechmatics response");
+    }
+
+    // The request that creates the job also uploads the recording.
+    private sealed class SubmitContent : MultipartFormDataContent
+    {
+        private volatile bool _isSent;
+
+        public bool IsSent => _isSent;
+
+        protected override async Task SerializeToStreamAsync(
+            Stream stream, TransportContext? context, CancellationToken cancellationToken)
+        {
+            _isSent = false;
+            await base.SerializeToStreamAsync(stream, context, cancellationToken);
+            // The connection buffers the end of the recording.
+            await stream.FlushAsync(cancellationToken);
+            _isSent = true;
         }
     }
 
@@ -308,7 +340,7 @@ public sealed class SpeechmaticsPlugin
         using var polling = new ProviderJobPolling(
             "Speechmatics",
             s_pollLimit,
-            $"Speechmatics job {jobId} did not complete within {s_pollLimit.TotalSeconds}s",
+            $"The Speechmatics job did not complete within {s_pollLimit.TotalSeconds}s",
             Clock,
             ct
         );
@@ -318,7 +350,7 @@ public sealed class SpeechmaticsPlugin
             await polling.DelayAsync(PollInterval);
 
             var statusJson = await polling.GetJsonAsync(
-                token => GetJobJsonAsync($"{baseUrl}/jobs/{jobId}", "status", apiKey, jobId, token));
+                token => GetJobJsonAsync($"{baseUrl}/jobs/{jobId}", "status", apiKey, token));
 
             using var statusDoc = JsonDocument.Parse(statusJson);
             var job = statusDoc.RootElement.GetProperty("job");
@@ -329,15 +361,15 @@ public sealed class SpeechmaticsPlugin
                 case "running":
                     continue;
                 case "rejected":
-                    return RejectedJobResult(job, jobId);
+                    return RejectedJobResult(job);
                 // Deleted and expired jobs never produce a transcript.
                 case not "done":
-                    throw new InvalidOperationException($"Speechmatics job {jobId} {status}");
+                    throw new InvalidOperationException($"Speechmatics job {status}");
             }
 
             var transcriptJson = await polling.GetJsonAsync(
                 token => GetJobJsonAsync(
-                    $"{baseUrl}/jobs/{jobId}/transcript?format=json-v2", "transcript", apiKey, jobId, token));
+                    $"{baseUrl}/jobs/{jobId}/transcript?format=json-v2", "transcript", apiKey, token));
 
             return ParseTranscript(transcriptJson, job, requestedLanguage);
         }
@@ -347,7 +379,6 @@ public sealed class SpeechmaticsPlugin
         string url,
         string operation,
         string apiKey,
-        string jobId,
         CancellationToken ct
     )
     {
@@ -361,16 +392,16 @@ public sealed class SpeechmaticsPlugin
             {
                 _host?.Log(
                     PluginLogLevel.Warning,
-                    $"Speechmatics {operation} error {(int)errorResponse.StatusCode} ({errorResponse.ReasonPhrase}) for job {jobId}"
+                    $"Speechmatics {operation} error {(int)errorResponse.StatusCode}"
                 );
-                return $"Speechmatics {operation} error {(int)errorResponse.StatusCode} for job {jobId}: {errorResponse.ReasonPhrase}";
+                return $"Speechmatics {operation} error {(int)errorResponse.StatusCode}: {errorResponse.ReasonPhrase}";
             });
         return await response.Content.ReadAsStringAsync(ct);
     }
 
     // A no-speech rejection is an empty transcript, not a failure. Other reasons (such as an
     // unsupported identified language) carry no user content, so they are passed on.
-    internal static PluginTranscriptionResult RejectedJobResult(JsonElement job, string jobId)
+    internal static PluginTranscriptionResult RejectedJobResult(JsonElement job)
     {
         var reasons = job.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array
             ? errors.EnumerateArray()
@@ -386,8 +417,8 @@ public sealed class SpeechmaticsPlugin
         var reason = reasons.FirstOrDefault();
         throw new PluginRequestException(
             reason is null
-                ? $"Speechmatics job {jobId} rejected"
-                : $"Speechmatics job {jobId} rejected: {(reason.Length > 200 ? reason[..200] : reason)}",
+                ? "Speechmatics job rejected"
+                : $"Speechmatics job rejected: {(reason.Length > 200 ? reason[..200] : reason)}",
             PluginRequestFailureKind.InvalidRequest
         );
     }
