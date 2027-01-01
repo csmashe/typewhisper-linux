@@ -43,8 +43,25 @@ public sealed partial class MemoryService
     }
 
     /// <summary>
-    ///     Claims the cooldown on the caller's thread, so the first caller wins. The plugins run off it,
-    ///     because one that blocks must not hold up the dictation.
+    ///     Checks whether <paramref name="text" /> is to be extracted and starts the pause before the next
+    ///     extraction. Calls no plugin, so a dictation can claim it in its turn and the earlier text wins.
+    /// </summary>
+    public bool TryClaimExtraction(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Length < MinTextLength
+            || DateTime.UtcNow - _lastExtraction < s_cooldown
+            || _pluginManager.GetPlugins<IMemoryStoragePlugin>().Count == 0)
+        {
+            return false;
+        }
+
+        _lastExtraction = DateTime.UtcNow;
+        return true;
+    }
+
+    /// <summary>
+    ///     Extracts from a text that <see cref="TryClaimExtraction" /> accepted. Off the caller's thread,
+    ///     because a plugin that blocks must not hold up the dictation.
     /// </summary>
     public Task ExtractAndStoreAsync(
         string text,
@@ -52,31 +69,9 @@ public sealed partial class MemoryService
         string model,
         LlmCallCapture? capture = null,
         CancellationToken ct = default
-    )
-    {
-        if (string.IsNullOrWhiteSpace(text) || text.Length < MinTextLength)
-        {
-            return Task.CompletedTask;
-        }
-
-        if (DateTime.UtcNow - _lastExtraction < s_cooldown)
-        {
-            return Task.CompletedTask;
-        }
-
-        var plugins = _pluginManager.GetPlugins<IMemoryStoragePlugin>();
-        var memoryPlugin = plugins.Count > 0 ? plugins[0] : null;
-        if (memoryPlugin is null)
-        {
-            return Task.CompletedTask;
-        }
-
-        _lastExtraction = DateTime.UtcNow;
-        return Task.Run(() => ExtractCoreAsync(memoryPlugin, text, llm, model, capture, ct), CancellationToken.None);
-    }
+    ) => Task.Run(() => ExtractCoreAsync(text, llm, model, capture, ct), CancellationToken.None);
 
     private async Task ExtractCoreAsync(
-        IMemoryStoragePlugin memoryPlugin,
         string text,
         ILlmProviderRole llm,
         string model,
@@ -84,6 +79,13 @@ public sealed partial class MemoryService
         CancellationToken ct
     )
     {
+        var plugins = _pluginManager.GetPlugins<IMemoryStoragePlugin>();
+        if (plugins.Count == 0)
+        {
+            return;
+        }
+
+        var memoryPlugin = plugins[0];
         try
         {
             // Record before the call so a mid-request fault is still captured.

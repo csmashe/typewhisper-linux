@@ -274,6 +274,35 @@ public sealed class DictationBlockedPluginTests
         }
     });
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task Memory_IsTakenFromTheEarlierOfTwoDictations_AlsoWhenItsProviderIsSlow() => BoundedTest.RunAsync(async () =>
+    {
+        await using var run = new DictationRun();
+        using var blocker = new Blocker();
+        run.Fixture.Settings.Update(settings => settings with
+        {
+            MemoryEnabled = true, DefaultLlmProvider = "plugin:integration.scripted-llm:scripted-llm-model",
+        });
+        AddPlugin(run.Fixture.PluginManager, new BlockingMemory(blocker));
+        const string earlier = "I always want my meeting notes as a short list with bullet points.";
+        // The second dictation is already queued, and the first is held up right after its turn.
+        var older = await run.StartSlowAsync(earlier);
+        var newer = await run.DictateAsync("Please write all of my letters in a friendly and informal tone.");
+        await run.WaitForStatusAsync(Loc.Instance["Overlay.WaitingForPreviousDictation"]);
+        run.Fixture.Llm.EnqueueStream("- fact that is long enough");
+        using var held = new Blocker();
+        run.Fixture.Llm.OnAvailabilityRead = held.Block;
+
+        older.Release.SetResult();
+        await BoundedTest.WaitAsync(newer.Stop);
+        held.Dispose();
+        await BoundedTest.WaitAsync(older.Stop);
+        Assert.True(SpinWait.SpinUntil(() => run.Fixture.Llm.BatchCalls > 0, TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(earlier, run.Fixture.Llm.Prompts.Last().User);
+    });
+
     private static void AddPlugin(PluginManager manager, ITypeWhisperPlugin plugin)
     {
         var assembly = typeof(DictationBlockedPluginTests).Assembly.Location;

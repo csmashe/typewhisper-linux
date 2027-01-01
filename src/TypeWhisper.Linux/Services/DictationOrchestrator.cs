@@ -3138,10 +3138,10 @@ public sealed partial class DictationOrchestrator : IDisposable
                 {
                     _telemetry.Finish(context.SessionId, "canceled");
                     Trace.WriteLine("[Dictation] Insertion suppressed: session locked or inactive.");
+                    ReportCanceled(context);
                     FinishInsertion(context);
                     KeepUndeliveredText(wavPath);
                     RecordUsage(usageOnDelivery);
-                    ReportCanceled(context);
                     return;
                 }
 
@@ -3288,8 +3288,6 @@ public sealed partial class DictationOrchestrator : IDisposable
             }
             catch (Exception ex)
             {
-                FinishInsertion(context);
-                CaptureDiagnostic(ex, "dictation.insert", engineProviderId, engineModelId);
                 // Insertion/action failures must NOT republish the dictation
                 // as a transcription failure — TranscriptionCompletedEvent has
                 // already fired. Surface a separate insertion-failure status.
@@ -3300,6 +3298,8 @@ public sealed partial class DictationOrchestrator : IDisposable
                     + $"action='{actionPlugin?.ActionId ?? "<none>"}'): {ex.GetType().Name}: {safeMessage}\n{ex.StackTrace}"
                 );
                 ReportStatus(context, Localization.Loc.Instance.GetString("Overlay.InsertionFailedWithReason", safeMessage));
+                FinishInsertion(context);
+                CaptureDiagnostic(ex, "dictation.insert", engineProviderId, engineModelId);
                 ShowFeedback(context, Localization.Loc.Instance["Overlay.InsertionFailed"], true);
                 insertion = ClassifyThrownInsertionFailure(actionPlugin is not null);
                 insertionThrew = true;
@@ -3309,6 +3309,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             var insertionFailed = IsInsertionFailure(insertion, insertionThrew);
             insertionOperation?.Finish(insertionFailed ? DiagnosticsOutcome.Failed : DiagnosticsOutcome.Ok);
 
+            var extractMemory = false;
             if (!insertionThrew)
             {
                 var completionMessage = actionExecutionResult?.Message ?? insertion switch
@@ -3354,6 +3355,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                 var isCanceled =
                     insertion is InsertionResult.NoText && commandResult.CancelInsertion;
                 ReportStatus(context, completionMessage);
+                extractMemory = _settings.Current.MemoryEnabled && _memory.TryClaimExtraction(finalText);
                 // Only now: the next insertion resets the failure details read above, and its status comes next.
                 FinishInsertion(context);
                 if (actionExecutionResult is not null)
@@ -3382,7 +3384,7 @@ public sealed partial class DictationOrchestrator : IDisposable
             // recorded on the entry; otherwise keep it fire-and-forget so the
             // common path isn't delayed by the extraction round-trip.
             Task? memoryBeforeHistory = null;
-            if (_settings.Current.MemoryEnabled && !insertionThrew
+            if (extractMemory
                 && _promptProcessing.TryResolveDefaultProvider() is var (memoryLlm, memoryModel))
             {
                 if (context is { Capture: not null, PersistLlmCalls: true })
