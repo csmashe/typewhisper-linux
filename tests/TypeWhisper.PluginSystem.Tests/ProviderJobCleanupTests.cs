@@ -350,13 +350,24 @@ public class ProviderJobCleanupTests
     {
         using var run = await Run.StartAsync(Speechmatics);
         using var cts = new CancellationTokenSource();
-        // ReSharper disable once AccessToDisposedClosure -- runs during TranscribeAsync, before cts is disposed.
-        run.Server.OnBody = (content, ct) => content.CopyToAsync(new StalledStream(cts.Cancel, onlyTheEndIsLeft, ct), ct);
+        var stoppedAtOnce = false;
+        run.Server.OnBody = (content, ct) => content.CopyToAsync(
+            new StalledStream(
+                () =>
+                {
+                    // ReSharper disable once AccessToDisposedClosure -- runs during TranscribeAsync, before cts is disposed.
+                    cts.Cancel();
+                    stoppedAtOnce = ct.IsCancellationRequested;
+                },
+                onlyTheEndIsLeft,
+                ct),
+            ct);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.TranscribeAsync(ct: cts.Token));
         // The clock stands still, so only an immediate stop lets this finish.
         await run.FirstTriesAsync();
 
+        Assert.True(stoppedAtOnce);
         Assert.Equal(0, run.Server.Created);
         Assert.Empty(run.Server.Deletes);
     }

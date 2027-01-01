@@ -93,23 +93,21 @@ internal sealed class ProviderJobCleanup(string provider, HttpClient httpClient,
     {
         ct.ThrowIfCancellationRequested();
         var abort = new CancellationTokenSource();
-        var creation = create(abort.Token);
-        var answer = creation.WaitAsync(ct);
-        // Decides at the moment of the cancel. Registered last, so it runs before the wait ends and removes it.
-        await using var stopUpload = ct.Register(() =>
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Registered before the request starts, and decides at the moment of the cancel.
+        await using var registered = ct.Register(() =>
         {
             if (audioSent?.Invoke() == false)
                 abort.Cancel();
+            cancelled.TrySetResult();
         });
-        try
-        {
-            return await answer;
-        }
-        catch (Exception) when (ct.IsCancellationRequested)
-        {
-            Start(FinishAsync(), host);
-            throw new OperationCanceledException(ct);
-        }
+        var creation = create(abort.Token);
+        await Task.WhenAny(creation, cancelled.Task);
+        if (creation.IsCompletedSuccessfully || !ct.IsCancellationRequested)
+            return await creation;
+
+        Start(FinishAsync(), host);
+        throw new OperationCanceledException(ct);
 
         async Task<ProviderJob> FinishAsync()
         {
