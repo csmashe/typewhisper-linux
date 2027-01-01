@@ -279,11 +279,13 @@ public sealed class WelcomeWizardViewModelTests
         const string expectedError = "transcription failed";
         byte[]? transcribedAudio = null;
         var transcriptionInvocations = 0;
+        TranscriptionPurpose? purpose = null;
         var plugin = new FakeTranscriptionPlugin
         {
             TranscribeImplementation = (wav, _) =>
             {
                 transcribedAudio = wav;
+                purpose = TranscriptionRequestContext.Purpose;
                 transcriptionInvocations++;
                 return Task.FromException<PluginTranscriptionResult>(
                     new InvalidOperationException(expectedError)
@@ -298,6 +300,7 @@ public sealed class WelcomeWizardViewModelTests
         await harness.ViewModel.ToggleFirstDictationCommand.ExecuteAsync(null);
 
         Assert.Equal(1, transcriptionInvocations);
+        Assert.Equal(TranscriptionPurpose.Dictation, purpose);
         Assert.True(Assert.IsType<byte[]>(transcribedAudio).Length > 44);
         Assert.Equal(
             Loc.Instance.GetString("Wizard.TranscriptionFailed", expectedError),

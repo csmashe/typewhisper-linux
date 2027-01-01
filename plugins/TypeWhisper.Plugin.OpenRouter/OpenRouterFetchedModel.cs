@@ -10,7 +10,11 @@ internal sealed record OpenRouterFetchedModel(
     // Missing from lists saved by older versions, which the next refresh replaces.
     bool ThinksByDefault = false,
     int? MaxCompletionTokens = null,
-    int? ContextLength = null)
+    int? ContextLength = null,
+    // Which times a transcription model can send. Word and segment times need VerboseJson.
+    bool VerboseJson = false,
+    bool SegmentTimes = false,
+    bool WordTimes = false)
 {
     public string FormattedPricing(string freeLabel)
     {
