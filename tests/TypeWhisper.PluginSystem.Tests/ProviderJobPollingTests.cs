@@ -454,7 +454,7 @@ public class ProviderJobPollingTests
                 "upload" => Json("""
                     {"id":"file-1","upload_url":"https://cdn.example/audio","audio_url":"https://cdn.example/audio"}
                     """),
-                "create" => Json("""{"id":"job-1","result_url":"https://results.example/job-1"}"""),
+                "create" => Json("""{"id":"job-1","result_url":"https://api.gladia.io/v2/pre-recorded/job-1"}"""),
                 _ when _answers[kind].TryDequeue(out var answer) => answer(cancellationToken),
                 Status when StatusFallback is not null => StatusFallback(this, cancellationToken),
                 _ => Finished(kind),

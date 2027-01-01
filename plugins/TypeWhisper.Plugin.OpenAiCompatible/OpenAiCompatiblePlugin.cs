@@ -8,6 +8,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.WebSockets;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -67,6 +68,10 @@ public sealed class OpenAiCompatiblePlugin
     // A server on this computer is trusted as local (alias suggestions rely on it), so its
     // requests must not follow a redirect or go through a proxy to another machine.
     private readonly HttpClient _loopbackHttpClient;
+
+    // Azure gets the key in its own header too, which .NET would keep on a redirect. Other servers may
+    // depend on redirects and get the key only in the Authorization header.
+    private readonly HttpClient _azureHttpClient;
     private readonly IWebSocketTransportFactory? _transportFactory;
     private readonly TimeSpan _nonLlmTimeout;
     private IPluginHostServices? _host;
@@ -98,16 +103,18 @@ public sealed class OpenAiCompatiblePlugin
             loopbackHttpClient: new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false })
             {
                 Timeout = Timeout.InfiniteTimeSpan,
-            })
+            },
+            azureHttpClient: NoRedirectHttp.CreateClient(Timeout.InfiniteTimeSpan))
     {
     }
 
     internal OpenAiCompatiblePlugin(
         HttpClient httpClient, TimeSpan? nonLlmTimeout = null, IWebSocketTransportFactory? transportFactory = null,
-        HttpClient? loopbackHttpClient = null)
+        HttpClient? loopbackHttpClient = null, HttpClient? azureHttpClient = null)
     {
         _httpClient = httpClient;
         _loopbackHttpClient = loopbackHttpClient ?? httpClient;
+        _azureHttpClient = azureHttpClient ?? httpClient;
         _transportFactory = transportFactory;
         _nonLlmTimeout = nonLlmTimeout ?? TimeSpan.FromMinutes(5);
     }
@@ -573,7 +580,7 @@ public sealed class OpenAiCompatiblePlugin
             foreach (var (name, value) in AuthenticationHeaders(endpoint, ApiKey))
                 request.Headers.TryAddWithoutValidation(name, value);
 
-            using var response = await ClientFor(BaseUrl).SendAsync(request, timeout.Token);
+            using var response = await ClientFor(BaseUrl).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             return response.IsSuccessStatusCode;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -599,10 +606,17 @@ public sealed class OpenAiCompatiblePlugin
         _httpClient.Dispose();
         if (!ReferenceEquals(_loopbackHttpClient, _httpClient))
             _loopbackHttpClient.Dispose();
+        if (!ReferenceEquals(_azureHttpClient, _httpClient))
+            _azureHttpClient.Dispose();
     }
 
-    private HttpClient ClientFor(string? baseUrl) =>
-        LoopbackEndpoint.IsLoopback(EndpointUri(baseUrl)) ? _loopbackHttpClient : _httpClient;
+    private HttpClient ClientFor(string? baseUrl)
+    {
+        var uri = EndpointUri(baseUrl);
+        if (LoopbackEndpoint.IsLoopback(uri))
+            return _loopbackHttpClient;
+        return uri is not null && IsAzure(uri) ? _azureHttpClient : _httpClient;
+    }
 
     public IReadOnlyList<PluginSettingDefinition> GetSettingDefinitions() =>
         [
@@ -956,12 +970,15 @@ public sealed class OpenAiCompatiblePlugin
         if (string.IsNullOrWhiteSpace(key) || !SendsApiKeyTo(uri))
             return headers;
         headers["Authorization"] = $"Bearer {key}";
-        if (uri.Host.EndsWith(".openai.azure.com", StringComparison.OrdinalIgnoreCase)
-            || uri.Host.EndsWith(".openai.azure.us", StringComparison.OrdinalIgnoreCase)
-            || uri.Host.EndsWith(".services.ai.azure.com", StringComparison.OrdinalIgnoreCase))
+        if (IsAzure(uri))
             headers["api-key"] = key;
         return headers;
     }
+
+    private static bool IsAzure(Uri uri) =>
+        uri.Host.EndsWith(".openai.azure.com", StringComparison.OrdinalIgnoreCase)
+        || uri.Host.EndsWith(".openai.azure.us", StringComparison.OrdinalIgnoreCase)
+        || uri.Host.EndsWith(".services.ai.azure.com", StringComparison.OrdinalIgnoreCase);
 
     private OpenAiResponsesClient CreateResponsesClient(string baseUrl, string apiVersion, string? apiKey, string providerName)
     {
@@ -2214,7 +2231,7 @@ public sealed class OpenAiCompatiblePlugin
             foreach (var (name, value) in AuthenticationHeaders(endpoint, apiKey))
                 request.Headers.TryAddWithoutValidation(name, value);
 
-            using var response = await ClientFor(baseUrl).SendAsync(request, timeout.Token);
+            using var response = await ClientFor(baseUrl).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
                 onFailureStatus?.Invoke(response.StatusCode);
@@ -2250,6 +2267,11 @@ public sealed class OpenAiCompatiblePlugin
         catch (OperationCanceledException ex) when (timeout.IsCancellationRequested)
         {
             throw new TimeoutException(Loc.L("Settings.RequestTimedOut"), ex);
+        }
+        catch (PluginRequestException ex) when (ex.HttpStatusCode is { } status)
+        {
+            onFailureStatus?.Invoke((HttpStatusCode)status);
+            return null;
         }
         catch
         {

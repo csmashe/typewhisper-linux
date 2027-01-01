@@ -150,6 +150,8 @@ public sealed class XaiPlugin
     public IReadOnlyList<PluginModelInfo> TranscriptionModels => s_sttModels;
     public string? SelectedModelId { get; private set; }
 
+    public string TranscriptionModelForUnlistedSelection(string modelId) => NormalizeSttModelId(modelId);
+
     public bool SupportsTranslation => false;
     public bool SupportsStreaming => true;
     public bool SupportsStructuredDictionaryTerms => true;
@@ -571,7 +573,7 @@ public sealed class XaiPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return [];
 
@@ -591,7 +593,7 @@ public sealed class XaiPlugin
                 .OrderBy(model => model.Id, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
-        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return [];
         }
@@ -626,6 +628,7 @@ public sealed class XaiPlugin
         if (response.StatusCode != HttpStatusCode.Forbidden)
             return ApiKeyCheck.Unavailable;
 
+        await ProviderResponse.BufferErrorBodyAsync(response, ct, _httpClient);
         try
         {
             var body = await response.Content.ReadAsStringAsync(ct);
@@ -649,7 +652,7 @@ public sealed class XaiPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return [];
 
@@ -670,7 +673,7 @@ public sealed class XaiPlugin
                 .OrderBy(v => v.DisplayName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
-        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return [];
         }
@@ -827,7 +830,7 @@ public sealed class XaiPlugin
         return false;
     }
 
-    private static HttpClient CreateHttpClient() => new() { Timeout = TimeSpan.FromSeconds(120) };
+    private static HttpClient CreateHttpClient() => NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120));
 
     public void Dispose()
     {

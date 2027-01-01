@@ -8,6 +8,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -66,7 +67,7 @@ public sealed class CerebrasPlugin : ILlmProviderPlugin, IPluginSettingsProvider
     private long _catalogGeneration;
 
     public CerebrasPlugin()
-        : this(new HttpClient(), refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
+        : this(NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(100)), refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
 

@@ -30,7 +30,8 @@ public static class OpenAiApiHelper
     /// cancellation from another source is classified as <see cref="PluginRequestFailureKind.Timeout"/>.</param>
     /// <param name="completionOption">Whether to buffer the body or return after response headers arrive.</param>
     /// <param name="errorMessage">Optional formatter receiving the failed response and its credential-redacted
-    /// body. The returned message is redacted and summarized before being included in the exception.</param>
+    /// body, which is empty when it didn't arrive whole within a few seconds. The returned message is redacted
+    /// and summarized before being included in the exception.</param>
     /// <returns>A successful response that the caller must dispose. Failed responses are disposed here.
     /// When returning after headers, subsequent body reads can use <see cref="ReadBodyWithErrorHandlingAsync{T}"/>.</returns>
     /// <exception cref="PluginRequestException">An HTTP, network, or timeout failure occurred.</exception>
@@ -45,21 +46,26 @@ public static class OpenAiApiHelper
     {
         try
         {
-            var response = await httpClient.SendAsync(request, completionOption, ct);
+            var response = completionOption == HttpCompletionOption.ResponseContentRead
+                ? await ProviderResponse.SendAsync(httpClient, request, ct)
+                : await httpClient.SendAsync(request, completionOption, ct);
             if (response.IsSuccessStatusCode)
                 return response;
 
             using (response)
             {
+                await ProviderResponse.BufferErrorBodyAsync(response, ct, httpClient);
                 var body = OpenAiErrorMessage.Redact(await response.Content.ReadAsStringAsync(ct), request, httpClient);
                 var status = (int)response.StatusCode;
                 var message = errorMessage?.Invoke(response, body) ?? status switch
                 {
                     401 => "Invalid API key",
-                    413 => "Audio too large (max 25 MB)",
+                    413 => IsTextRequest(request) ? "The text is too long for this AI service" : "Audio too large (max 25 MB)",
                     429 => "Rate limit reached, please wait",
                     _ => $"API error {status}: {ExtractErrorMessage(body)}",
                 };
+                // An empty body leaves nothing after the colon.
+                message = message.TrimEnd().TrimEnd(':');
                 var retryAfter = response.Headers.RetryAfter?.Delta;
                 if (retryAfter is null && response.Headers.RetryAfter?.Date is { } retryAt)
                     retryAfter = retryAt - DateTimeOffset.UtcNow;
@@ -84,6 +90,15 @@ public static class OpenAiApiHelper
                 "API request timed out.", PluginRequestFailureKind.Timeout, innerException: ex
             );
         }
+    }
+
+    // Some providers take audio as JSON too, so the content type doesn't tell.
+    private static bool IsTextRequest(HttpRequestMessage request)
+    {
+        var path = request.RequestUri?.AbsolutePath.TrimEnd('/') ?? "";
+        return path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith("/responses", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith("/tts", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Classifies a provider error by its HTTP status and cleans its message.</summary>

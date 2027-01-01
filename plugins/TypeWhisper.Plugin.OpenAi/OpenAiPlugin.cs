@@ -974,7 +974,7 @@ public sealed class OpenAiPlugin
 
         try
         {
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return null;
 
@@ -988,7 +988,7 @@ public sealed class OpenAiPlugin
         {
             return null;
         }
-        catch (HttpRequestException)
+        catch (Exception ex) when (ex is HttpRequestException or PluginRequestException)
         {
             return null;
         }
@@ -1014,7 +1014,7 @@ public sealed class OpenAiPlugin
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             request.Headers.UserAgent.ParseAdd($"TypeWhisper-OpenAI-Plugin/{PluginBuildInfo.Version}");
 
-            using var response = await _httpClient.SendAsync(request, ct);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, ct);
             if (!response.IsSuccessStatusCode)
                 return null;
 
@@ -1731,7 +1731,7 @@ public sealed class OpenAiPlugin
         }
     }
 
-    private static HttpClient CreateHttpClient() => new() { Timeout = TimeSpan.FromSeconds(120) };
+    private static HttpClient CreateHttpClient() => NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120));
 
     private static string? NormalizeApiKey(string? apiKey) =>
         string.IsNullOrWhiteSpace(apiKey) ? null : apiKey.Trim();

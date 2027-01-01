@@ -30,7 +30,13 @@ internal sealed class Reson8StreamingSession : IStreamingSession, IStreamingSess
     private static readonly HttpMessageInvoker s_localHandshakeInvoker = CreateHandshakeInvoker(useProxy: false);
 
     private static HttpMessageInvoker CreateHandshakeInvoker(bool useProxy) =>
-        new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = useProxy });
+        new(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            UseProxy = useProxy,
+            PooledConnectionLifetime = TimeSpan.Zero,
+        });
 
     private readonly WebSocketSessionPump _pump;
 

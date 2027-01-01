@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
 
 namespace TypeWhisper.Plugin.FishAudio;
@@ -309,7 +310,9 @@ public sealed class FishAudioPlugin
         deadline.CancelAfter(timeout);
         try
         {
-            using var response = await _httpClient.SendAsync(request, deadline.Token);
+            using var response = await ProviderResponse.SendAsync(_httpClient, request, deadline.Token);
+            if (!response.IsSuccessStatusCode)
+                await ProviderResponse.BufferErrorBodyAsync(response, deadline.Token);
             var json = await response.Content.ReadAsStringAsync(deadline.Token);
             if (!response.IsSuccessStatusCode)
                 throw Rejected((int)response.StatusCode, ErrorCode(json), retryAfter: response.Headers.RetryAfter?.Delta);

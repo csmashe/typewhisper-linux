@@ -315,9 +315,9 @@ public sealed class GladiaPlugin
     {
         var resultUrl = RequireString(root, "result_url", "transcription initiation");
 
-        // Require HTTPS: polling sends x-gladia-key to this URL; non-HTTPS would leak it in plaintext.
+        // Polling sends x-gladia-key to this URL, so only Gladia's own HTTPS address is accepted.
         if (!Uri.TryCreate(resultUrl, UriKind.Absolute, out var resultUri)
-            || resultUri.Scheme != Uri.UriSchemeHttps)
+            || resultUri.GetLeftPart(UriPartial.Authority) != BaseUrl)
         {
             throw new InvalidOperationException(
                 "Gladia transcription initiation response contained an invalid result_url."
@@ -788,11 +788,7 @@ public sealed class GladiaPlugin
     private static void AddApiKey(HttpRequestMessage request, string apiKey) =>
         request.Headers.Add("x-gladia-key", apiKey);
 
-    private static HttpClient CreateHttpClient() =>
-        new()
-        {
-            Timeout = TimeSpan.FromSeconds(120),
-        };
+    private static HttpClient CreateHttpClient() => NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120));
 
     private sealed record InitiatedJob(string Id, Uri ResultUrl);
 

@@ -108,7 +108,8 @@ internal static class TranscriptionUploadSplitter
                 : null
         )
         {
-            Segments = parts
+            // Segments of only some parts would make subtitles that silently lack the others' text.
+            Segments = parts.Exists(part => LacksSegments(part.Result)) ? [] : parts
                 .SelectMany(part =>
                 {
                     var shift = part.Offset / (double)audio.SampleRate;
@@ -129,6 +130,10 @@ internal static class TranscriptionUploadSplitter
                 .ToArray(),
         };
     }
+
+    // A silent part has neither text nor segments, and lacks none.
+    private static bool LacksSegments(PluginTranscriptionResult part) =>
+        !string.IsNullOrWhiteSpace(part.Text) && part.Segments.All(segment => string.IsNullOrWhiteSpace(segment.Text));
 
     /// <summary>The PCM16 data of a RIFF/WAVE upload, sliceable into standalone WAVs by frame.</summary>
     internal readonly record struct Pcm16Wav(ReadOnlyMemory<byte> Data, int Channels, int SampleRate)

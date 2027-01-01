@@ -138,6 +138,10 @@ public sealed partial class Reson8Plugin
 
     // ReSharper disable once ReturnTypeCanBeNotNullable -- matches the interface contract, which declares this member nullable.
     public string? SelectedModelId => EffectiveModelId;
+
+    public string? TranscriptionModelForUnlistedSelection(string modelId) =>
+        ResolveModelId(modelId) is var used && used != modelId ? used : null;
+
     public bool SupportsTranslation => false;
     // Rumble-2-Flash transcribes recordings only; an unlisted model is assumed to stream.
     public bool SupportsStreaming => CaptureConnection().Model?.Streams ?? true;

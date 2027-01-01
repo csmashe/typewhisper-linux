@@ -34,6 +34,7 @@
   "Error.TranslationUnsupported": "MAI Transcribe不支持翻译。",
   "Error.AudioTooLarge": "音频文件对MAI Transcribe来说过大。请使用时长少于两小时且小于250 MB的WAV音频。",
   "Error.NetworkUnreachable": "无法连接到Azure Speech。请检查终结点和网络连接。",
+  "Error.Redirected": "Azure Speech将请求转到了其他地址。为保护API密钥，TypeWhisper已停止该请求。",
   "Error.Timeout": "Azure Speech转录请求超时。",
   "Error.Authentication": "Azure Speech拒绝了API密钥。请检查所选Speech资源的密钥和终结点。",
   "Error.SizeLimit": "音频文件对Azure Speech来说过大。请使用时长少于两小时且小于250 MB的WAV音频。",

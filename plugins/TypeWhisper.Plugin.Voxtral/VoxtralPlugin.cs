@@ -6,6 +6,7 @@
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -30,7 +31,7 @@ public sealed partial class VoxtralPlugin
     private IPluginHostServices? _host;
 
     public VoxtralPlugin()
-        : this(new HttpClient(new MistralErrorHandler(new HttpClientHandler())) { Timeout = TimeSpan.FromSeconds(60) })
+        : this(new HttpClient(new MistralErrorHandler(NoRedirectHttp.CreateHandler())) { Timeout = TimeSpan.FromSeconds(60) })
     {
     }
 
@@ -88,6 +89,8 @@ public sealed partial class VoxtralPlugin
     ];
 
     public string? SelectedModelId { get; private set; }
+
+    public string? TranscriptionModelForUnlistedSelection(string modelId) => ResolveTranscriptionModel(modelId);
 
     // Mistral documents no OpenAI-style translations endpoint; re-enable only with a documented implementation.
     public bool SupportsTranslation => false;

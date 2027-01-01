@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.PluginSDK.Helpers;
 
 namespace TypeWhisper.Plugin.Voxtral;
 
@@ -19,6 +20,7 @@ internal sealed class MistralErrorHandler(HttpMessageHandler inner) : Delegating
 
         try
         {
+            await ProviderResponse.BufferErrorBodyAsync(response, cancellationToken).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             if (Message(body) is not { } message)
                 return response;

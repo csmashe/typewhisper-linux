@@ -6,6 +6,7 @@
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using TypeWhisper.Plugins.Shared.Net;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
@@ -101,7 +102,7 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
     /// </summary>
     public MetaPlugin()
         : this(
-            new HttpClient { Timeout = TimeSpan.FromMinutes(10) },
+            NoRedirectHttp.CreateClient(TimeSpan.FromMinutes(10)),
             refreshModelsAutomatically: ModelCatalogAutoRefresh.AllowedInThisProcess)
     {
     }
@@ -177,8 +178,12 @@ public sealed class MetaPlugin : ITranscriptionEnginePlugin, ILlmProviderPlugin,
     public IReadOnlyList<PluginModelInfo> TranscriptionModels =>
         ModelInfos(_fetchedTranscriptionModels, s_fallbackTranscriptionModels);
 
-    public string? SelectedModelId =>
-        ResolveSelection(_savedModelId, TranscriptionModels, DefaultTranscriptionModelId);
+    public string? SelectedModelId => ResolveTranscriptionModel(_savedModelId);
+
+    public string? TranscriptionModelForUnlistedSelection(string modelId) => ResolveTranscriptionModel(modelId);
+
+    private string? ResolveTranscriptionModel(string? saved) =>
+        ResolveSelection(saved, TranscriptionModels, DefaultTranscriptionModelId);
 
     public bool SupportsTranslation => false;
     // Speaker numbers restart in every request, so joined chunks would mix up the speakers.
