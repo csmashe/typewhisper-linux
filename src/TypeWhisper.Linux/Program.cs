@@ -10,6 +10,7 @@ using TypeWhisper.Linux.Cli;
 using TypeWhisper.Linux.Cli.Commands;
 using TypeWhisper.Linux.Services;
 using TypeWhisper.Linux.Services.Ipc;
+using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.Linux.Services.Plugins.TranscriptionWorkers;
 using TypeWhisper.Linux.Services.UserData;
 
@@ -291,6 +292,11 @@ public static class Program
                     // DisposeAsync: some DI services are IAsyncDisposable-only (e.g. XdgPortalGlobalShortcutsBackend);
                     // sync Dispose() throws InvalidOperationException for those.
                     Services.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                }
+                else
+                {
+                    // Disposing the plugin manager would have saved these.
+                    Services.GetService<PluginManager>()?.StopSwitching();
                 }
             }
             finally

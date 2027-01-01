@@ -885,6 +885,39 @@ public sealed class TranscriptionWorkerTests : IAsyncLifetime
         Assert.NotSame(engine, Assert.IsType<IsolatedTranscriptionEngine>(Assert.Single(manager.TranscriptionEngines)));
     }
 
+    [Fact]
+    public async Task ReplacingAPluginWaitsUntilTheOldOneIsSwitchedOff()
+    {
+        var off = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var old = new Moq.Mock<ITypeWhisperPlugin>();
+        var turningOff = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        old.Setup(p => p.DeactivateAsync()).Callback(turningOff.SetResult).Returns(off.Task);
+        using var manager = PluginManager(new TranscriptionIsolation(
+            new ProcessCommand(AppExecutable, [TranscriptionWorkerServer.Argument]),
+            new HashSet<string>(),
+            () => SocketDirectory
+        ));
+        PluginManagerTestAccess.SetLoadedPlugins(
+            manager,
+            [TestPluginManagerFactory.CreateLoadedPlugin(_root, WorkerProbePlugin.Id, old.Object)],
+            [WorkerProbePlugin.Id]
+        );
+
+        var disable = manager.DisablePluginAsync(WorkerProbePlugin.Id);
+        await turningOff.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var replace = manager.LoadPluginFromDirectoryAsync(PackageDirectory, activate: true);
+        await Task.Delay(100);
+        old.Verify(p => p.Dispose(), Moq.Times.Never);
+        off.SetResult();
+
+        Assert.Equal(PluginToggleResult.Success, await disable.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.True(await replace.WaitAsync(TimeSpan.FromSeconds(10)));
+        old.Verify(p => p.DeactivateAsync(), Moq.Times.Once);
+        old.Verify(p => p.Dispose(), Moq.Times.Once);
+        Assert.True(manager.IsEnabled(WorkerProbePlugin.Id));
+        Assert.NotSame(old.Object, manager.GetPlugin(WorkerProbePlugin.Id)!.Instance);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
