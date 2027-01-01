@@ -118,6 +118,13 @@ internal sealed class EscapeRun : IAsyncDisposable
         return action;
     }
 
+    /// <summary>What a palette does once its window is closed; the window itself needs a UI.</summary>
+    internal Task DeliverFromPaletteAsync(string name, Func<CancellationToken, Task<ActionResult>> execute) =>
+        (Task)typeof(PromptPaletteService)
+            .GetMethod("DeliverToActionPluginAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(Prompts, [new ScriptedAction(execute), new PromptAction { Id = name, Name = name, SystemPrompt = "x" },
+                "answer", Selected, null])!;
+
     internal void PressEscape() => Tap(Escape);
 
     internal void Press(int key)
@@ -139,8 +146,8 @@ internal sealed class EscapeRun : IAsyncDisposable
 
     internal async Task RecordDictationAsync()
     {
-        // Two toggles in a row count as one.
-        await Task.Delay(350);
+        // Two toggles within 350 ms count as one, and a timer can fire a little early.
+        await Task.Delay(400);
         Press(Dictate);
         await UntilAsync(() => Fixture.Audio.IsRecording);
         Fixture.FeedNonSilentAudio();
@@ -151,7 +158,7 @@ internal sealed class EscapeRun : IAsyncDisposable
     {
         EnqueueHeldText(stage, text, obeys: true);
         await RecordDictationAsync();
-        await Task.Delay(350);
+        await Task.Delay(400);
         Press(Dictate);
         await stage.Entered;
     }

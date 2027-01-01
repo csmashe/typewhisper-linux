@@ -114,7 +114,8 @@ public sealed class PromptPaletteService
             return;
         }
 
-        using var run = new BackgroundRun(this, action, () => Volatile.Write(ref _directRunning, 0));
+        using var run = new BackgroundRun(
+            this, action, OverlayRequester.PromptAction, () => Volatile.Write(ref _directRunning, 0));
         var targetWindowId = _activeWindow.GetActiveWindowId();
         // xdotool can't see native Wayland windows, so only the compositor snapshot can tell
         // that focus moved to another window during the LLM call.
@@ -129,7 +130,7 @@ public sealed class PromptPaletteService
                 return;
             }
 
-            var captured = await _textInsertion.CaptureSelectedTextAsync();
+            var captured = await _textInsertion.CaptureSelectedTextAsync(cancellation: run.Token);
             if (run.Token.IsCancellationRequested)
             {
                 ReportCanceled(run);
@@ -310,7 +311,7 @@ public sealed class PromptPaletteService
     private async Task DeliverToActionPluginAsync(
         IActionPlugin actionPlugin, PromptAction action, string result, string capturedText, BackgroundRun? directRun)
     {
-        using var ownRun = directRun is null ? new BackgroundRun(this, action) : null;
+        using var ownRun = directRun is null ? new BackgroundRun(this, action, OverlayRequester.PalettePromptAction) : null;
         var run = directRun ?? ownRun!;
         run.Commit();
         run.ShowProgress();
@@ -678,7 +679,8 @@ public sealed class PromptPaletteService
     }
 
     /// <summary>A prompt action while it has no window of its own: Escape reaches it and the overlay shows it.</summary>
-    private sealed class BackgroundRun(PromptPaletteService owner, PromptAction action, Action? onEnded = null) : IDisposable
+    private sealed class BackgroundRun(
+        PromptPaletteService owner, PromptAction action, OverlayRequester requester, Action? onEnded = null) : IDisposable
     {
         private readonly DictationCancellationTracker _cancellation = owner._dictation.Cancellation;
         private int _ended;
@@ -689,7 +691,7 @@ public sealed class PromptPaletteService
 
         internal void ShowProgress()
         {
-            _overlayToken ??= owner._overlayCoordinator.Acquire(OverlayRequester.PromptAction);
+            _overlayToken ??= owner._overlayCoordinator.Acquire(requester);
             owner._overlayCoordinator.Show(_overlayToken, new DictationOverlayState
             {
                 IsOverlayVisible = true,

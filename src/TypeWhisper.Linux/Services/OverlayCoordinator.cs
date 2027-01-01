@@ -14,6 +14,12 @@ public enum OverlayRequester
     PromptAction,
 
     /// <summary>
+    ///     The same for an action picked in the palette, while its action plugin works. It can run
+    ///     beside one started by its shortcut, so each needs its own claim.
+    /// </summary>
+    PalettePromptAction,
+
+    /// <summary>
     ///     Ancillary system toasts (e.g. detection-failure feedback) that never own workflow
     ///     UI; their feedback always ranks transient and waits behind active work.
     /// </summary>
@@ -383,7 +389,7 @@ public sealed class OverlayCoordinator
             return OverlayPriority.None;
         }
 
-        return slot.Token.Requester is OverlayRequester.PromptAction
+        return slot.Token.Requester is OverlayRequester.PromptAction or OverlayRequester.PalettePromptAction
             ? OverlayPriority.Background
             : OverlayPriority.Processing;
     }

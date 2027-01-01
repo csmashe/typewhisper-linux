@@ -214,8 +214,9 @@ public sealed class DictationInsertionOrderTests
     public Task WaitingMessage_DoesNotReplaceTheStatusOfANewRecording() => BoundedTest.RunAsync(async () =>
     {
         await using var run = new DictationRun();
-        var messages = new ConcurrentQueue<string>();
-        run.Fixture.Orchestrator.StatusMessage += (_, message) => messages.Enqueue(message);
+        var messages = new ConcurrentQueue<(string Text, bool Recording)>();
+        run.Fixture.Orchestrator.StatusMessage += (_, message) =>
+            messages.Enqueue((message, run.Fixture.Orchestrator.IsRecording));
         var older = await run.StartSlowAsync("older");
         var newer = await run.DictateAsync("newer");
         while (run.Fixture.Plugin.TranscriptionCount < 2)
@@ -224,10 +225,11 @@ public sealed class DictationInsertionOrderTests
             await Task.Delay(2);
 
         await Task.Delay(900);
-        Assert.DoesNotContain(Waiting, messages);
+        // Before the recording started the message was allowed.
+        Assert.DoesNotContain((Waiting, true), messages);
 
         await BoundedTest.WaitAsync(run.Fixture.Orchestrator.CancelAsync());
-        Assert.Equal(Waiting, messages.Last());
+        Assert.Equal(Waiting, messages.Last().Text);
         older.Release.SetResult();
         await BoundedTest.WaitAsync(Task.WhenAll(older.Stop, newer.Stop));
     });

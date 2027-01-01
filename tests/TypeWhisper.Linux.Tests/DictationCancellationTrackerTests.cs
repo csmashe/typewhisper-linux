@@ -171,6 +171,23 @@ public sealed class DictationCancellationTrackerTests
     }
 
     [Fact]
+    public void HistoryRetry_IsNewerOnlyWhenStartedAfterTheLastCanceledJob()
+    {
+        var tracker = new DictationCancellationTracker(_ => { });
+        tracker.SetRetryRunning(true);
+        tracker.BeginJob();
+        tracker.TryCancelNewest(out _);
+        Assert.False(tracker.IsRetryNewerThanLastCanceled);
+
+        tracker.SetRetryRunning(false);
+        tracker.SetRetryRunning(true);
+        Assert.True(tracker.IsRetryNewerThanLastCanceled);
+
+        tracker.MarkRetryCanceled();
+        Assert.False(tracker.IsRetryNewerThanLastCanceled);
+    }
+
+    [Fact]
     public async Task OtherRecording_IsStoppedWithoutTouchingDictations()
     {
         var stopped = 0;

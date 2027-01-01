@@ -747,7 +747,7 @@ public sealed partial class DictationOrchestrator : IDisposable
         {
             if (_recoveryCts is { IsCancellationRequested: false } && !_cancellation.IsAnythingBeforeRetry)
             {
-                if (onlyNewer)
+                if (onlyNewer && !_cancellation.IsRetryNewerThanLastCanceled)
                 {
                     target = DictationCancelTarget.None;
                     return Task.CompletedTask;
@@ -3868,7 +3868,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     return null;
                 }
 
-                var selectedText = await _textInsertion.CaptureSelectedTextAsync(targetIsTerminal);
+                var selectedText = await _textInsertion.CaptureSelectedTextAsync(targetIsTerminal, cancelToken);
                 if (string.IsNullOrWhiteSpace(selectedText))
                 {
                     // Transform intent with nothing selected has nowhere to land — hint and stop. A
@@ -3900,7 +3900,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     CanVerifyTargetWindow(context)
                     && await IsVerifiedTargetFocusedAsync(context).ConfigureAwait(false)
                     && string.Equals(
-                        await _textInsertion.CaptureSelectedTextAsync(targetIsTerminal).ConfigureAwait(false),
+                        await _textInsertion.CaptureSelectedTextAsync(targetIsTerminal, cancelToken).ConfigureAwait(false),
                         selectedText,
                         StringComparison.Ordinal
                     );

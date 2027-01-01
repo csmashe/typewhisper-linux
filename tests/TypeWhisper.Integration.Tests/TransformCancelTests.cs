@@ -135,6 +135,32 @@ public sealed class TransformCancelTests
 
     [Theory]
     [Trait("Category", "Integration")]
+    [InlineData(Transform)]
+    [InlineData(Prompt)]
+    public Task Escape_WhileTheClipboardIsPrepared_SendsNoCopyAndRestoresIt(int key) => RunAsync(async run =>
+    {
+        var copies = 0;
+        run.OnCopy = () => copies++;
+        var prepared = new Stage();
+        run.Fixture.InsertionPlatform.OnClipboardWrite = text =>
+        {
+            if (text != OldClipboard)
+                prepared.Block();
+        };
+        _ = Task.Run(() => run.Press(key));
+        await prepared.Entered;
+
+        run.PressEscape();
+        await UntilAsync(() => !run.Hotkey.IsCancelShortcutEnabled);
+        prepared.Release();
+
+        await UntilAsync(() => run is { Transforms.IsActive: false, Prompts.IsActive: false });
+        Assert.Equal(0, copies);
+        Assert.Equal(OldClipboard, run.Fixture.InsertionPlatform.Clipboard);
+    });
+
+    [Theory]
+    [Trait("Category", "Integration")]
     [InlineData("engine")]
     [InlineData("ai")]
     public Task ServiceThatBlocksItsThread_DoesNotHoldUpTheCancel(string service) => RunAsync(async run =>

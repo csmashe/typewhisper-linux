@@ -476,8 +476,10 @@ public sealed class DictationCancelWhileProcessingTests
         fixture.Settings.Save(fixture.Settings.Current with { CommandModeEnabled = true });
         fixture.Plugin.EnqueueText("TypeWhisper fix this");
         var target = DictationCancelTarget.None;
+        var copies = 0;
         fixture.InsertionPlatform.OnCopy = () =>
         {
+            copies++;
             if (target == DictationCancelTarget.None)
                 _ = fixture.Orchestrator.RequestCancel(out target);
         };
@@ -487,6 +489,7 @@ public sealed class DictationCancelWhileProcessingTests
         Assert.Equal("canceled", (await fixture.WaitForResultAsync(session)).Status);
         await BoundedTest.WaitAsync(stop);
         Assert.Equal(DictationCancelTarget.Processing, target);
+        Assert.Equal(1, copies);
     });
 
     [Fact]

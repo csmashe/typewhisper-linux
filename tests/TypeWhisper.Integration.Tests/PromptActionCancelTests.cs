@@ -80,7 +80,7 @@ public sealed class PromptActionCancelTests
         };
         run.Fixture.Plugin.EnqueueText("dictated");
         await run.RecordDictationAsync();
-        await Task.Delay(350);
+        await Task.Delay(400);
         run.Press(Dictate);
         await stopped.Entered;
         var ai = new Stage();
@@ -104,7 +104,7 @@ public sealed class PromptActionCancelTests
     {
         run.Fixture.Plugin.EnqueueFailure("failed");
         await run.RecordDictationAsync();
-        await Task.Delay(350);
+        await Task.Delay(400);
         run.Press(Dictate);
         await UntilAsync(() => !run.Fixture.Orchestrator.HasDictationInFlight && run.Fixture.History.Records.Count == 1);
         var ai = new Stage();
@@ -125,6 +125,70 @@ public sealed class PromptActionCancelTests
         engine.Release();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => BoundedTest.WaitAsync(retry));
         Assert.Empty(run.Inserted);
+    });
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public Task DoublePress_StopsAHistoryRetryStartedInBetween() => RunAsync(async run =>
+    {
+        run.Fixture.Plugin.EnqueueFailure("failed");
+        await run.RecordDictationAsync();
+        await Task.Delay(400);
+        run.Press(Dictate);
+        await UntilAsync(() => !run.Fixture.Orchestrator.HasDictationInFlight && run.Fixture.History.Records.Count == 1);
+        var engine = new Stage();
+        run.EnqueueHeldText(engine, "late", obeys: true);
+        run.Fixture.Orchestrator.Cancellation.BeginJob();
+        _ = run.Fixture.Orchestrator.RequestCancel(out _);
+        var retry = run.Fixture.Orchestrator.RetryFromHistoryAsync(run.Fixture.History.Records[0].Id);
+        await engine.Entered;
+
+        var canceling = run.Fixture.Orchestrator.RequestCancel(out var target, onlyNewer: true);
+
+        Assert.Equal(DictationCancelTarget.HistoryRetry, target);
+        await BoundedTest.WaitAsync(canceling);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => BoundedTest.WaitAsync(retry));
+    });
+
+    [Theory]
+    [Trait("Category", "Integration")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task ActionFromThePalette_LeavesTheOtherOnesProgressVisible(bool paletteEndsFirst) => RunAsync(async run =>
+    {
+        var ai = new Stage();
+        run.Ai.Hold(ai, obeys: true);
+        run.Press(Prompt);
+        await ai.Entered;
+        await UntilAsync(() => run.Overlay.StatusText == Running);
+        var plugin = new Stage();
+        var fromPalette = run.DeliverFromPaletteAsync("Palette", async ct =>
+        {
+            await plugin.HoldAsync(ct);
+            return new ActionResult(true, DisplayDuration: 1);
+        });
+        await plugin.Entered;
+
+        if (paletteEndsFirst)
+        {
+            plugin.Release();
+            await BoundedTest.WaitAsync(fromPalette);
+            Assert.True(run.Prompts.IsActive);
+        }
+        else
+        {
+            ai.Release();
+            await UntilAsync(() => !run.Prompts.IsActive);
+        }
+
+        var left = paletteEndsFirst ? Running : Loc.Instance.GetString("Overlay.RunningPromptAction", "Palette");
+        // The finished action's own message may come first.
+        await UntilAsync(() => run.Overlay is { IsOverlayVisible: true, ShowFeedback: false } shown && shown.StatusText == left);
+
+        ai.Release();
+        plugin.Release();
+        await BoundedTest.WaitAsync(fromPalette);
+        await UntilAsync(() => !run.Prompts.IsActive && run.Overlay.StatusText != left);
     });
 
     [Fact]

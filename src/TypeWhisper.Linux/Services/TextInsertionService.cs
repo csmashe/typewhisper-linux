@@ -835,7 +835,8 @@ public sealed class TextInsertionService
     // A single synthesized Ctrl+C can be dropped by the compositor or the app; retry a few times.
     private const int CopyProbeAttempts = 3;
 
-    public async Task<string> CaptureSelectedTextAsync(bool targetIsTerminal = false)
+    public async Task<string> CaptureSelectedTextAsync(
+        bool targetIsTerminal = false, CancellationToken cancellation = default)
     {
         // No PRIMARY-selection fallback: after an edit types over the selection PRIMARY holds a stale
         // leftover, so a failed copy probe means empty. targetIsTerminal switches the probe to
@@ -843,7 +844,7 @@ public sealed class TextInsertionService
         // would interrupt whatever is running there.
         // Not queued behind another insertion: the caller's focus snapshot (and with it
         // the terminal-safe copy chord) would be stale by the time the probe ran.
-        if (!await _insertionGate.WaitAsync(0))
+        if (!await _insertionGate.WaitAsync(0, CancellationToken.None))
         {
             LogInsertionFallback("Selection capture skipped: another insertion is in progress.");
             return "";
@@ -852,7 +853,7 @@ public sealed class TextInsertionService
         string captured;
         try
         {
-            captured = await ProbeSelectionViaCopyAsync(targetIsTerminal);
+            captured = await ProbeSelectionViaCopyAsync(targetIsTerminal, cancellation);
         }
         finally
         {
@@ -862,11 +863,16 @@ public sealed class TextInsertionService
         return string.IsNullOrWhiteSpace(captured) ? "" : captured;
     }
 
-    private async Task<string> ProbeSelectionViaCopyAsync(bool targetIsTerminal)
+    private async Task<string> ProbeSelectionViaCopyAsync(bool targetIsTerminal, CancellationToken cancellation)
     {
         var previousClipboard = await _platform.TryGetClipboardTextAsync();
         var previousClipboardHasNonTextFormats =
             await _platform.ClipboardHasNonTextFormatsAsync();
+
+        if (cancellation.IsCancellationRequested)
+        {
+            return "";
+        }
 
         // Only prime a sentinel when the clipboard already holds text we can detect against and
         // restore: a null read means it's empty or non-text (an image / file list) we must not
@@ -883,9 +889,9 @@ public sealed class TextInsertionService
         var afterCopy = "";
         for (var attempt = 1; attempt <= CopyProbeAttempts; attempt++)
         {
-            if (!await _platform.SendCopyAsync(targetIsTerminal))
+            if (!await _platform.SendCopyAsync(targetIsTerminal, cancellation))
             {
-                // No usable injection backend — retrying won't help.
+                // Canceled, or no usable injection backend — retrying won't help.
                 break;
             }
 
@@ -1756,6 +1762,11 @@ internal interface ITextInsertionPlatform
     ///     sends Ctrl+Shift+C (terminals map plain Ctrl+C to SIGINT); otherwise Ctrl+C.
     /// </summary>
     Task<bool> SendCopyAsync(bool useTerminalShortcut);
+
+    /// <summary>Starts no chord once <paramref name="cancellation" /> is requested, also not with the next backend.</summary>
+    Task<bool> SendCopyAsync(bool useTerminalShortcut, CancellationToken cancellation) =>
+        cancellation.IsCancellationRequested ? Task.FromResult(false) : SendCopyAsync(useTerminalShortcut);
+
     Task<bool> SendEnterAsync();
 }
 
@@ -2623,7 +2634,10 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         };
     }
 
-    public async Task<bool> SendCopyAsync(bool useTerminalShortcut)
+    public Task<bool> SendCopyAsync(bool useTerminalShortcut) =>
+        SendCopyAsync(useTerminalShortcut, CancellationToken.None);
+
+    public async Task<bool> SendCopyAsync(bool useTerminalShortcut, CancellationToken cancellation)
     {
         return await WalkChainAsync(async backend =>
             backend switch
@@ -2638,7 +2652,8 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                     useTerminalShortcut ? YdotoolBackend.TerminalCopyArgs() : YdotoolBackend.CopyArgs()
                 ),
                 _ => false,
-            }
+            },
+            cancellation: cancellation
         );
     }
 
@@ -2684,7 +2699,8 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
         Func<InputBackend, Task<bool>> attempt,
         bool unicodeBackendsOnly = false,
         bool preferYdotool = false,
-        bool isPasteChord = false
+        bool isPasteChord = false,
+        CancellationToken cancellation = default
     )
     {
         var chain = preferYdotool ? _chain.OrderBy(b => b != InputBackend.Ydotool).ToList() : _chain;
@@ -2724,9 +2740,9 @@ internal sealed class LinuxTextInsertionPlatform : ITextInsertionPlatform
                     continue;
             }
 
-            // A compositor or X server probe may have waited through a session lock.
+            // A compositor or X server probe may have waited through a session lock or a cancel.
             // Check again for every backend, including ydotool after skipping wtype.
-            if (!IsSessionInputAllowed())
+            if (cancellation.IsCancellationRequested || !IsSessionInputAllowed())
             {
                 return false;
             }

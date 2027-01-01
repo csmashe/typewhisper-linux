@@ -149,6 +149,18 @@ internal sealed class DictationCancellationTracker(Action<bool> setShortcutEnabl
         }
     }
 
+    /// <summary>Whether the History retry was started after the last cancelled job.</summary>
+    internal bool IsRetryNewerThanLastCanceled
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _retryOrder > _lastCanceledOrder;
+            }
+        }
+    }
+
     /// <summary>A retry is cancelled by its owner; what was started before it counts as older from then on.</summary>
     internal void MarkRetryCanceled()
     {

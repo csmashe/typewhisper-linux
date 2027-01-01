@@ -197,7 +197,8 @@ public sealed class TransformSelectionService
         );
         cancelToken.ThrowIfCancellationRequested();
         var selectedText = await textInsertion.CaptureSelectedTextAsync(
-            TextInsertionService.IsTerminalApp(targetSnapshot?.ProcessName)
+            TextInsertionService.IsTerminalApp(targetSnapshot?.ProcessName),
+            cancelToken
         );
         return new TransformSelectionCapture(selectedText, targetSnapshot);
     }
@@ -259,7 +260,8 @@ public sealed class TransformSelectionService
         // The window identity can't tell two fields apart, so probe the selection again: another
         // field or a moved selection no longer copies the captured text.
         var currentSelectedText = await textInsertion.CaptureSelectedTextAsync(
-            TextInsertionService.IsTerminalApp(capturedSnapshot.ProcessName)
+            TextInsertionService.IsTerminalApp(capturedSnapshot.ProcessName),
+            processingToken
         );
         processingToken.ThrowIfCancellationRequested();
         if (!string.Equals(currentSelectedText, capturedSelectedText, StringComparison.Ordinal))
