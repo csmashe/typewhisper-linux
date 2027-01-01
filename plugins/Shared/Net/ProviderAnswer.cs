@@ -42,13 +42,18 @@ internal static class ProviderAnswer
             .Select(static value => value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
             .Where(static words => words.Length > 0)
             .OrderByDescending(static words => words.Sum(static word => word.Length))
-            .Select(static words => string.Join(@"\s+", words.Select(Regex.Escape)))
+            .Select(static words =>
+            {
+                var pattern = string.Join(@"\s+", words.Select(Regex.Escape));
+                // Only a short term can be part of an ordinary word; a key is redacted wherever it stands.
+                return pattern.Length >= 16 ? pattern : $"(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9])";
+            })
             .ToList();
         if (values.Count > 0)
         {
             sentence = Regex.Replace(
                 sentence,
-                $"(?<![A-Za-z0-9])(?:{string.Join('|', values)})(?![A-Za-z0-9])",
+                string.Join('|', values),
                 "[redacted]",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         }

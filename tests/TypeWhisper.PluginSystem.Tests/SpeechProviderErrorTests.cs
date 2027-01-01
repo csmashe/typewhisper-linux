@@ -227,6 +227,7 @@ public sealed class SpeechProviderErrorTests
     [InlineData("""{"message_type":"error","detail":{"x":1}}""", "ElevenLabs streaming provider error: The live transcription failed.")]
     [InlineData("""{"message_type":"error","error":"<html>"}""", "ElevenLabs streaming provider error: The live transcription failed.")]
     [InlineData("""{"message_type":"auth_error","error":"Bad key made-up-key-0123456789"}""", "ElevenLabs streaming provider error: Bad key [redacted]")]
+    [InlineData("""{"message_type":"auth_error","error":"Bad keymade-up-key-0123456789x"}""", "ElevenLabs streaming provider error: Bad key[redacted]x")]
     [InlineData("<html>", "ElevenLabs streaming provider error: ElevenLabs sent malformed JSON.")]
     public void ElevenLabsLiveErrors_NeverShowTheRawMessage(string json, string expected) =>
         AssertFault(new ElevenLabsWebSocketAdapter(Key, "scribe_v2_realtime", null, true), json, expected);
