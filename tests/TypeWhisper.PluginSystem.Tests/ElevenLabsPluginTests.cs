@@ -214,8 +214,8 @@ public class ElevenLabsPluginTests
     [InlineData(HttpStatusCode.TooManyRequests, ApiKeyCheck.Unavailable)]
     [InlineData(HttpStatusCode.ServiceUnavailable, ApiKeyCheck.Unavailable)]
     [InlineData(HttpStatusCode.Unauthorized, ApiKeyCheck.Invalid)]
-    [InlineData(HttpStatusCode.Forbidden, ApiKeyCheck.Invalid)]
-    [InlineData(HttpStatusCode.NotFound, ApiKeyCheck.Invalid)]
+    [InlineData(HttpStatusCode.Forbidden, ApiKeyCheck.Unavailable)]
+    [InlineData(HttpStatusCode.NotFound, ApiKeyCheck.Unavailable)]
     internal async Task ValidateApiKeyAsync_MapsStatusCodes(HttpStatusCode statusCode, ApiKeyCheck expected)
     {
         using var httpClient = new HttpClient(new CapturingHandler((_, _) =>

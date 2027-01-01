@@ -16,7 +16,7 @@ using TypeWhisper.PluginSDK.Models;
 namespace TypeWhisper.Plugin.ElevenLabs;
 
 internal enum ElevenLabsTranscriptionMode { Automatic, RestOnly }
-internal enum ApiKeyCheck { Valid, Invalid, Unverified, Unavailable }
+internal enum ApiKeyCheck { Valid, Invalid, Unverified, NoCredit, Unavailable }
 
 public sealed class ElevenLabsPlugin
     : ITranscriptionEnginePlugin,
@@ -287,40 +287,64 @@ public sealed class ElevenLabsPlugin
         if (SpeakerCount != AutomaticSpeakerCount)
             form.Add(new StringContent(SpeakerCount.ToString(CultureInfo.InvariantCulture)), "num_speakers");
 
-        foreach (var term in ExtractKeyterms(prompt, UseDictionaryTerms))
+        var keyterms = ExtractKeyterms(prompt, UseDictionaryTerms);
+        foreach (var term in keyterms)
             form.Add(new StringContent(term), "keyterms");
 
         request.Content = form;
 
-        using var response = await SendTranscriptionRequestAsync(request, ct);
+        using var response = await SendTranscriptionRequestAsync(request, keyterms, ct);
         var json = await response.Content.ReadAsStringAsync(ct);
 
         return ParseRestResponse(json, NormalizeLanguage(language));
     }
 
-    private async Task<HttpResponseMessage> SendTranscriptionRequestAsync(HttpRequestMessage request, CancellationToken ct)
+    private async Task<HttpResponseMessage> SendTranscriptionRequestAsync(
+        HttpRequestMessage request, IReadOnlyList<string> keyterms, CancellationToken ct)
     {
-        string? unauthorizedStatus = null;
+        var noCredit = false;
+        var missingPermission = false;
         try
         {
             return await OpenAiApiHelper.SendWithErrorHandlingAsync(
                 _httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
                 (errorResponse, errorBody) =>
                 {
-                    if (errorResponse.StatusCode != HttpStatusCode.Unauthorized)
-                        return $"ElevenLabs API error {(int)errorResponse.StatusCode}: {errorBody}";
+                    var status = errorResponse.StatusCode;
+                    var detail = ReadErrorDetail(errorBody);
+                    noCredit = IsNoCredit(status, detail);
+                    if (noCredit)
+                        return Loc.L("Errors.QuotaExceeded");
 
-                    unauthorizedStatus = ReadErrorDetail(errorBody).Status;
-                    return UnauthorizedMessage(unauthorizedStatus);
+                    missingPermission = status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                        && detail.Is("missing_permissions");
+                    if (missingPermission)
+                        return Loc.L("Errors.MissingSpeechToTextPermission");
+
+                    // A fixed text: ElevenLabs' own 401 wording is never passed on.
+                    if (status == HttpStatusCode.Unauthorized || IsRejectedKey(status, detail))
+                        return Loc.L("Errors.ApiKeyRejected");
+
+                    return $"ElevenLabs error {(int)status}: {ProviderAnswer.Clean(detail.Message, keyterms)}"
+                        .TrimEnd(' ', ':');
                 });
         }
         // ElevenLabs also answers 401 when the key's credit quota is used up or it lacks a permission.
-        catch (PluginRequestException ex) when (unauthorizedStatus is "quota_exceeded" or "missing_permissions")
+        catch (PluginRequestException ex) when (noCredit || missingPermission)
         {
+            // The host repeats a 429 or 503 whatever its kind, which cannot help without credit.
+            var status = noCredit && ex.IsTransient ? (int)HttpStatusCode.PaymentRequired : ex.HttpStatusCode;
             throw new PluginRequestException(
-                ex.Message, PluginRequestFailureKind.Permission, ex.HttpStatusCode, ex.RetryAfter, innerException: ex);
+                ex.Message, PluginRequestFailureKind.Permission, status, ex.RetryAfter, innerException: ex);
         }
     }
+
+    private static bool IsNoCredit(HttpStatusCode status, ErrorDetail detail) =>
+        status == HttpStatusCode.PaymentRequired || detail.Is("quota_exceeded") || detail.Is("insufficient_credits");
+
+    // A 403 usually refuses a model or feature to a working key.
+    private static bool IsRejectedKey(HttpStatusCode status, ErrorDetail detail) =>
+        status == HttpStatusCode.Forbidden && detail.Is("invalid_api_key");
 
     public async Task<IStreamingSession> StartStreamingAsync(string? language, CancellationToken ct) =>
         await ElevenLabsStreamingSession.ConnectAsync(CreateStreamingAdapter(language), ct);
@@ -401,18 +425,24 @@ public sealed class ElevenLabsPlugin
             if (response.IsSuccessStatusCode)
                 return ApiKeyCheck.Valid;
 
-            // Only the body tells a rejected key from a working one without the user_read permission.
-            if (response.StatusCode == HttpStatusCode.Unauthorized
-                && !await ProviderResponse.BufferErrorBodyAsync(response, ct, _httpClient))
+            // Server errors say nothing about the key itself.
+            if (response.StatusCode >= HttpStatusCode.InternalServerError)
                 return ApiKeyCheck.Unavailable;
 
-            // Rate limits and server errors say nothing about the key itself.
+            // Only the body tells a rejected key from a working one without credit or the user_read permission.
+            var arrived = await ProviderResponse.BufferErrorBodyAsync(response, ct, _httpClient);
+            var body = await response.Content.ReadAsStringAsync(ct);
+            var detail = ReadErrorDetail(body);
+            if (IsNoCredit(response.StatusCode, detail))
+                return ApiKeyCheck.NoCredit;
+
             return response.StatusCode switch
             {
-                HttpStatusCode.Unauthorized when IsUserReadPermissionOnly(await response.Content.ReadAsStringAsync(ct))
-                    => ApiKeyCheck.Unverified,
-                HttpStatusCode.TooManyRequests or >= HttpStatusCode.InternalServerError => ApiKeyCheck.Unavailable,
-                _ => ApiKeyCheck.Invalid,
+                HttpStatusCode.Unauthorized when !arrived => ApiKeyCheck.Unavailable,
+                HttpStatusCode.Unauthorized when IsUserReadPermissionOnly(body) => ApiKeyCheck.Unverified,
+                HttpStatusCode.Unauthorized => ApiKeyCheck.Invalid,
+                HttpStatusCode.Forbidden when detail.Is("missing_permissions") => ApiKeyCheck.Invalid,
+                _ => IsRejectedKey(response.StatusCode, detail) ? ApiKeyCheck.Invalid : ApiKeyCheck.Unavailable,
             };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -429,65 +459,60 @@ public sealed class ElevenLabsPlugin
 
     internal static bool IsUserReadPermissionOnly(string json)
     {
-        var (status, message) = ReadErrorDetail(json);
-        return status == "missing_permissions"
+        var detail = ReadErrorDetail(json);
+        return detail.Is("missing_permissions")
             && string.Equals(
-                message?.Trim(),
+                detail.Message?.Trim(),
                 "The API key you used is missing the permission user_read to execute this operation.",
                 StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static (string? Status, string? Message) ReadErrorDetail(string json)
+    // Newer answers name the cause in "code", older ones in "status"; some carry both with different values.
+    internal readonly record struct ErrorDetail(string? Status, string? Code, string? Message)
+    {
+        public bool Is(string cause) => Status == cause || Code == cause;
+    }
+
+    internal static ErrorDetail ReadErrorDetail(string json)
     {
         try
         {
             using var doc = JsonDocument.Parse(json);
-            if (
-                doc.RootElement.ValueKind != JsonValueKind.Object
-                || !doc.RootElement.TryGetProperty("detail", out var detail)
-                || detail.ValueKind != JsonValueKind.Object
-            )
-            {
-                return (null, null);
-            }
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("detail", out var detail))
+                return default;
 
-            return (
-                detail.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String
-                    ? status.GetString()
-                    : null,
-                detail.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.String
-                    ? message.GetString()
-                    : null);
+            return detail.ValueKind switch
+            {
+                JsonValueKind.String => new ErrorDetail(null, null, ProviderAnswer.Text(doc.RootElement, "detail")),
+                // Validation errors also echo the rejected value in "input", which is never read.
+                JsonValueKind.Array => new ErrorDetail(null, null, string.Join("; ", detail.EnumerateArray()
+                    .Select(static entry => ProviderAnswer.Text(entry, "msg"))
+                    .Where(static msg => !string.IsNullOrWhiteSpace(msg)))),
+                _ => new ErrorDetail(
+                    ProviderAnswer.Text(detail, "status"),
+                    ProviderAnswer.Text(detail, "code"),
+                    ProviderAnswer.Text(detail, "message")),
+            };
         }
         catch (JsonException)
         {
-            return (null, null);
+            return default;
         }
     }
-
-    // Fixed texts: ElevenLabs' own 401 wording is never passed on.
-    private string UnauthorizedMessage(string? status) =>
-        status switch
-        {
-            "quota_exceeded" => Loc.L("Errors.QuotaExceeded"),
-            "missing_permissions" => Loc.L("Errors.MissingSpeechToTextPermission"),
-            _ => Loc.L("Errors.ApiKeyRejected"),
-        };
 
     internal static PluginTranscriptionResult ParseRestResponse(
         string json,
         string? fallbackLanguage
     )
     {
-        using var doc = JsonDocument.Parse(json);
+        using var doc = ParseJson(json);
         var root = doc.RootElement;
 
-        var text = root.TryGetProperty("text", out var textEl)
-            ? textEl.GetString()?.Trim() ?? ""
-            : "";
-        var detectedLanguage = root.TryGetProperty("language_code", out var langEl)
-            ? ElevenLabsLanguageCodes.Canonicalize(langEl.GetString()) ?? fallbackLanguage
-            : fallbackLanguage;
+        // Silence has an empty text; an error inside a successful answer has none.
+        var text = ProviderAnswer.Text(root, "text")?.Trim() ?? throw ProviderAnswer.Invalid("ElevenLabs");
+        var detectedLanguage =
+            ElevenLabsLanguageCodes.Canonicalize(ProviderAnswer.Text(root, "language_code")) ?? fallbackLanguage;
 
         var entries = new List<ElevenLabsTranscriptEntry>();
         if (root.TryGetProperty("words", out var wordsEl) && wordsEl.ValueKind == JsonValueKind.Array)
@@ -511,6 +536,18 @@ public sealed class ElevenLabsPlugin
         {
             Segments = segments,
         };
+    }
+
+    private static JsonDocument ParseJson(string json)
+    {
+        try
+        {
+            return JsonDocument.Parse(json);
+        }
+        catch (JsonException)
+        {
+            throw ProviderAnswer.Invalid("ElevenLabs");
+        }
     }
 
     // Scribe returns one entry per word, per space between words and per tagged audio event. Entries with
@@ -735,6 +772,7 @@ public sealed class ElevenLabsPlugin
         {
             ApiKeyCheck.Valid => new PluginSettingsValidationResult(true, Loc.L("Settings.ApiKeyValid")),
             ApiKeyCheck.Unverified => new PluginSettingsValidationResult(true, Loc.L("Settings.ApiKeyUnverified")),
+            ApiKeyCheck.NoCredit => new PluginSettingsValidationResult(false, Loc.L("Errors.QuotaExceeded")),
             ApiKeyCheck.Unavailable => new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyUnavailable")),
             _ => new PluginSettingsValidationResult(false, Loc.L("Settings.ApiKeyInvalid")),
         };

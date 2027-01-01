@@ -7,6 +7,8 @@
   "Settings.ApiKeyValid": "API密钥有效。",
   "Settings.ApiKeyUnavailable": "暂时无法通过 Deepgram 验证 API 密钥。请检查网络连接，稍后重试。",
   "Settings.ApiKeyInvalid": "API密钥无效。",
+  "Errors.ApiKeyRejected": "Deepgram拒绝了此API密钥。",
+  "Errors.NoCredit": "您的Deepgram项目额度已用完。请在Deepgram控制台中充值额度。",
   "Manifest.Name": "Deepgram",
   "Manifest.Description": "Deepgram Nova转录引擎"
 }

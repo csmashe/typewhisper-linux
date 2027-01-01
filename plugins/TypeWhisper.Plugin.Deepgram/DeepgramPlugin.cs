@@ -4,6 +4,7 @@
 // Plugin types are instantiated by the host via reflection and invoked through plugin interfaces
 // and JSON settings binding; the analyzer cannot see those consumers, so these .Global inspections misfire.
 
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using TypeWhisper.Plugins.Shared.Net;
@@ -137,9 +138,23 @@ public sealed class DeepgramPlugin
 
         using var response = await OpenAiApiHelper.SendWithErrorHandlingAsync(
             _httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
-            (errorResponse, errorBody) => $"Deepgram API error {(int)errorResponse.StatusCode}: {errorBody}");
+            (errorResponse, errorBody) => ErrorMessage(errorResponse.StatusCode, errorBody));
         var json = await response.Content.ReadAsStringAsync(ct);
 
+        try
+        {
+            return ParseResponse(json);
+        }
+        // What JsonElement throws for a missing, mistyped or unreadable value.
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException
+            or IndexOutOfRangeException or FormatException)
+        {
+            throw ProviderAnswer.Invalid("Deepgram");
+        }
+    }
+
+    private static PluginTranscriptionResult ParseResponse(string json)
+    {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
 
@@ -149,7 +164,7 @@ public sealed class DeepgramPlugin
                 .GetProperty("alternatives")[0]
                 .GetProperty("transcript")
                 .GetString()
-            ?? "";
+            ?? throw ProviderAnswer.Invalid("Deepgram");
 
         var duration = root.GetProperty("metadata").GetProperty("duration").GetDouble();
 
@@ -167,6 +182,24 @@ public sealed class DeepgramPlugin
             duration,
             NoSpeechProbability: null
         );
+    }
+
+    // Passes on Deepgram's own sentence, never the raw body.
+    private string ErrorMessage(HttpStatusCode status, string body)
+    {
+        // Deepgram also answers 401 when a working key lacks a permission.
+        var code = ProviderAnswer.Sentence(body, static root => ProviderAnswer.Text(root, "err_code"));
+        if (status == HttpStatusCode.Unauthorized && code != "INSUFFICIENT_PERMISSIONS")
+            return Loc.L("Errors.ApiKeyRejected");
+        if (status == HttpStatusCode.PaymentRequired)
+            return Loc.L("Errors.NoCredit");
+
+        var sentence = ProviderAnswer.Sentence(
+            body,
+            static root => ProviderAnswer.Text(root, "err_msg") is { } text && !string.IsNullOrWhiteSpace(text)
+                ? text
+                : ProviderAnswer.Text(root, "message"));
+        return $"Deepgram error {(int)status}: {sentence}".TrimEnd(' ', ':');
     }
 
     internal string? ApiKey { get; private set; }

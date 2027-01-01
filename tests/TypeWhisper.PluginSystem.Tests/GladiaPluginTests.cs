@@ -408,7 +408,7 @@ public class GladiaPluginTests
     }
 
     [Fact]
-    public async Task TranscribeAsync_TerminalErrorIncludesProviderDetailsAndDeletesJob()
+    public async Task TranscribeAsync_TerminalErrorIsExplainedAndDeletesJob()
     {
         var deleteCount = 0;
         var handler = new CapturingHandler((request, _) =>
@@ -456,7 +456,7 @@ public class GladiaPluginTests
 
         using var sut = await CreateConfiguredPluginAsync(handler);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => sut.TranscribeAsync(
                 [1, 2, 3],
                 "en",
@@ -466,10 +466,8 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains("status=error", exception.Message);
-        Assert.Contains("422", exception.Message);
-        Assert.Contains("Audio could not be decoded", exception.Message);
-        Assert.Contains("G-request-7", exception.Message);
+        Assert.Equal("Gladia error 422: Audio could not be decoded", exception.Message);
+        Assert.Equal(PluginRequestFailureKind.InvalidRequest, exception.FailureKind);
         Assert.Equal(1, deleteCount);
     }
 
@@ -519,7 +517,7 @@ public class GladiaPluginTests
 
         using var sut = await CreateConfiguredPluginAsync(handler);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => sut.TranscribeAsync(
                 [1, 2, 3],
                 "en",
@@ -529,7 +527,7 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains("result.transcription.full_transcript", exception.Message);
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
         Assert.Equal(1, deleteCount);
     }
 
@@ -691,7 +689,7 @@ public class GladiaPluginTests
 
         using var sut = await CreateConfiguredPluginAsync(handler);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => sut.TranscribeAsync(
                 [1, 2, 3],
                 "en",
@@ -701,7 +699,7 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains("status", exception.Message);
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
         Assert.Equal(1, deleteCount);
     }
 
@@ -741,7 +739,7 @@ public class GladiaPluginTests
 
         using var sut = await CreateConfiguredPluginAsync(handler);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => sut.TranscribeAsync(
                 [1, 2, 3],
                 "en",
@@ -751,7 +749,7 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains(missingField, exception.Message);
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
         string?[] expectedDeletes = missingField == "id" ? [] : ["/v2/pre-recorded/job-123"];
         Assert.Equal(expectedDeletes, deletedPaths);
     }
@@ -795,7 +793,7 @@ public class GladiaPluginTests
 
         using var sut = await CreateConfiguredPluginAsync(handler);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<PluginRequestException>(
             () => sut.TranscribeAsync(
                 [1, 2, 3],
                 "en",
@@ -805,7 +803,7 @@ public class GladiaPluginTests
             )
         );
 
-        Assert.Contains("result_url", exception.Message);
+        Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
         Assert.Equal(["/v2/pre-recorded/job-123"], deletedPaths);
     }
 

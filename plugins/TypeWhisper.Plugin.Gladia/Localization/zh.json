@@ -4,6 +4,8 @@
   "Settings.TranscriptionModel": "转录模型",
   "Settings.ModelDescription": "选择Gladia模型。",
   "Settings.NotConfiguredApiKeyRequired": "插件未配置。需要API密钥。",
+  "Errors.ApiKeyRejected": "Gladia拒绝了此API密钥。",
+  "Errors.NoCredit": "您的Gladia账户额度已用完。请在Gladia账户中充值额度。",
   "Manifest.Name": "Gladia",
   "Manifest.Description": "Gladia语音转文字转录引擎"
 }
