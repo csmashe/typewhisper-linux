@@ -12,6 +12,9 @@ internal sealed class OfflineTranslation(PluginManager plugins) : ITranslationSe
 
     public bool NeedsSourceLanguage(string targetLang) => _real.NeedsSourceLanguage(targetLang);
 
+    public void EnsureCanTranslate(string? sourceLang, string targetLang) =>
+        _real.EnsureCanTranslate(sourceLang, targetLang);
+
     public Task<string> TranslateAsync(string text, string sourceLang, string targetLang,
         LlmCallCapture? capture = null, CancellationToken ct = default) =>
         sourceLang == "auto" || sourceLang == targetLang

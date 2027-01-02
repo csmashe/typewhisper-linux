@@ -589,6 +589,7 @@
   "Dictation.StatusStopped": "停止しました。処理中…",
   "Dictation.SpeechPluginDisabled": "{0} は無効です。「プラグイン」で有効にしてください。",
   "Dictation.TranslationUnsupported": "{0}は英語に翻訳できません。翻訳に対応したモデルを選択するか、タスクを文字起こしに設定してください。",
+  "Translation.EmptyAnswer": "{0}から空の翻訳が返されました。もう一度試すか、プロンプトで別のモデルを選択してください。",
   "Translation.JapaneseNeedsLlm": "日本語への翻訳にはLLMプロバイダーが必要です。「プラグイン」で設定するか、別の翻訳先言語を選択してください。",
   "Translation.SourceLanguageUnknown": "話された言語を認識できなかったため、テキストを翻訳できませんでした。話す言語を1つだけ選択するか、「プラグイン」でLLMプロバイダーを設定してください。",
   "Dictation.StrategyClipboardPaste": "クリップボードから貼り付け",

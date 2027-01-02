@@ -1,6 +1,7 @@
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using System.Diagnostics;
+using System.Net;
 using System.Runtime.InteropServices;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
@@ -10,6 +11,7 @@ using TypeWhisper.Core.Translation;
 using TypeWhisper.Linux.Services.Localization;
 using TypeWhisper.Linux.Services.Plugins;
 using TypeWhisper.PluginSDK;
+using TypeWhisper.PluginSDK.Helpers;
 
 namespace TypeWhisper.Linux.Services;
 
@@ -93,6 +95,24 @@ public sealed class TranslationService : ITranslationService, IDisposable
         }
     }
 
+    public void EnsureCanTranslate(string? sourceLang, string targetLang)
+    {
+        if (TranslationLanguageCode.IsSame(sourceLang, targetLang)
+            || ResolveProvider() is not null
+            || sourceLang is null)
+        {
+            return;
+        }
+
+        ThrowIfLlmRequired(targetLang);
+        var source = TranslationLanguageCode.ToBase(sourceLang);
+        var target = TranslationLanguageCode.ToBase(targetLang);
+        if (TranslationModelInfo.FindModel(source, target) is null && !HasEnglishPivot(source, target))
+        {
+            throw NotAvailable(sourceLang, targetLang);
+        }
+    }
+
     public async Task<string> TranslateAsync(
         string text,
         string sourceLang,
@@ -101,7 +121,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         CancellationToken ct = default
     )
     {
-        if (string.IsNullOrWhiteSpace(text) || TranslationLanguageCode.IsSame(sourceLang, targetLang))
+        if (TranslationText.IsBlank(text) || TranslationLanguageCode.IsSame(sourceLang, targetLang))
         {
             return text;
         }
@@ -118,9 +138,9 @@ public sealed class TranslationService : ITranslationService, IDisposable
         var userText = $"Translate from {sourceLang} to {targetLang}:\n\n{text}";
         var provenance = RecordProvenance(capture, llmProvider, model, userText, TranslationSystemPrompt);
         var started = Stopwatch.GetTimestamp();
-        var translated = await LlmRequestRetryPolicy.ExecuteAsync(
-            token => llmProvider.ProcessAsync(TranslationSystemPrompt, userText, model, token), ct);
+        var translated = await RequestAsync(llmProvider, TranslationSystemPrompt, userText, model, ct);
         provenance?.Complete(translated, Stopwatch.GetElapsedTime(started));
+        ThrowIfEmpty(translated, llmProvider);
 
         return translated;
     }
@@ -133,7 +153,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         CancellationToken ct = default
     )
     {
-        if (TranslationLanguageCode.IsSame(sourceLang, targetLang) || texts.All(string.IsNullOrWhiteSpace))
+        if (TranslationLanguageCode.IsSame(sourceLang, targetLang) || texts.All(TranslationText.IsBlank))
         {
             return texts;
         }
@@ -146,9 +166,9 @@ public sealed class TranslationService : ITranslationService, IDisposable
                 async (json, token) =>
                 {
                     var provenance = RecordProvenance(capture, provider, model, json, prompt);
-                    var reply = await LlmRequestRetryPolicy.ExecuteAsync(
-                        attemptToken => provider.ProcessAsync(prompt, json, model, attemptToken), token);
+                    var reply = await RequestAsync(provider, prompt, json, model, token);
                     provenance?.ResponseReceived = reply;
+                    ThrowIfEmpty(reply, provider);
                     return reply;
                 },
                 ct
@@ -160,7 +180,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
         foreach (var text in texts)
         {
             ct.ThrowIfCancellationRequested();
-            translated.Add(string.IsNullOrWhiteSpace(text)
+            translated.Add(TranslationText.IsBlank(text)
                 ? text
                 : await TranslateLocalAsync(text, sourceLang, targetLang, ct));
             ct.ThrowIfCancellationRequested();
@@ -173,7 +193,57 @@ public sealed class TranslationService : ITranslationService, IDisposable
     {
         if (TranslationModelInfo.NeedsLlmProvider(targetLang))
         {
-            throw new InvalidOperationException(Loc.Instance["Translation.JapaneseNeedsLlm"]);
+            throw new UnsupportedTranslationException(Loc.Instance["Translation.JapaneseNeedsLlm"]);
+        }
+    }
+
+    private static UnsupportedTranslationException NotAvailable(string sourceLang, string targetLang) =>
+        new($"Translation is not available for {sourceLang} -> {targetLang}.");
+
+    private static bool HasEnglishPivot(string source, string target) =>
+        source != "en"
+        && target != "en"
+        && TranslationModelInfo.FindModel(source, "en") is not null
+        && TranslationModelInfo.FindModel("en", target) is not null;
+
+    // Plugins may throw their client's raw exceptions; callers only know PluginRequestException.
+    private static async Task<string> RequestAsync(
+        ILlmProviderRole provider, string systemPrompt, string userText, string model, CancellationToken ct)
+    {
+        try
+        {
+            return await LlmRequestRetryPolicy.ExecuteAsync(
+                token => provider.ProcessAsync(systemPrompt, userText, model, token), ct);
+        }
+        catch (Exception ex) when (ex is not PluginRequestException && !ct.IsCancellationRequested)
+        {
+            var (message, kind) = ex switch
+            {
+                TimeoutException or OperationCanceledException =>
+                    ($"{provider.ProviderName} timed out.", PluginRequestFailureKind.Timeout),
+                HttpRequestException { StatusCode: HttpStatusCode.Unauthorized } =>
+                    ($"{provider.ProviderName} rejected the API key.", PluginRequestFailureKind.Authentication),
+                HttpRequestException { StatusCode: HttpStatusCode.Forbidden } =>
+                    ($"{provider.ProviderName} denied access.", PluginRequestFailureKind.Permission),
+                HttpRequestException or IOException =>
+                    ($"{provider.ProviderName} could not be reached.", PluginRequestFailureKind.Network),
+                InvalidOperationException { Message: OpenAiChatHelper.ReasoningOnlyResponseMessage } =>
+                    (ex.Message, PluginRequestFailureKind.Unknown),
+                // The message could quote the answer, and with it the text or a key.
+                _ => ($"{provider.ProviderName} returned an unreadable answer.", PluginRequestFailureKind.Unknown),
+            };
+            throw new PluginRequestException(message, kind, innerException: ex);
+        }
+    }
+
+    // After the retries, so an answer that was paid for is not requested again.
+    private static void ThrowIfEmpty(string answer, ILlmProviderRole provider)
+    {
+        if (TranslationText.IsBlank(answer))
+        {
+            throw new PluginRequestException(
+                Loc.Instance.GetString("Translation.EmptyAnswer", provider.ProviderName),
+                PluginRequestFailureKind.EmptyResponse);
         }
     }
 
@@ -241,23 +311,17 @@ public sealed class TranslationService : ITranslationService, IDisposable
 
         // No direct model — try a two-hop English pivot (e.g. FR→EN→DE)
         // so a single model set covers many indirect language pairs.
-        if (source != "en" && target != "en")
+        if (HasEnglishPivot(source, target))
         {
-            var toEnglish = TranslationModelInfo.FindModel(source, "en");
-            var fromEnglish = TranslationModelInfo.FindModel("en", target);
-
-            if (toEnglish is not null && fromEnglish is not null)
+            var first = await GetOrLoadModelAsync(source, "en", ct);
+            var english = await Task.Run(() => RunInference(first, text), ct);
+            if (english is null)
             {
-                var first = await GetOrLoadModelAsync(source, "en", ct);
-                var english = await Task.Run(() => RunInference(first, text), ct);
-                if (english is null)
-                {
-                    return null;
-                }
-
-                var second = await GetOrLoadModelAsync("en", target, ct);
-                return await Task.Run(() => RunInference(second, english), ct);
+                return null;
             }
+
+            var second = await GetOrLoadModelAsync("en", target, ct);
+            return await Task.Run(() => RunInference(second, english), ct);
         }
 
         // The pipeline passes "auto" when no source language is known.
@@ -266,9 +330,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
             throw new InvalidOperationException(Loc.Instance["Translation.SourceLanguageUnknown"]);
         }
 
-        throw new NotSupportedException(
-            $"Translation is not available for {sourceLang} -> {targetLang}."
-        );
+        throw NotAvailable(sourceLang, targetLang);
     }
 
     private async Task<LoadedTranslationModel> GetOrLoadModelAsync(
@@ -308,10 +370,18 @@ public sealed class TranslationService : ITranslationService, IDisposable
                     $"No translation model for {sourceLang} -> {targetLang}."
                 );
 
-            var modelDir = ResolveModelDirectory(modelInfo, TypeWhisperEnvironment.ModelsPath);
-            Directory.CreateDirectory(modelDir);
-
-            await DownloadMissingFilesAsync(modelInfo, modelDir, ct);
+            string modelDir;
+            try
+            {
+                modelDir = ResolveModelDirectory(modelInfo, TypeWhisperEnvironment.ModelsPath);
+                Directory.CreateDirectory(modelDir);
+                await DownloadMissingFilesAsync(modelInfo, modelDir, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                ModelManagerService.MarkDownloadFailure(ex);
+                throw;
+            }
 
             var loaded = LoadModel(modelDir);
             _loadedModels[key] = loaded;
@@ -348,7 +418,24 @@ public sealed class TranslationService : ITranslationService, IDisposable
             model.Files.All(file => HasModelFile(Path.Join(directory, file.FileName)));
     }
 
-    private static bool HasModelFile(string path) => new FileInfo(path) is { Exists: true, Length: > 0 };
+    // A login page answered with status 200 is no model: neither JSON nor ONNX starts with "<".
+    private static bool HasModelFile(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        using var file = File.OpenRead(path);
+        int first;
+        do
+        {
+            first = file.ReadByte();
+            // The numbers are the byte order marks of UTF-8 and UTF-16, and the zero of a UTF-16 character.
+        } while (first is ' ' or '\t' or '\r' or '\n' or 0xEF or 0xBB or 0xBF or 0xFE or 0xFF or 0);
+
+        return first is not (-1 or '<');
+    }
 
     private async Task DownloadMissingFilesAsync(
         TranslationModelInfo modelInfo,
@@ -386,6 +473,12 @@ public sealed class TranslationService : ITranslationService, IDisposable
             )
             {
                 await contentStream.CopyToAsync(fileStream, ct);
+            }
+
+            if (!HasModelFile(tempPath))
+            {
+                File.Delete(tempPath);
+                throw new InvalidDataException($"The server did not send the model file {file.FileName}.");
             }
 
             File.Move(tempPath, filePath, true);
@@ -496,7 +589,7 @@ public sealed class TranslationService : ITranslationService, IDisposable
     internal static bool IsUsableTranslation(string translated, ReadOnlySpan<int> outputIds)
     {
         const int loopLength = 20;
-        return !string.IsNullOrWhiteSpace(translated)
+        return !TranslationText.IsBlank(translated)
             && (outputIds.Length < MaxOutputTokens
                 || outputIds[^loopLength..].ContainsAnyExcept(outputIds[^1]));
     }

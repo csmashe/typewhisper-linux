@@ -15,6 +15,12 @@ public interface ITranslationService
     bool NeedsSourceLanguage(string targetLang);
 
     /// <summary>
+    ///     Throws what <see cref="TranslateAsync" /> would when it is already certain to fail.
+    ///     A null <paramref name="sourceLang" /> means not known yet, so only the default LLM is checked.
+    /// </summary>
+    void EnsureCanTranslate(string? sourceLang, string targetLang);
+
+    /// <summary>
     ///     Translates <paramref name="text" /> from <paramref name="sourceLang" /> to
     ///     <paramref name="targetLang" />. Returns the input unchanged when the languages
     ///     match or the text is blank. When the configured provider is an LLM (cloud or
@@ -22,7 +28,10 @@ public interface ITranslationService
     ///     Inspect panel can show what left the machine.
     /// </summary>
     /// <exception cref="InvalidOperationException">
-    ///     The default LLM is set but cannot serve a request.
+    ///     The default LLM is set but cannot serve a request, or the LLM failed or answered with nothing.
+    /// </exception>
+    /// <exception cref="TypeWhisper.Core.Services.UnsupportedTranslationException">
+    ///     No local model covers the languages and no LLM provider is available.
     /// </exception>
     /// <exception cref="TypeWhisper.Core.Services.UnusableTranslationException">
     ///     The local model gave no usable translation.

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using Moq;
 using TypeWhisper.Core.Interfaces;
@@ -92,7 +93,7 @@ public sealed class TranslationServiceTests
     {
         using var manager = TestPluginManagerFactory.Create();
         using var service = new TranslationService(manager);
-        // Loading a model observes the canceled token; without a model NotSupportedException is thrown instead.
+        // Loading a model observes the canceled token; without a model UnsupportedTranslationException is thrown instead.
         var canceled = new CancellationToken(canceled: true);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -106,7 +107,7 @@ public sealed class TranslationServiceTests
         using var manager = TestPluginManagerFactory.Create();
         using var service = new TranslationService(manager);
 
-        var error = await Assert.ThrowsAsync<NotSupportedException>(() =>
+        var error = await Assert.ThrowsAsync<UnsupportedTranslationException>(() =>
             service.TranslateAsync("Hello", "qaa_us", "en"));
 
         Assert.Contains("qaa_us -> en", error.Message);
@@ -334,9 +335,9 @@ public sealed class TranslationServiceTests
         // Loading a model would observe the canceled token before downloading anything.
         var canceled = new CancellationToken(canceled: true);
 
-        var text = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var text = await Assert.ThrowsAsync<UnsupportedTranslationException>(() =>
             service.TranslateAsync("Thank you.", source, target, ct: canceled));
-        var segments = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        var segments = await Assert.ThrowsAsync<UnsupportedTranslationException>(() =>
             service.TranslateSegmentsAsync(["Thank you."], source, target, ct: canceled));
 
         Assert.Equal(Loc.Instance["Translation.JapaneseNeedsLlm"], text.Message);
@@ -353,6 +354,63 @@ public sealed class TranslationServiceTests
         using var service = new TranslationService(manager);
 
         Assert.Equal("ありがとうございます。", await service.TranslateAsync("Thank you.", "en", "ja"));
+    }
+
+    [Theory]
+    [InlineData("de", "en", true)]
+    [InlineData("de-AT", "es", true)]
+    [InlineData("fr", "de", true)]
+    [InlineData("qaa", "en", false)]
+    [InlineData("qaa", "QAA-x", true)]
+    [InlineData("de", "pl", false)]
+    [InlineData("de", "ja", false)]
+    [InlineData(null, "ja", true)]
+    public void OnlyLanguagesWithALocalModelCanBeTranslatedWithoutAnLlm(string? source, string target, bool possible)
+    {
+        using var manager = TestPluginManagerFactory.Create();
+        using var service = new TranslationService(manager);
+
+        var error = Record.Exception(() => service.EnsureCanTranslate(source, target));
+
+        Assert.Equal(possible ? null : typeof(UnsupportedTranslationException), error?.GetType());
+    }
+
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("  \n", false)]
+    [InlineData("\"\"", false)]
+    [InlineData("", true)]
+    [InlineData("  \n", true)]
+    public async Task EmptyAnswerIsAnErrorThatIsNotRequestedAgain(string answer, bool segments)
+    {
+        using var scenario = new RetryScenario(_ => answer);
+        var capture = new LlmCallCapture();
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(async () =>
+        {
+            if (segments) await scenario.Service.TranslateSegmentsAsync(["Hello"], "en", "de", capture);
+            else await scenario.Service.TranslateAsync("Hello", "en", "de", capture);
+        });
+
+        Assert.Equal(PluginRequestFailureKind.EmptyResponse, error.FailureKind);
+        Assert.Equal(Loc.Instance.GetString("Translation.EmptyAnswer", "Test provider"), error.Message);
+        Assert.Single(scenario.Requests);
+        Assert.Equal(answer, Assert.Single(capture.Calls).ResponseReceived);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, PluginRequestFailureKind.Authentication)]
+    [InlineData(HttpStatusCode.Forbidden, PluginRequestFailureKind.Permission)]
+    [InlineData(HttpStatusCode.BadGateway, PluginRequestFailureKind.Network)]
+    [InlineData(null, PluginRequestFailureKind.Network)]
+    public async Task RawHttpFailureIsClassifiedByItsStatus(HttpStatusCode? status, PluginRequestFailureKind kind)
+    {
+        using var scenario = new RetryScenario(_ => throw new HttpRequestException("raw", null, status));
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(
+            () => scenario.Service.TranslateAsync("Hello", "en", "de"));
+
+        Assert.Equal(kind, error.FailureKind);
     }
 
     [Theory]

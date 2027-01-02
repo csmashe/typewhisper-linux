@@ -10,6 +10,37 @@ namespace TypeWhisper.Core.Tests.Services;
 public sealed class SegmentTranslationBatchesTests
 {
     [Theory]
+    [InlineData(null, true)]
+    [InlineData(" \r\n\t", true)]
+    [InlineData("\u200B\u200C\u200D\u2060\uFEFF\u0001", true)]
+    [InlineData(" \"\u200B\" ", true)]
+    [InlineData("\uFE0F\u034F\u3164\u2800\U000E0100", true)]
+    [InlineData("❤\uFE0F", false)]
+    [InlineData("\"", false)]
+    [InlineData("\"a\"", false)]
+    [InlineData("\u200Ba", false)]
+    [InlineData("👍", false)]
+    [InlineData("…", false)]
+    public void OnlyTextWithAVisibleCharacterIsATranslation(string? text, bool blank) =>
+        Assert.Equal(blank, TranslationText.IsBlank(text));
+
+    [Theory]
+    [InlineData("\u200B")]
+    [InlineData("\"\"")]
+    public async Task InvisibleSegmentIsRefusedAsAReplyAndKeptAsASource(string invisible)
+    {
+        await Assert.ThrowsAsync<SegmentTranslationMismatchException>(() => SegmentTranslationBatches.TranslateAsync(
+            ["Hello"],
+            (_, _) => Task.FromResult(System.Text.Json.JsonSerializer.Serialize(new[] { new { id = 0, text = invisible } })),
+            CancellationToken.None));
+
+        var kept = await SegmentTranslationBatches.TranslateAsync(
+            [invisible], (_, _) => throw new InvalidOperationException("must not be sent"), CancellationToken.None);
+
+        Assert.Equal([invisible], kept);
+    }
+
+    [Theory]
     [InlineData("[{\"id\":0,\"text\":\" Hallo \"},{\"id\":1,\"text\":\"Welt\"}]")]
     [InlineData("```json\n[{\"id\":0,\"text\":\" Hallo \"},{\"id\":1,\"text\":\"Welt\"}]\n```")]
     [InlineData("```\r\n[{\"id\":0,\"text\":\" Hallo \"},{\"id\":1,\"text\":\"Welt\"}]\r\n```")]

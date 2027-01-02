@@ -24,7 +24,7 @@ namespace TypeWhisper.PluginSDK.Helpers;
 // ReSharper disable once UnusedType.Global
 public static class OpenAiChatHelper
 {
-    private const string ReasoningOnlyResponseMessage =
+    internal const string ReasoningOnlyResponseMessage =
         "Chat completion returned only reasoning content and no final answer.";
 
     private static readonly JsonSerializerOptions s_requestJsonOptions = new()
@@ -278,26 +278,20 @@ public static class OpenAiChatHelper
     internal static string? ParseChatCompletionStreamDelta(string dataPayload)
     {
         using var doc = JsonDocument.Parse(dataPayload);
-        return ParseChatCompletionStreamDelta(dataPayload, doc.RootElement);
+        return ParseChatCompletionStreamDelta(doc.RootElement);
     }
 
     /// <summary>
     ///     Extracts string content or typed text parts. Valid contentless frames return <c>null</c>.
     /// </summary>
-    private static string? ParseChatCompletionStreamDelta(
-        string dataPayload,
-        JsonElement root
-    )
+    private static string? ParseChatCompletionStreamDelta(JsonElement root)
     {
         if (root.ValueKind != JsonValueKind.Object
             || !root.TryGetProperty("choices", out var choices)
             || choices.ValueKind != JsonValueKind.Array
             || choices.GetArrayLength() == 0)
         {
-            throw CreateInvalidResponseException(
-                dataPayload,
-                "'choices' must be a non-empty array"
-            );
+            throw CreateInvalidResponseException("'choices' must be a non-empty array");
         }
 
         var firstChoice = choices[0];
@@ -305,10 +299,7 @@ public static class OpenAiChatHelper
             || !firstChoice.TryGetProperty("delta", out var delta)
             || delta.ValueKind != JsonValueKind.Object)
         {
-            throw CreateInvalidResponseException(
-                dataPayload,
-                "'choices[0].delta' must be an object"
-            );
+            throw CreateInvalidResponseException("'choices[0].delta' must be an object");
         }
 
         if (!delta.TryGetProperty("content", out var content)
@@ -325,10 +316,7 @@ public static class OpenAiChatHelper
 
         if (content.ValueKind != JsonValueKind.String)
         {
-            throw CreateInvalidResponseException(
-                dataPayload,
-                "'choices[0].delta.content' must be a string"
-            );
+            throw CreateInvalidResponseException("'choices[0].delta.content' must be a string");
         }
 
         return content.GetString();
@@ -425,10 +413,10 @@ public static class OpenAiChatHelper
                 && error.ValueKind != JsonValueKind.Null)
             {
                 return new SsePolicyDecision<string>(Error: CreateInvalidResponseException(
-                    sseEvent.Data, "'error' must be an object or a non-blank string"));
+                    "'error' must be an object or a non-blank string"));
             }
 
-            var delta = ParseChatCompletionStreamDelta(sseEvent.Data, root);
+            var delta = ParseChatCompletionStreamDelta(root);
             _sawText |= !string.IsNullOrWhiteSpace(delta);
             _sawRefusal |= GetText(choice.GetProperty("delta"), "refusal") is not null;
             if (finished && IsRefusal)
@@ -464,10 +452,7 @@ public static class OpenAiChatHelper
             || choices.ValueKind != JsonValueKind.Array
             || choices.GetArrayLength() == 0)
         {
-            throw CreateInvalidResponseException(
-                json,
-                "'choices' must be a non-empty array"
-            );
+            throw CreateInvalidResponseException("'choices' must be a non-empty array");
         }
 
         LlmResponseTruncationGuard.ThrowIfOpenAiChatCompletionTruncated(root, providerName);
@@ -477,10 +462,7 @@ public static class OpenAiChatHelper
             || !firstChoice.TryGetProperty("message", out var message)
             || message.ValueKind != JsonValueKind.Object)
         {
-            throw CreateInvalidResponseException(
-                json,
-                "'choices[0].message' must be an object"
-            );
+            throw CreateInvalidResponseException("'choices[0].message' must be an object");
         }
 
         var hasContent = message.TryGetProperty("content", out var content);
@@ -501,10 +483,7 @@ public static class OpenAiChatHelper
 
         if (!hasContent || content.ValueKind is not (JsonValueKind.String or JsonValueKind.Array))
         {
-            throw CreateInvalidResponseException(
-                json,
-                "'choices[0].message.content' must be a string"
-            );
+            throw CreateInvalidResponseException("'choices[0].message.content' must be a string");
         }
 
         var stripped = ThinkingBlockFilter.Strip(rawContent);
@@ -542,17 +521,9 @@ public static class OpenAiChatHelper
             ? text
             : null;
 
-    private static InvalidOperationException CreateInvalidResponseException(
-        string json,
-        string requiredField
-    ) => new(
-        $"Invalid chat completion response: required field {requiredField}. Body: {GetBodySnippet(json)}");
-
-    private static string GetBodySnippet(string json)
-    {
-        const int maxLength = 200;
-        return json.Length > maxLength ? $"{json[..maxLength]}..." : json;
-    }
+    // Without the body: it can quote the user's text or a key.
+    private static InvalidOperationException CreateInvalidResponseException(string requiredField) =>
+        new($"Invalid chat completion response: required field {requiredField}.");
 
     private static Dictionary<string, object?> BuildRequestBody(
         string model,

@@ -680,25 +680,22 @@ public sealed class OpenAiChatHelperTests
     }
 
     [Fact]
-    public void ParseChatCompletionStreamDelta_LongInvalidPayload_TruncatesBodySnippet()
+    public async Task InvalidResponse_IsNotQuotedInTheError()
     {
-        var json = $$"""{"padding":"{{new string('x', 240)}}not-in-snippet"}""";
+        const string json = """{"note":"sk-secret Guten Tag"}""";
 
-        var exception = Assert.Throws<InvalidOperationException>(() =>
-            OpenAiChatHelper.ParseChatCompletionStreamDelta(json));
-        var body = exception.Message[(exception.Message.IndexOf("Body: ", StringComparison.Ordinal)
-                                      + "Body: ".Length)..];
+        var answer = await AssertProtocolFailureAsync(json);
+        var delta = AssertStreamProtocolFailure(json);
 
-        Assert.Equal($"{json[..200]}...", body);
-        Assert.DoesNotContain("not-in-snippet", exception.Message);
+        Assert.Equal("Invalid chat completion response: required field 'choices' must be a non-empty array.", answer.Message);
+        Assert.Equal(answer.Message, delta.Message);
     }
 
     private static async Task<InvalidOperationException> AssertProtocolFailureAsync(string json)
     {
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
             () => SendChatResponseAsync(json));
-        Assert.Contains("Body:", exception.Message);
-        Assert.Contains(json.Length > 200 ? json[..200] : json, exception.Message);
+        Assert.DoesNotContain(json, exception.Message);
         return exception;
     }
 
@@ -706,8 +703,7 @@ public sealed class OpenAiChatHelperTests
     {
         var exception = Assert.Throws<InvalidOperationException>(() =>
             OpenAiChatHelper.ParseChatCompletionStreamDelta(json));
-        Assert.Contains("Body:", exception.Message);
-        Assert.Contains(json.Length > 200 ? json[..200] : json, exception.Message);
+        Assert.DoesNotContain(json, exception.Message);
         return exception;
     }
 
