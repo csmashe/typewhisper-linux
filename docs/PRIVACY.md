@@ -52,7 +52,7 @@ Audio, transcripts, prompts, or API keys leave the device only when the user exp
 
 When Soniox transcribes a recording, the audio is uploaded to your Soniox account. TypeWhisper deletes the uploaded file and the transcription there afterwards. If you cancel, it does this too, also while the transcription is still being created. This is best effort, as described below. Soniox itself deletes stored files and transcriptions after 30 days.
 
-When Gladia transcribes a recording, your Gladia account stores the audio and the text. It does the same for each live dictation, so a dictation whose live text fails and that is then transcribed from the recording is stored twice. TypeWhisper deletes both in the background when it is done with them, also after a cancel or an error. Gladia itself keeps audio and text for 1 year on the free plan and for 3 weeks on paid plans. It keeps some metadata for a year on all plans.
+When Gladia transcribes a recording, your Gladia account stores the audio and the text. It does the same for each live dictation, so a dictation whose live text fails and that is then transcribed from the recording is stored twice. TypeWhisper deletes both in the background when it is done with them, also after a cancel or an error. By default, Gladia itself keeps audio and text for 1 year on the free plan and for 3 weeks on paid plans, and some metadata for a year on all plans. Enterprise customers can arrange different periods with Gladia.
 
 When AssemblyAI or Speechmatics transcribes a recording as a job, your account there stores the audio and the transcript. Speechmatics does this for every recording that is not transcribed live. AssemblyAI does it in Async mode, and in Live and Sync mode whenever the recording needs a job, for example with Universal-2 or speaker labels, with automatic language detection (unless the dictation is streamed live), or after a failed Sync request. TypeWhisper deletes each job in the background when it is done with it, also after a cancel or an error. For an AssemblyAI job that is still running, it waits a few minutes for the job to end first, unless you quit TypeWhisper or turn the plugin off.
 
@@ -60,7 +60,8 @@ All of this is best effort. TypeWhisper tries for up to 30 minutes and does not 
 
 - you quit TypeWhisper while the service is still working on the recording or before the deletion is done, or TypeWhisper crashes or is forced to quit,
 - you update or remove the plugin before the deletion is done,
-- you are offline, or the service refuses the deletion, for more than 30 minutes,
+- you are offline, or the service is unavailable or cannot delete the job yet, for more than 30 minutes,
+- the service refuses the deletion outright, in which case TypeWhisper does not try again,
 - you cancel while a recording is being uploaded or a job is being created, and the service has received the recording but its answer comes too late or not at all,
 - the recording was uploaded but the service then refused to create the job (AssemblyAI and Gladia), or
 - the service no longer accepts the API key.
