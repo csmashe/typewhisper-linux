@@ -105,6 +105,7 @@ public sealed class WatchFolderServiceTests : IDisposable
         var mode = File.GetUnixFileMode(path);
         await using var service = new WatchFolderService(Path.Join(_tempDir, "data"))
         {
+            // ReSharper disable once UsingStatementResourceInitializationExpression -- setting a constant cannot throw.
             QuietTime = TimeSpan.FromMilliseconds(100),
         };
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -262,6 +263,7 @@ public sealed class WatchFolderServiceTests : IDisposable
                 AtomicFileWrite.WriteAllText(target, contents);
             })
         {
+            // ReSharper disable once UsingStatementResourceInitializationExpression -- setting a constant cannot throw.
             QuietTime = TimeSpan.FromMilliseconds(100),
         };
         var firstPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

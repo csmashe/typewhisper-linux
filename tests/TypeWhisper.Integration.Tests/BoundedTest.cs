@@ -63,6 +63,7 @@ internal static class BoundedTest
     }
 
     /// <summary>Makes the next test wait for <paramref name="task" />, which this test leaves running.</summary>
+    // ReSharper disable once MemberCanBePrivate.Global -- the fixture calls it; the UI tests link this file without it.
     internal static void Abandon(Task task)
     {
         // A signal that never came is no work and may never complete, so it must not count as running.

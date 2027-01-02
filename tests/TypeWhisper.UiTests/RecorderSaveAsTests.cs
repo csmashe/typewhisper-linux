@@ -63,9 +63,11 @@ public sealed class RecorderSaveAsTests(UiSession ui)
                 var answered = Stopwatch.StartNew();
                 // The recorder already stops being unsaved when saving starts.
                 var saved = Loc.Instance.GetString("Recorder.StatusSavedTo", chosen);
+                // ReSharper disable once AccessToDisposedClosure -- PumpUntil returns before the recorder is disposed.
                 PumpUntil(() => replaced
                     ? recorder.State == RecorderState.Ready && page.StatusText == saved
                     : answered.ElapsedMilliseconds > 200);
+                Assert.Equal(replaced, recorder.State == RecorderState.Ready);
                 Assert.Equal(replaced, page.StatusText == saved);
                 Assert.Equal(replaced, !page.IsUnsaved);
                 Assert.Equal(replaced, File.ReadAllText(chosen) != Original);

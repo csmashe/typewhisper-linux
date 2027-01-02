@@ -763,6 +763,7 @@ public sealed class ProcessRunnerTests
             // The child first has to start, which can take long on a busy computer.
             var guard = Stopwatch.StartNew();
             while (!File.Exists(pidFile) && !run.IsCompleted && guard.Elapsed < TimeSpan.FromSeconds(30))
+                // ReSharper disable once MethodSupportsCancellation -- the token is only canceled after this loop.
                 await Task.Delay(20);
             Assert.True(File.Exists(pidFile));
             cts.CancelAfter(TimeSpan.FromSeconds(5));
