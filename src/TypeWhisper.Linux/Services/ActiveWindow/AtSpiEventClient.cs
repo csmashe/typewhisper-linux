@@ -1595,7 +1595,17 @@ public sealed class AtSpiEventClient : IAtSpiEventClient, IDisposable
             }
 
             var conn = new DBusConnection(address);
-            await conn.ConnectAsync().ConfigureAwait(false);
+            try
+            {
+                await conn.ConnectAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // TearDownConnection below only knows a published connection.
+                conn.Dispose();
+                throw;
+            }
+
             var connectionId = Interlocked.Increment(ref _connectionId);
             // Before the observers exist, so that an error during the rest of the setup still schedules a reset.
             Interlocked.Exchange(ref _resetScheduled, 0);

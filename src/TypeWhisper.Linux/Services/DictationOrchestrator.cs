@@ -129,6 +129,9 @@ public sealed partial class DictationOrchestrator : IDisposable
     // A slow accessibility provider must not hold up the paste; past this the plain trailing space is used.
     private static readonly TimeSpan s_insertionContextReadLimit = TimeSpan.FromMilliseconds(500);
 
+    /// <summary>How long a starting dictation waits to learn which window it is for. Tests change it.</summary>
+    internal TimeSpan WindowReadLimit { get; set; } = TimeSpan.FromMilliseconds(500);
+
     private static readonly TimeSpan s_focusTrackingPollInterval = TimeSpan.FromMilliseconds(20);
 
     private readonly ActiveWindowService _activeWindow;
@@ -1189,9 +1192,7 @@ public sealed partial class DictationOrchestrator : IDisposable
                     matchedProfile = startupForcedMatch.Profile;
                 }
 
-                using var initialCts = new CancellationTokenSource(
-                    TimeSpan.FromMilliseconds(500)
-                );
+                using var initialCts = new CancellationTokenSource(WindowReadLimit);
                 var lockedFieldTask = CaptureLockedFieldAsync(
                     focusTracking,
                     initialFocusedElement,
@@ -1473,6 +1474,15 @@ public sealed partial class DictationOrchestrator : IDisposable
 
     internal CancellableDictation? RecordingDictation => _recordingDictation;
 
+    private int _unfinishedStops;
+
+    /// <summary>
+    ///     True until a stopped dictation or a History retry has written everything, which is later
+    ///     than <see cref="HasDictationInFlight" />. Only tests need it.
+    /// </summary>
+    internal bool HasUnfinishedWork =>
+        Volatile.Read(ref _unfinishedStops) > 0 || Volatile.Read(ref _recoveryCompletion) is not null;
+
     /// <summary>Stops <paramref name="dictation" />, but never a recording started after it.</summary>
     internal async Task StopIfCurrentAsync(CancellableDictation dictation)
     {
@@ -1575,8 +1585,21 @@ public sealed partial class DictationOrchestrator : IDisposable
         showFeedback(recordingContext, message, true, false);
     }
 
-    // Runs the stop teardown assuming the caller already owns _toggleGate; the finally releases it.
     private async Task StopWhileHoldingGateAsync()
+    {
+        Interlocked.Increment(ref _unfinishedStops);
+        try
+        {
+            await StopAndDeliverWhileHoldingGateAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _unfinishedStops);
+        }
+    }
+
+    // Runs the stop teardown assuming the caller already owns _toggleGate; the finally releases it.
+    private async Task StopAndDeliverWhileHoldingGateAsync()
     {
         var earlyCleanupDone = false;
         var wasRecording = false;

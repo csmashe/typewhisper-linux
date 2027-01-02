@@ -280,6 +280,7 @@ public sealed class TextRequestTimeoutTests
 
         await foreach (var _ in llm.ProcessStreamingAsync("system", "text", model, ct))
         {
+            // Drain the stream so the request is sent.
         }
     }
 

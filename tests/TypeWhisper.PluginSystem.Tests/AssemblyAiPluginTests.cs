@@ -858,8 +858,11 @@ public sealed class AssemblyAiPluginTests
         ];
         var data = new TheoryData<string, string, string>();
         foreach (var step in new[] { "upload", "submit", "poll" })
-        foreach (var (body, expected) in bodies)
-            data.Add(step, body, expected);
+        {
+            foreach (var (body, expected) in bodies)
+                data.Add(step, body, expected);
+        }
+
         return data;
     }
 

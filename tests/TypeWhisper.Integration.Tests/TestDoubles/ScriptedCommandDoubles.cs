@@ -146,13 +146,16 @@ internal sealed class ScriptedActiveWindowProvider : IActiveWindowProvider
     /// <summary>When set, the window is reported only once this completes.</summary>
     internal Task? Gate { get; set; }
 
+    /// <summary>Keeps waiting for <see cref="Gate" /> after the app's time limit for one provider.</summary>
+    internal bool GateOutlastsLimit { get; set; }
+
     public async Task<ActiveWindowSnapshot?> TryGetActiveWindowAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         OnQuery?.Invoke();
         if (Gate is { } gate)
         {
-            await gate.WaitAsync(ct).ConfigureAwait(false);
+            await gate.WaitAsync(GateOutlastsLimit ? CancellationToken.None : ct).ConfigureAwait(false);
         }
 
         return _snapshot;

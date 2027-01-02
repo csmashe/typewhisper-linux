@@ -384,28 +384,37 @@ public sealed class DictationCancelWhileProcessingTests
     public Task CancellingTwoOfThree_LeavesTheOldestToShowItsResult() => BoundedTest.RunAsync(async () =>
     {
         await using var fixture = new OrchestratorCompositionFixture();
-        var (entered, release) = EnqueueSlowText(fixture, "oldest");
+        var (entered, release) = EnqueueSlowText(fixture, "oldest", endsByItself: false);
         var (oldest, oldestStop) = await DictateAsync(fixture);
-        await BoundedTest.WaitAsync(entered);
-        var (middle, middleStop) = await DictateAsync(fixture);
-        int newest;
-        // Refused until the middle one's stop has let go of the microphone.
-        while ((newest = await fixture.Orchestrator.StartAsync()) == 0)
-            await Task.Delay(10);
+        try
+        {
+            await BoundedTest.WaitAsync(entered);
+            var (middle, middleStop) = await DictateAsync(fixture);
+            int newest;
+            // Refused until the middle one's stop has let go of the microphone.
+            while ((newest = await fixture.Orchestrator.StartAsync()) == 0)
+                await Task.Delay(10);
 
-        await BoundedTest.WaitAsync(fixture.Orchestrator.CancelAsync());
-        Assert.Equal("canceled", (await fixture.WaitForResultAsync(newest)).Status);
-        await BoundedTest.WaitAsync(fixture.Orchestrator.CancelAsync());
-        Assert.Equal("canceled", (await fixture.WaitForResultAsync(middle)).Status);
-        await BoundedTest.WaitAsync(middleStop);
-        Assert.Equal("transcribing", fixture.Orchestrator.CurrentStateLabel);
-        release.TrySetResult();
+            await BoundedTest.WaitAsync(fixture.Orchestrator.CancelAsync());
+            Assert.Equal("canceled", (await fixture.WaitForResultAsync(newest)).Status);
+            await BoundedTest.WaitAsync(fixture.Orchestrator.CancelAsync());
+            Assert.Equal("canceled", (await fixture.WaitForResultAsync(middle)).Status);
+            await BoundedTest.WaitAsync(middleStop);
+            Assert.Equal("transcribing", fixture.Orchestrator.CurrentStateLabel);
+            release.TrySetResult();
 
-        Assert.Equal("oldest", (await fixture.WaitForResultAsync(oldest)).Text);
-        await BoundedTest.WaitAsync(oldestStop);
-        var shown = fixture.Provider.GetRequiredService<OverlayCoordinator>().PresentedState;
-        Assert.True(shown is { ShowFeedback: true, IsOverlayVisible: false });
-        Assert.Equal("idle", fixture.Orchestrator.CurrentStateLabel);
+            Assert.Equal("oldest", (await fixture.WaitForResultAsync(oldest)).Text);
+            await BoundedTest.WaitAsync(oldestStop);
+            var shown = fixture.Provider.GetRequiredService<OverlayCoordinator>().PresentedState;
+            Assert.True(shown is { ShowFeedback: true, IsOverlayVisible: false });
+            Assert.Equal("idle", fixture.Orchestrator.CurrentStateLabel);
+        }
+        finally
+        {
+            // Still running after a failed assertion, it would stop every later test.
+            release.TrySetResult();
+            await BoundedTest.WaitAsync(oldestStop);
+        }
     });
 
     [Fact]
@@ -736,7 +745,7 @@ public sealed class DictationCancelWhileProcessingTests
         fixture.Provider.GetRequiredService<HotkeyService>();
 
     private static (Task Entered, TaskCompletionSource Release) EnqueueSlowText(
-        OrchestratorCompositionFixture fixture, string text)
+        OrchestratorCompositionFixture fixture, string text, bool endsByItself = true)
     {
         var entered = NewSignal();
         var release = NewSignal();
@@ -744,7 +753,7 @@ public sealed class DictationCancelWhileProcessingTests
         {
             entered.TrySetResult();
             // Ends by itself so a cancel that is not honored shows up as inserted text, not as a hang.
-            await Task.WhenAny(release.Task, Task.Delay(TimeSpan.FromSeconds(2), ct));
+            await Task.WhenAny(release.Task, Task.Delay(endsByItself ? TimeSpan.FromSeconds(2) : Timeout.InfiniteTimeSpan, ct));
             ct.ThrowIfCancellationRequested();
             return new PluginTranscriptionResult(text, "en", 1);
         });

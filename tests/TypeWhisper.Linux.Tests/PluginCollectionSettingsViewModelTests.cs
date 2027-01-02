@@ -382,7 +382,8 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
     [Fact]
     public async Task Refresh_HungDefinitions_TimesOutAndObservesLateCompletion_WithoutBlockingOtherPlugins()
     {
-        using var releaseDefinitions = new ManualResetEventSlim();
+        // Not disposed: after a failed assertion the plugin still waits for it.
+        var releaseDefinitions = new ManualResetEventSlim();
         var lateCompletion = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
@@ -390,7 +391,6 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         {
             DefinitionFactory = () =>
             {
-                // ReSharper disable once AccessToDisposedClosure -- test awaits lateCompletion before the using disposes this event.
                 releaseDefinitions.Wait();
                 lateCompletion.TrySetResult();
                 return [FakeSettingsPlugin.SettingDefinition];
@@ -398,13 +398,8 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         };
         var healthy = new FakeCollectionPlugin();
         var errorLog = new ErrorLogService(_tempDir);
-        var releaseTask = Task.Run(async () =>
-        {
-            await Task.Delay(750);
-            // ReSharper disable once AccessToDisposedClosure -- test awaits releaseTask before the using disposes this event.
-            releaseDefinitions.Set();
-        });
-        var stopwatch = Stopwatch.StartNew();
+        // Ends the test if the page waits for the hung plugin.
+        _ = Task.Delay(TimeSpan.FromSeconds(10)).ContinueWith(_ => releaseDefinitions.Set(), TaskScheduler.Default);
 
         var vm = CreateSection(
             [hung, healthy],
@@ -412,11 +407,7 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
             errorLog
         );
 
-        stopwatch.Stop();
-        Assert.True(
-            stopwatch.Elapsed < TimeSpan.FromMilliseconds(500),
-            $"Refresh took {stopwatch.Elapsed.TotalMilliseconds:0} ms."
-        );
+        Assert.False(releaseDefinitions.IsSet, "The page waited for the hung plugin.");
         var rows = AllGroups(vm).SelectMany(group => group.Plugins).ToList();
         var hungRow = Assert.Single(rows, row => row.Id == hung.PluginId);
         var healthyRow = Assert.Single(rows, row => row.Id == healthy.PluginId);
@@ -425,13 +416,13 @@ public sealed class PluginCollectionSettingsViewModelTests : IDisposable
         await vm.ToggleExpandedCommand.ExecuteAsync(healthyRow);
         Assert.Single(healthyRow.Collections);
 
-        await releaseTask;
+        releaseDefinitions.Set();
         await lateCompletion.Task.WaitAsync(TimeSpan.FromSeconds(2));
         Assert.Contains(
             errorLog.Entries,
             entry =>
                 entry.Message.Contains(hung.PluginName, StringComparison.Ordinal)
-                && entry.Message.Contains("timed out", StringComparison.Ordinal)
+                && entry.Message.Contains($"timed out after {0.04} seconds", StringComparison.Ordinal)
         );
     }
 

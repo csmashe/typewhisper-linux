@@ -150,6 +150,7 @@ public sealed class LlmRequestRetryPolicyTests
 
             await foreach (var _ in LlmRequestRetryPolicy.ExecuteStreamingAsync(_ => Attempt(), CancellationToken.None))
             {
+                // Drain the stream to force the fault to surface.
             }
         });
 

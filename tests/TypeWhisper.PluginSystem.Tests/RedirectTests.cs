@@ -201,8 +201,8 @@ public sealed class RedirectTests(RedirectTests.Fixture fixture) : IClassFixture
             var request = new CertificateRequest("CN=TypeWhisper redirect test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
             request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
             using var ca = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-            var caFile = Path.Combine(_directory.FullName, "ca.pem");
-            var output = Path.Combine(_directory.FullName, "results.json");
+            var caFile = Path.Join(_directory.FullName, "ca.pem");
+            var output = Path.Join(_directory.FullName, "results.json");
             await File.WriteAllTextAsync(caFile, ca.ExportCertificatePem() + "\n" + rsa.ExportPkcs8PrivateKeyPem());
 
             var startInfo = new ProcessStartInfo("dotnet")

@@ -1131,7 +1131,7 @@ public sealed class SpeechFeedbackServiceTests
 
         sut.AnnounceError("prior");
         var call = await provider.NextRequestAsync();
-        var reservation = sut.ReserveStartupFeedback();
+        using var reservation = sut.ReserveStartupFeedback();
 
         await reservation.StopPriorPlaybackAsync().WaitAsync(s_testGuard);
 
@@ -1153,7 +1153,6 @@ public sealed class SpeechFeedbackServiceTests
         }
 
         Assert.True(disposed, "The prior request's CancellationTokenSource was never disposed.");
-        reservation.Dispose();
     }
 
     [Fact]

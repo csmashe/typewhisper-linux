@@ -149,13 +149,18 @@ public sealed class DictationOrchestratorLiveCleanupTests
         using var releaseCallback = new ManualResetEventSlim();
         var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var provider = new Provider
         {
             Process = async (text, token) =>
             {
                 if (!text.Contains("obsolete", StringComparison.OrdinalIgnoreCase)) return "Final result";
                 // ReSharper disable once AccessToDisposedClosure, MethodSupportsCancellation -- the finally sets the event before disposal; the token is already cancelled, so wait on the event alone.
-                await using var registration = token.Register(releaseCallback.Wait);
+                await using var registration = token.Register(() =>
+                {
+                    cancelled.TrySetResult();
+                    releaseCallback.Wait();
+                });
                 entered.SetResult(token);
                 return await release.Task;
             },
@@ -175,6 +180,8 @@ public sealed class DictationOrchestratorLiveCleanupTests
             Assert.Equal("Final result", await DictationOrchestrator.CompleteCleanupAsync(
                 cleanup, prompts, draft, "corrected final", CleanupLevel.Medium, null, null, CancellationToken.None)
                 .WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None));
+            // The draft is cancelled in the background, possibly just after the final text returned.
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None);
             Assert.True(draftToken.IsCancellationRequested);
             Assert.Equal(2, provider.Calls);
         }

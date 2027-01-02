@@ -22,8 +22,9 @@ public sealed class SettingsBackupServiceTests : IDisposable
 {
     private static readonly JsonSerializerOptions s_indentedJson = new() { WriteIndented = true };
 
-    private readonly string _tempDir = TestPaths.CreateTempDirectory(
-        "TypeWhisper.SettingsBackupServiceTests"
+    // Short, because a socket path is limited to 108 bytes.
+    private readonly string _tempDir = TestPaths.EnsureIsolated(
+        Directory.CreateTempSubdirectory("tw-").FullName
     );
 
     public void Dispose()
@@ -539,8 +540,6 @@ public sealed class SettingsBackupServiceTests : IDisposable
     [Fact]
     public void CreateBackup_skips_unix_domain_socket_as_non_regular()
     {
-        // Short path segments: bind() rejects socket paths longer than sun_path
-        // (108 bytes on Linux), which the temp-dir prefix already eats into.
         var appData = Path.Join(_tempDir, "sock");
         var backupPath = Path.Join(_tempDir, "sock.zip");
         var socketPath = Path.Join(appData, "Data", "s.sock");

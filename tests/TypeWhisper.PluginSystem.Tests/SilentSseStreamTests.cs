@@ -506,6 +506,7 @@ public sealed class SilentSseStreamTests
         var limit = afterText ? s_betweenEvents : s_firstText;
         while (await service.Clock.NextWaitAsync() != limit)
         {
+            // Skip the waits before the one under test.
         }
 
         Assert.False(answer.IsCompleted);

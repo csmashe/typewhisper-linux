@@ -254,9 +254,9 @@ internal static class TranscriptCoverage
             while (end + 2 < tokens.Count && tokens[end + 1].Text == "." && tokens[end + 2].Kind == Kind.Number)
                 end += 2;
             var currency = tokens[i];
-            for (; i < end; i++)
-                tokens[i] = tokens[i + 1];
-            tokens[end] = currency;
+            tokens.RemoveAt(i);
+            tokens.Insert(end, currency);
+            i = end;
         }
     }
 

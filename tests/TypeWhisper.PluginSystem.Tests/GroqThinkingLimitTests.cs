@@ -100,6 +100,7 @@ public sealed class GroqThinkingLimitTests
         {
             await foreach (var _ in plugin.ProcessStreamingAsync(systemPrompt, userText, model, CancellationToken.None))
             {
+                // Drain the stream so the request is sent.
             }
         }
         else

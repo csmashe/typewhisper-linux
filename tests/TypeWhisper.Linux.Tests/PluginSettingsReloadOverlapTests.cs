@@ -55,7 +55,7 @@ public sealed class PluginSettingsReloadOverlapTests : IDisposable
         Assert.Equal(["api-key", "stream"], row.SettingFields.Select(field => field.Key));
 
         // Hold every value read so the ambient load and the completion reload overlap for sure.
-        plugin.HoldReads = true;
+        plugin.HoldReadsFromValidation = true;
         var bothLoadsReading = plugin.WaitForHeldReadsAsync(2);
         var validate = vm.ValidateSettingsCommand.ExecuteAsync(row);
         await bothLoadsReading.WaitAsync(s_hangGuard);
@@ -93,7 +93,9 @@ public sealed class PluginSettingsReloadOverlapTests : IDisposable
         public string PluginName => "Notifying";
         public string PluginVersion => "1.0.0";
         public PluginManager? Manager { get; set; }
-        public bool HoldReads { get; set; }
+        // Not earlier: Validate saves first, and that reads the stored values too.
+        public bool HoldReadsFromValidation { get; set; }
+        private bool HoldReads { get; set; }
 
         public IReadOnlyList<PluginSettingDefinition> GetSettingDefinitions() =>
         [
@@ -129,6 +131,7 @@ public sealed class PluginSettingsReloadOverlapTests : IDisposable
 
         public async Task<PluginSettingsValidationResult?> ValidateAsync(CancellationToken ct = default)
         {
+            HoldReads = HoldReadsFromValidation;
             var handler = (EventHandler?)typeof(PluginManager)
                 .GetField(nameof(PluginManager.PluginStateChanged), BindingFlags.Instance | BindingFlags.NonPublic)!
                 .GetValue(Manager!);
