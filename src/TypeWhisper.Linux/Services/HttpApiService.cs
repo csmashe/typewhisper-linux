@@ -2303,19 +2303,19 @@ public sealed partial class HttpApiService : IDisposable
         bool severalLanguages;
 
         // Ahead of the upload, so a translation that is certain to fail costs no transcription.
-        if (!string.IsNullOrWhiteSpace(opts.TargetLanguage))
+        // Speech that may already be in the target language is checked once the engine reports it.
+        var translatesToEnglish = opts.Task == TranscriptionTask.Translate;
+        // An engine describes its selected model, so what a different one may report is unknown.
+        var namesOtherModel = modelId is not null && requestedPlugin is not null
+            && ModelManagerService.ParsePluginModelId(modelId).ModelId != requestedPlugin.SelectedModelId;
+        if (!string.IsNullOrWhiteSpace(opts.TargetLanguage)
+            && (translatesToEnglish
+                || !(namesOtherModel
+                    || MayReport(requestedPlugin, languageSelection, languageHints, opts.TargetLanguage))))
         {
-            // The engine may report another language than the chosen one, so a choice only shows
-            // that no translation may be needed.
-            var choseTarget = TranslationLanguageCode.IsSame(languageSelection.LanguageTag, opts.TargetLanguage)
-                && (RequestedLanguage(opts) is not null
-                    || requestedPlugin?.HasSeveralLanguages([languageSelection.LanguageTag, .. languageHints]) != true);
-            var spokenLanguage = opts.Task == TranscriptionTask.Translate ? "en"
-                : choseTarget ? opts.TargetLanguage
-                : null;
             try
             {
-                _translation.EnsureCanTranslate(spokenLanguage, opts.TargetLanguage);
+                _translation.EnsureCanTranslate(translatesToEnglish ? "en" : null, opts.TargetLanguage);
             }
             catch (InvalidOperationException ex) when (ex is UnsupportedTranslationException or PluginRequestException)
             {
@@ -3585,6 +3585,12 @@ public sealed partial class HttpApiService : IDisposable
     // Engines report an unrecognized language as null, blank or "auto".
     private static string? KnownLanguage(string? language) =>
         TranslationLanguageCode.ToBase(language) == "auto" ? null : language;
+
+    // Automatic detection can report any language; a choice or hints narrow it down.
+    private static bool MayReport(
+        ITranscriptionEngineRole? plugin, LanguageSelection selection, IReadOnlyList<string> hints, string language) =>
+        (plugin?.ResolveEffectiveSelection(selection) ?? selection).IsAutomatic
+        || hints.Prepend(selection.LanguageTag).Any(chosen => TranslationLanguageCode.IsSame(chosen, language));
 
     private static string? RequestedLanguage(TranscriptionRunOptions opts) =>
         LanguageSelectionResolver.Resolve(opts.Language).LanguageTag;

@@ -1,3 +1,4 @@
+// ReSharper disable ArrangeObjectCreationWhenTypeNotEvident -- the request bodies read as plain JSON objects
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -153,12 +154,63 @@ public sealed partial class HttpApiUnixSocketTests
         Assert.Equal(1, scenario.Engine.Calls);
     }
 
+    [Theory]
+    // settings, request language, request hints
+    [InlineData("de", null, "en")]
+    [InlineData("en", null, "en,de")]
+    [InlineData("en", "en", "de")]
+    [InlineData("en,de", null, null)]
+    [InlineData("en", "auto", null)]
+    [InlineData("", null, null)]
+    public async Task BrokenDefaultLlmOnlyCountsOnceTheEngineReportsAnotherLanguage(
+        string saved, string? language, string? hints)
+    {
+        foreach (var reported in new[] { "de", "en" })
+        {
+            using var scenario = new TranslationScenario(saved.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                DefaultLlm = "plugin:gone:m", Reported = reported,
+            };
+
+            using var answer = await scenario.PostAsync(new()
+            {
+                ["language"] = language, ["language_hints"] = hints?.Split(','), ["target_language"] = "de",
+            });
+
+            Assert.Equal(1, scenario.Engine.Calls);
+            if (reported == "en")
+            {
+                AssertFailure(answer, HttpStatusCode.ServiceUnavailable, "provider_not_configured");
+                continue;
+            }
+
+            Assert.Equal(HttpStatusCode.OK, answer.Status);
+            Assert.Equal("Guten Tag zusammen", answer.Text("text"));
+        }
+    }
+
+    [Theory]
+    [InlineData("test", 0)]
+    [InlineData("other", 1)]
+    public async Task BrokenDefaultLlmIsOnlyReportedEarlyForTheSelectedModel(string model, int calls)
+    {
+        using var scenario = new TranslationScenario("en") { DefaultLlm = "plugin:gone:m", Reported = "de" };
+
+        using var answer = await scenario.PostAsync(new()
+        {
+            ["model"] = $"plugin:test-speech:{model}", ["target_language"] = "de",
+        });
+
+        Assert.Equal(calls == 0 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK, answer.Status);
+        Assert.Equal(calls, scenario.Engine.Calls);
+    }
+
     [Fact]
-    public async Task HintForAnotherLanguageLeavesABrokenDefaultLlmCertainToFail()
+    public async Task HintsWithoutTheTargetLeaveABrokenDefaultLlmCertainToFail()
     {
         using var scenario = new TranslationScenario("de") { DefaultLlm = "plugin:gone:m" };
 
-        using var answer = await scenario.PostAsync(new() { ["language_hints"] = new[] { "en" }, ["target_language"] = "de" });
+        using var answer = await scenario.PostAsync(new() { ["language_hints"] = new List<string> { "en" }, ["target_language"] = "fr" });
 
         AssertFailure(answer, HttpStatusCode.ServiceUnavailable, "provider_not_configured");
         Assert.Equal(0, scenario.Engine.Calls);
@@ -219,6 +271,8 @@ public sealed partial class HttpApiUnixSocketTests
         { new TimeoutException("raw"), HttpStatusCode.ServiceUnavailable, "provider_unavailable" },
         { new TaskCanceledException("raw", new TimeoutException()), HttpStatusCode.ServiceUnavailable, "provider_unavailable" },
         { new HttpRequestException("raw"), HttpStatusCode.ServiceUnavailable, "provider_unavailable" },
+        { new HttpRequestException("raw", null, HttpStatusCode.Unauthorized), HttpStatusCode.BadGateway, "provider_authentication_failed" },
+        { new HttpRequestException("raw", null, HttpStatusCode.Forbidden), HttpStatusCode.BadGateway, "provider_authentication_failed" },
         { new JsonException("raw"), HttpStatusCode.BadGateway, "provider_failed" },
         { new InvalidOperationException("raw"), HttpStatusCode.BadGateway, "provider_failed" },
     };
@@ -550,13 +604,13 @@ public sealed partial class HttpApiUnixSocketTests
         public string ProviderId => "test-speech";
         public string ProviderDisplayName => "Test speech";
         public bool IsConfigured => true;
-        public IReadOnlyList<PluginModelInfo> TranscriptionModels => [new(SelectedModelId, "Test")];
-        public string SelectedModelId => "test";
+        public IReadOnlyList<PluginModelInfo> TranscriptionModels { get; } = [new("test", "Test"), new("other", "Other")];
+        public string SelectedModelId { get; private set; } = "test";
         public bool SupportsTranslation { get; set; }
         public bool SupportsLanguageHints { get; set; } = true;
         public IReadOnlyList<string> SupportedLanguages { get; set; } = [];
 
-        public void SelectModel(string modelId) { }
+        public void SelectModel(string modelId) => SelectedModelId = modelId;
 
         public Task<PluginTranscriptionResult> TranscribeAsync(
             byte[] wavAudio, string? language, bool translate, string? prompt, CancellationToken ct) => Answer();

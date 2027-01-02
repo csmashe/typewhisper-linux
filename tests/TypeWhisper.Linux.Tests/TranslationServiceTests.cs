@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using Moq;
 using TypeWhisper.Core.Interfaces;
@@ -395,6 +396,21 @@ public sealed class TranslationServiceTests
         Assert.Equal(Loc.Instance.GetString("Translation.EmptyAnswer", "Test provider"), error.Message);
         Assert.Single(scenario.Requests);
         Assert.Equal(answer, Assert.Single(capture.Calls).ResponseReceived);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, PluginRequestFailureKind.Authentication)]
+    [InlineData(HttpStatusCode.Forbidden, PluginRequestFailureKind.Permission)]
+    [InlineData(HttpStatusCode.BadGateway, PluginRequestFailureKind.Network)]
+    [InlineData(null, PluginRequestFailureKind.Network)]
+    public async Task RawHttpFailureIsClassifiedByItsStatus(HttpStatusCode? status, PluginRequestFailureKind kind)
+    {
+        using var scenario = new RetryScenario(_ => throw new HttpRequestException("raw", null, status));
+
+        var error = await Assert.ThrowsAsync<PluginRequestException>(
+            () => scenario.Service.TranslateAsync("Hello", "en", "de"));
+
+        Assert.Equal(kind, error.FailureKind);
     }
 
     [Theory]

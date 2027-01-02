@@ -1,6 +1,7 @@
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using System.Diagnostics;
+using System.Net;
 using System.Runtime.InteropServices;
 using TypeWhisper.Core;
 using TypeWhisper.Core.Interfaces;
@@ -220,6 +221,10 @@ public sealed class TranslationService : ITranslationService, IDisposable
             {
                 TimeoutException or OperationCanceledException =>
                     ($"{provider.ProviderName} timed out.", PluginRequestFailureKind.Timeout),
+                HttpRequestException { StatusCode: HttpStatusCode.Unauthorized } =>
+                    ($"{provider.ProviderName} rejected the API key.", PluginRequestFailureKind.Authentication),
+                HttpRequestException { StatusCode: HttpStatusCode.Forbidden } =>
+                    ($"{provider.ProviderName} denied access.", PluginRequestFailureKind.Permission),
                 HttpRequestException or IOException =>
                     ($"{provider.ProviderName} could not be reached.", PluginRequestFailureKind.Network),
                 InvalidOperationException { Message: OpenAiChatHelper.ReasoningOnlyResponseMessage } =>
