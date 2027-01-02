@@ -628,7 +628,7 @@ public class SpeechmaticsPluginTests
             SubmitUrl = request.RequestUri?.ToString();
             Assert.Equal("Bearer sm-key", request.Headers.Authorization?.ToString());
 
-            var multipart = Assert.IsType<MultipartFormDataContent>(request.Content);
+            var multipart = Assert.IsAssignableFrom<MultipartFormDataContent>(request.Content);
             var configPart = Assert.Single(multipart, part => part.Headers.ContentDisposition?.Name?.Trim('"') == "config");
             Config = JsonDocument.Parse(await configPart.ReadAsStringAsync(cancellationToken)).RootElement.Clone();
 

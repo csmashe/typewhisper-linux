@@ -1,27 +1,36 @@
+extern alias Gladia;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.WebSockets;
 using System.Text;
 using Moq;
 using TypeWhisper.Plugin.AssemblyAi;
+using TypeWhisper.Plugin.Gladia;
+using TypeWhisper.Plugin.Soniox;
 using TypeWhisper.Plugin.Speechmatics;
 using TypeWhisper.PluginSDK;
 using TypeWhisper.PluginSDK.Helpers;
 using TypeWhisper.PluginSDK.Models;
+using TypeWhisper.PluginSDK.WebSockets;
+using ProviderJob = Gladia::TypeWhisper.Plugins.Shared.Net.ProviderJob;
+using ProviderJobCleanup = Gladia::TypeWhisper.Plugins.Shared.Net.ProviderJobCleanup;
 
 namespace TypeWhisper.PluginSystem.Tests;
 
-/// <summary>Background deletion of the jobs AssemblyAI and Speechmatics create, on a clock the tests move.</summary>
+/// <summary>Background deletion of the jobs the plugins create, on a clock the tests move.</summary>
 public class ProviderJobCleanupTests
 {
     private const string AssemblyAi = "AssemblyAI";
     private const string Speechmatics = "Speechmatics";
+    private const string Gladia = "Gladia";
+    private const string Soniox = "Soniox";
     private const string FirstKey = "first-key";
 
     private static readonly TimeSpan s_firstRetry = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_tryLimit = TimeSpan.FromSeconds(4);
 
-    public static TheoryData<string> Providers => new(AssemblyAi, Speechmatics);
+    public static TheoryData<string> Providers => new(AssemblyAi, Speechmatics, Gladia, Soniox);
 
     [Theory]
     [MemberData(nameof(Providers))]
@@ -57,6 +66,10 @@ public class ProviderJobCleanupTests
     [InlineData(AssemblyAi, HttpStatusCode.NotFound)]
     [InlineData(Speechmatics, HttpStatusCode.Unauthorized)]
     [InlineData(Speechmatics, HttpStatusCode.NotFound)]
+    [InlineData(Gladia, HttpStatusCode.Unauthorized)]
+    [InlineData(Gladia, HttpStatusCode.NotFound)]
+    [InlineData(Soniox, HttpStatusCode.Unauthorized)]
+    [InlineData(Soniox, HttpStatusCode.NotFound)]
     public async Task AJobWhoseStatusCannotBeReadIsDeleted(string provider, HttpStatusCode status)
     {
         using var run = await Run.StartAsync(provider);
@@ -74,6 +87,10 @@ public class ProviderJobCleanupTests
     [InlineData(AssemblyAi, "..")]
     [InlineData(Speechmatics, ".")]
     [InlineData(Speechmatics, "..")]
+    [InlineData(Gladia, ".")]
+    [InlineData(Gladia, "..")]
+    [InlineData(Soniox, ".")]
+    [InlineData(Soniox, "..")]
     public async Task AJobIdThatLeadsToAnotherPathIsRefused(string provider, string id)
     {
         using var run = await Run.StartAsync(provider);
@@ -96,8 +113,8 @@ public class ProviderJobCleanupTests
         {
             run.Server.OnPoll = null;
             await run.SetAsync("api-key", "second-key");
-            if (provider == Speechmatics)
-                await run.SetAsync("region", "us");
+            if (provider is Speechmatics or Soniox)
+                await run.SetAsync("region", provider == Speechmatics ? "us" : "eu");
             return run.Server.StatusAnswer("running");
         };
 
@@ -113,6 +130,10 @@ public class ProviderJobCleanupTests
     [InlineData(AssemblyAi, 410)]
     [InlineData(Speechmatics, 404)]
     [InlineData(Speechmatics, 410)]
+    [InlineData(Gladia, 404)]
+    [InlineData(Gladia, 410)]
+    [InlineData(Soniox, 404)]
+    [InlineData(Soniox, 410)]
     public async Task AMissingJobCountsAsDeleted(string provider, int status)
     {
         using var run = await Run.StartAsync(provider);
@@ -134,6 +155,10 @@ public class ProviderJobCleanupTests
     [InlineData(Speechmatics, 400)]
     [InlineData(Speechmatics, 401)]
     [InlineData(Speechmatics, 403)]
+    [InlineData(Gladia, 400)]
+    [InlineData(Gladia, 401)]
+    [InlineData(Soniox, 401)]
+    [InlineData(Soniox, 403)]
     public async Task ARefusalIsLoggedOnceWithoutSecretsAndEndsTheDeletion(string provider, int status)
     {
         using var run = await Run.StartAsync(provider);
@@ -149,6 +174,23 @@ public class ProviderJobCleanupTests
             Assert.Single(run.Logs, log => log.Level == PluginLogLevel.Warning).Message);
     }
 
+    // The job has ended, but the service can still refuse for a moment.
+    [Theory]
+    [InlineData(Gladia, 403)]
+    [InlineData(Soniox, 409)]
+    public async Task ARefusalRightAfterTheEndIsRetried(string provider, int status)
+    {
+        using var run = await Run.StartAsync(provider);
+        run.Server.OnDelete = (attempt, _) => Answer(attempt == 1 ? status : 200);
+
+        await run.TranscribeAsync();
+        await run.AdvancePastRetryAsync(s_firstRetry);
+        await run.WaitUntilSettledAsync();
+
+        Assert.Equal(2, run.Server.Deletes.Count(url => url == run.Server.Deletes.First()));
+        Assert.Empty(run.Server.Stored);
+    }
+
     [Theory]
     [InlineData(AssemblyAi, "408")]
     [InlineData(AssemblyAi, "429")]
@@ -160,6 +202,14 @@ public class ProviderJobCleanupTests
     [InlineData(Speechmatics, "500")]
     [InlineData(Speechmatics, "network")]
     [InlineData(Speechmatics, "stall")]
+    [InlineData(Gladia, "429")]
+    [InlineData(Gladia, "500")]
+    [InlineData(Gladia, "network")]
+    [InlineData(Gladia, "stall")]
+    [InlineData(Soniox, "429")]
+    [InlineData(Soniox, "500")]
+    [InlineData(Soniox, "network")]
+    [InlineData(Soniox, "stall")]
     public async Task APassingFailureIsRetriedAndLoggedOnce(string provider, string failure)
     {
         using var run = await Run.StartAsync(provider);
@@ -311,20 +361,57 @@ public class ProviderJobCleanupTests
         Assert.Equal([run.DeleteUrl(1)], run.Server.Deletes);
     }
 
-    [Fact]
-    public async Task ACancelledSpeechmaticsUploadIsAbortedWithoutADeletion()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACancelledSpeechmaticsUploadIsAbortedWithoutADeletion(bool onlyTheEndIsLeft)
     {
         using var run = await Run.StartAsync(Speechmatics);
         using var cts = new CancellationTokenSource();
-        run.Server.OnCreate = async ct =>
+        var stoppedAtOnce = false;
+        run.Server.OnBody = (content, ct) => content.CopyToAsync(
+            new StalledStream(
+                () =>
+                {
+                    // ReSharper disable once AccessToDisposedClosure -- runs during TranscribeAsync, before cts is disposed.
+                    cts.Cancel();
+                    stoppedAtOnce = ct.IsCancellationRequested;
+                },
+                onlyTheEndIsLeft,
+                ct),
+            ct);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.TranscribeAsync(ct: cts.Token));
+        // The clock stands still, so only an immediate stop lets this finish.
+        await run.FirstTriesAsync();
+
+        Assert.True(stoppedAtOnce);
+        Assert.Equal(0, run.Server.Created);
+        Assert.Empty(run.Server.Deletes);
+    }
+
+    [Theory]
+    [InlineData(AssemblyAi)]
+    [InlineData(Gladia)]
+    [InlineData(Soniox)]
+    public async Task ACancelledUploadIsAbortedAndCreatesNoJob(string provider)
+    {
+        using var run = await Run.StartAsync(provider);
+        using var cts = new CancellationTokenSource();
+        var uploadStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        run.Server.OnUpload = async ct =>
         {
             await cts.CancelAsync();
-            return await Hang(ct);
+            if (ct.IsCancellationRequested)
+                uploadStopped.SetResult();
+            await Hang(ct);
         };
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.TranscribeAsync(ct: cts.Token));
+        await uploadStopped.Task.WaitAsync(HangGuard);
         await run.FirstTriesAsync();
 
+        Assert.Equal(0, run.Server.Created);
         Assert.Empty(run.Server.Deletes);
     }
 
@@ -393,10 +480,65 @@ public class ProviderJobCleanupTests
         Assert.Equal(2, run.Server.Deletes.Count);
     }
 
-    [Fact]
-    public async Task ACancelWhileAssemblyAiCreatesTheJobReturnsAtOnceAndDeletesItLater()
+    // Gladia answers 403 and Soniox 409 while a job runs.
+    [Theory]
+    [InlineData(Gladia, 403)]
+    [InlineData(Soniox, 409)]
+    public async Task ACancelledJobThatCannotBeDeletedYetIsDeletedOnceItHasEnded(string provider, int refusal)
     {
-        using var run = await Run.StartAsync(AssemblyAi);
+        using var run = await Run.StartAsync(provider);
+        run.SeparateRetriesFromRequestLimits();
+        run.Server.OnDelete = (_, _) => Answer(run.Server.Status == "running" ? refusal : 200);
+
+        await run.CancelAtPollAsync();
+        await run.AdvancePastRetryAsync(s_firstRetry);
+        await run.WaitForRetryAsync(TimeSpan.FromSeconds(4));
+        Assert.Equal(2, run.Server.Deletes.Count);
+        run.Server.Status = "completed";
+        run.Clock.Advance(TimeSpan.FromSeconds(4));
+        await run.WaitUntilSettledAsync();
+
+        Assert.Empty(run.Server.Stored);
+        Assert.Equal(
+            $"{provider} cleanup could not delete a job yet, retrying: HTTP {refusal}.",
+            Assert.Single(run.Logs, log => log.Level == PluginLogLevel.Warning).Message);
+    }
+
+    [Fact]
+    public async Task ARefusedGladiaResultAddressStillDeletesTheJob()
+    {
+        using var run = await Run.StartAsync(Gladia);
+        run.Server.ResultUrl = "https://evil.example/job";
+
+        await Assert.ThrowsAsync<PluginRequestException>(() => run.TranscribeAsync());
+        await run.FirstTriesAsync();
+
+        Assert.Equal([run.DeleteUrl(1)], run.Server.Deletes);
+    }
+
+    [Fact]
+    public async Task ASpeechmaticsStatusErrorIsLoggedWithoutTheJobIdOrServiceText()
+    {
+        using var run = await Run.StartAsync(Speechmatics);
+        run.Server.OnPoll = static async _ =>
+        {
+            var answer = await Answer(404);
+            answer.ReasonPhrase = "No hello";
+            return answer;
+        };
+
+        var ex = await Assert.ThrowsAsync<PluginRequestException>(() => run.TranscribeAsync());
+
+        Assert.DoesNotContain("job-1", ex.Message);
+        Assert.Contains(run.Logs, log => log.Message == "Speechmatics status error 404");
+        Assert.DoesNotContain(run.Logs, log => log.Message.Contains("job-1", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task ACancelWhileTheJobIsCreatedReturnsAtOnceAndDeletesItLater(string provider)
+    {
+        using var run = await Run.StartAsync(provider);
         using var cts = new CancellationTokenSource();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         run.Server.OnCreate = async ct =>
@@ -417,9 +559,38 @@ public class ProviderJobCleanupTests
     }
 
     [Fact]
-    public async Task ACancelledAssemblyAiSubmissionEndsAfterAShortLimit()
+    public async Task ACancelledCreationThatSucceedsIsDeletedWithoutTheCaller()
     {
-        using var run = await Run.StartAsync(AssemblyAi);
+        var server = new Server(Gladia);
+        using var client = new HttpClient(server);
+        var cleanup = new ProviderJobCleanup(Gladia, client, TimeProvider.System);
+        using var cts = new CancellationTokenSource();
+        var job = new ProviderJob("https://api.gladia.io/v2/pre-recorded/job-1", FirstKey) { HeaderName = "x-gladia-key" };
+
+        var creation = cleanup.CreateAsync(
+            _ =>
+            {
+                // ReSharper disable once AccessToDisposedClosure -- runs during CreateAsync, before cts is disposed.
+                cts.Cancel();
+                return Task.FromResult(job);
+            },
+            host: null,
+            cts.Token);
+        // The plugin goes away before the caller can react.
+        // ReSharper disable once MethodSupportsCancellation -- cts is already cancelled here.
+        await cleanup.DrainAsync().WaitAsync(HangGuard);
+        cleanup.Stop();
+
+        var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => creation);
+        Assert.Equal(cts.Token, ex.CancellationToken);
+        Assert.Equal([job.Url], server.Deletes);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task ACancelledCreationEndsAfterAShortLimit(string provider)
+    {
+        using var run = await Run.StartAsync(provider);
         using var cts = new CancellationTokenSource();
         run.Server.OnCreate = async ct =>
         {
@@ -496,6 +667,35 @@ public class ProviderJobCleanupTests
 
     [Theory]
     [MemberData(nameof(Providers))]
+    public async Task DeactivateRightAfterACancelStillWaitsForTheJob(string provider)
+    {
+        using var run = await Run.StartAsync(provider);
+        using var cts = new CancellationTokenSource();
+        var creating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        run.Server.OnCreate = async ct =>
+        {
+            creating.SetResult();
+            await release.Task.WaitAsync(ct);
+            return null;
+        };
+        var transcription = run.TranscribeAsync(ct: cts.Token);
+        await creating.Task.WaitAsync(HangGuard);
+
+        // ReSharper disable once MethodHasAsyncOverload -- nothing may run between the cancel and the drain.
+        cts.Cancel();
+        var deactivation = run.Plugin.DeactivateAsync();
+        release.SetResult();
+        await deactivation.WaitAsync(HangGuard);
+        run.Plugin.Dispose();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => transcription);
+        Assert.Equal([run.DeleteUrl(1)], run.Server.Deletes);
+        Assert.Empty(run.Server.Stored);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
     public async Task DeactivateWaitsAtMostFourSecondsForManyStalledDeletions(string provider)
     {
         using var run = await Run.StartAsync(provider);
@@ -542,6 +742,107 @@ public class ProviderJobCleanupTests
         Assert.Single(run.Logs, log => log.Level == PluginLogLevel.Warning);
     }
 
+    // Each ending goes through the disposal the host always does.
+    [Theory]
+    [InlineData("finished")]
+    [InlineData("failed")]
+    [InlineData("cancelled")]
+    public async Task AGladiaLiveSessionIsDeletedOnceItIsOver(string end)
+    {
+        using var run = await Run.StartAsync(Gladia);
+        var session = await run.LiveAsync();
+        switch (end)
+        {
+            case "finished":
+                var finalize = session.FinalizeAsync(CancellationToken.None);
+                run.Live.Socket.EnqueueText("""{"type":"stop_recording","acknowledged":true}""");
+                run.Live.Socket.EnqueueText("""{"type":"end_session"}""");
+                await finalize.WaitAsync(HangGuard);
+                break;
+            case "failed":
+                run.Live.Socket.EnqueueText("""{"type":"error","message":"broken"}""");
+                await WaitUntilAsync(() => ((IStreamingSessionHealth)session).Fault is not null);
+                break;
+        }
+
+        Assert.Empty(run.Server.Deletes);
+        await session.DisposeAsync();
+        await session.DisposeAsync();
+        await run.FirstTriesAsync();
+
+        Assert.Equal([LiveDeleteUrl], run.Server.Deletes);
+        Assert.Empty(run.Server.Stored);
+        Assert.DoesNotContain(run.Logs, log => log.Level == PluginLogLevel.Warning);
+    }
+
+    [Theory]
+    [InlineData("connect")]
+    [InlineData("address")]
+    public async Task AGladiaLiveSessionThatNeverOpenedIsDeleted(string failure)
+    {
+        using var run = await Run.StartAsync(Gladia);
+        if (failure == "connect")
+            run.Live.ConnectError = new WebSocketException("refused");
+        else
+            run.Server.SocketUrl = "https://api.gladia.io/not-a-socket";
+
+        await Assert.ThrowsAnyAsync<Exception>(run.LiveAsync);
+        await run.FirstTriesAsync();
+
+        Assert.Equal([LiveDeleteUrl], run.Server.Deletes);
+    }
+
+    [Fact]
+    public async Task AGladiaLiveSessionCancelledWhileItIsCreatedIsDeleted()
+    {
+        using var run = await Run.StartAsync(Gladia);
+        using var cts = new CancellationTokenSource();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        run.Server.OnCreate = async ct =>
+        {
+            await cts.CancelAsync();
+            await release.Task.WaitAsync(ct);
+            return null;
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => run.Plugin.StartStreamingAsync("en", cts.Token).WaitAsync(HangGuard, CancellationToken.None));
+        release.SetResult();
+        await run.FirstTriesAsync();
+
+        Assert.Equal([LiveDeleteUrl], run.Server.Deletes);
+    }
+
+    [Fact]
+    public async Task AGladiaLiveSessionThatIsStillProcessedIsDeletedLater()
+    {
+        using var run = await Run.StartAsync(Gladia);
+        run.Server.OnDelete = static (attempt, _) => Answer(attempt == 1 ? 403 : 202);
+
+        await (await run.LiveAsync()).DisposeAsync();
+        await run.AdvancePastRetryAsync(s_firstRetry);
+        await run.WaitUntilSettledAsync();
+
+        Assert.Equal(2, run.Server.Deletes.Count);
+        Assert.Empty(run.Server.Stored);
+    }
+
+    [Theory]
+    [InlineData("""{"url":"wss://api.gladia.io/v2/live"}""")]
+    [InlineData("""{"id":"..","url":"wss://api.gladia.io/v2/live"}""")]
+    [InlineData("not json")]
+    public async Task AGladiaLiveSessionThatCouldNotBeDeletedIsNotOpened(string answer)
+    {
+        using var run = await Run.StartAsync(Gladia);
+        run.Server.OnCreate = async _ => await Answer(201, answer);
+
+        await Assert.ThrowsAsync<PluginRequestException>(run.LiveAsync);
+
+        Assert.Empty(run.Server.Deletes);
+    }
+
+    private const string LiveDeleteUrl = "https://api.gladia.io/v2/live/job-1";
+
     // Only guards against a hang; the plugins run on the stepping clock.
     private static TimeSpan HangGuard => TimeSpan.FromSeconds(30);
 
@@ -569,6 +870,35 @@ public class ProviderJobCleanupTests
         return Task.FromResult(response);
     }
 
+    /// <summary>A connection that stalls at the first write, or later with the end of the data in its buffer.</summary>
+    private sealed class StalledStream(Action onStall, bool stallAtFlush, CancellationToken closed) : MemoryStream
+    {
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            stallAtFlush ? Task.CompletedTask : StallAsync();
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!stallAtFlush)
+                await StallAsync();
+        }
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => StallAsync();
+
+        private Task StallAsync()
+        {
+            onStall();
+            return Hang(closed);
+        }
+    }
+
+    private sealed class LiveTransport : IWebSocketTransportFactory
+    {
+        public Exception? ConnectError { get; set; }
+        public ScriptedWebSocketTransport Socket { get; } = new();
+
+        public IWebSocketTransport Create() => ConnectError is { } error ? throw error : Socket;
+    }
+
     private sealed class Run : IDisposable
     {
         private static readonly TimeSpan s_poll = TimeSpan.FromSeconds(1);
@@ -580,12 +910,17 @@ public class ProviderJobCleanupTests
             _provider = provider;
             Server = new Server(provider);
             var client = new HttpClient(Server);
-            Plugin = provider == AssemblyAi
-                ? new AssemblyAiPlugin(client) { Clock = Clock }
-                : new SpeechmaticsPlugin(client) { Clock = Clock, PollInterval = s_poll };
+            Plugin = provider switch
+            {
+                AssemblyAi => new AssemblyAiPlugin(client) { Clock = Clock },
+                Gladia => new GladiaPlugin(client, s_poll) { Clock = Clock, LiveTransport = Live },
+                Soniox => new SonioxPlugin(client, s_poll, timeProvider: Clock),
+                _ => new SpeechmaticsPlugin(client) { Clock = Clock, PollInterval = s_poll },
+            };
         }
 
         public Server Server { get; }
+        public LiveTransport Live { get; } = new();
         public ITranscriptionEnginePlugin Plugin { get; }
         public SteppingClock Clock { get; } = new(new DateTimeOffset(2026, 12, 31, 9, 0, 0, TimeSpan.Zero));
         public ConcurrentQueue<(PluginLogLevel Level, string Message)> Logs { get; } = [];
@@ -605,9 +940,13 @@ public class ProviderJobCleanupTests
 
         public Task SetAsync(string key, string value) => ((IPluginSettingsProvider)Plugin).SetSettingValueAsync(key, value);
 
-        public string DeleteUrl(int job) => _provider == AssemblyAi
-            ? $"https://api.assemblyai.com/v2/transcript/job-{job}"
-            : $"https://eu1.asr.api.speechmatics.com/v2/jobs/job-{job}?force=true";
+        public string DeleteUrl(int job) => _provider switch
+        {
+            AssemblyAi => $"https://api.assemblyai.com/v2/transcript/job-{job}",
+            Gladia => $"https://api.gladia.io/v2/pre-recorded/job-{job}",
+            Soniox => $"https://api.soniox.com/v1/transcriptions/job-{job}",
+            _ => $"https://eu1.asr.api.speechmatics.com/v2/jobs/job-{job}?force=true",
+        };
 
         public async Task<PluginTranscriptionResult> TranscribeAsync(
             string? language = "en", string? prompt = null, CancellationToken ct = default)
@@ -623,6 +962,9 @@ public class ProviderJobCleanupTests
 
             return await run;
         }
+
+        public Task<IStreamingSession> LiveAsync() =>
+            Plugin.StartStreamingAsync("en", CancellationToken.None).WaitAsync(HangGuard);
 
         /// <summary>Finishes all jobs at the same moment, so the clock stands still once deletions start.</summary>
         public async Task TranscribeTogetherAsync(int count)
@@ -655,9 +997,13 @@ public class ProviderJobCleanupTests
         }
 
         public Task FirstTriesAsync() =>
-            (Plugin is AssemblyAiPlugin assemblyAi
-                ? assemblyAi.FirstCleanupTries
-                : ((SpeechmaticsPlugin)Plugin).FirstCleanupTries).WaitAsync(HangGuard);
+            (Plugin switch
+            {
+                AssemblyAiPlugin assemblyAi => assemblyAi.FirstCleanupTries,
+                GladiaPlugin gladia => gladia.FirstCleanupTries,
+                SonioxPlugin soniox => soniox.LastCleanupTask,
+                _ => ((SpeechmaticsPlugin)Plugin).FirstCleanupTries,
+            }).WaitAsync(HangGuard);
 
         /// <summary>
         ///     A request limit and the second retry both take 4 s. Moving the clock a little during each request
@@ -707,15 +1053,22 @@ public class ProviderJobCleanupTests
             set => _status = value;
         }
 
+        public string SocketUrl { get; set; } = "wss://api.gladia.io/v2/live?token=secret-token";
+
         public int Created => _created;
         public ICollection<string> Stored => _stored.Keys;
         public ConcurrentQueue<string> Deletes { get; } = [];
         public ConcurrentQueue<string> Keys { get; } = [];
 
+        public string ResultUrl { get; set; } = "https://api.gladia.io/v2/pre-recorded/job";
+
         public Action? OnRequest { get; set; }
         // Counted after OnRequest, so the clock has moved by then.
         public int Handled => _handled;
 
+        public Func<CancellationToken, Task>? OnUpload { get; set; }
+        // Receives the creation request, by default whole.
+        public Func<HttpContent, CancellationToken, Task>? OnBody { get; set; }
         // The job exists once this has answered; null lets the server go on.
         public Func<CancellationToken, Task<HttpResponseMessage?>>? OnCreate { get; set; }
         public Func<CancellationToken, Task<HttpResponseMessage>>? OnPoll { get; set; }
@@ -724,22 +1077,33 @@ public class ProviderJobCleanupTests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            var path = request.RequestUri!.AbsolutePath;
+            // Soniox's uploaded file is deleted like a second job, at the same time. SonioxPluginTests covers it.
+            if (request.Method == HttpMethod.Delete && path == "/v1/files/file-1")
+                return await Answer(204);
+
             OnRequest?.Invoke();
             Interlocked.Increment(ref _handled);
-            var path = request.RequestUri!.AbsolutePath;
-            Keys.Enqueue(request.Headers.GetValues("Authorization").Single());
+            Assert.Equal(provider != Gladia, request.Headers.Contains("Authorization"));
+            Keys.Enqueue(request.Headers.GetValues(provider == Gladia ? "x-gladia-key" : "Authorization").Single());
             switch (request.Method.Method)
             {
                 case "POST" when path == "/v1/transcribe":
                     return await Answer(503);
-                case "POST" when path == "/v2/upload":
-                    return await Answer(200, """{"upload_url":"https://cdn.example/audio"}""");
+                case "POST" when path is "/v2/upload" or "/v1/files":
+                    if (OnUpload is { } upload)
+                        await upload(cancellationToken);
+                    return await Answer(200, """
+                        {"id":"file-1","upload_url":"https://cdn.example/audio","audio_url":"https://cdn.example/audio"}
+                        """);
                 case "POST":
+                    await (OnBody ?? (static (content, ct) => content.CopyToAsync(Stream.Null, ct)))(
+                        request.Content!, cancellationToken);
                     if (OnCreate is { } create && await create(cancellationToken) is { } created)
                         return created;
                     var id = $"job-{Interlocked.Increment(ref _created)}";
                     _stored[id] = 0;
-                    return await Answer(201, $$"""{"id":"{{id}}"}""");
+                    return await Answer(201, $$"""{"id":"{{id}}","result_url":"{{ResultUrl}}","url":"{{SocketUrl}}"}""");
                 case "DELETE":
                     Deletes.Enqueue(request.RequestUri.AbsoluteUri);
                     var attempt = Interlocked.Increment(ref _deletions);
@@ -749,7 +1113,9 @@ public class ProviderJobCleanupTests
                     return deleted;
                 default:
                     if (path.EndsWith("/transcript", StringComparison.Ordinal))
-                        return await Answer(200, """{"results":[{"type":"word","alternatives":[{"content":"hello"}]}]}""");
+                        return await Answer(200, """
+                            {"text":"hello","results":[{"type":"word","alternatives":[{"content":"hello"}]}]}
+                            """);
                     return OnPoll is { } poll ? await poll(cancellationToken) : StatusAnswer(Status);
             }
         }
@@ -759,6 +1125,10 @@ public class ProviderJobCleanupTests
             (AssemblyAi, "running") => """{"status":"processing"}""",
             (AssemblyAi, "error") => """{"status":"error","error":"bad audio"}""",
             (AssemblyAi, _) => """{"status":"completed","text":"hello"}""",
+            (Gladia or Soniox, "running") => """{"status":"processing"}""",
+            (Gladia or Soniox, "error") => """{"status":"error","error_message":"bad audio"}""",
+            (Gladia, _) => """{"status":"done","result":{"transcription":{"full_transcript":"hello"}}}""",
+            (Soniox, _) => """{"status":"completed"}""",
             (_, "running") => """{"job":{"status":"running"}}""",
             (_, "error") => """{"job":{"status":"rejected","errors":[{"message":"bad audio"}]}}""",
             _ => """{"job":{"status":"done"}}""",

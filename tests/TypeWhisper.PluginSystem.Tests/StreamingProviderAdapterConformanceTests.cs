@@ -126,16 +126,12 @@ public sealed class StreamingProviderAdapterConformanceTests
             .GetConnectionOptionsAsync(CancellationToken.None);
         using var gladiaHttp = new HttpClient(
             new JsonResponseHandler(
-                """{"url":"wss://api.gladia.io/v2/live?token=test-token"}"""
+                """{"id":"live-1","url":"wss://api.gladia.io/v2/live?token=test-token"}"""
             )
         );
-        var gladia = await new GladiaWebSocketAdapter(
-                gladiaHttp,
-                "gladia-key",
-                "de",
-                []
-            )
-            .GetConnectionOptionsAsync(CancellationToken.None);
+        var gladiaAdapter = new GladiaWebSocketAdapter(gladiaHttp, "gladia-key", "de", []);
+        await gladiaAdapter.CreateSessionAsync(CancellationToken.None);
+        var gladia = await gladiaAdapter.GetConnectionOptionsAsync(CancellationToken.None);
         var soniox = await new SonioxWebSocketAdapter("soniox-key", new Uri(SonioxPlugin.AvailableRegions[0].RealtimeUrl), SonioxModels.FallbackRealtimeModelId, ["de"])
             .GetConnectionOptionsAsync(CancellationToken.None);
         var speechmatics = await new SpeechmaticsWebSocketAdapter(

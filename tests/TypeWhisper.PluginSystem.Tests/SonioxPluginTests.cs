@@ -810,7 +810,7 @@ public partial class SonioxPluginTests
         Assert.Equal([
             "/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721",
             "/v1/files/84c32fc6-4fb5-4e7a-b656-b5ec70493753",
-        ], handler.DeletedPaths);
+        ], handler.DeletedPaths.OrderDescending());
     }
 
     [Fact]
@@ -1351,11 +1351,12 @@ public partial class SonioxPluginTests
     }
 
     [Fact]
-    public async Task TranscribeAsync_CleanupIsBoundedBySingleInjectedBudget()
+    public async Task TranscribeAsync_StalledCleanupIsBoundedAndDoesNotHoldUpTheError()
     {
         var deleteStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var deleteCanceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var deletedPaths = new List<string>();
+        var deletedPaths = new ConcurrentQueue<string>();
+        var clock = new SteppingClock(DateTimeOffset.UnixEpoch);
         var handler = new AsyncCapturingHandler(async (request, _, cancellationToken) =>
         {
             if (request.Method == HttpMethod.Post && request.RequestUri?.AbsolutePath == "/v1/files")
@@ -1372,8 +1373,9 @@ public partial class SonioxPluginTests
 
             if (request.Method == HttpMethod.Delete)
             {
-                deletedPaths.Add(request.RequestUri!.AbsolutePath);
-                deleteStarted.TrySetResult(true);
+                deletedPaths.Enqueue(request.RequestUri!.AbsolutePath);
+                if (deletedPaths.Count == 2)
+                    deleteStarted.TrySetResult(true);
                 try
                 {
                     await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
@@ -1396,7 +1398,7 @@ public partial class SonioxPluginTests
             httpClient,
             pollDelay: TimeSpan.Zero,
             maxPollAttempts: 2,
-            cleanupBudget: TimeSpan.FromMilliseconds(100));
+            timeProvider: clock);
         await sut.ActivateAsync(host);
 
         var transcriptionTask = sut.TranscribeAsync(
@@ -1409,11 +1411,12 @@ public partial class SonioxPluginTests
         await deleteStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
         var ex = await Assert.ThrowsAsync<PluginRequestException>(
             () => transcriptionTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        clock.Advance(s_attemptBudget);
         await deleteCanceled.Task.WaitAsync(TimeSpan.FromSeconds(2));
         await sut.LastCleanupTask.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Contains("Primary failure", ex.Message);
-        Assert.Equal(["/v1/transcriptions/transcription-1", "/v1/files/file-1"], deletedPaths);
+        Assert.Equal(["/v1/files/file-1", "/v1/transcriptions/transcription-1"], deletedPaths.Order());
     }
 
     [Fact]
@@ -1423,6 +1426,7 @@ public partial class SonioxPluginTests
         var cleanupStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var cleanupCanceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var cleanupTokenWasCanceledAtStart = false;
+        var clock = new SteppingClock(DateTimeOffset.UnixEpoch);
         var handler = new AsyncCapturingHandler(async (request, _, cancellationToken) =>
         {
             if (request.Method == HttpMethod.Post && request.RequestUri?.AbsolutePath == "/v1/files")
@@ -1469,7 +1473,7 @@ public partial class SonioxPluginTests
             httpClient,
             pollDelay: TimeSpan.Zero,
             maxPollAttempts: 2,
-            cleanupBudget: TimeSpan.FromMilliseconds(100));
+            timeProvider: clock);
         await sut.ActivateAsync(host);
         using var callerCts = new CancellationTokenSource();
 
@@ -1489,6 +1493,7 @@ public partial class SonioxPluginTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             // ReSharper disable once MethodSupportsCancellation -- wall-clock hang guard; forwarding callerCts.Token (already cancelled) would pre-empt the transcription task's own cancellation under test.
             () => transcriptionTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        clock.Advance(s_attemptBudget);
         // ReSharper disable once MethodSupportsCancellation -- wall-clock hang guard; forwarding callerCts.Token (already cancelled) would throw immediately instead of awaiting cleanup cancellation.
         await cleanupCanceled.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
@@ -1581,7 +1586,7 @@ public partial class SonioxPluginTests
         Assert.Equal([
             "/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721",
             "/v1/files/84c32fc6-4fb5-4e7a-b656-b5ec70493753",
-        ], handler.DeletedPaths);
+        ], handler.DeletedPaths.OrderDescending());
     }
 
     [Fact]
@@ -1610,7 +1615,7 @@ public partial class SonioxPluginTests
         Assert.Equal([
             "/v1/transcriptions/73d4357d-cad2-4338-a60d-ec6f2044f721",
             "/v1/files/84c32fc6-4fb5-4e7a-b656-b5ec70493753",
-        ], handler.DeletedPaths);
+        ], handler.DeletedPaths.OrderDescending());
     }
 
     [Fact]
@@ -2470,7 +2475,9 @@ public partial class SonioxPluginTests
             var body = request.Content is null
                 ? null
                 : await request.Content.ReadAsByteArrayAsync(cancellationToken);
-            return responder(request, body);
+            // The file and the transcription are deleted at the same time.
+            lock (responder)
+                return responder(request, body);
         }
     }
 

@@ -14,10 +14,12 @@ internal sealed class GladiaStreamingSession : IStreamingSession, IStreamingSess
     internal const string InitUrl = "https://api.gladia.io/v2/live";
 
     private readonly WebSocketSessionPump _pump;
+    private Action? _deleteSession;
 
-    private GladiaStreamingSession(WebSocketSessionPump pump)
+    private GladiaStreamingSession(WebSocketSessionPump pump, Action deleteSession)
     {
         _pump = pump;
+        _deleteSession = deleteSession;
     }
 
     public Exception? Fault => _pump.Fault;
@@ -34,14 +36,25 @@ internal sealed class GladiaStreamingSession : IStreamingSession, IStreamingSess
         string? language,
         IReadOnlyList<string> vocabulary,
         IPluginLocalization? localization,
-        CancellationToken ct
+        ProviderJobCleanup cleanup,
+        IPluginHostServices? host,
+        CancellationToken ct,
+        IWebSocketTransportFactory? transportFactory = null
     )
     {
-        var pump = await WebSocketSessionPump.ConnectAsync(
-            new GladiaWebSocketAdapter(httpClient, apiKey, language, vocabulary) { Localization = localization },
-            ct
-        );
-        return new GladiaStreamingSession(pump);
+        var adapter = new GladiaWebSocketAdapter(httpClient, apiKey, language, vocabulary) { Localization = localization };
+        // Gladia keeps the audio and text of a live session, so it is deleted like a job.
+        var job = await cleanup.CreateAsync(adapter.CreateSessionAsync, host, ct);
+        try
+        {
+            var pump = await WebSocketSessionPump.ConnectAsync(adapter, ct, transportFactory: transportFactory);
+            return new GladiaStreamingSession(pump, () => cleanup.Start(job, host));
+        }
+        catch
+        {
+            cleanup.Start(job, host);
+            throw;
+        }
     }
 
     public Task SendAudioAsync(ReadOnlyMemory<byte> pcm16Audio, CancellationToken ct) =>
@@ -49,7 +62,18 @@ internal sealed class GladiaStreamingSession : IStreamingSession, IStreamingSess
 
     public Task FinalizeAsync(CancellationToken ct) => _pump.FinalizeAsync(ct);
 
-    public ValueTask DisposeAsync() => _pump.DisposeAsync();
+    // The host disposes a session however it ended.
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await _pump.DisposeAsync();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _deleteSession, null)?.Invoke();
+        }
+    }
 
     internal static string BuildInitRequest(
         string? language,
@@ -88,19 +112,6 @@ internal sealed class GladiaStreamingSession : IStreamingSession, IStreamingSess
             body["realtime_processing"] = realtimeProcessing;
 
         return JsonSerializer.Serialize(body);
-    }
-
-    internal static string? ParseSessionUrl(string json)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(json);
-            return ProviderAnswer.Text(document.RootElement, "url");
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
     }
 
     internal sealed record GladiaError(int? StatusCode, string? Exception, string? Message);
@@ -250,6 +261,7 @@ internal sealed class GladiaWebSocketAdapter(
     private readonly Dictionary<string, (string Text, double? Start)> _pending = new(StringComparer.Ordinal);
 
     private bool _stopRecordingAcknowledged;
+    private string? _sessionUrl;
 
     internal IPluginLocalization? Localization { get; init; }
 
@@ -260,15 +272,14 @@ internal sealed class GladiaWebSocketAdapter(
     public WebSocketKeepAlivePolicy? KeepAlive => null;
     public WebSocketClosePolicy ClosePolicy => WebSocketClosePolicy.Default;
 
-    public async ValueTask<WebSocketConnectionOptions> GetConnectionOptionsAsync(
-        CancellationToken ct
-    )
+    /// <summary>Opens the session at Gladia; the WebSocket then connects to the address it returned.</summary>
+    internal async Task<ProviderJob> CreateSessionAsync(CancellationToken ct)
     {
         using var request = new HttpRequestMessage(
             HttpMethod.Post,
             GladiaStreamingSession.InitUrl
         );
-        request.Headers.Add("x-gladia-key", apiKey);
+        request.Headers.Add(GladiaPlugin.ApiKeyHeader, apiKey);
         request.Content = new StringContent(
             GladiaStreamingSession.BuildInitRequest(language, vocabulary, 16000),
             Encoding.UTF8,
@@ -279,13 +290,15 @@ internal sealed class GladiaWebSocketAdapter(
             httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
             (errorResponse, errorBody) => GladiaPlugin.ErrorMessage(
                 Localization, (int)errorResponse.StatusCode, errorBody, vocabulary));
-        var json = await response.Content.ReadAsStringAsync(ct);
-
-        return Uri.TryCreate(GladiaStreamingSession.ParseSessionUrl(json), UriKind.Absolute, out var url)
-            && url.Scheme is "wss" or "ws"
-                ? new WebSocketConnectionOptions(url)
-                : throw ProviderAnswer.Invalid("Gladia");
+        using var document = GladiaPlugin.ParseProtocolJson(await response.Content.ReadAsStringAsync(ct));
+        _sessionUrl = ProviderAnswer.Text(document.RootElement, "url");
+        return GladiaPlugin.CreateJob(document.RootElement, "live", apiKey);
     }
+
+    public ValueTask<WebSocketConnectionOptions> GetConnectionOptionsAsync(CancellationToken ct) =>
+        Uri.TryCreate(_sessionUrl, UriKind.Absolute, out var url) && url.Scheme is "wss" or "ws"
+            ? ValueTask.FromResult(new WebSocketConnectionOptions(url))
+            : throw ProviderAnswer.Invalid("Gladia");
 
     public ValueTask<IReadOnlyList<WebSocketOutboundMessage>> OnConnectedAsync(
         CancellationToken ct

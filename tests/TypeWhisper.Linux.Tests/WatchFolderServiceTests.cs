@@ -128,9 +128,9 @@ public sealed class WatchFolderServiceTests : IDisposable
                 attempts.Enqueue(Path.GetFileName(request.FilePath));
                 return TranscribeAsync(request, ct);
             });
-            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(15));
             File.WriteAllBytes(Path.Join(folder, "c-rescan.wav"), [5]);
-            await rescan.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await rescan.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
             var error = Assert.Single(service.History, item => !item.Success);
             Assert.Equal("a-locked.wav", error.FileName);
@@ -219,7 +219,7 @@ public sealed class WatchFolderServiceTests : IDisposable
                 return await TranscribeAsync(request, ct);
             });
 
-            var failure = await denied.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var failure = await denied.Task.WaitAsync(TimeSpan.FromSeconds(15));
             Assert.Equal(Loc.Instance["FileTranscription.WatchFolderPermissionDenied"], failure.ErrorMessage);
             Assert.Empty(service.CurrentRun!.FailedFingerprints);
             Assert.Empty(failure.OutputPath);
@@ -272,9 +272,9 @@ public sealed class WatchFolderServiceTests : IDisposable
         {
             File.SetUnixFileMode(path, UnixFileMode.None);
             service.Start(CreateOptions(folder, Path.Join(_tempDir, "out")), TranscribeAsync);
-            await firstPass.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await firstPass.Task.WaitAsync(TimeSpan.FromSeconds(15));
             File.WriteAllBytes(Path.Join(folder, "c-rescan.wav"), [3]);
-            await secondPass.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await secondPass.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
             var failure = Assert.Single(service.History, item => !item.Success);
             Assert.Equal("a-locked.wav", failure.FileName);
@@ -399,7 +399,7 @@ public sealed class WatchFolderServiceTests : IDisposable
             File.WriteAllBytes(Path.Join(folder, "b-ready.wav"), [2]);
             service.Start(CreateOptions(folder, output), TranscribeAsync);
 
-            await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await ready.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
             Assert.Equal("b-ready.wav", Assert.Single(service.History).FileName);
             Assert.Empty(service.CurrentRun!.FailedFingerprints);

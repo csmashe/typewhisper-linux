@@ -404,6 +404,7 @@ public class GladiaPluginTests
 
         Assert.Equal("Hallo Welt", result.Text);
         Assert.Equal(3, pollCount);
+        await sut.FirstCleanupTries;
         Assert.Equal(1, deleteCount);
     }
 
@@ -468,6 +469,7 @@ public class GladiaPluginTests
 
         Assert.Equal("Gladia error 422: Audio could not be decoded", exception.Message);
         Assert.Equal(PluginRequestFailureKind.InvalidRequest, exception.FailureKind);
+        await sut.FirstCleanupTries;
         Assert.Equal(1, deleteCount);
     }
 
@@ -528,6 +530,7 @@ public class GladiaPluginTests
         );
 
         Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
+        await sut.FirstCleanupTries;
         Assert.Equal(1, deleteCount);
     }
 
@@ -619,6 +622,7 @@ public class GladiaPluginTests
             },
             requestCount
         );
+        await sut.FirstCleanupTries;
         Assert.Equal(failingStage == "poll" ? 1 : 0, deleteCount);
     }
 
@@ -700,6 +704,7 @@ public class GladiaPluginTests
         );
 
         Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
+        await sut.FirstCleanupTries;
         Assert.Equal(1, deleteCount);
     }
 
@@ -751,6 +756,7 @@ public class GladiaPluginTests
 
         Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
         string?[] expectedDeletes = missingField == "id" ? [] : ["/v2/pre-recorded/job-123"];
+        await sut.FirstCleanupTries;
         Assert.Equal(expectedDeletes, deletedPaths);
     }
 
@@ -804,6 +810,7 @@ public class GladiaPluginTests
         );
 
         Assert.Equal(PluginRequestFailureKind.OutputIncomplete, exception.FailureKind);
+        await sut.FirstCleanupTries;
         Assert.Equal(["/v2/pre-recorded/job-123"], deletedPaths);
     }
 
@@ -862,6 +869,7 @@ public class GladiaPluginTests
         cts.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => transcription);
+        await sut.FirstCleanupTries;
         Assert.Equal(["/v2/pre-recorded/job-123"], deletedPaths);
     }
 
@@ -919,6 +927,7 @@ public class GladiaPluginTests
 
         Assert.Contains("did not complete", exception.Message);
         Assert.Equal(1, pollCount);
+        await sut.FirstCleanupTries;
         Assert.Equal(1, deleteCount);
     }
 
@@ -995,154 +1004,10 @@ public class GladiaPluginTests
         );
 
         Assert.Equal("Hallo Welt", result.Text);
-        // Only the unfinished-job 403 is retried in the background.
+        // A 500 is tried again two seconds later, so only the first try is counted here.
         // ReSharper disable once MethodSupportsCancellation -- fixed hang-guard.
-        await sut.WaitForDeferredCleanupsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await sut.FirstCleanupTries.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1, deleteCount);
-    }
-
-    [Fact]
-    public async Task TranscribeAsync_UnfinishedJobDeleteIsRetriedInBackgroundUntilAccepted()
-    {
-        var pollStarted = new TaskCompletionSource(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
-        var secondDeleteStarted = new TaskCompletionSource(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
-        var releaseSecondDelete = new TaskCompletionSource(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
-        var deletedPaths = new List<string?>();
-        var handler = new AsyncCapturingHandler(async (request, _, cancellationToken) =>
-        {
-            if (request.Method == HttpMethod.Post
-                && request.RequestUri?.AbsolutePath == "/v2/upload")
-            {
-                return JsonResponse("""{ "audio_url": "https://api.gladia.io/file/upload-456" }""");
-            }
-
-            if (request.Method == HttpMethod.Post
-                && request.RequestUri?.AbsolutePath == "/v2/pre-recorded")
-            {
-                return InitiationResponse();
-            }
-
-            if (request.Method == HttpMethod.Get)
-            {
-                pollStarted.TrySetResult();
-                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-                return JsonResponse("""{ "status": "queued" }""");
-            }
-
-            if (request.Method == HttpMethod.Delete)
-            {
-                AssertApiKey(request);
-                int attempt;
-                lock (deletedPaths)
-                {
-                    deletedPaths.Add(request.RequestUri?.AbsolutePath);
-                    attempt = deletedPaths.Count;
-                }
-
-                switch (attempt)
-                {
-                    case 1:
-                        return UnfinishedDeleteResponse();
-                    case 2:
-                        secondDeleteStarted.TrySetResult();
-                        await releaseSecondDelete.Task;
-                        return UnfinishedDeleteResponse();
-                    default:
-                        return JsonResponse("", HttpStatusCode.Accepted);
-                }
-            }
-
-            throw new InvalidOperationException(
-                $"Unexpected request: {request.Method} {request.RequestUri}"
-            );
-        });
-
-        using var sut = await CreateConfiguredPluginAsync(handler);
-        using var cts = new CancellationTokenSource();
-
-        var transcription = sut.TranscribeAsync([1, 2, 3], "en", translate: false, prompt: null, cts.Token);
-        // ReSharper disable once MethodSupportsCancellation -- fixed hang-guard; using cts.Token would abort this wait on the cancellation the test triggers next.
-        await pollStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        // ReSharper disable once MethodHasAsyncOverload -- synchronous Cancel must trip the token before the assertion; CancelAsync would defer it.
-        cts.Cancel();
-
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => transcription);
-
-        // The caller got its cancellation even though the background retry is still blocked.
-        // ReSharper disable once MethodSupportsCancellation -- fixed hang-guard.
-        await secondDeleteStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        releaseSecondDelete.TrySetResult();
-        // ReSharper disable once MethodSupportsCancellation -- fixed hang-guard.
-        await sut.WaitForDeferredCleanupsAsync().WaitAsync(TimeSpan.FromSeconds(5));
-
-        Assert.Equal(
-            ["/v2/pre-recorded/job-123", "/v2/pre-recorded/job-123", "/v2/pre-recorded/job-123"],
-            deletedPaths
-        );
-    }
-
-    [Fact]
-    public async Task TranscribeAsync_UnfinishedJobDeleteGivesUpAfterCleanupWindow()
-    {
-        var deleteCount = 0;
-        var handler = new SuccessfulFlowHandler(
-            inspectRequest: (request, _) =>
-            {
-                // ReSharper disable once AccessToModifiedClosure -- counts background DELETEs; reads go through Volatile.Read.
-                if (request.Method == HttpMethod.Delete)
-                    Interlocked.Increment(ref deleteCount);
-            },
-            deleteStatusCode: HttpStatusCode.Forbidden
-        );
-
-        using var sut = await CreateConfiguredPluginAsync(
-            handler,
-            deferredCleanupWindow: TimeSpan.FromMilliseconds(200)
-        );
-
-        var result = await sut.TranscribeAsync([1, 2, 3], "de", translate: false, prompt: null, CancellationToken.None);
-        await sut.WaitForDeferredCleanupsAsync().WaitAsync(TimeSpan.FromSeconds(5));
-        var countAfterWindow = Volatile.Read(ref deleteCount);
-        // ReSharper disable once MethodSupportsCancellation -- settle delay; nothing to cancel.
-        await Task.Delay(TimeSpan.FromMilliseconds(100));
-
-        Assert.Equal("Hallo Welt", result.Text);
-        Assert.True(countAfterWindow > 1, $"Expected background retries, saw {countAfterWindow} DELETE(s).");
-        Assert.Equal(countAfterWindow, Volatile.Read(ref deleteCount));
-    }
-
-    [Fact]
-    public async Task Dispose_StopsPendingUnfinishedJobCleanup()
-    {
-        var deleteCount = 0;
-        var handler = new SuccessfulFlowHandler(
-            inspectRequest: (request, _) =>
-            {
-                // ReSharper disable once AccessToModifiedClosure -- counts background DELETEs; reads go through Volatile.Read.
-                if (request.Method == HttpMethod.Delete)
-                    Interlocked.Increment(ref deleteCount);
-            },
-            deleteStatusCode: HttpStatusCode.Forbidden
-        );
-
-        var sut = await CreateConfiguredPluginAsync(handler);
-        await sut.TranscribeAsync([1, 2, 3], "de", translate: false, prompt: null, CancellationToken.None);
-        var pending = sut.WaitForDeferredCleanupsAsync();
-        Assert.False(pending.IsCompleted);
-
-        sut.Dispose();
-
-        await pending.WaitAsync(TimeSpan.FromSeconds(5));
-        var countAfterDispose = Volatile.Read(ref deleteCount);
-        // ReSharper disable once MethodSupportsCancellation -- settle delay; nothing to cancel.
-        await Task.Delay(TimeSpan.FromMilliseconds(100));
-        Assert.Equal(countAfterDispose, Volatile.Read(ref deleteCount));
     }
 
     [Fact]
@@ -1290,23 +1155,6 @@ public class GladiaPluginTests
     }
 
     [Fact]
-    public void ParseSessionUrl_ExtractsUrl()
-    {
-        var url = GladiaSession.ParseSessionUrl(
-            """{ "id": "abc", "url": "wss://api.gladia.io/v2/live?token=xyz" }"""
-        );
-
-        Assert.Equal("wss://api.gladia.io/v2/live?token=xyz", url);
-    }
-
-    [Fact]
-    public void ParseSessionUrl_ReturnsNull_WhenMissingOrMalformed()
-    {
-        Assert.Null(GladiaSession.ParseSessionUrl("""{ "id": "abc" }"""));
-        Assert.Null(GladiaSession.ParseSessionUrl("not json"));
-    }
-
-    [Fact]
     public void ParseMessage_ReadsFinalTranscript()
     {
         var msg = GladiaSession.ParseMessage(
@@ -1383,16 +1231,13 @@ public class GladiaPluginTests
     private static async Task<GladiaPlugin> CreateConfiguredPluginAsync(
         HttpMessageHandler handler,
         TimeSpan? pollDelay = null,
-        TimeSpan? pollWindow = null,
-        TimeSpan? deferredCleanupWindow = null
+        TimeSpan? pollWindow = null
     )
     {
         var sut = new GladiaPlugin(
             new HttpClient(handler),
             pollDelay ?? TimeSpan.Zero,
-            pollWindow,
-            deferredCleanupDelay: TimeSpan.FromMilliseconds(1),
-            deferredCleanupWindow
+            pollWindow
         );
         await sut.ActivateAsync(
             new TestHost
@@ -1431,13 +1276,6 @@ public class GladiaPluginTests
             }
             """,
             HttpStatusCode.Created
-        );
-
-    // Gladia's live reply when a job is still queued or processing.
-    private static HttpResponseMessage UnfinishedDeleteResponse() =>
-        JsonResponse(
-            """{ "statusCode": 403, "message": "Invalid state: QUEUED not in SUCCESS,ERROR" }""",
-            HttpStatusCode.Forbidden
         );
 
     private static HttpResponseMessage JsonResponse(
@@ -1491,9 +1329,6 @@ public class GladiaPluginTests
                 && request.RequestUri?.ToString()
                     == "https://api.gladia.io/v2/pre-recorded/job-123")
             {
-                if (deleteStatusCode == HttpStatusCode.Forbidden && deleteErrorBody is null)
-                    return UnfinishedDeleteResponse();
-
                 return JsonResponse(
                     deleteStatusCode == HttpStatusCode.Accepted
                         ? "{}"

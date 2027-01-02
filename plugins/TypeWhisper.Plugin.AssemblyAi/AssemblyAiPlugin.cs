@@ -44,8 +44,6 @@ public sealed class AssemblyAiPlugin
     private const int FastPolls = 5;
     private static readonly TimeSpan s_fastPollDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan s_pollDelay = TimeSpan.FromSeconds(2);
-    // How long a submission may go on after a cancel.
-    private static readonly TimeSpan s_cancelledSubmitLimit = TimeSpan.FromSeconds(10);
 
     private readonly HttpClient _httpClient;
     // Lazy, because Clock is set after the constructor.
@@ -240,10 +238,8 @@ public sealed class AssemblyAiPlugin
         async Task<PluginTranscriptionResult> RunAsyncJobAsync(IReadOnlyList<string> jobKeyterms)
         {
             var uploadUrl = await UploadAudioAsync(wavAudio, apiKey, ct);
-            var job = await CreateJobAsync(
-                new SubmitOptions(uploadUrl, model.AsyncModels, normalizedLanguage, jobKeyterms, speakerLabels),
-                apiKey,
-                ct);
+            var options = new SubmitOptions(uploadUrl, model.AsyncModels, normalizedLanguage, jobKeyterms, speakerLabels);
+            var job = await _cleanup.Value.CreateAsync(token => SubmitTranscriptionAsync(options, apiKey, token), _host, ct);
             try
             {
                 return await PollForResultAsync(job, speakerLabels, ct);
@@ -383,30 +379,6 @@ public sealed class AssemblyAiPlugin
             : throw InvalidResponse();
     }
 
-    // A cancel returns at once, but the submission goes on: without its id, the job could not be deleted.
-    private async Task<ProviderJob> CreateJobAsync(SubmitOptions options, string apiKey, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        var abort = new CancellationTokenSource();
-        var submission = SubmitTranscriptionAsync(options, apiKey, abort.Token);
-        try
-        {
-            return await submission.WaitAsync(ct);
-        }
-        catch (Exception) when (ct.IsCancellationRequested)
-        {
-            _cleanup.Value.Start(FinishAsync(), _host);
-            throw new OperationCanceledException(ct);
-        }
-
-        async Task<ProviderJob> FinishAsync()
-        {
-            using var limit = new CancellationTokenSource(s_cancelledSubmitLimit, Clock);
-            await using var registration = limit.Token.Register(abort.Cancel);
-            return await submission;
-        }
-    }
-
     private async Task<ProviderJob> SubmitTranscriptionAsync(SubmitOptions options, string apiKey, CancellationToken ct)
     {
         var body = CreateSubmitBody(options);
@@ -423,13 +395,14 @@ public sealed class AssemblyAiPlugin
             _httpClient, request, HttpCompletionOption.ResponseContentRead, ct,
             (errorResponse, errorBody) => ErrorMessage("submit", errorResponse.StatusCode, errorBody));
         using var doc = await ReadObjectAsync(response, ct);
-        var id = Uri.EscapeDataString(RequiredString(doc.RootElement, "id"));
-        // Not escaped, and in a URL they would lead out of the job's own path.
-        if (id is "." or "..")
-            throw InvalidResponse();
-
-        // AssemblyAI does not say whether a job deleted in progress still stores its text at the end.
-        return new ProviderJob($"{BaseUrl}/v2/transcript/{id}", apiKey) { HasEnded = HasEnded };
+        var id = ProviderJob.PathSegment(OptionalString(doc.RootElement, "id")) ?? throw InvalidResponse();
+        return new ProviderJob($"{BaseUrl}/v2/transcript/{id}", apiKey)
+        {
+            // AssemblyAI does not say whether a job deleted in progress still stores its text at the end.
+            HasEnded = HasEnded,
+            // Undocumented: it may refuse to delete such a job.
+            RunningStatus = 400,
+        };
     }
 
     internal sealed record SubmitOptions(

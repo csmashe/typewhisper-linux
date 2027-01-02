@@ -42,7 +42,8 @@
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.GemmaLocal\TypeWhisper.Plugin.GemmaLocal.csproj"/>
         <!-- Aliased: its linked plugins/Shared copies would otherwise clash with ParakeetCtc's. -->
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.GigaAm\TypeWhisper.Plugin.GigaAm.csproj" Aliases="GigaAm"/>
-        <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Gladia\TypeWhisper.Plugin.Gladia.csproj"/>
+        <!-- Selects one copy of the file-linked ProviderJobCleanup for its tests. -->
+        <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Gladia\TypeWhisper.Plugin.Gladia.csproj" Aliases="global,Gladia"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.GitHubCopilot\TypeWhisper.Plugin.GitHubCopilot.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.GoogleCloudStt\TypeWhisper.Plugin.GoogleCloudStt.csproj"/>
         <ProjectReference Include="..\..\plugins\TypeWhisper.Plugin.Groq\TypeWhisper.Plugin.Groq.csproj"/>

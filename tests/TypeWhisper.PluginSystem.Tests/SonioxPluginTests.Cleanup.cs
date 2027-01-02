@@ -80,7 +80,9 @@ public partial class SonioxPluginTests
         await run.AbandonAsync(cancel: false);
         await run.Plugin.LastCleanupTask;
 
-        await run.AdvancePastAsync(s_firstRetry);
+        // The job needs a second try unless the file went first.
+        if (run.Server.JobExists)
+            await run.AdvancePastAsync(s_firstRetry);
         await run.WaitUntilSettledAsync();
 
         run.AssertNothingLeft();
@@ -96,10 +98,16 @@ public partial class SonioxPluginTests
     public async Task Cleanup_FailedDeleteDoesNotStopTheOtherAndIsRetried(string failing, HttpStatusCode? status)
     {
         using var run = await CleanupRun.StartAsync("completed");
-        run.Server.RespondToDelete = (path, attempt, _) =>
-            path != failing || attempt > 1 ? Task.FromResult<HttpResponseMessage?>(null)
-            : status is { } code ? Task.FromResult<HttpResponseMessage?>(JsonResponse("{}", code))
-            : throw new HttpRequestException("Invalid status line: soniox-key");
+        run.Server.RespondToDelete = async (path, attempt, _) =>
+        {
+            if (path != failing || attempt > 1)
+                return null;
+            // A 429 holds back every deletion, so the other one has to go first.
+            await CleanupRun.WaitUntilAsync(() => failing == FilePath ? !run.Server.JobExists : !run.Server.FileExists);
+            return status is { } code
+                ? JsonResponse("{}", code)
+                : throw new HttpRequestException("Invalid status line: soniox-key");
+        };
 
         await run.TranscribeAsync();
         await run.Plugin.LastCleanupTask;
